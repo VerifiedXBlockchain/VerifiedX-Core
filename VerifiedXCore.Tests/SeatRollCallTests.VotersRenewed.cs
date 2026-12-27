@@ -21,8 +21,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Some seats go away, are suspended and come back. Before a checkpoint with them is final others stop voting: for good, or online, with
         /// their heartbeats going on. Never more than half are away at once, and no more than two of the voters of the last final
-        /// checkpoint may be left. After a whole exit time (1,200 blocks) those here vote and finality goes on, and none of them is
-        /// suspended. Without the rule it stands still for good.
+        /// checkpoint may be left. After a whole exit time (1,200 blocks) those here vote, a change point interval (600) later their votes decide and
+        /// finality goes on, and none of them is suspended. Without the rule it stands still for good.
         /// </summary>
         [Theory]
         [InlineData(10, 4, 3, true, 0, true, true)]
@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
                 back.Add(joins);
             }
             var others = back.Concat(online ? stopped : new List<Seat>()).ToList();
-            await RunTerm(voting, others, Voting.Stopped, 63, FinalityVote.HeightOf(final) + 1_200, onceVoters: back);
+            await RunTerm(voting, others, Voting.Stopped, 63, FinalityVote.HeightOf(final) + 1_800, onceVoters: back);
             Assert.Equal(final, Finality.LastFinal()!.Epoch);
             await RunTerm(voting, others, Voting.Stopped, 63, 3_661, onceVoters: back);
             if (!rule)
@@ -70,7 +70,8 @@ namespace VerifiedXCore.Tests
         /// Four seats were suspended at the last final checkpoint and are back, one of its voters left since. Every checkpoint has one list of voters,
         /// whatever block carries their votes: the last one short of a whole exit time (and, below the height, one after it) those of
         /// the last final checkpoint, the next the seats in force. The four seats' nodes, the pool, the blocks and what counts as evidence
-        /// go by the same list, and the votes cast under the old one decide the old checkpoint and nothing else.
+        /// go by the same list, and the votes cast under the old one decide the old checkpoint and nothing else. Those cast under the new one
+        /// decide nothing before a change point interval is over (FinalityVoterListsTests).
         /// </summary>
         [Theory]
         [InlineData(1_800)]
@@ -126,12 +127,10 @@ namespace VerifiedXCore.Tests
 
             // Three of the five old voters voted: four are needed there, six of the nine seats in force here.
             Assert.Equal((4, 6), (Finality.QuorumFor(60, last, block).Need, Finality.QuorumFor(60, next, block).Need));
-            await Apply(block, VotesTx(stay.Take(3).Concat(back.Take(2)).Select(s => Vote(s, 60, next)), block));
+            await Apply(block, VotesTx(stay.Concat(back).Select(s => Vote(s, 60, next)), block));
             Assert.Equal(60, Finality.LastJustified()!.Epoch);
-            await Apply(block + 1, VotesTx(new[] { Vote(back[2], 60, next) }, block + 1));
-            Assert.Equal((false, true), (Finality.Checkpoint(last)?.Justified == true, Finality.Checkpoint(next)?.Justified == true));
-            await Apply(block + 2, VotesTx(new[] { Vote(stay[3], 60, last) }, block + 2));             // still by its own list
-            Assert.True(Finality.Checkpoint(last)?.Justified);
+            await Apply(block + 1, VotesTx(new[] { Vote(stay[3], 60, last) }, block + 1));             // still by its own list
+            Assert.Equal(last, Finality.LastJustified()!.Epoch);
         }
 
         public enum Speak { AtTheStart, AtTheEnd, OfTheReturnedToo }
@@ -177,19 +176,26 @@ namespace VerifiedXCore.Tests
             Name(said == Speak.OfTheReturnedToo ? stopped.Concat(back) : stopped);
             await Run(1_861);
             Assert.Equal((4, 0), (Seated(back), Seated(stopped)));
-            Assert.True(Finality.LastFinal()!.Epoch > 180);
+            await Run(Start + exitTime + 660);                                                    // their votes decide after a change point interval
+            Assert.Equal((4, 0), (Seated(back), Seated(stopped)));
+            Assert.True(Finality.LastFinal()!.Epoch >= first + 60);
         }
+
+        public enum LeavesOut { Nobody, ThoseBack, OneMoreThanNeeded }
 
         /// <summary>
         /// Finality stood still for a whole exit time and the seats in force vote. A committee that carries the votes of the last final checkpoint's
-        /// voters and leaves out those of the seats that got theirs since is proven to keep finality standing still; one that carries
-        /// every vote is not blamed, at any block.
+        /// voters and leaves out those of the seats that got theirs since is proven to keep finality standing still. One that carries
+        /// every vote is not blamed, at any block, nor one that lacks a vote more than are needed: until the new voters decide (Finality.MayDecide)
+        /// it is not that vote that keeps a checkpoint from being justified.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ACommitteeThatLeavesOutTheVotesOfTheSeatsInForce_IsProven(bool leavesOut)
+        [InlineData(LeavesOut.ThoseBack)]
+        [InlineData(LeavesOut.OneMoreThanNeeded)]
+        [InlineData(LeavesOut.Nobody)]
+        public async Task ACommitteeThatLeavesOutTheVotesOfTheSeatsInForce_IsProven(LeavesOut left)
         {
+            var leavesOut = left == LeavesOut.ThoseBack;
             await NetworkWithCommittee(11);
             Globals.FinalityLeastVotesHeight = Globals.FinalityVotersRenewedHeight = Start;
             await RunCommittee(Opens(118), _ => _seats, Honest);
@@ -198,13 +204,16 @@ namespace VerifiedXCore.Tests
             Globals.SeatSuspendedExitBlocks = 150;
             Assert.True(FinalityVote.HeightOf(first) > 1_210);
             var (old, back) = (_seats.Take(3).ToList(), _seats.Skip(6).ToList());
+            var inForce = left == LeavesOut.OneMoreThanNeeded ? _seats : old.Concat(back).ToList();  // all eleven, or as many as are needed
+            bool Carries(string voter) => !leavesOut || old.Any(s => s.Address == voter);
+            bool Reaches(string voter) => left != LeavesOut.OneMoreThanNeeded || voter != back[0].Address;
             BackWithoutAVote(back.ToArray());
             SeatRollCallService.Seconds = () => _seconds;                                         // the reset put the real clock back
             string? blamed = null;
-            await RunCommittee(Opens(first + 9), t => t < first ? old : old.Concat(back), (_, votes, tip) => votes.Where(v => !leavesOut || old.Any(s => s.Address == v.Vote.Voter)).Select(v => (v, tip + 2)),
+            await RunCommittee(Opens(first + (leavesOut ? 9 : 63)), t => t < first ? old : inForce, (_, votes, tip) => votes.Where(v => Carries(v.Vote.Voter) && Reaches(v.Vote.Voter)).Select(v => (v, tip + 2)),
                 tip => blamed ??= Finality.JudgeCensorship(tip));
             Assert.Equal(11, Seated(_seats));
-            Assert.Equal((leavesOut, !leavesOut), (blamed != null, Finality.LastFinal()!.Epoch >= first));
+            Assert.Equal((leavesOut, !leavesOut), (blamed != null, Finality.LastFinal()!.Epoch >= first + 60));    // where the votes decide
             if (leavesOut) Assert.StartsWith("no checkpoint justified", blamed);
             Assert.Equal(leavesOut, SeatRollCallService.CommitteeHoldsBackVotes(Globals.LastBlock.Height) != null); // the other proof, by the votes held back
         }

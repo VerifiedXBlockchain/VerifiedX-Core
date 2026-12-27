@@ -63,7 +63,8 @@ namespace VerifiedXCore.Services
     /// <list type="bullet">
     /// <item>The voters of a link are the seats in force at the last final checkpoint at or below its source (at the seats'
     /// first change point, the first set: ValidatorSeats.SetForCheckpoint): the set changes for finality only through a
-    /// final checkpoint, or once finality has stood still for a whole exit time (<see cref="VotersAsOf"/>). A vote counts only
+    /// final checkpoint, or once finality has stood still for a whole exit time (<see cref="VotersAsOf"/>; the new set decides
+    /// after a change point interval more, <see cref="MayDecide"/>). A vote counts only
     /// from a voter whose bond holds at the target's height (anything counted can be slashed), and only when its commitment is this node's state at the target;
     /// the count needed stays ceil(2N/3) of all N voters.</item>
     /// <item>A link with that many counted votes justifies its target; when the target is the checkpoint right after the
@@ -171,15 +172,31 @@ namespace VerifiedXCore.Services
         /// exit time (Globals.SeatSuspendedExitBlocks) above it, the target itself. Seats that joined since, or were suspended then and
         /// are back, get a vote through a final checkpoint alone, so while finality stood still its voters could only get fewer, and with
         /// too few left it stood still for good, however many seats were here.
-        /// <para>Read from the target and not from the block that carries the votes: every vote for a checkpoint is judged by one list, so
-        /// none is justified by the votes of both, and none cast under the old list counts under the new. A block below the
+        /// <para>Read from the target and not from the block that carries the votes: however late a vote is carried, it is judged by the list
+        /// of its checkpoint, so none is justified by the votes of both, and none cast under the old list counts under the new. (As ever, a
+        /// source that becomes final meanwhile is the last final checkpoint from there, for the votes from it.) A block below the
         /// height carries votes for targets below it only, and is judged as before. Whoever asks who votes on a link, or whose votes
         /// on it are evidence (SlashingEvidence.MayHaveCounted), asks here.</para>
         /// </summary>
         internal static long VotersAsOf(long finalEpoch, long targetEpoch)
         {
             var (final, target) = (FinalityVote.HeightOf(finalEpoch), FinalityVote.HeightOf(targetEpoch));
-            return target >= Globals.FinalityVotersRenewedHeight && target - final >= Globals.SeatSuspendedExitBlocks ? target : final;
+            return Renewed(final, target) ? target : final;
+        }
+
+        private static bool Renewed(long final, long target) =>
+            target >= Globals.FinalityVotersRenewedHeight && target - final >= Globals.SeatSuspendedExitBlocks;
+
+        /// <summary>
+        /// Whether votes can justify <paramref name="targetEpoch"/> at all: not for the first change point interval (Globals.SeatChangePointBlocks) in
+        /// which the seats in force vote (<see cref="VotersAsOf"/>). Their votes are carried and show who votes, and decide nothing yet. The old list
+        /// and the new may have no seat in common, so each could make a checkpoint final on a branch of its own with nobody voting twice.
+        /// With the interval between them two branches would have to go on side by side that long.
+        /// </summary>
+        internal static bool MayDecide(long finalEpoch, long targetEpoch)
+        {
+            var (final, target) = (FinalityVote.HeightOf(finalEpoch), FinalityVote.HeightOf(targetEpoch));
+            return !Renewed(final, target) || Renewed(final, target - Globals.SeatChangePointBlocks);
         }
 
         /// <summary>The seats the voters of a link are among: those in force at <see cref="VotersAsOf"/> (ValidatorSeats.SetForCheckpoint), null when there are none.</summary>
@@ -554,6 +571,7 @@ namespace VerifiedXCore.Services
             // spent waiting counts towards its grace.
             var stalled = current - source.Epoch >= Globals.FinalityCensorshipEpochs;
             var bySet = new Dictionary<long, Quorum>();
+            var final = NewestFinal(source.Epoch, null);
             // Only the targets the pool can hold, newest first; the pool is asked before any stored state is read.
             for (var target = current; target > source.Epoch && target >= current - Globals.FinalityVoteKeepEpochs; target--)
             {
@@ -584,7 +602,9 @@ namespace VerifiedXCore.Services
                     : mayCount.Count(r => SeatRollCallService.WasPassedOn(r.Vote.Voter, target));
                 var counted = Votes(null).Find(x => x.TargetEpoch == target && x.SourceEpoch == source.Epoch && x.Counted).ToList()
                     .Count(x => Countable(x.Voter, voters, targetHeight, null));
-                if (uncarried == 0 || uncarried + counted < quorum.Need) { QuorumSeen.TryRemove(target, out _); continue; }
+                // Where votes decide nothing yet (MayDecide) and as many as are needed are carried, one more left out holds nothing up.
+                var enough = counted >= quorum.Need && final != null && !MayDecide(final.Epoch, target);
+                if (uncarried == 0 || enough || uncarried + counted < quorum.Need) { QuorumSeen.TryRemove(target, out _); continue; }
                 // The committee is given time to carry a quorum that has just formed (after an outage, say), and a new committee
                 // time of its own to carry one the last left out.
                 var since = QuorumSeen.GetOrAdd(target, tipHeight);
@@ -820,7 +840,7 @@ namespace VerifiedXCore.Services
                 throw new NodeStateFaultException($"{other.Count()} of {voters.Count} seats committed to state {other.Key} at checkpoint {targetHeight}, and this node's state there is {(mine.Length > 0 ? mine : "not committed")}: it has diverged and must be restored or rebuilt");
             }
 
-            if (onLink.Count(r => r.Counted) < need) return;
+            if (onLink.Count(r => r.Counted) < need || NewestFinal(source, db) is { } from && !MayDecide(from.Epoch, target)) return;
             var targetRow = Checkpoints(db).FindById(target);
             if (targetRow == null || !targetRow.Justified)
             {
