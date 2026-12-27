@@ -182,7 +182,8 @@ namespace VerifiedXCore.Utilities
             public Turn(RequestTurns turns, Side side)
             {
                 (_turns, _side) = (turns, side);
-                _over = new Timer(turn => ((Turn)turn!).Over(), this, TurnMs, TurnMs);
+                _over = new Timer(turn => ((Turn)turn!).Over(), this, Timeout.Infinite, Timeout.Infinite);
+                _over.Change(TurnMs, TurnMs); // (begun only now: Over uses it)
             }
 
             /// <summary>The next has its place, and the pool one thread more until this one's is back.</summary>
