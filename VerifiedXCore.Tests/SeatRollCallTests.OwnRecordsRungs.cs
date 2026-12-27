@@ -47,12 +47,13 @@ namespace VerifiedXCore.Tests
             StoodFor(stood);
         }
 
-        /// <summary>What <paramref name="replaced"/> gives for this rung, with the signatures of the first ten electors.</summary>
+        /// <summary>What <paramref name="replaced"/> gives for this rung, with the signatures of as many electors as it needs.</summary>
         private CasterMembershipRecord Ratified(int rung, List<string>? replaced = null)
         {
-            var record = VreeService.CurrentView()!.Build(rung, replaced);
+            var view = VreeService.CurrentView()!;
+            var record = view.Build(rung, replaced);
             var payload = CasterMembershipStore.CanonicalPayload(record);
-            record.Signatures = Outside.OrderBy(s => s.Address, StringComparer.Ordinal).Take(10).Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(payload, s.Key, s.Pub) }).ToList();
+            record.Signatures = Outside.OrderBy(s => s.Address, StringComparer.Ordinal).Take(view.Epoch.RatifyNeeded).Select(s => new RecordSignature { SignerAddress = s.Address, Signature = SignatureService.CreateSignature(payload, s.Key, s.Pub) }).ToList();
             return record;
         }
 
@@ -195,6 +196,55 @@ namespace VerifiedXCore.Tests
             var first = await NextElected(at + 200, at + 300);
             Assert.True(first != null, "nobody was elected");
             Assert.Equal((0, true), (first!.Value.Record.Rung, Seated(first.Value.Record).SequenceEqual(ranked.Take(5).OrderBy(a => a))));
+        }
+
+        /// <summary>
+        /// The next five were elected while the first five were off, and never begin; the first five came back and were elected after them. When the time of the next five is up,
+        /// the first five still have the rest of their own ten minutes: nobody takes the place of any of them. After that others are elected.
+        /// </summary>
+        [Fact]
+        public async Task TheFirstFive_KeepTheirTenMinutes_WhenTheTimeOfThoseElectedBeforeThemIsUp()
+        {
+            var ranked = await StoppedCommittee();
+            _off.UnionWith(Enumerable.Range(0, 5).Select(rank => Place(ranked, rank)));
+            var before = (await NextElected(610, 900))!.Value;
+            Assert.Equal(ranked.Skip(5).Take(5).OrderBy(a => a), Seated(before.Record));
+            _off.Clear();
+            var never = Enumerable.Range(5, 3).Select(rank => Place(ranked, rank)).ToHashSet();
+            _casts = seat => !never.Contains(seat);
+            Assert.Null(await NextElected(before.At + 20, before.At + 20));
+            var first = (await NextElected(before.At + 200, before.At + 300))!.Value;
+            Assert.Equal(ranked.Take(5).OrderBy(a => a), Seated(first.Record));
+            foreach (var (from, to) in new[] { (before.At + 610, before.At + 690), (first.At + 540, first.At + 580) })
+            {
+                var early = await NextElected(from, to);
+                Assert.True(early == null, $"those elected at {first.At} were replaced at {early?.At} by {string.Join(",", early?.Record.Casters.Select(c => ranked.IndexOf(c.Address)) ?? Array.Empty<int>())}");
+            }
+            var next = await NextElected(first.At + 610, first.At + 700);
+            Assert.True(next != null, "nobody was elected");
+            Assert.Equal(ranked.Skip(10).Take(5).OrderBy(a => a), Seated(next!.Value.Record));
+        }
+
+        /// <summary>
+        /// Twelve electors. The first five never begin, nor do the next five. Right before the time of those is up, a rung is shown that was ratified before and seats the first of the
+        /// ranking. It gives that one no more time: the first five had theirs, and others are elected.
+        /// </summary>
+        [Fact]
+        public async Task ARungShownLate_KeepsNobodyFromReplacingTheFirst()
+        {
+            var ranked = await StoppedCommittee(12, 610);
+            var first = (await NextElected(610, 700))!.Value;
+            Assert.Equal(ranked.Take(5).OrderBy(a => a), Seated(first.Record));
+            var later = await ReplacedAfter(first);
+            Assert.Equal(ranked.Skip(5).Take(5).OrderBy(a => a), Seated(later.Record));
+            StoodFor(later.At + 560);
+            var kept = Ratified(2, ranked.Skip(3).Take(2).ToList());
+            Assert.Contains(ranked[0], Seated(kept));
+            await Announce(kept, Enumerable.Range(5, 12));
+            Assert.All(Enumerable.Range(5, 12), seat => Assert.Contains(_own[seat].Seen["_ratifiedNoted"], e => string.Equals((string)e.Key, kept.RecordHash, StringComparison.OrdinalIgnoreCase)));
+            var next = await NextElected(later.At + 610, later.At + 700);
+            Assert.True(next != null, "nobody was elected");
+            Assert.Equal(new[] { 1, 2, 3, 4, 10 }.Select(rank => ranked[rank]).OrderBy(a => a), Seated(next!.Value.Record));
         }
 
         /// <summary>

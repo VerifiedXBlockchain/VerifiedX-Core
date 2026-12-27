@@ -1820,6 +1820,8 @@ namespace VerifiedXCore.Services
         /// place for good. With all of them few electors run out: the last five would stay for good, and those that were off when the first rungs were to begin
         /// would never get their turn.
         /// A later rung has to replace somebody, so the first of the ranking is down too once some rung never began and none of the first five sat in one that counts.
+        /// Not while it sits itself in the rung seen last and that has its time still: an earlier one running out must not take a seat from those elected since.
+        /// Nor later than twice that time after the first rung seen: rungs that were ratified before and are shown one after the other would put it off again and again.
         /// Asked of the rungs alone, not of who answers: a dishonest one could answer some electors and not others, and they would never agree on whom to replace.
         /// So it is from the lapse, ratified or not, while a rotation's rung 0 cannot take effect at the next block (the last committee stopped before the handover,
         /// or the chain went on without the rung), and where it could, once it is collected no more (VreeService.RungsToCollect) and no rung was ratified. Only one,
@@ -1833,14 +1835,19 @@ namespace VerifiedXCore.Services
             if (IsElectionRecord(head) && !_ratifiedNoted.ContainsKey(ConsensusMessageFormatter.NormalizeHash(head!.RecordHash)) && _ratifiedSeen.TryGetValue(epochHash, out var since))
                 seen.Add(new Rung(ConsensusMessageFormatter.NormalizeHash(head.EpochHash), since, head.EffectiveFromHeight, head.Rung, head.Casters.Select(c => c.Address).ToList()));
 
+            seen = seen.Where(r => r.EpochHash == epochHash && r.From == view.TipHeight + 1).ToList();
+            var last = seen.OrderBy(r => r.At).ThenBy(r => r.Number).LastOrDefault();
+            var firstHasItsTime = last != null && nowUnix - last.At < CommitteeWordSeconds && nowUnix - seen.Min(r => r.At) < 2 * CommitteeWordSeconds
+                && view.Epoch.Ranked.Take(1).Any(last.Members.Contains);
+
             var never = new HashSet<string>(StringComparer.Ordinal);
             if (view.TipAgeSeconds >= CommitteeWordSeconds)
-                foreach (var rung in seen.Where(r => r.EpochHash == epochHash && r.From == view.TipHeight + 1 && nowUnix - r.At >= CommitteeWordSeconds).OrderByDescending(r => r.Number))
+                foreach (var rung in seen.Where(r => nowUnix - r.At >= CommitteeWordSeconds).OrderByDescending(r => r.Number))
                 {
                     if (never.Count > 0 && view.Epoch.Ranked.Count(a => !never.Contains(a) && !rung.Members.Contains(a)) < RungSize) break;
                     never.UnionWith(rung.Members);
                 }
-            if ((never.Count > 0 && !Composition(view.Epoch.Ranked, null).Any(never.Contains))
+            if ((never.Count > 0 && !firstHasItsTime && !Composition(view.Epoch.Ranked, null).Any(never.Contains))
                 || (view.IsRotation && view.TipHeight >= view.LapseHeight && (view.EffectiveFor(0) != view.TipHeight + 1 || (view.ClockRung > 1 && !SawRatified(epochHash, view.TipHeight + 1)))))
                 never.UnionWith(view.Epoch.Ranked.Take(1));
             return never;
