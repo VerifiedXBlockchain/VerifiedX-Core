@@ -229,15 +229,20 @@ namespace VerifiedXCore.Tests
             var bumps = fixedOnes.Select(r => Bump(vault.Uid, r.Hash, 20)).ToArray();
 
             var reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+            var ends = BtcAttestStore.EndKeyCallsForTests;
             var height = Tip + 1;
             Assert.Equal(raises, (await ThroughThePool(bumps)).Count); // checked together, as a block's building checks them
             var checkReads = BtcAttestStore.ScriptRowsForVaultCallsForTests - reads;
+            var checkEnds = BtcAttestStore.EndKeyCallsForTests - ends;
             reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+            ends = BtcAttestStore.EndKeyCallsForTests;
             await Apply(height, bumps);
             var applyReads = BtcAttestStore.ScriptRowsForVaultCallsForTests - reads;
 
-            // Each raise built its replacement on the vault's current key, read with every key row of the vault: once in its check
-            // and once in the block's apply.
+            var applyEnds = BtcAttestStore.EndKeyCallsForTests - ends;
+            // Count the current key lookup as well as checking the limit on full histories.
+            Assert.True(checkEnds < raises / 2, $"{checkEnds} end reads checking {raises} raises");
+            Assert.True(applyEnds < raises / 2, $"{applyEnds} end reads applying {raises} raises");
             Assert.All(fixedOnes, r => Assert.Equal(2, Row(r, vault.Uid).Pins.Count));
             Assert.True(checkReads < raises / 2, $"{checkReads} reads of the vault's keys checking {raises} raises");
             Assert.True(applyReads < raises / 2, $"{applyReads} reads of the vault's keys applying {raises} raises");
