@@ -152,10 +152,12 @@ namespace VerifiedXCore.Tests
         [InlineData(true)]
         public void ARefusedRequest_TakesNeitherAWithdrawalNorItsDataFromTheApprovedRows(bool byData)
         {
-            var prior = (Globals.LastBlock, Globals.WithdrawalEscrowHeight);
+            using var contracts = new LiteDB.LiteDatabase(":memory:");
+            var prior = (Globals.LastBlock, Globals.WithdrawalEscrowHeight, Data.DbContext.DB_SmartContractStateTrei, BlockWithdrawalCap.DataReadForTests);
             var pool = new List<Transaction>();
             try
             {
+                Data.DbContext.DB_SmartContractStateTrei = contracts; // the booking check resolves each vault's name
                 Globals.LastBlock = new Block { Height = Gate - 1, Hash = "tip" };
                 Globals.WithdrawalEscrowHeight = long.MaxValue; // test selection apart from the ledger debit
                 const int chars = 28_000;
@@ -194,7 +196,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 foreach (var tx in pool) Data.CandidateFacts.Forget(tx.Hash);
-                (Globals.LastBlock, Globals.WithdrawalEscrowHeight) = prior;
+                (Globals.LastBlock, Globals.WithdrawalEscrowHeight, Data.DbContext.DB_SmartContractStateTrei, BlockWithdrawalCap.DataReadForTests) = prior;
             }
         }
 
