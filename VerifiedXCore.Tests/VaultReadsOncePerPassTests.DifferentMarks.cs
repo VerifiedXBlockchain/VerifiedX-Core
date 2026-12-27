@@ -77,7 +77,7 @@ namespace VerifiedXCore.Tests
                     var previous = refs.Select(r => BtcAttestStore.Withdrawal(r)!.MatchMark!).ToArray();
                     for (var part = 1; part <= 32; part++)
                     {
-                        if (restart && part == 2)
+                        if (restart && (part == 2 || crowdedScript && part == 3))
                         {
                             BtcWithdrawals.ForgetNodeMemoryForTests();
                             counts = CountedAttestStore.Install();
@@ -107,6 +107,12 @@ namespace VerifiedXCore.Tests
                             Assert.Equal(height - 1, rows.Last().MatchMark!.UptoHeight);
                             Assert.Equal(0L, Newtonsoft.Json.Linq.JObject.FromObject(rows.Last().MatchMark!)["RecheckHeight"]?.ToObject<long>());
                             Assert.All(rows, row => Assert.True(row.MatchMark!.Pass > 0));
+                        }
+                        if (part == 2 && crowdedScript)
+                        {
+                            var resumed = Newtonsoft.Json.Linq.JObject.FromObject(rows.Last().MatchMark!);
+                            Assert.True(resumed["RecheckHeight"]?.ToObject<long?>() > 0);
+                            Assert.False(string.IsNullOrEmpty(resumed["RecheckId"]?.ToObject<string>()));
                         }
                         if (part == 1 && !smallShare)
                         {
