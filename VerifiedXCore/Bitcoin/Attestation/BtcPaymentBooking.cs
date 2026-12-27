@@ -229,7 +229,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (request.Timestamp > payment.ReportTimestamp)
                 return $"withdrawal request {request.Hash} was made after payment {booking.Txid} was reported";
             // And the paying key's holders say it was what they signed the payment for.
-            if (requireAttestations && BtcPaymentBookingAttest.Refusal(payment, request.Hash, booking.Attestations, db,
+            if (requireAttestations && BtcPaymentBookingAttest.Refusal(BtcWithdrawals.AsSigned(payment, vfxHeight, db), request.Hash, booking.Attestations, db,
                     strict: admission || onChain || vfxHeight >= Globals.StrictBookingAttestationsHeight) is { } unvouched)
                 return unvouched;
             if (onChain) return OnChainRefusal(booking, request, one, row!, payment, vfxHeight, out plan, db);
@@ -284,10 +284,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (SignedRaiseRefusal(booking.Raise, request, row, vfxHeight, out var raised, db) is { } notItsRaise) return notItsRaise;
                 rate = Math.Max(rate, raised);
             }
-            var fee = payment.InputSats - payment.Outputs.Sum(o => o.Sats);
-            var signedFor = BtcCanonicalWithdrawal.VSize(payment.Inputs.Count) * Math.Clamp(rate, 0, BtcCanonicalWithdrawal.MaxFeeRate);
+            var signed = BtcWithdrawals.AsSigned(payment, vfxHeight, db);
+            var fee = signed.InputSats - signed.Outputs.Sum(o => o.Sats);
+            var signedFor = BtcCanonicalWithdrawal.VSize(signed.Inputs.Count) * Math.Clamp(rate, 0, BtcCanonicalWithdrawal.MaxFeeRate);
             if (fee > signedFor)
-                return $"payment {booking.Txid} costs {fee} sats of Bitcoin fee, more than the {signedFor} sats withdrawal request {request.Hash}'s requester signed for ({rate} sat/vB)";
+                return $"payment {signed.Txid} costs {fee} sats of Bitcoin fee, more than the {signedFor} sats withdrawal request {request.Hash}'s requester signed for ({rate} sat/vB)";
 
             row.ShortfallShareSats = BtcWithdrawals.ShareOfVouched(row, payment, vfxHeight, db);
             if (BtcWithdrawals.PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) == null)
@@ -427,7 +428,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Select(e => e.BtcTxId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             return BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped)
                 .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = RequestText(request) }, vfxHeight, out _, requireAttestations: false) == null)
-                .OrderBy(p => signedHere.Contains(p.Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
+                .OrderBy(p => signedHere.Contains(BtcWithdrawals.AsSigned(p, vfxHeight).Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
                 .ToList();
         }
 

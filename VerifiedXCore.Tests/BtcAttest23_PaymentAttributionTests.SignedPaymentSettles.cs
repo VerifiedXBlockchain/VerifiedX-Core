@@ -86,7 +86,7 @@ namespace VerifiedXCore.Tests
                     var holder = _of._at[request.RequestUri!.Host];
                     var asked = JObject.Parse(await request.Content!.ReadAsStringAsync(ct));
                     var (vault, txid, hash) = ((string)asked["SmartContractUID"]!, (string)asked["Txid"]!, (string)asked["RequestHash"]!);
-                    if (!_of._signed.Contains((txid, hash)) && !BtcPaymentBookingAttest.OwedTo(vault, txid).Contains(hash)) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{\"Success\":false}") };
+                    if (!_of._signed.Contains((txid, hash))) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{\"Success\":false}") };
                     var signature = VerifiedXCore.Services.SignatureService.CreateSignature(BtcPaymentBookingAttest.Message(vault, txid, hash), holder.Key, holder.Pub);
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, holder.Address, Signature = signature })) };
                 }
@@ -702,7 +702,7 @@ namespace VerifiedXCore.Tests
         /// Someone takes the coins of a stuck withdrawal for a request of its own to the same address and amount, and spends most of it
         /// on Bitcoin's miners. On a chain that has that request, the stuck one is refunded in the block that reports the payment, as
         /// before. After a rewind that lost it, the stuck one is held, no booking makes the payment its own, its holders' word or
-        /// not, and it is refunded in full after the wait. The request the payment was made for is settled by its holders' word when it is back.
+        /// not, and it is refunded in full after the wait. The request the payment was made for is settled by it when it is back.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -744,8 +744,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(VaultWithdrawalState.Held, Row(stuck, vault.Uid).State);
             if (takerIsBack)
             {
-                await Mine(take);
-                await Mine(BtcPaymentBooking.Create(take, vault.Uid, IdOf(payment), Vouch(vault.Uid, IdOf(payment), take.Hash, Signers), onChain: true));
+                await Mine(take);                                                                 // its requester asked for that fee
                 PaidBy(payment, take, vault.Uid);
             }
             await Apply(Row(stuck, vault.Uid).HeldUntilVfxHeight!.Value + 1);

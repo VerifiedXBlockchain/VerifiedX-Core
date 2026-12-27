@@ -372,7 +372,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 try
                 {
-                    foreach (var requestHash in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.OwedTo(payment.SmartContractUID, payment.Txid))
+                    foreach (var requestHash in FrostSignedWithdrawalEvidence.RequestsSignedWith(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AsSigned(payment, height).Txid, payment.SmartContractUID))
                     {
                         if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) break;
                         if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(requestHash, payment.SmartContractUID)
@@ -414,7 +414,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>Makes a booking with its holders' word, puts it in this node's mempool and sends it on; or why not.</summary>
         private static async Task<(Transaction? Sent, string? Why)> SendBookingAsync(Transaction request, VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow payment, bool onChain = false, Transaction? raise = null)
         {
-            var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(payment, request.Hash);
+            var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(
+                VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AsSigned(payment, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight), request.Hash);
             var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations, onChain, raise);
             var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
             if (!ok) return (null, why);

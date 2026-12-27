@@ -237,6 +237,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         ? $"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID}: released by its requester; Bitcoin transaction {replacement.Txid} pinned, returning its coins to the vault at {feeRate} sat/vB ({replacement.FeeSats} sats, taken out of the refund). It is refunded when Bitcoin shows that transaction, or paid if a payment confirms first."
                         : $"vBTC withdrawal {row.RequestHash} on {row.SmartContractUID}: Bitcoin fee raised to {feeRate} sat/vB by its requester; replacement {replacement.Txid} pinned ({replacement.FeeSats} sats, paid out of the withdrawal).",
                     "BtcWithdrawals.ApplyFeeBump()");
+                VaultShortfall? figure = null;
+                if (!isRelease && vfxHeight >= Globals.SignedPaymentSettlesHeight) ClaimRememberedPayment(row, vfxHeight, db, ref figure, raised: true);
             }
             catch (Exception ex)
             {

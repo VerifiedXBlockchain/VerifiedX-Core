@@ -31,8 +31,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultDepositScriptRow>? Scripts;
             public long PaymentsFrom;
             public List<VaultPaymentRow>? Payments;
-            /// <summary>By payment, the first two open withdrawals it may pay (<see cref="LeftToItsHolders"/>).</summary>
-            public readonly Dictionary<string, List<string>> MayBePaidBy = new(StringComparer.Ordinal);
             /// <summary><see cref="AwaitedPayments"/>.</summary>
             public Dictionary<string, long>? Awaited;
             public long TakeableHeight;

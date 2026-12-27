@@ -417,8 +417,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
                         {
                             var (inputs, inputSats) = SpendsOf(spend.Txid, coin.SmartContractUID, effects);
-                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, coins: inputs.Count);
-                            if (paid != null && !LeftToItsHolders(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db))
+                            bool? inPlaceOfAnother = null;
+                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, coins: inputs.Count)
+                                ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ref inPlaceOfAnother);
+                            if (paid != null)
                             {
                                 answered = true;
                                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
@@ -459,7 +461,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Bitcoin reorganisation later dropped (#262). A withdrawal still open is paid by it, and settled: its other
         /// transactions' coins are freed, so no validator signs them. One already paid or closed was paid again from the
         /// vault: nothing was owed for it, and the payment is recorded on it (<see cref="VaultWithdrawalRow.UnowedPaymentTxids"/>), unless
-        /// what paid it may have been an equal withdrawal's.
+        /// what settled it may have been an equal withdrawal's: that one is paid by this (<see cref="PaidInPlaceOfAnother"/>).
         /// A transaction of no row at all pays the open row it matches, or is kept for one (payment attribution).
         /// </summary>
         private static void ShownWithoutAHolder(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db,
