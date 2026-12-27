@@ -660,8 +660,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
-        /// database and kept until they change (<see cref="BtcAttestStore.ScriptsVersion"/>, with the rows' count and newest
-        /// stamp read on each use as well), so <see cref="FirstBlockNotListing"/> does not read every key for every exited
+        /// database and kept until they change (store writes and <see cref="BtcAttestStore.ScriptsVersion"/>), so <see cref="FirstBlockNotListing"/> does not read every key for every exited
         /// bond. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
@@ -677,30 +676,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>Keys recorded without holders: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
             internal (VaultDepositScriptRow Key, Span Span)[] HoldersFromContract { get; private init; } = Array.Empty<(VaultDepositScriptRow, Span)>();
 
-            private long _version;
-            private int _rows;
-            private long _newestStamp;
+            // ScriptsVersion covers replay stores, wipes, restores and rollbacks. The live store
+            // also reports direct inserts and in-place changes, including at the same height.
+            private (long Scripts, long Writes) _version;
 
-            private sealed class Slot { public KeyHolderIndex? Index; }
+            private sealed class Slot
+            {
+                public KeyHolderIndex? Index;
+                public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
+            }
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
+
+            internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision writes) =>
+                Slots.GetValue(db, _ => new Slot()).Writes = writes;
 
             /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
             internal static KeyHolderIndex Of(LiteDatabase db)
             {
                 // The version is read before the rows: a write after this read moves it on, and the next use builds again.
-                var version = BtcAttestStore.ScriptsVersion;
-                var scripts = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
-                var rows = scripts.Count();
-                var newestStamp = rows == 0 ? 0 : scripts.Max(x => x.LastModifiedHeight);
                 var slot = Slots.GetValue(db, _ => new Slot());
+                var writes = slot.Writes;
+                var version = (BtcAttestStore.ScriptsVersion, writes?.Version ?? 0);
                 var index = Volatile.Read(ref slot.Index);
-                if (index != null && index._version == version && index._rows == rows && index._newestStamp == newestStamp) return index;
-                index = Build(scripts.FindAll(), version, rows, newestStamp);
-                Volatile.Write(ref slot.Index, index);
+                if (index != null && index._version == version && writes?.Pending != true) return index;
+                index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                if (writes?.Pending != true && version == (BtcAttestStore.ScriptsVersion, writes?.Version ?? 0))
+                    Volatile.Write(ref slot.Index, index);
                 return index;
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, long version, int rows, long newestStamp)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Scripts, long Writes) version)
             {
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow, Span)>();
@@ -725,7 +730,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     Listing = listing.ToDictionary(e => e.Key, e => e.Value.ToArray(), StringComparer.Ordinal),
                     HoldersFromContract = fromContract.ToArray(),
-                    _version = version, _rows = rows, _newestStamp = newestStamp,
+                    _version = version,
                 };
             }
         }

@@ -6,6 +6,7 @@ using LiteDB;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -161,6 +162,82 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             KeyHolderIndexOracle.AssertMatchesTheScan();
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+        }
+
+        [Fact]
+        public void RepeatedUnlockChecks_ReadNoKeyRowsOrCountsUntilAKeyChanges()
+        {
+            var prior = Globals.KeyShareHoldHeight;
+            try
+            {
+                Globals.KeyShareHoldHeight = 1;
+                const long exit = 100;
+                var first = exit + ValidatorBond.LeastWaitAfter(exit);
+                var last = exit + ValidatorBond.MostWaitAfter(exit);
+                Assert.True(first < last);
+                for (var i = 1; i <= 256; i++)
+                    Save(Key(i.ToString("x4"), "v" + i, 50, 0, "holder" + i));
+                var counts = CountedAttestStore.Install();
+                Assert.Equal(last, ValidatorBond.UnlockAt("holder1", exit, out var latest));
+                Assert.True(latest);
+                Assert.True(counts.Documents(BtcAttestStore.Scripts) >= 256);
+                counts.Reset();
+                for (var i = 1; i <= 256; i++)
+                {
+                    Assert.Equal(last, ValidatorBond.UnlockAt("holder" + i, exit, out latest));
+                    Assert.True(latest);
+                    Assert.Equal(first, ValidatorBond.UnlockAt("absent" + i, exit, out latest));
+                    Assert.False(latest);
+                }
+                Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
+                Retire("0001", first);
+                counts.Reset();
+                Assert.Equal(first + 1, ValidatorBond.UnlockAt("holder1", exit, out latest));
+                Assert.False(latest);
+                Assert.Equal(256, counts.Documents(BtcAttestStore.Scripts));
+                counts.Reset();
+                Assert.Equal(last, ValidatorBond.UnlockAt("holder2", exit, out latest));
+                Assert.True(latest);
+                Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
+            }
+            finally { Globals.KeyShareHoldHeight = prior; }
+        }
+
+        [Fact]
+        public void DirectKeyWrites_InvalidateTheIndexEvenWhenCountAndHeightStayTheSame()
+        {
+            var store = BtcAttestStore.Db;
+            var scripts = store.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            var key = Key("7701", "vG", 700, 0, "xM");
+            scripts.Insert(key);
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            key.RetiredAtVfxHeight = 800;
+            Assert.True(scripts.Update(key));
+            Assert.Equal(801, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            Assert.True(store.BeginTrans());
+            try
+            {
+                Assert.True(scripts.Delete(key.ScriptHex));
+                Assert.Equal(701, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            }
+            finally { store.Rollback(); }
+            Assert.Equal(801, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            var built = BtcVaultKeys.KeyHolderIndex.Of(store);
+            Assert.True(store.BeginTrans());
+            try { BtcAttestStore.SaveMeta(new AttestationMetaRow { TipHeight = 710 }); }
+            finally { store.Commit(); }
+            Assert.Same(built, BtcVaultKeys.KeyHolderIndex.Of(store));
+            Assert.True(store.BeginTrans());
+            try
+            {
+                key.RetiredAtVfxHeight = 850;
+                Assert.True(scripts.Update(key));
+                Assert.Equal(851, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            }
+            finally { store.Commit(); }
+            Assert.NotSame(built, BtcVaultKeys.KeyHolderIndex.Of(store));
+            Assert.Equal(851, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
         }
 
         /// <summary>A key read for a database the node replays into is that database's, not the live one's.</summary>
