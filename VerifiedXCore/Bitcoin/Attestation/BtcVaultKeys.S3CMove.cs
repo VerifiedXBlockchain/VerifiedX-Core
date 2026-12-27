@@ -89,22 +89,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The generation of the key that a move mined at <paramref name="height"/> was to replace, as the state still has it, for a
-        /// move a rewind is about to remove (SignedRequestCarry); -1 when the state cannot say. The first key asked to be moved at that
-        /// height or later: a key made since then was asked for later still.
+        /// move a rewind is about to remove (SignedRequestCarry); -1 when the state cannot say: the vault's key in that block, the last
+        /// one recorded by then.
         /// </summary>
         internal static int GenerationMoved(Transaction move, long height)
         {
-            try { return BtcAttestStore.ScriptRowsForVault(MoveVaultOf(move)).FirstOrDefault(k => k.MoveRequestedAtVfxHeight >= height)?.Generation ?? -1; }
+            try { return BtcAttestStore.ScriptRowsForVault(MoveVaultOf(move)).Where(k => k.SiblingOfScriptHex == null && k.CreatedAtVfxHeight <= height).Select(k => k.Generation).DefaultIfEmpty(-1).Max(); }
             catch { return -1; }
         }
 
         /// <summary>
         /// Whether the chain has a held move: its owner named its set for the vault's key of <paramref name="generation"/> (any key's
-        /// when that is not known), and with <paramref name="namedLast"/> named no other set for it since.
+        /// when that is not known), as the last one or before one it has named since.
         /// </summary>
-        internal static bool MoveStands(Transaction move, int generation, bool namedLast) =>
+        /// <param name="keptUpTo">The height the rewind that removed the move went back to.</param>
+        internal static bool MoveStands(Transaction move, int generation, long keptUpTo) =>
             MoveRequestOf(move) is { } asked && BtcAttestStore.ScriptRowsForVault(asked.Vault).Any(k =>
-                (generation < 0 || k.Generation == generation) && MoveNamedBy(k, asked.To, move.FromAddress, anyNamedBefore: !namedLast));
+                (generation < 0 || k.Generation == generation) && MoveNamedBy(k, asked.To, move.FromAddress, anyNamedBefore: !NamedBefore(k, move, keptUpTo)));
+
+        /// <summary>
+        /// Whether the set the chain has for the move of <paramref name="key"/> was named before the held <paramref name="move"/>: it
+        /// was there before the rewind, or its request, put back since, was signed earlier.
+        /// </summary>
+        private static bool NamedBefore(VaultDepositScriptRow key, Transaction move, long keptUpTo) =>
+            key.MoveRequestedAtVfxHeight is { } at && at > 0 && (at <= keptUpTo
+                || VerifiedXCore.Data.BlockchainData.GetBlockByHeight(at)?.Transactions?.LastOrDefault(t => MoveVaultOf(t) == key.SmartContractUID) is { } named && named.Timestamp < move.Timestamp);
 
         /// <summary>Whether a re-key's key was made by a set named for the move of the vault's key as the chain has it.</summary>
         internal static bool MovedBy(BtcRekey rekey) =>
@@ -113,16 +122,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Why a held move is not sent now, or null; and whether it can come no more unless its owner asks again: the key it was for has
-        /// been replaced on this chain, or the owner has named another set for it here, which the held one would take the place of.
-        /// With <paramref name="newest"/> any set named here was named before the held one, whose place that is.
+        /// been replaced on this chain, or the owner has named another set for it since, which the held one would take the place of.
         /// </summary>
-        internal static (string? Why, bool ForGood) HeldMoveWaits(Transaction move, int generation, bool newest)
+        /// <param name="keptUpTo">The height the rewind that removed the move went back to.</param>
+        internal static (string? Why, bool ForGood) HeldMoveWaits(Transaction move, int generation, long keptUpTo)
         {
             if (BtcAttestStore.ScriptRowForVault(MoveVaultOf(move)) is not { } key) return ("its vault is not on this chain yet", false);
             if (generation >= 0 && key.Generation < generation) return ("the key it was asked for is not on this chain yet", false);
             if (generation >= 0 && key.Generation > generation) return ("the key it was asked for has been replaced on this chain", true);
-            return !newest && key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)
-                ? ("the vault's owner has named other validators for the move on this chain", true) : (null, false);
+            return key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal) && !NamedBefore(key, move, keptUpTo)
+                ? ("the vault's owner has named other validators for the move since", true) : (null, false);
         }
 
         /// <summary>The vault a move request names, or null when its data is not one.</summary>

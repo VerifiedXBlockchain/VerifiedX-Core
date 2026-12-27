@@ -21,12 +21,19 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcAttest21_VaultRekeyTests
     {
+        /// <summary>Mined on the new chain, and its block kept as the node keeps it.</summary>
+        private async Task MineAndKeep(VfxTx tx)
+        {
+            await Mine(tx);
+            BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+        }
+
         /// <summary>One pass; what it puts back is mined, one block each.</summary>
         private async Task<TransactionType[]> PassAndMined(SendingAs node)
         {
             await node.Pass();
             var put = TransactionData.GetPool().FindAll().ToList();
-            foreach (var tx in put) await Mine(tx);
+            foreach (var tx in put) await MineAndKeep(tx);
             TransactionData.GetPool().DeleteAll();
             return put.Select(t => t.TransactionType).ToArray();
         }
@@ -130,7 +137,7 @@ namespace VerifiedXCore.Tests
                 var slot = await SnapshotAtTheTip();
                 await Mine(MoveBy(Minter, vault));
                 await GoBackTo(slot);
-                await Mine(MoveBy(Minter, vault, _otherPool.Select(p => p.Address)));
+                await MineAndKeep(ToTheOtherPool(vault));
 
                 Assert.Empty(await PassAndMined(node));
                 Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
@@ -204,7 +211,7 @@ namespace VerifiedXCore.Tests
                 var vault = await S3CVaultAndANewPool();
                 (Globals.S3CVaultMoveHeight, Globals.TXHeightRule4) = (Tip + 1, Tip - 1);
                 var slot = await SnapshotAtTheTip();
-                await Mine(MoveBy(Minter, vault));
+                await Mine(SignedAgo(MoveBy(Minter, vault), Minter, 60));
                 await Mine(ToTheOtherPool(vault));
                 var made = S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(_otherPool.Count), Minter.Address);
                 await Mine(RekeyTx(vault, made.Proof));
@@ -228,18 +235,112 @@ namespace VerifiedXCore.Tests
             {
                 var vault = "";
                 var key = await MovedAndRemoved(wallet: false, v => { vault = v; return Array.Empty<VfxTx>(); },
-                    v => new[] { SignedAgo(MoveBy(Minter, v), Minter, 4_000) }, _pool);
-                // The second one, at its owner's next nonce, as a validator sends it.
-                var later = ToTheOtherPool(vault);
-                later.Nonce++;
-                SignedAgo(later, Minter, 0);
-                TransactionData.GetPool().InsertSafe(later);
+                    v => new[] { SignedAgo(MoveBy(Minter, v), Minter, 4_000), SignedAgo(ToTheOtherPool(v), Minter, 1_800) }, _otherPool);
+                await node.Pass();
+                var later = Assert.Single(TransactionData.GetPool().FindAll());
                 CreatorsWallet();
                 Globals.ValidatorAddress = "";
                 await node.Pass();
                 Assert.Equal(later.Hash, Assert.Single(TransactionData.GetPool().FindAll()).Hash);
-                Assert.Contains("later move", SignedRequestCarry.Held().Single(h => h.TxJson.Contains(BtcVaultKeys.MoveFunction)).LastRefusal);
-                Assert.NotNull(key);
+                await MineAndKeep(later);
+                TransactionData.GetPool().DeleteAll();
+                Globals.ValidatorAddress = Signers[0].Address;
+                Assert.Equal(new[] { TransactionType.VBTC_V2_VAULT_REKEY }, await PassAndMined(node));
+                Assert.Equal(key, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        private VfxTx ATransferOfTheOwners()
+        {
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Signers[1].Address, Amount = 1.0M, Fee = 0,
+                Nonce = AccountStateTrei.GetNextNonce(Minter.Address), TransactionType = TransactionType.TX,
+            };
+            tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+            return SignedAgo(tx, Minter, 0);
+        }
+
+        private string SetOfTheMove(string vault) => BtcAttestStore.ScriptRowForVault(vault)!.MoveTo is not { } to ? "none"
+            : to.SequenceEqual(_pool.Select(p => p.Address).OrderBy(a => a, StringComparer.Ordinal)) ? "first" : "other";
+
+        /// <summary>
+        /// What the owner sent besides its moves says nothing of their order. The rewind took a transfer of the owner's with the move, so the
+        /// move's nonce is still ahead of the owner's after it has named another set: that one was named since, and stays.
+        /// </summary>
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task ASetNamedSinceTheRewind_Stays_WhateverElseTheRewindTook(bool nonces, bool hoursOld)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                if (hoursOld) CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, ATransferOfTheOwners());
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, hoursOld ? 7_200 : 60));
+                await GoBackTo(slot);
+                await MineAndKeep(ToTheOtherPool(vault));
+                Assert.Empty(await PassAndMined(node));
+                Assert.Equal("other", SetOfTheMove(vault));
+                Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>The move replaced one that is still there. Another transaction of the owner's, mined since the rewind, does not keep it out.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AMoveThatReplacedAnother_GoesBack_AfterAnotherTransactionOfItsOwner(bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = "";
+                var key = await MovedAndRemoved(wallet: true, v => { vault = v; return new[] { MoveBy(Minter, v) }; }, v => new[] { ToTheOtherPool(v) }, _otherPool);
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                await MineAndKeep(ATransferOfTheOwners());
+                Assert.Equal(new[] { TransactionType.VBTC_V2_S3C_VAULT_MOVE }, await PassAndMined(node));
+                Assert.Equal(new[] { TransactionType.VBTC_V2_VAULT_REKEY }, await PassAndMined(node));
+                Assert.Equal(key, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>Two moves of one key, both hours old, with transfers of the owner's before them: its wallet makes the last again, and the passes come to rest.</summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(2, false)]
+        [InlineData(0, true)]
+        [InlineData(2, true)]
+        public async Task TwoOldMovesOfOneKey_EndWithTheSetNamedLast(int transfers, bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var slot = await SnapshotAtTheTip();
+                for (var i = 0; i < transfers; i++) await Apply(Tip + 1, ATransferOfTheOwners());
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, 7_200));
+                await Apply(Tip + 1, SignedAgo(ToTheOtherPool(vault), Minter, 7_100));
+                await GoBackTo(slot);
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var put = new List<int>();
+                for (var i = 0; i < 5; i++) put.Add((await PassAndMined(node)).Length);
+                Assert.Equal(new[] { 1, 0, 0, 0, 0 }, put);
+                Assert.Equal("other", SetOfTheMove(vault));
             }
             finally { Globals.S3CVaultMoveHeight = prior; }
         }

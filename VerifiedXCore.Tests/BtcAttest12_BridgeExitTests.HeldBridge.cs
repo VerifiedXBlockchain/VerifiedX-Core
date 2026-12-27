@@ -170,6 +170,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The validators signed for a lock by its depth alone, and then finality came into force: that the lock's block is not final
+        /// yet does not say that nobody signed.
+        /// </summary>
+        [Fact]
+        public async Task ALockSignedForBeforeFinalityIsEnforced_IsHeldAfterIt()
+        {
+            var prior = (Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks);
+            var final = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
+            try
+            {
+                using var node = new Carrying(this);
+                await Start();
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var lockId = await Lock(vault.Uid, 0.004M);
+                var height = Tip;
+                await DeepEnoughForBase();
+                (Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks) = (Tip + 2, 1);
+                final.Upsert(new FinalityCheckpointRow { Epoch = height - 1, Hash = "f1", Justified = true, Final = true });
+                Assert.False(BaseBridgeAttestationService.InsideReorgWindow(VBTCBridgeLockState.GetByLockId(lockId)!));
+                await Apply(Tip + 1);
+                Assert.NotNull(Finality.BitcoinActRefusal(height));
+                Assert.Equal(1, SignedRequestCarry.Hold(AppliedBlocks.Where(b => b.Height == height)));
+            }
+            finally
+            {
+                (Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks) = prior;
+                final.DeleteAll();
+            }
+        }
+
+        /// <summary>
         /// The owner gave the vBTC to another on the new chain. Vbtc that comes to it later is locked by its wallet for the old lock
         /// within days of the rewind, and after that only when Base has minted for that lock.
         /// </summary>
@@ -434,6 +466,9 @@ namespace VerifiedXCore.Tests
                     var votes = (System.Collections.Concurrent.ConcurrentDictionary<string, System.Collections.Concurrent.ConcurrentDictionary<string, BurnExitConsensusService.BurnExitConfirmation>>)
                         typeof(BurnExitConsensusService).GetField("_confirmations", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
                     Assert.False(votes.TryGetValue(burn, out var given) && given.ContainsKey(Caster.Address));
+                    var again = new System.Collections.Concurrent.ConcurrentDictionary<string, BurnExitConsensusService.BurnExitConfirmation>();
+                    await (Task)typeof(BurnExitConsensusService).GetMethod("NoteStillQueued", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.Invoke(null, new object[] { record, again })!;
+                    Assert.Empty(again);                                                            // nor while it waits for its turn
                     Assert.Equal((BurnExitStatus.Pending, 1), (record.Status, record.FailedRounds));
                     return true;
                 });
@@ -478,6 +513,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(may == !refunded, why);
                 if (!refunded) return;
                 Assert.Contains("removed the refund", why);
+                Assert.Contains("removed the refund", FrostSigningAuthorization.ExitNotSettled(Record(burn)));      // a vault the chain does not watch
                 Assert.True(SignedRequestCarry.Held().Single(h => h.TxJson.Contains(BridgeBurnRefundRules.Function)).Reported);
             }
             finally { (Globals.ExitCancelBeforePinHeight, BtcWithdrawalSigner.SettleBlocksOverride, Globals.BridgeUnpayableBurnRefundHeight) = prior; }

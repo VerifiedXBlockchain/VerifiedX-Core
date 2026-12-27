@@ -63,6 +63,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             public bool RateBorne { get; set; }
             /// <summary>Of a held move: the generation of the key it was to replace (BtcVaultKeys.GenerationMoved); -1 when the state could not say.</summary>
             public int MovedGeneration { get; set; }
+            /// <summary>Of a held move: the lowest height a rewind that removed it went back to. What the chain has at or below that was there before the move.</summary>
+            public long KeptUpTo { get; set; }
         }
 
         /// <summary>
@@ -251,6 +253,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static bool MayBeOnBase(Block block)
         {
             if (TimeUtil.GetTime() - block.Timestamp < VerifiedXCore.Bitcoin.Services.BaseBridgeAttestationService.MintAttestationDepth * (long)Globals.BlockTimeMin / 2_000) return false;
+            // Deep enough before finality was enforced, it was signed for by its depth alone.
+            if (block.Height + VerifiedXCore.Bitcoin.Services.BaseBridgeAttestationService.MintAttestationDepth + 1 < Globals.FinalityEnforceHeight) return true;
             // With no final block at all the state may be one a restore has wiped: it does not say then.
             try { return Finality.BitcoinActRefusal(block.Height) == null || Finality.LastFinal() == null; }
             catch (Exception ex)
@@ -331,7 +335,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// cannot be read: the caller must not remove the blocks then, or a signed-for request would be lost with them.
         /// Every path that removes blocks which can carry one of these goes through <see cref="HoldAbove"/>.
         /// </summary>
-        public static int Hold(IEnumerable<Block> removed)
+        /// <param name="keptUpTo">The height the chain goes back to; null for the block below the one that carries each.</param>
+        public static int Hold(IEnumerable<Block> removed, long? keptUpTo = null)
         {
             var held = 0;
             var c = Coll() ?? throw new System.IO.IOException("the vBTC store is not open");
@@ -352,8 +357,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                         var (rateFixed, rateBorne) = RateFixedOf(keep.Kept, block.Height);
                         (row.RateFixed, row.RateBorne) = (row.RateFixed || rateFixed, row.RateBorne || rateBorne);
                         // Held a second time from a state that is gone (a restore failed after it wiped it), it keeps what was read first.
-                        if (keep.Kept.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE
-                            && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GenerationMoved(keep.Kept, block.Height) is var moved && (moved >= 0 || row.Id == 0)) row.MovedGeneration = moved;
+                        if (keep.Kept.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                        {
+                            var moved = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GenerationMoved(keep.Kept, block.Height);
+                            if (moved >= 0 || row.Id == 0) row.MovedGeneration = moved;
+                            row.KeptUpTo = Math.Min(row.Id == 0 ? long.MaxValue : row.KeptUpTo, keptUpTo ?? block.Height - 1);
+                        }
                         if (row.Id == 0) c.Insert(row); else c.Update(row);
                     }
                     held++;
@@ -410,7 +419,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     foreach (var block in blocks.Find(DbQuery.Between(nameof(Block.Height), from, from + 9)).ToList())
                         yield return block;
             }
-            return Hold(Above());
+            return Hold(Above(), height);
         }
 
         /// <summary>
@@ -932,7 +941,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var paid = VBTCBridgeConsumedBurn.IsBurnUsedAnywhere(refund.BurnId);
             if (!paid) await VerifiedXCore.Bitcoin.Services.BurnExitConsensusService.TakeUpAgain(refund);
             NotPutBack(c, row, name, why, HeldTooLong(row) || paid, paid
-                ? "The burn may have been given back on Base for it, and this chain pays the burn as well. The validators that hold it sign no Bitcoin payment of the burn."
+                ? "The burn may have been given back on Base for it, and this chain has an exit of the burn as well. The validators that hold it sign no Bitcoin payment of the burn, and the coins its exit is fixed on wait with it."
                 : "The burn may have been given back on Base for it: the casters that hold it agree to no payout of the burn, and refund it again once its reason holds here, or once its holder cancels its exit to Bitcoin.");
             return null;
         }
@@ -960,21 +969,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A held move of an S3C vault's key: let go once this chain has it, for the key it was asked for, otherwise put back until
         /// then, or made again by its owner's wallet within <see cref="ReportAfterSeconds"/> (later its owner may want the key where
         /// it is). The set named last is the one that makes the key: it takes the place of one named before it, never of one its
-        /// owner has named since. Returns the hash put back, or null.
+        /// owner has named since. So of several held for one key the wallet makes only the last again: any other would be the
+        /// last then. Returns the hash put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitMoveAsync(ILiteCollection<Carried> c, Carried row, Transaction held, bool letGoOnly)
         {
             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(held) is not { } uid) return null;
             var name = $"The move {held.Hash} of vault {uid}'s key";
-            // Its owner has sent nothing on this chain since it was signed: whatever set the chain has was named before it.
-            bool Newest() => held.Nonce >= (StateData.GetSpecificAccountStateTrei(held.FromAddress)?.Nonce ?? 0);
-            if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, namedLast: Newest())) || letGoOnly || Waits(held)) return null;
-            var (waits, forGood) = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(held, row.MovedGeneration, Newest());
-            // Made again it would come after a later one that waits already, and take its place.
-            if (waits == null && TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList()
-                    .Any(t => t.FromAddress == held.FromAddress && t.Nonce > held.Nonce && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(t) == uid) && await TransactionData.IsTxTimestampStale(held))
-                waits = "a later move of the vault is waiting to be mined";
-            var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row)));
+            if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, row.KeptUpTo)) || letGoOnly || Waits(held)) return null;
+            var (waits, forGood) = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(held, row.MovedGeneration, row.KeptUpTo);
+            bool LaterHeld() => c.FindAll().ToList().Any(r => r.Id != row.Id && r.MovedGeneration == row.MovedGeneration && TransactionOf(r) is { } other
+                && other.FromAddress == held.FromAddress && other.Timestamp > held.Timestamp && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(other) == uid);
+            var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row) && !LaterHeld()));
             if (sent != null) return BackAs(row, name, sent.Hash);
             NotPutBack(c, row, name, why, HeldTooLong(row) || forGood || waits == null && await GoneOldAsync(held, why),
                 "Bitcoin paid to a key made for it is not the vault's here until this chain has the move and that key's re-key. The vault's owner can ask for the move again, and run the key ceremony again if that key is refused as too old.");
