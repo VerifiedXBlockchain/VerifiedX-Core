@@ -566,6 +566,37 @@ namespace VerifiedXCore.Tests
             finally { undo(); }
         }
 
+        [Fact]
+        public void BlockCommits_AFailedCheckpointPreservesBothWriteResults()
+        {
+            var db = DbContext.DB_DNR;
+            var rows = Rows(db);
+            Assert.Null(StoreCheckpoint.Try(db));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait) = (1, 1, TimeSpan.Zero);
+            var attempts = 0;
+            StoreCheckpoint.BeforeCheckpointForTests = store =>
+            {
+                if (store != db) return;
+                attempts++;
+                throw new IOException("checkpoint unavailable");
+            };
+            using (StoreRoom.ForABlock())
+            {
+                Assert.Equal(1, rows.Insert(Row(1, 42)).AsInt32);
+                Assert.Equal(1, attempts);
+                Assert.True(db.BeginTrans());
+                Assert.Equal(2, rows.Insert(Row(2, 43)).AsInt32);
+                Assert.Equal(1, attempts);
+                Assert.True(db.Commit());
+                Assert.Equal(2, attempts);
+            }
+            StoreCheckpoint.BeforeCheckpointForTests = null;
+            Assert.Null(StoreCheckpoint.Try(db));
+            Assert.Equal(42, rows.FindById(1)["V"].AsInt32);
+            Assert.Equal(43, rows.FindById(2)["V"].AsInt32);
+            Assert.False(NodeShutdown.Stopping);
+        }
+
         // One small group of real commits, with the log and queue limits lowered instead of a large fixture.
         internal sealed class BlockLog : IDisposable
         {
@@ -574,7 +605,8 @@ namespace VerifiedXCore.Tests
             private readonly Action _restore;
             private readonly (long Waiting, long Long, long Due) _limits = (StoreCheckpoint.MostWaiting, StoreCheckpoint.LongPages, StoreCheckpoint.DuePages);
             private readonly Action<LiteDatabase>? _before = StoreCheckpoint.BeforeCheckpointForTests;
-            private int _moves, _waiting, _samples;
+            private int _moves, _attempts, _waiting, _samples;
+            private long _beforeMove;
             private long _longest;
             private bool _open;
 
@@ -589,7 +621,8 @@ namespace VerifiedXCore.Tests
                 {
                     if (store != db) return;
                     _open |= StoreCheckpoint.HasWriteOpenHere(db);
-                    _moves++;
+                    _beforeMove = LogPages(_file);
+                    _attempts++;
                 };
             }
 
@@ -597,7 +630,11 @@ namespace VerifiedXCore.Tests
             {
                 _samples++;
                 _waiting = Math.Max(_waiting, WaitingPages(_db));
-                _longest = Math.Max(_longest, LogPages(_file));
+                var pages = LogPages(_file);
+                _longest = Math.Max(_longest, pages);
+                // A checkpoint attempt counts as a move only after the file got shorter.
+                if (_beforeMove > pages) _moves++;
+                _beforeMove = 0;
             }
 
             public void Check(int samples)
@@ -605,11 +642,12 @@ namespace VerifiedXCore.Tests
                 Assert.True(_samples >= samples, $"observations {_samples}");
                 Assert.Null(StoreCheckpoint.OnDisk(_db));
                 Sample();
-                var figures = $"{_samples} observations, {_waiting} waiting, {_longest} pages, {_moves} moves";
+                var figures = $"{_samples} observations, {_waiting} waiting, {_longest} pages, {_attempts} attempts, {_moves} moves";
                 Console.WriteLine(figures);
                 Assert.False(_open);
                 Assert.True(_waiting <= StoreCheckpoint.MostWaiting, figures);
                 Assert.True(_longest < StoreCheckpoint.LongPages, figures);
+                Assert.True(_attempts >= 2, figures);
                 Assert.True(_moves >= 2, figures);
             }
 

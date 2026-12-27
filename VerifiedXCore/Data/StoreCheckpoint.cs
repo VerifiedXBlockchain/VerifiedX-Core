@@ -321,7 +321,8 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static LiteDatabase Open(string path, BsonMapper? mapper = null)
         {
-            var db = DbContext.OpenForCheckpoint(path, mapper, out var room);
+            var room = DbContext.OpenForCheckpoint(path);
+            var db = new LiteDatabase(room, mapper);
             Inside inside;
             try
             {
@@ -622,7 +623,10 @@ namespace VerifiedXCore.Data
             {
                 if (store.Lost || store.Closed || inside.OpenOnThisThread) return;
                 var waiting = inside.Waiting;
-                if (waiting > MostWaiting)
+                // Build.Flush used the backlog as a reason to move a due log. Remember
+                // it here, before waiting brings the queue back under the limit.
+                var behind = waiting > MostWaiting;
+                if (behind)
                 {
                     var progressed = Environment.TickCount64;
                     do
@@ -634,7 +638,7 @@ namespace VerifiedXCore.Data
                         waiting = left;
                     } while (waiting > MostWaiting);
                 }
-                if (inside.LogBytes / PageBytes < LongPages || inside.Lock.IsReadLockHeld) return;
+                if (inside.LogBytes / PageBytes < (behind ? DuePages : LongPages) || inside.Lock.IsReadLockHeld) return;
                 // As on the timer, wait outside the store lock and check again under it.
                 // A long block must not wait for the next block to try its checkpoint.
                 WaitWhileItWrites(db, MostPatience); // another thread can go on adding work
