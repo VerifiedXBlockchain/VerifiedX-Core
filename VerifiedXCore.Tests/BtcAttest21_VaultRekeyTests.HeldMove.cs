@@ -604,10 +604,52 @@ namespace VerifiedXCore.Tests
                 TransactionData.GetPool().DeleteAll();
                 await InThePool(ToTheOtherPool(vault));
                 Assert.Equal("other", (await PassesAndBlocks(node, vault, 3)).Set);
+                Assert.NotEqual(made.KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);      // the later set is not kept waiting for another move
                 await MineAndKeep(RekeyTx(vault, S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(_otherPool.Count), Minter.Address).Proof));
                 await PassesAndBlocks(node, vault, 2);
                 Assert.Contains(BtcAttestStore.ScriptRowsForVault(vault), k => k.KeyUID == made.KeyUid);
                 Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
+        /// <summary>
+        /// Two sets were named for one key and both made one: the last one's is the vault's, the first one's is recorded beside it. One rewind
+        /// takes all four, or two rewinds two each. The first one's key does not go in ahead of the second move.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task TwoMovesThatBothMadeAKey_EndWithTheLastOnesKey(bool twoRewinds, bool nonces)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = (Tip + 1, 1, 1);
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, 300));
+                var first = S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(_pool.Count), Minter.Address);
+                if (twoRewinds)
+                {
+                    await Mine(RekeyTx(vault, first.Proof));
+                    await GoBackTo(slot);
+                }
+                await Apply(Tip + 1, SignedAgo(ToTheOtherPool(vault), Minter, 100));
+                var last = S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(_otherPool.Count), Minter.Address);
+                await Mine(RekeyTx(vault, last.Proof));
+                if (!twoRewinds) await Mine(RekeyTx(vault, first.Proof));
+                Assert.Equal(last.KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
+                await GoBackTo(slot);
+                TransactionData.GetPool().DeleteAll();
+                await PassesAndBlocks(node, vault, 7);
+                Assert.Equal(last.KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
+                // Named at one nonce, only one of the two moves goes in once nonces are enforced, and the first one's key waits for its owner.
+                Assert.Equal(!(twoRewinds && nonces), BtcAttestStore.ScriptRowsForVault(vault).Any(k => k.KeyUID == first.KeyUid));
             }
             finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
         }

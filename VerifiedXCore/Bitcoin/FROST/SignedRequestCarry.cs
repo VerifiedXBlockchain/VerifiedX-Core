@@ -706,6 +706,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(TransactionType.VBTC_V2_VAULT_REKEY, data);
             var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+            if (ok && await AnotherSetComesAsync(c, rekey!, tx)) (ok, why) = (false, "the vault's owner has named another set after the one that made this key, and that move goes first");
             if (ok)
             {
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
@@ -724,6 +725,23 @@ namespace VerifiedXCore.Bitcoin.FROST
             LogUtility.Log($"Vault re-key {held.Hash} (removed with block {row.RemovedAtHeight}) is back in the mempool as {tx.Hash}.", "SignedRequestCarry.ResubmitDueAsync()");
             return tx.Hash;
         }
+
+        /// <summary>
+        /// Whether a move of a held re-key's vault to another set than the one that made its key is about to be mined: in the
+        /// mempool, or held and able to go in as signed. It goes first: once this key is recorded, the chain takes neither that move
+        /// nor the key made for it, while this key can still be recorded beside that one.
+        /// </summary>
+        private static async Task<bool> AnotherSetComesAsync(ILiteCollection<Carried> c, VerifiedXCore.Bitcoin.Attestation.BtcRekey rekey, Transaction tx)
+        {
+            bool ToAnotherSet(Transaction move) => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(move) == rekey.ContractUID && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyFor(tx, move);
+            if (MovesInMempool().Any(ToAnotherSet)) return true;
+            foreach (var row in c.FindAll().ToList())
+                if (TransactionOf(row) is { } move && ToAnotherSet(move) && !await TransactionData.IsTxTimestampStale(move)
+                    && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(move, row.MovedGeneration, row.KeptUpTo).Why == null) return true;
+            return false;
+        }
+
+        private static List<Transaction> MovesInMempool() => TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList();
 
         /// <summary>Puts a transaction in this node's mempool by the rules any sender's goes in by, and sends it on. Why it is not in, or null.</summary>
         private static async Task<string?> PutBackAsync(Transaction tx)
@@ -978,9 +996,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// then, or made again by its owner's wallet within <see cref="ReportAfterSeconds"/> (later its owner may want the key where
         /// it is). The set named last is the one that makes the key: it takes the place of one named before it, never of one its
         /// owner has named since, so it waits while one of those is in the mempool, or is held and would lose its nonce to it.
-        /// Not where a key made for it is held too: that key may hold the vault's Bitcoin, and the chain takes it only once it has
-        /// had this move, so the move goes in while it can as signed; its owner can name the later set again. Of several held for
-        /// one key the wallet makes only the last again. Returns the hash put back, or null.
+        /// Not where a key made for it is held too and both can go in: that key may hold the vault's Bitcoin, and the chain takes it
+        /// only once it has had this move, so the move goes in as signed; mined after the later one, its owner has to name that
+        /// one again. Of several held for one key the wallet makes only the last again. Returns the hash put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitMoveAsync(ILiteCollection<Carried> c, Carried row, Transaction held, bool letGoOnly)
         {
@@ -991,14 +1009,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             // A set named, replaced and named again: the first naming on this chain does not stand for the last while the one between can still follow it.
             bool EarlierToCome() => OtherHeld((r, other) => r.MovedGeneration == row.MovedGeneration && other.Data != held.Data && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NamedLater(held, other)
                 && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(other, r.MovedGeneration, r.KeptUpTo).ForGood);
-            string? ALaterOneComes() =>
-                TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList().Any(Later) ? "a set its owner named later waits to be mined"
-                : Globals.LastBlock.Height > Globals.TXHeightRule4 && LaterHeld(held.Nonce) ? "a set its owner named later, at a nonce this one would use up, is held as well" : null;
+            var nonces = Globals.LastBlock.Height > Globals.TXHeightRule4;
+            async Task<bool> GoesInBesideALaterOneAsync() => !nonces && !await TransactionData.IsTxTimestampStale(held) && OtherHeld((_, other) => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyFor(other, held));
             var name = $"The move {held.Hash} of vault {uid}'s key";
             if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, row.KeptUpTo), () => !EarlierToCome()) || letGoOnly || Waits(held)) return null;
             var (waits, forGood) = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(held, row.MovedGeneration, row.KeptUpTo);
-            if (waits == null && ALaterOneComes() is { } later
-                && (await TransactionData.IsTxTimestampStale(held) || !OtherHeld((_, other) => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyFor(other, held)))) waits = later;
+            if (waits == null && MovesInMempool().Any(Later) && !await GoesInBesideALaterOneAsync()) waits = "a set its owner named later waits to be mined";
+            if (waits == null && nonces && LaterHeld(held.Nonce)) waits = "a set its owner named later, at a nonce this one would use up, is held as well";
             var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row) && !LaterHeld(long.MaxValue)));
             if (sent != null) return BackAs(row, name, sent.Hash);
             NotPutBack(c, row, name, why, HeldTooLong(row) || forGood || waits == null && await GoneOldAsync(held, why),
