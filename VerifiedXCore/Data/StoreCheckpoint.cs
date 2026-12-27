@@ -59,9 +59,8 @@ namespace VerifiedXCore.Data
         private const int PatienceRest = 9;
         /// <summary>
         /// The pages of one store that may wait for its writer, in memory. From here on the disk is slower than the blocks, and
-        /// the blocks go at its pace: each step waits up to <see cref="MostPatience"/>, without a rest, until the writer has
-        /// caught up and the log is moved. Else both would grow for as long as blocks follow one another.
-        /// 40 MB, room for a burst: a full block, or 300 transactions a second, leaves a few hundred waiting on a disk of 40 MB/s.
+        /// the blocks go at its pace. Each commit waits for the queue to return to the limit while the writer advances.
+        /// The steps between blocks also wait up to <see cref="MostPatience"/> when a store is behind.
         /// </summary>
         internal static long MostWaiting = 5_000;
         /// <summary>How long a caller that needs its write on disk waits for the writer.</summary>
@@ -94,6 +93,7 @@ namespace VerifiedXCore.Data
             public string LogPath => System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path!) ?? "", $"{System.IO.Path.GetFileNameWithoutExtension(Path)}-log{System.IO.Path.GetExtension(Path)}");
             public long LogFileBytes { get { var log = new FileInfo(LogPath); return log.Exists ? log.Length : 0; } }
             public Inside? Inside;
+            public StoreRoom? Room;
         }
 
         /// <summary>A transaction that writes and has not ended. It takes pages as it goes on, so one that is worked in is another a moment later; one that waits for another to end has none yet.</summary>
@@ -321,7 +321,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static LiteDatabase Open(string path, BsonMapper? mapper = null)
         {
-            var db = DbContext.OpenForCheckpoint(path, mapper);
+            var db = DbContext.OpenForCheckpoint(path, mapper, out var room);
             Inside inside;
             try
             {
@@ -333,7 +333,9 @@ namespace VerifiedXCore.Data
                 try { Release(db); } catch (Exception) { }              // the log stays as it was, for the next try
                 throw new IOException($"The last writes to {path} could not be put into it: {(ex.InnerException ?? ex).Message}", ex);
             }
-            Stores.Add(db, new Known { Path = path, Name = Path.GetFileName(path), Inside = inside });
+            var store = new Known { Path = path, Name = Path.GetFileName(path), Inside = inside, Room = room };
+            Stores.Add(db, store);
+            room.AfterBlockCommit = () => AfterBlockCommit(db, store, inside);
             if (db.CheckpointSize != 0) db.CheckpointSize = 0;
             return db;
         }
@@ -610,6 +612,38 @@ namespace VerifiedXCore.Data
             : null;
 
         /// <summary>
+        /// After a block's automatic or explicit commit, before the next can add more pages.
+        /// A batch can put us over the limit once. Let the writer catch up while it makes progress.
+        /// A stopped writer belongs to the timer. Nothing here may turn a commit into a failed write.
+        /// </summary>
+        private static void AfterBlockCommit(LiteDatabase db, Known store, Inside inside)
+        {
+            try
+            {
+                if (store.Lost || store.Closed || inside.OpenOnThisThread) return;
+                var waiting = inside.Waiting;
+                if (waiting > MostWaiting)
+                {
+                    var progressed = Environment.TickCount64;
+                    do
+                    {
+                        Thread.Sleep(1);
+                        var left = inside.Waiting;
+                        if (left < waiting) progressed = Environment.TickCount64;
+                        else if (Environment.TickCount64 - progressed >= DurableWait.TotalMilliseconds) return;
+                        waiting = left;
+                    } while (waiting > MostWaiting);
+                }
+                if (inside.LogBytes / PageBytes < LongPages || inside.Lock.IsReadLockHeld) return;
+                // As on the timer, wait outside the store lock and check again under it.
+                // A long block must not wait for the next block to try its checkpoint.
+                WaitWhileItWrites(db, MostPatience); // another thread can go on adding work
+                StepTook(db, waitedForWriter: true);
+            }
+            catch (Exception) { } // the commit already succeeded
+        }
+
+        /// <summary>
         /// Checkpoints the store if its log is long enough. Never throws, and a store that is busy is left for a later step:
         /// nothing depends on it but the length of the log.
         /// </summary>
@@ -650,12 +684,12 @@ namespace VerifiedXCore.Data
         private static long PagesOf(Known store, Inside inside) => Math.Max(store.LogFileBytes, inside.LogBytes) / PageBytes;
 
         /// <summary>The step, and the time it cost without a checkpoint to show for it: all of it, or what was waited before one.</summary>
-        /// <param name="ofTimer">
-        /// The timer's: it waited for the writer before it took the block lock, so it needs no rest. It holds a store up for half of
+        /// <param name="waitedForWriter">
+        /// The timer and the step within a block already waited outside the store lock. They need no rest and hold a store up for half of
         /// <see cref="LongHoldUp"/> at the most, and one whose writer is behind at every step: commits that never wait for the disk
         /// would else keep it behind for as long as they follow one another.
         /// </param>
-        private static TimeSpan StepTook(LiteDatabase? db, bool ofTimer = false)
+        private static TimeSpan StepTook(LiteDatabase? db, bool waitedForWriter = false)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             try
@@ -671,7 +705,7 @@ namespace VerifiedXCore.Data
                 }
                 store.Behind |= inside.Waiting >= MostWaiting;
                 var isLong = pages >= LongPages;
-                if (!store.Behind && !ofTimer)
+                if (!store.Behind && !waitedForWriter)
                 {
                     if (DateTime.UtcNow < store.NotBefore) return default;
                     if (isLong && DateTime.UtcNow < _patientAgain) return default;   // at a later step
@@ -685,15 +719,15 @@ namespace VerifiedXCore.Data
                 if (writers != null && !Monitor.TryEnter(writers, HoldUp)) return clock.Elapsed;
                 try
                 {
-                    var behind = store.Behind && ofTimer;
-                    if (store.Behind && !ofTimer && OnDisk(db, MostPatience) != null) return clock.Elapsed;      // the next step waits on
+                    var behind = store.Behind && waitedForWriter;
+                    if (store.Behind && !waitedForWriter && OnDisk(db, MostPatience) != null) return clock.Elapsed;      // the next step waits on
                     store.Behind = false;
                     var waited = clock.Elapsed;
                     var wait = isLong ? StepWait : TimeSpan.Zero;
                     var hold = HoldUp;
                     if (isLong && store.LongStayed && DateTime.UtcNow >= _longHoldUpAgain)
                     {
-                        hold = ofTimer ? LongHoldUp / 2 : LongHoldUp;
+                        hold = waitedForWriter ? LongHoldUp / 2 : LongHoldUp;
                         _longHoldUpAgain = DateTime.UtcNow + LongHoldUpEvery;
                     }
                     if (behind) hold = LongHoldUp / 2;
@@ -758,7 +792,8 @@ namespace VerifiedXCore.Data
         {
             if (!Stores.TryGetValue(db, out var store) || store.Path == null || store.Lost) return;
             // One write that is open at three ticks and took no page between them was left so (see WorkOnState): no log is moved any more, and what its thread writes is lost.
-            store.Writing = InsideOf(db, store).Writing.ToDictionary(write => write, write => store.Writing.TryGetValue(write, out var ticks) ? ticks + 1 : 1);
+            store.Writing = InsideOf(db, store).Writing.Where(write => store.Room?.IsBlockWrite(write.Thread) != true)
+                .ToDictionary(write => write, write => store.Writing.TryGetValue(write, out var ticks) ? ticks + 1 : 1);
             if (store.Writing.ContainsValue(3))
                 NodeShutdown.EndStateUnsure($"A write to {store.Name} was neither finished nor undone: what was written after it may not be saved. Start the node again: it restores the state from a snapshot.", restartHelps: true);
             // One that failed in the flush after its last page leaves none behind: only its task tells.
@@ -833,7 +868,7 @@ namespace VerifiedXCore.Data
             if (!IsDue(db, from)) return;
             OnDisk(db, LookEvery);                                                           // not caught up: tried all the same, under the lock nothing is added
             if (!BlockValidatorService.ValidateBlockSemaphore.Wait(0)) return;               // a block is in hand: it does the step itself
-            try { lock (TimerStep) if (!NodeShutdown.StateWorkUnderWay && !NodeShutdown.Stopping) StepTook(db, ofTimer: true); }
+            try { lock (TimerStep) if (!NodeShutdown.StateWorkUnderWay && !NodeShutdown.Stopping) StepTook(db, waitedForWriter: true); }
             finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
         }
 

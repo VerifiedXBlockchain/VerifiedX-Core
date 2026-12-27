@@ -68,6 +68,7 @@ namespace VerifiedXCore.Data
             /// <summary>The request's caller; null for a block's work.</summary>
             public readonly string? Caller;
             private int _ended;
+            public bool Ended => Volatile.Read(ref _ended) == 1;
 
             public Work(string? caller)
             {
@@ -84,7 +85,7 @@ namespace VerifiedXCore.Data
                 get
                 {
                     var (work, ofABlock) = (Flow.Value, false);
-                    while (work != null && Volatile.Read(ref work._ended) == 1) (work, ofABlock) = (work._outer, ofABlock || work.Caller == null);
+                    while (work != null && work.Ended) (work, ofABlock) = (work._outer, ofABlock || work.Caller == null);
                     return ofABlock && work?.Caller != null ? null : work;
                 }
             }
@@ -155,6 +156,12 @@ namespace VerifiedXCore.Data
         private long _fullSince; // since when no query or write found room; 0: the last one did
 
         public StoreRoom(ILiteEngine store) => _store = store;
+
+        // LiteDB binds an explicit transaction to its thread. A block may still be computing
+        // the next batch without touching a page. Only its own live scope explains that pause.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, Work> _blockWrites = new();
+        internal bool IsBlockWrite(int thread) => _blockWrites.TryGetValue(thread, out var work) && !work.Ended;
+        internal Action? AfterBlockCommit;
 
         /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>
         internal (int Rooms, int Waiting) NowForTests { get { lock (_gate) return (_ofRequests, _line.Count); } }
@@ -347,7 +354,12 @@ namespace VerifiedXCore.Data
         private T Write<T>(Func<T> write)
         {
             if (Work.Live is not { } work) return Found(write());
-            if (work.Caller is not { } caller) return AskForABlock(write);
+            if (work.Caller is not { } caller)
+            {
+                var result = AskForABlock(write);
+                AfterBlockCommit?.Invoke();        // automatic transaction, or still inside a batch
+                return result;
+            }
             if (_transaction.Value != null) return write();
             using var room = Enter(caller, write: true);
             _transaction.Value = room;
@@ -383,6 +395,12 @@ namespace VerifiedXCore.Data
 
         public bool BeginTrans()
         {
+            if (Work.Live is { Caller: null } block)
+            {
+                if (!AskForABlock(_store.BeginTrans)) return false;
+                _blockWrites[Environment.CurrentManagedThreadId] = block;
+                return true;
+            }
             if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(_store.BeginTrans);
             var room = Enter(caller, write: true);
             var began = false;
@@ -394,7 +412,12 @@ namespace VerifiedXCore.Data
             }
         }
 
-        public bool Commit() => End(_store.Commit);
+        public bool Commit()
+        {
+            var committed = End(_store.Commit);
+            if (committed && Work.Live is { Caller: null }) AfterBlockCommit?.Invoke();
+            return committed;
+        }
         public bool Rollback() => End(_store.Rollback);
 
         private bool End(Func<bool> transaction)
@@ -402,6 +425,7 @@ namespace VerifiedXCore.Data
             try { return transaction(); }
             finally
             {
+                _blockWrites.TryRemove(Environment.CurrentManagedThreadId, out _);
                 if (_transaction.Value is { } room)
                 {
                     _transaction.Value = null;

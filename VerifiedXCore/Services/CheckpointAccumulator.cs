@@ -128,6 +128,7 @@ namespace VerifiedXCore.Services
         /// what the store holds until a commit stays small, however many rows changed.
         /// </summary>
         internal const int WritesPerCommit = 2_000;
+        internal static int? WritesPerCommitForTests;
         /// <summary>
         /// About how many kept elements read in index order cost what one seek costs (measured with 180,000 keys written: a seek
         /// about 0.013 ms at 100,000 elements and 0.02 ms at a million, an element read in order about 0.002 ms).
@@ -765,6 +766,7 @@ namespace VerifiedXCore.Services
         public static (string Digest, long Count) BringTo(long checkpoint, LiteDatabase? db = null)
         {
             var d = db ?? BtcAttestStore.Db ?? throw new NodeStateFaultException("the attestation database is not open");
+            using var block = StoreRoom.ForABlock();                            // including a direct update outside validation
             var own = d.Collation;                                              // the set hash's own store's, asked once
             var meta = Meta(d).FindById(1);
             if ((_rebuildNext ? "the state was taken back since it was kept" : NotUsable(meta, checkpoint)) is { } why)
@@ -808,7 +810,7 @@ namespace VerifiedXCore.Services
             }
             void Wrote()
             {
-                if (++writes % WritesPerCommit != 0) return;
+                if (++writes % (WritesPerCommitForTests ?? WritesPerCommit) != 0) return;
                 Flush();
                 if (!inTransaction) return;
                 d.Commit();

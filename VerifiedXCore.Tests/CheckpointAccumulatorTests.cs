@@ -95,6 +95,31 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void BlockCommits_BringToMovesTheLogBetweenBatchesAndKeepsTheSameValue()
+        {
+            Checkpoint(Gate);
+            At(Gate + 1, () =>
+            {
+                for (var i = 0; i < 48; i++)
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = $"pace-{i}", Balance = i + 1 });
+            });
+            var expected = CheckpointAccumulator.FromScratch(Gate + 10);
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            using var log = new StoreCheckpointTests.BlockLog(DbContext.DB_BtcAttest);
+            var prior = CheckpointAccumulator.KeyReadStepForTests;
+            CheckpointAccumulator.WritesPerCommitForTests = 4;
+            CheckpointAccumulator.KeyReadStepForTests = log.Sample;
+            try { Assert.Equal(expected, CheckpointAccumulator.BringTo(Gate + 10)); }
+            finally
+            {
+                CheckpointAccumulator.KeyReadStepForTests = prior;
+                CheckpointAccumulator.WritesPerCommitForTests = null;
+            }
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            log.Check(48);
+        }
+
+        [Fact]
         public void WritesSinceTheCheckpointBefore_BringTheKeptValueToTheOneBuiltWhole()
         {
             var built = CheckpointAccumulator.BuiltWholeForTests;

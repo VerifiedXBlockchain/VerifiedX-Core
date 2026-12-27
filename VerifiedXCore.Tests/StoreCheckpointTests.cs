@@ -19,7 +19,7 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// The stores' logs are moved into their data files by StoreCheckpoint alone, between blocks. What it does or cannot do
+    /// StoreCheckpoint moves the stores' logs between transactions, including within a block. What it does or cannot do
     /// never changes a block's verdict or marks its state incomplete, a write that must be on disk is, and a store that can
     /// no longer be relied on ends the node without a clean mark.
     /// </summary>
@@ -521,6 +521,187 @@ namespace VerifiedXCore.Tests
                 Assert.False(MarkedCleanAtTheEnd());
             }
             finally { end(); }
+        }
+
+        [Fact]
+        public void BlockCommits_AnOpenBatchMayReadAcrossThreeTicks()
+        {
+            var db = DbContext.DB_BtcAttest;
+            StoreCheckpoint.DuePages = long.MaxValue;
+            using var block = StoreRoom.ForABlock();
+            Assert.True(db.BeginTrans());
+            try
+            {
+                Rows(db).Insert(Row(1, 3));
+                // The transaction is on this thread. The timer sees the same pages while
+                // the block computes the next part of its update before writing again.
+                var timer = new Thread(() => { for (var i = 0; i < 4; i++) StoreCheckpoint.Tick(); });
+                timer.Start();
+                timer.Join();
+                // EndStateUnsure records the decision before the shutdown task sets Stopping.
+                Assert.Null(typeof(NodeShutdown).GetField("_unsure", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null));
+                Assert.False(NodeShutdown.Stopping);
+                Rows(db).Insert(Row(2, 4));
+                Assert.True(db.Commit());
+            }
+            finally { if (StoreCheckpoint.HasWriteOpenHere(db)) db.Rollback(); }
+            Assert.Equal(new[] { 3, 4 }, Rows(db).FindAll().OrderBy(row => row["_id"].AsInt32).Select(row => row["V"].AsInt32));
+        }
+
+        [Fact]
+        public async Task BlockCommits_AnAbandonedBatchIsWatchedAsSoonAsItsBlockEnds()
+        {
+            Globals.IsWardenMonitoring = true;
+            Action undo;
+            using (StoreRoom.ForABlock()) undo = LeaveAWriteOpen(DbContext.DB_BtcAttest);
+            try
+            {
+                StoreCheckpoint.Tick();
+                StoreCheckpoint.Tick();
+                Assert.False(NodeShutdown.Stopping);
+                StoreCheckpoint.Tick();
+                Assert.Equal(1, await Ended());
+                Assert.False(MarkedCleanAtTheEnd());
+            }
+            finally { undo(); }
+        }
+
+        // One small group of real commits, with the log and queue limits lowered instead of a large fixture.
+        internal sealed class BlockLog : IDisposable
+        {
+            private readonly LiteDatabase _db;
+            private readonly string _file;
+            private readonly Action _restore;
+            private readonly (long Waiting, long Long, long Due) _limits = (StoreCheckpoint.MostWaiting, StoreCheckpoint.LongPages, StoreCheckpoint.DuePages);
+            private readonly Action<LiteDatabase>? _before = StoreCheckpoint.BeforeCheckpointForTests;
+            private int _moves, _waiting, _samples;
+            private long _longest;
+            private bool _open;
+
+            public BlockLog(LiteDatabase db)
+            {
+                _db = db;
+                _file = (string)Get(Get(StoreCheckpoint.EngineOf(db), "_settings"), "Filename");
+                Assert.Null(StoreCheckpoint.Try(db));
+                _restore = SlowDisk.Under(db, TimeSpan.FromMilliseconds(8), TimeSpan.FromMilliseconds(2));
+                (StoreCheckpoint.MostWaiting, StoreCheckpoint.LongPages, StoreCheckpoint.DuePages) = (2, 12, 8);
+                StoreCheckpoint.BeforeCheckpointForTests = store =>
+                {
+                    if (store != db) return;
+                    _open |= StoreCheckpoint.HasWriteOpenHere(db);
+                    _moves++;
+                };
+            }
+
+            public void Sample()
+            {
+                _samples++;
+                _waiting = Math.Max(_waiting, WaitingPages(_db));
+                _longest = Math.Max(_longest, LogPages(_file));
+            }
+
+            public void Check(int samples)
+            {
+                Assert.True(_samples >= samples, $"observations {_samples}");
+                Assert.Null(StoreCheckpoint.OnDisk(_db));
+                Sample();
+                var figures = $"{_samples} observations, {_waiting} waiting, {_longest} pages, {_moves} moves";
+                Console.WriteLine(figures);
+                Assert.False(_open);
+                Assert.True(_waiting <= StoreCheckpoint.MostWaiting, figures);
+                Assert.True(_longest < StoreCheckpoint.LongPages, figures);
+                Assert.True(_moves >= 2, figures);
+            }
+
+            public void Dispose()
+            {
+                StoreCheckpoint.BeforeCheckpointForTests = _before;
+                (StoreCheckpoint.MostWaiting, StoreCheckpoint.LongPages, StoreCheckpoint.DuePages) = _limits;
+                _restore();
+            }
+        }
+
+        [Fact]
+        public async Task BlockCommits_WaitForTheWriterAndMoveTheLogDuringApply()
+        {
+            await Start();
+            var block = NextBlock(null, null, Enumerable.Range(0, 8).Select(i => Transfer(i)).ToArray());
+            using var log = new BlockLog(DbContext.DB_AccountStateTrei);
+            StateData.TxApplyForTests = _ => log.Sample();
+            Assert.True(await StateData.UpdateTreis(block));
+            Assert.Equal(8M, Received());
+            log.Check(8);
+            Assert.False(NodeShutdown.Stopping);
+        }
+
+        [Fact]
+        public async Task BlockCommits_WaitForTheWriterAndMoveTheLogDuringSettlement()
+        {
+            await Start();
+            var due = Enumerable.Range(1, 16).Select(i => new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = $"due-{i}", FromAddress = Casters[0].Address, ToAddress = _receiver.Address,
+                Amount = 1M, Height = 1, ConfirmTimestamp = i, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending
+            }).ToList();
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            rows.Insert(due);
+            using var log = new BlockLog(DbContext.DB_Reserve);
+            StateData.SettleRowForTests = _ => log.Sample();
+            try { Assert.True(await StateData.UpdateTreiFromReserve(due, Globals.LastBlock)); }
+            finally { StateData.SettleRowForTests = null; }
+            Assert.All(due, row => Assert.Equal(ReserveTransactionStatus.Confirmed, rows.FindById(row.Id).ReserveTransactionStatus));
+            log.Check(due.Count);
+            Assert.False(NodeShutdown.Stopping);
+        }
+
+        [Fact]
+        public void BlockCommits_WaitWhileTheWriterMakesProgress()
+        {
+            var db = DbContext.DB_DNR;
+            Assert.Null(StoreCheckpoint.Try(db));
+            StoreCheckpoint.MostWaiting = 2;
+            StoreCheckpoint.DurableWait = TimeSpan.FromMilliseconds(60);
+            StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(90);
+            StoreCheckpoint.DuePages = long.MaxValue;
+            var restore = SlowDisk.Under(db, TimeSpan.Zero, TimeSpan.FromMilliseconds(12));
+            var done = false;
+            var ticks = 0;
+            var timer = new Thread(() =>
+            {
+                var seen = int.MaxValue;
+                while (!Volatile.Read(ref done))
+                {
+                    var left = WaitingPages(db);
+                    if (left > 0 && left < seen)
+                    {
+                        StoreCheckpoint.Tick();
+                        ticks++;
+                        seen = left;
+                    }
+                    Thread.Sleep(5);
+                }
+            });
+            timer.Start();
+            try
+            {
+                using var block = StoreRoom.ForABlock();
+                Assert.True(db.BeginTrans());
+                var rows = Rows(db);
+                for (var i = 0; i < 16; i++) rows.Insert(new BsonDocument { ["_id"] = i, ["Pad"] = new string('x', 9000) });
+                Assert.True(db.Commit());
+                Assert.InRange(WaitingPages(db), 0, (int)StoreCheckpoint.MostWaiting);
+                Assert.False(NodeShutdown.Stopping);
+                Assert.Equal(16, rows.Count());
+            }
+            finally
+            {
+                Volatile.Write(ref done, true);
+                timer.Join();
+                restore();
+            }
+            Assert.True(ticks >= 3, $"timer saw {ticks} advances");
+            Assert.Null(typeof(NodeShutdown).GetField("_unsure", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null));
         }
 
         // ── A block's apply, with the log writer late ────────────────────────────────────────────
