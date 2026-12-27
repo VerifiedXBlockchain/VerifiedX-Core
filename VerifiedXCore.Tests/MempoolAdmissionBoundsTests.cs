@@ -573,6 +573,10 @@ namespace VerifiedXCore.Tests
             var last = Waiting("last", 0);
             filled.Add(Waiting("last", (int)(Globals.MaxMempoolSizeBytes - filled.Append(last).Sum(MempoolEvictionUtility.CalculateTransactionSize))));
             pool.InsertBulk(filled);
+            // Finish the bulk setup before measuring admission at the size limit. The input
+            // remains the same full pool even when its writer takes longer to catch up.
+            TestStores.WaitForThePoolsWrites();
+            Assert.False(StoreCheckpoint.IsFarBehind(DbContext.DB_Mempool));
             MempoolEvictionUtility.InvalidateAdmissionStats();
             var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
             MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
