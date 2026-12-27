@@ -39,10 +39,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var output in outputs)
             {
                 if (!string.Equals(output.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) || output.Sats < BtcCanonicalWithdrawal.DustSats) continue;
-                if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
                 var amount = output.Sats + feeSats;
-                if (amount <= OwedSats(row) && amount >= PayableSats(row) - BtcCanonicalWithdrawal.DustSats
-                    && (!atLeastItsOwn || PaysAtLeastItsOwn(row, output.Sats, feeSats, coins, vfxHeight))) return output;
+                if (amount > OwedSats(row) || amount < PayableSats(row) - BtcCanonicalWithdrawal.DustSats) continue; // first: it reads nothing
+                if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
+                if (!atLeastItsOwn || PaysAtLeastItsOwn(row, output.Sats, feeSats, coins, vfxHeight)) return output;
             }
             return null;
         }

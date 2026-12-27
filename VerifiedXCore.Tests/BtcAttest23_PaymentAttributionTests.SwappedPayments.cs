@@ -218,45 +218,64 @@ namespace VerifiedXCore.Tests
         /// need not be the same. It was noted as owed to nobody, and the other one was paid without a debit, or stayed fixed on coins for good.
         /// </summary>
         [Theory]
-        [InlineData(false, 0)]
-        [InlineData(false, 40)]
-        [InlineData(true, 0)]
-        [InlineData(true, 40)]
-        public async Task AWithdrawalSettledByAnEqualOnesPayment_LeavesItsOwnToThatOne(bool tooOldForABlock, long raisedTo)
+        [InlineData("after its payment", 0, 1)]
+        [InlineData("after its payment", 40, 1)]
+        [InlineData("before its payment", 40, 1)]                                                 // fixed on the very coin the payment spends
+        [InlineData("too old for a block", 0, 1)]
+        [InlineData("too old for a block", 40, 1)]
+        [InlineData("too old for a block", 0, 2)]                                                 // each settled by the payment of the one before
+        public async Task AWithdrawalSettledByAnEqualOnesPayment_LeavesItsOwnToThatOne(string lateIsBack, long raisedTo, int openOnes)
         {
             using var node = new Settling(Signers);
+            var tooOld = lateIsBack == "too old for a block";
             var vault = await StoredChainWithAVaultTheValidatorsHold();
-            await CoinArrives(vault.Address);
-            await MineStored(Transfer(vault.Uid, 0.0001M));
+            for (var i = 0; i < openOnes; i++) await CoinArrives(vault.Address);
+            await MineStored(Transfer(vault.Uid, 0.0003M * openOnes - 0.0002M));                  // the holder has as much as they ask for
             var slot = await Snapshot();
-            var here = await MineStored(RequestTx(vault.Uid, 0.0003M));
-            var late = RequestTx(vault.Uid, 0.0003M, ageSeconds: tooOldForABlock ? LedgerIntegrityRules.AgedRequestMaxAgeSeconds + 600 : 0);
+            var here = new List<VfxTx>();
+            for (var i = 0; i < openOnes; i++) here.Add(await MineStored(RequestTx(vault.Uid, 0.0003M)));
+            var late = RequestTx(vault.Uid, 0.0003M, ageSeconds: tooOld ? LedgerIntegrityRules.AgedRequestMaxAgeSeconds + 600 : 0);
             var (mined, whyNot) = await TransactionValidatorService.VerifyTX(late, false, true, false, null, false, Tip + 1, late.Timestamp + 5);
             Assert.True(mined, whyNot);
             await Apply(Tip + 1, late);
             BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
-            var (paysHere, paysLate) = (NewestPaymentOf(here, vault.Uid), NewestPaymentOf(late, vault.Uid));
+            var paysLate = NewestPaymentOf(late, vault.Uid);
             node.Recorded(vault.Uid, late, paysLate);
             await Restore(slot);
-            await MineStored(here);
-            if (raisedTo > 0)
+            foreach (var request in here)
             {
-                await MineStored(Raise(vault.Uid, here.Hash, raisedTo));
-                paysHere = NewestPaymentOf(here, vault.Uid);
+                await MineStored(request);
+                if (raisedTo > 0) await MineStored(Raise(vault.Uid, request.Hash, raisedTo));
             }
-            await node.HoldersSigned(vault.Uid, late, paysLate);                                   // nobody here signed the other's
+            var paysHere = here.Select(request => NewestPaymentOf(request, vault.Uid)).ToList();
+            await node.HoldersSigned(vault.Uid, late, paysLate);                                   // nobody here signed the others'
             var holder = await Spendable(vault.Uid, _holder);
 
             await MineAndReport(paysLate);
-            PaidBy(paysLate, here, vault.Uid);
+            PaidBy(paysLate, here[0], vault.Uid);
             Assert.False(SignedRequestCarry.MayStillPay(late.Hash, vault.Uid));                     // it settled the other
-            await MineAndReport(paysHere);
-            Assert.Null(BtcAttestStore.Payment(IdOf(paysHere), vault.Uid)!.ClaimedByRef);
-            Assert.Null(Row(here, vault.Uid).UnowedPaymentTxids);
-            if (tooOldForABlock) Assert.Equal(1, Read(await TheCarryBooks(node)).V);
-            else await Mine(late);
-            PaidBy(paysHere, late, vault.Uid);
-            PaidBy(paysLate, here, vault.Uid);
+            for (var i = 1; i < openOnes; i++)
+            {
+                await MineAndReport(paysHere[i - 1]);
+                PaidBy(paysHere[i - 1], here[i], vault.Uid);
+            }
+            if (lateIsBack == "before its payment")
+            {
+                await MineStored(OwnersRequest(vault.Uid, 0.0002M));                              // takes the coin the first payment left
+                await Mine(late);
+                Assert.Equal(CoinsOf(paysHere[^1]), Row(late, vault.Uid).Pins.Single().Inputs);
+                await MineAndReport(paysHere[^1]);
+            }
+            else
+            {
+                await MineAndReport(paysHere[^1]);
+                Assert.Null(BtcAttestStore.Payment(IdOf(paysHere[^1]), vault.Uid)!.ClaimedByRef);
+                if (tooOld) Assert.Equal(1, Read(await TheCarryBooks(node)).V);
+                else await Mine(late);
+            }
+            Assert.All(here, request => Assert.Null(Row(request, vault.Uid).UnowedPaymentTxids));
+            PaidBy(paysHere[^1], late, vault.Uid);
+            PaidBy(paysLate, here[0], vault.Uid);
             Assert.Equal(holder - 0.0003M, await Spendable(vault.Uid, _holder));
             await SignedRequestCarry.ResubmitDueAsync();
             Assert.Empty(SignedRequestCarry.Held());
