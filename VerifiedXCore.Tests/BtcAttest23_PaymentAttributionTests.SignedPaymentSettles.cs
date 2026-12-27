@@ -70,10 +70,13 @@ namespace VerifiedXCore.Tests
                 VBTCValidatorRegistry.InvalidateCache();
             }
 
+            /// <summary>How the caller spelled the request's hash when this node signed; the record is written from that.</summary>
+            public Func<string, string> Spelled = hash => hash;
+
             /// <summary>This node's own record that it gave a share for the payment, with the coins it spends.</summary>
             public void Recorded(string vault, VfxTx request, BtcTx payment)
             {
-                Assert.True(FrostSignedWithdrawalEvidence.Record(vault, request.Hash, payment.GetHash().ToString(), payment.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N))));
+                Assert.True(FrostSignedWithdrawalEvidence.Record(vault, Spelled(request.Hash), payment.GetHash().ToString(), payment.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N))));
                 _signed.Add((payment.GetHash().ToString(), request.Hash));
             }
 
@@ -277,6 +280,30 @@ namespace VerifiedXCore.Tests
             await MineAndReport(BtcTx.Parse(Assert.Single(others.Pins).TxHex, Network.Main));
             if (Row(request, vault).State != VaultWithdrawalState.Waiting) return;                // it was fixed on the change at once: nothing to cancel
             Assert.Null(MempoolEvictionUtility.SenderLimitRefusal(cancel));
+        }
+
+        /// <summary>
+        /// An earlier version signed for a request under whatever spelling its caller sent: with spaces around the hash, which the store
+        /// does not keep, or in capitals. That record counts as any other does: the request is held over the rewind, its cancellation
+        /// is not taken, and its payment is booked for it, with this holder's word.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecordUnderAnotherSpellingOfTheRequestsHash_CountsAsAnyOther(bool capitals)
+        {
+            using var node = new Settling(Signers) { Spelled = hash => capitals ? hash.ToUpperInvariant() : $" {hash}\t" };
+            var (vault, request, payment) = await ASignedRequestThatWaitsForCoins(node);
+            Assert.Contains(SignedRequestCarry.Held(), r => r.TxHash == request.Hash);
+            var cancel = Cancellation(vault, request);
+            Assert.Contains("may still confirm", MempoolEvictionUtility.SenderLimitRefusal(cancel));
+            Assert.False(await TransactionData.AddToPool(cancel));
+
+            await MineStored(cancel);                                                             // in another validator's block
+            await MineAndReport(payment);
+            Assert.NotNull(BtcPaymentBookingAttest.Mine(vault, IdOf(payment), request.Hash));
+            await TheCarryBooks(node);
+            PaidBy(payment, request, vault);
         }
 
         /// <summary>

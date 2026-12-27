@@ -160,12 +160,15 @@ namespace VerifiedXCore.Bitcoin.Models
             return c.Find(DbQuery.EQ(nameof(WithdrawalRequestHash), withdrawalRequestHash)).ToList().Where(e => e.IsOfVault(scUID)).ToList();
         }
 
-        /// <summary>The withdrawal requests on a vault this validator gave its share of <paramref name="btcTxId"/> for. Throws when the records cannot be read.</summary>
+        /// <summary>
+        /// The withdrawal requests on a vault this validator gave its share of <paramref name="btcTxId"/> for, by their hashes as the
+        /// chain spells them: an earlier version recorded one in the letters its caller used. Throws when the records cannot be read.
+        /// </summary>
         public static List<string> RequestsSignedWith(string btcTxId, string scUID)
         {
             var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
             return c.Find(DbQuery.EQ(nameof(BtcTxId), btcTxId.Trim().ToLowerInvariant())).ToList().Where(e => e.IsOfVault(scUID))
-                .Select(e => e.WithdrawalRequestHash).Distinct(StringComparer.Ordinal).OrderBy(h => h, StringComparer.Ordinal).ToList();
+                .Select(e => e.WithdrawalRequestHash.ToLowerInvariant()).Distinct(StringComparer.Ordinal).OrderBy(h => h, StringComparer.Ordinal).ToList();
         }
 
         private bool IsOfVault(string scUID) =>
