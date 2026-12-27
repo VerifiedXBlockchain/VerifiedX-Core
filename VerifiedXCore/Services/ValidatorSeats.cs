@@ -475,12 +475,13 @@ namespace VerifiedXCore.Services
                 && rows.Count(r => r.State == SeatState.Seat && attestationOutage.TookPart.Contains(r.Address)) < VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.MinSigners)
                 attestationOutage = null;
             // From SeatRollCallHeight: whom more than half of the reference named, and who a finality outage can suspend at all (a
-            // seat back in P since the last final checkpoint is no voter yet, so that it did not vote says nothing).
+            // seat back in P since the last final checkpoint is no voter yet, so that it did not vote says nothing; nor does it of one
+            // that got its vote within the checkpoints judged, after a whole exit time without a final one: Finality.VotersAsOf).
             var named = SeatRollCall.Active(height)
                 ? SeatRollCall.NamedAt(height, rows.Where(r => r.State == SeatState.Seat && r.RollCallFor == height && HoldsItsSeat(r, ValidatorBond.Row(r.Address, db), height)), db) : null;
-            var voters = named != null && outage != null && Finality.LastJustified(db) is { } justified
-                ? new HashSet<string>(Finality.VotersFor(justified.Epoch, db, height), StringComparer.Ordinal) : null;
-            var voting = voters != null ? new Finality.VotingLook(Finality.NewestDueTarget(height), db) : null;
+            var voting = named != null && outage != null ? new Finality.VotingLook(Finality.NewestDueTarget(height), db) : null;
+            var voters = voting != null && Finality.LastJustified(db) is { } justified
+                ? new HashSet<string>(Finality.VotersFor(justified.Epoch, voting.Oldest, db, height), StringComparer.Ordinal) : null;
             bool Silent(ValidatorSeatRow row) => QuietAt(row, height) && (named == null || named.Silent.Contains(row.Address));
             bool StoppedVoting(ValidatorSeatRow row, long lastFinal) => named == null ? !Finality.VotedSince(row.Address, lastFinal, db)
                 : named.NotVoting.Contains(row.Address) && voters?.Contains(row.Address) == true && voting?.VotesRegularly(row.Address) == false;

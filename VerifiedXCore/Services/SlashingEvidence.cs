@@ -660,7 +660,8 @@ namespace VerifiedXCore.Services
         /// checkpoint only rises as blocks go on, and it is never above the source. So the sets it can have read are those of
         /// the final checkpoints at or below the source from the last one final before that earliest block up to the newest:
         /// every one of them is read here, newest first. A checkpoint made final in between but never the newest at a
-        /// counting block is read too; that only widens the set.</para>
+        /// counting block is read too; that only widens the set. For a target a whole exit time above such a checkpoint Count reads the
+        /// seats in force at the target instead (Finality.VotersAsOf, asked here too).</para>
         /// <para>No seat state is read: a seat suspended or out at the block judged (Count leaves those out from
         /// Globals.FinalityEnforceHeight) is still one of the members of P at that checkpoint, so going quiet or leaving after
         /// a double vote does not escape it. An honest seat never signs two votes that conflict (FinalityVoteRecord.TrySign),
@@ -677,10 +678,10 @@ namespace VerifiedXCore.Services
             var changePoints = new HashSet<long>();
             foreach (var checkpoint in finals)
             {
-                var checkpointHeight = FinalityVote.HeightOf(checkpoint.Epoch);
+                var asOf = Finality.VotersAsOf(checkpoint.Epoch, targetEpoch);
                 // One read per change point: checkpoints under one set read the same members.
-                if (changePoints.Add(ValidatorSeats.ChangePointAtOrBelow(checkpointHeight - 1))
-                    && (ValidatorSeats.SetForCheckpoint(checkpointHeight, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
+                if (changePoints.Add(ValidatorSeats.ChangePointAtOrBelow(asOf - 1))
+                    && (ValidatorSeats.SetForCheckpoint(asOf, db)?.Members.BinarySearch(signer, StringComparer.Ordinal) ?? -1) >= 0)
                     return true;
                 // The last checkpoint final before the earliest carrying block: no block that counts the link reads below it.
                 if (checkpoint.FinalAtHeight < earliestCarry) break;

@@ -301,7 +301,7 @@ namespace VerifiedXCore.Tests
             await Network(10, Start);
             await Through(Opens(61));
             var asked = 0;
-            FinalityVotePool.IsVoter = (voter, source) => { asked++; return Finality.IsVoterOf(voter, source); };
+            FinalityVotePool.IsVoter = (voter, source, target) => { asked++; return Finality.IsVoterOf(voter, source, target); };
             var vote = Vote(_seats[0], 60, 61);
             Assert.Null(FinalityVotePool.Receive(vote.Vote.Text, vote.Signature));
             Assert.Equal("known", FinalityVotePool.Receive(vote.Vote.Text, vote.Signature));
