@@ -1790,6 +1790,8 @@ namespace VerifiedXCore.Controllers
                 StateTreiSynced = StateTreiStatusService.IsSynced(),
                 Probation = new { Active = probation.Active, Streak = probation.Streak },
                 MembershipRecordSeq = CasterMembershipStore.GetCurrent()?.RecordSeq ?? -1L,
+                // The ratified election this node holds that has not begun: a node that passes one on leaves out who has it.
+                ElectionHeld = CasterMembershipStore.HeldElection() is { } elected && VreeElection.ElectionNotStarted(elected, lastBlock?.Height ?? -1L) ? elected.RecordHash : "",
                 ForkStatus = ForkDetectionService.ForkStatusText,
                 // STALL-RESOLVE: explicit self-report. SyncState is Healthy | Stalled | Recovering.
                 // A stalled node stops explorer check-ins and on-chain heartbeats, so an operator

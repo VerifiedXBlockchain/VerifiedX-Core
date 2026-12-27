@@ -454,7 +454,7 @@ namespace VerifiedXCore.Services
             _ratifiedNoted.Clear();
             _reached = null;
             _electionsBegun.Clear();
-            _neverBegan.Clear();
+            _toPassOn.Clear();
         }
 
         private static ElectionEpoch? BuildEpoch(string changeType, string epochHash, string? seed, long anchor, long bondHeight, HashSet<string> excluded)
@@ -1094,9 +1094,9 @@ namespace VerifiedXCore.Services
             return r;
         }
 
-        /// <summary>The record this node holds of the election <paramref name="epochHash"/>, under its committee's maintenance holds; null when none was ratified here.</summary>
+        /// <summary>The record this node holds of the election <paramref name="epochHash"/>, under what its committee signed over it; null when none was ratified here.</summary>
         internal static CasterMembershipRecord? RatifiedIn(string epochHash) =>
-            UnderHolds(CasterMembershipStore.GetCurrent(), CasterMembershipStore.GetBySeq) is { } record && IsElectionRecord(record)
+            CasterMembershipStore.HeldElection() is { } record && IsElectionRecord(record)
             && ConsensusMessageFormatter.NormalizeHash(record.EpochHash) == ConsensusMessageFormatter.NormalizeHash(epochHash) ? record : null;
 
         /// <summary>
@@ -1737,18 +1737,68 @@ namespace VerifiedXCore.Services
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _ratifiedSeen = new(StringComparer.Ordinal);
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _ratifiedNoted = new(StringComparer.Ordinal);
+        /// <summary>A ratified record this node saw: when it saw it first, the height its members begin at, which rung it is and the members it seats.</summary>
+        private sealed record Rung(string EpochHash, long At, long From, int Number, List<string> Members);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Rung> _ratifiedNoted = new(StringComparer.Ordinal);
+        /// <summary>The rungs seen that have not begun, until this node has passed them on (<see cref="TakeToPassOn"/>).</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CasterMembershipRecord> _toPassOn = new(StringComparer.Ordinal);
 
-        /// <summary>This node saw a valid ratified record for the election bound to this hash. Each record starts the hold once: replaying an old one must not extend it for ever.</summary>
-        public static void NoteRatified(string? epochHash, string? recordHash, long? nowUnix = null)
+        /// <summary>As below, for a ratified record whose members are to begin: they have a limited time for it from now (<see cref="NeverBegan"/>), also when this node holds another rung.</summary>
+        public static void NoteRatified(CasterMembershipRecord record) => NoteRatified(record.EpochHash, record.RecordHash, null, record);
+
+        /// <summary>
+        /// This node saw a valid ratified record for the election bound to this hash. Each record starts the hold once: replaying an old one must not
+        /// extend it for ever. Nor must one rung after another with the same members: one that seats nobody new starts no hold.
+        /// </summary>
+        public static void NoteRatified(string? epochHash, string? recordHash, long? nowUnix = null, CasterMembershipRecord? record = null)
         {
             if (string.IsNullOrEmpty(epochHash) || string.IsNullOrEmpty(recordHash)) return;
             // The signed payload lowercases the epoch hash, so a relay can recase it: key on the canonical spelling.
             epochHash = ConsensusMessageFormatter.NormalizeHash(epochHash);
             recordHash = ConsensusMessageFormatter.NormalizeHash(recordHash);
-            if (_ratifiedSeen.Count > 64) { _ratifiedSeen.Clear(); _ratifiedNoted.Clear(); }
-            if (_ratifiedNoted.TryAdd(recordHash, 1))
-                _ratifiedSeen[epochHash] = nowUnix ?? TimeUtil.GetTime();
+            if (_ratifiedSeen.Count > 64) { _ratifiedSeen.Clear(); _ratifiedNoted.Clear(); _toPassOn.Clear(); }
+            var now = nowUnix ?? TimeUtil.GetTime();
+            var members = record?.Casters?.Select(c => c.Address).ToList() ?? new List<string>();
+            var seated = _ratifiedNoted.Values.Where(r => r.EpochHash == epochHash).SelectMany(r => r.Members).ToHashSet(StringComparer.Ordinal);
+            if (!_ratifiedNoted.TryAdd(recordHash, new Rung(epochHash, now, record?.EffectiveFromHeight ?? -1, record?.Rung ?? 0, members))) return;
+            if (members.Count == 0 || !members.All(seated.Contains)) _ratifiedSeen[epochHash] = now;
+            if (ElectionNotStarted(record, Globals.LastBlock?.Height ?? -1)) _toPassOn[recordHash] = record!;
+        }
+
+        /// <summary>Whether this node saw a ratified rung of the election <paramref name="epochHash"/> for the block at <paramref name="height"/>, also one it does not hold (<see cref="RatifiedIn"/>): it does not seat this node, and another record has its place.</summary>
+        internal static bool SawRatified(string epochHash, long height) =>
+            RatifiedIn(epochHash)?.EffectiveFromHeight == height || _ratifiedNoted.Values.Any(r => r.From == height && r.EpochHash == ConsensusMessageFormatter.NormalizeHash(epochHash));
+
+        /// <summary>
+        /// Whether rung 0 of this election still has its turn to come for the block at <paramref name="height"/>: no rung was ratified for it, or one was that had its
+        /// time and never began (<see cref="NeverBegan"/>), and rung 0 was not. It has one turn whatever a later rung is about to do: the five that one
+        /// seats may collect nothing, or some electors may know of a rung the others do not, and then they agree on no later one.
+        /// </summary>
+        internal static bool FirstRungIsDue(string epochHash, long height)
+        {
+            if (!SawRatified(epochHash, height)) return true;
+            var seen = _ratifiedNoted.Values.Where(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(epochHash) && r.From == height).ToList();
+            return seen.Any(r => TimeUtil.GetTime() - r.At >= CommitteeWordSeconds) && seen.All(r => r.Number > 0);
+        }
+
+        /// <summary>
+        /// Whether this node holds a ratified rung of this election with these very members for the same height, which leaves no need for this one. A member that
+        /// collected it as well sent everyone the same five again each minute. A rung it only saw does not count: one the chain went on without is held by nobody,
+        /// and may have to be collected again. Nor does a later one with other members: when those never begin, the first five may be the only others there are.
+        /// Nor does it when a later one was seen: then it is their turn again, and only a rung of its own says when they had it (<see cref="NeverBegan"/>).
+        /// </summary>
+        internal static bool HoldsSameMembers(CasterMembershipRecord record) =>
+            RatifiedIn(record.EpochHash) is { } held && held.EffectiveFromHeight == record.EffectiveFromHeight
+                && held.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal).SetEquals(record.Casters.Select(c => c.Address))
+                && (held.Rung == record.Rung || !_ratifiedNoted.Values.Any(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight && r.Number > held.Rung));
+
+        /// <summary>The rungs of this election seen since the last call, each once; those of other elections are dropped.</summary>
+        internal static List<CasterMembershipRecord> TakeToPassOn(string epochHash)
+        {
+            var seen = new List<CasterMembershipRecord>();
+            foreach (var hash in _toPassOn.Keys.ToList())
+                if (_toPassOn.TryRemove(hash, out var record) && ConsensusMessageFormatter.NormalizeHash(record.EpochHash) == ConsensusMessageFormatter.NormalizeHash(epochHash)) seen.Add(record);
+            return seen;
         }
 
         /// <summary>Whether a ratified rung of this election was seen within the hold. A record held from before a restart counts from the restart.</summary>
@@ -1761,25 +1811,39 @@ namespace VerifiedXCore.Services
             return _ratifiedSeen.TryGetValue(epochHash, out var seen) && nowUnix - seen < RatifiedHoldSeconds;
         }
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> _neverBegan = new(StringComparer.Ordinal);
-
         /// <summary>
         /// The members of this election's rungs that were ratified and made no block for <see cref="CommitteeWordSeconds"/> since: for a later rung
         /// they are down, whatever they answer (<see cref="DownAmong"/>). Three of them can say that they are casting and never begin.
-        /// Kept as long as the election is open, or two such rungs would take each other's place for good.
+        /// Read from every rung this node saw, each from when it saw it first, and not only from the one it holds: a node keeps an earlier rung than one
+        /// that does not seat it, and the same five may be ratified again for one rung after the other. One held from before a restart counts from there.
+        /// The latest rung always counts, and each one before it while that leaves five to elect. With only the latest, two such rungs would take each other's
+        /// place for good. With all of them few electors run out: the last five would stay for good, and those that were off when the first rungs were to begin
+        /// would never get their turn.
+        /// A later rung has to replace somebody, so the first of the ranking is down too once some rung never began and none of the first five sat in one that counts.
+        /// Asked of the rungs alone, not of who answers: a dishonest one could answer some electors and not others, and they would never agree on whom to replace.
+        /// So it is from the lapse, ratified or not, while a rotation's rung 0 cannot take effect at the next block (the last committee stopped before the handover,
+        /// or the chain went on without the rung), and where it could, once it is collected no more (VreeService.RungsToCollect) and no rung was ratified. Only one,
+        /// as few electors leave few to take a place, and those are for the members that are off.
         /// </summary>
         internal static HashSet<string> NeverBegan(CasterMembershipRecord? head, ElectionView view, long nowUnix)
         {
             var epochHash = ConsensusMessageFormatter.NormalizeHash(view.Epoch.EpochHash);
-            _neverBegan.TryGetValue(epochHash, out var before);
+            var seen = _ratifiedNoted.Values.ToList();
             head = UnderHolds(head, CasterMembershipStore.GetBySeq);
-            if (IsElectionRecord(head) && head!.EffectiveFromHeight == view.TipHeight + 1 && ConsensusMessageFormatter.NormalizeHash(head.EpochHash) == epochHash
-                && view.TipAgeSeconds >= CommitteeWordSeconds && _ratifiedSeen.TryGetValue(epochHash, out var seen) && nowUnix - seen >= CommitteeWordSeconds)
-            {
-                if (_neverBegan.Count > 64) _neverBegan.Clear();
-                _neverBegan[epochHash] = before = head.Casters.Select(c => c.Address).Concat(before ?? Enumerable.Empty<string>()).ToHashSet(StringComparer.Ordinal);
-            }
-            return before ?? new HashSet<string>(StringComparer.Ordinal);
+            if (IsElectionRecord(head) && !_ratifiedNoted.ContainsKey(ConsensusMessageFormatter.NormalizeHash(head!.RecordHash)) && _ratifiedSeen.TryGetValue(epochHash, out var since))
+                seen.Add(new Rung(ConsensusMessageFormatter.NormalizeHash(head.EpochHash), since, head.EffectiveFromHeight, head.Rung, head.Casters.Select(c => c.Address).ToList()));
+
+            var never = new HashSet<string>(StringComparer.Ordinal);
+            if (view.TipAgeSeconds >= CommitteeWordSeconds)
+                foreach (var rung in seen.Where(r => r.EpochHash == epochHash && r.From == view.TipHeight + 1 && nowUnix - r.At >= CommitteeWordSeconds).OrderByDescending(r => r.Number))
+                {
+                    if (never.Count > 0 && view.Epoch.Ranked.Count(a => !never.Contains(a) && !rung.Members.Contains(a)) < RungSize) break;
+                    never.UnionWith(rung.Members);
+                }
+            if ((never.Count > 0 && !Composition(view.Epoch.Ranked, null).Any(never.Contains))
+                || (view.IsRotation && view.TipHeight >= view.LapseHeight && (view.EffectiveFor(0) != view.TipHeight + 1 || (view.ClockRung > 1 && !SawRatified(epochHash, view.TipHeight + 1)))))
+                never.UnionWith(view.Epoch.Ranked.Take(1));
+            return never;
         }
     }
 }
