@@ -697,6 +697,21 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.CustomTestNetReportV3FollowUpRulesHeight > Globals.CustomTestNetReportV3RulesHeight);
         }
 
+        [Fact]
+        public void WithdrawalMatching_StartsAt245000OnMarigold_AndRemainsUnsetOnBothPublicNetworks()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.WithdrawalMatchBudgetHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.WithdrawalMatchBudgetHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(245_000L, Globals.WithdrawalMatchBudgetHeight);
+            Assert.Equal(230_500L, Globals.CheckpointFoldHeight);
+            Assert.Equal(230_500L, Globals.CoinsInValueOrderHeight);
+        }
+
         /// <summary>
         /// The report-v4 rules: unset on mainnet and testnet until a release sets them, but the count of the text read, which
         /// testnet has from 462,800, and together on Marigold from a height of their own above the report-v3 follow-up rules'.
@@ -704,7 +719,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void ReportV4Rules_AreUnsetOnMainnet_AndOnTestnetButTheReadCount_AndStartTogetherOnMarigold()
         {
-            var gates = new[] { nameof(Globals.ContractTextBoundHeight), nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.MarkedReportCountsOnHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.RecoveryTokensNamedHeight), nameof(Globals.RecoveryOverflowStaysHeight), nameof(Globals.ContractTextReadCountHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.WithdrawalMatchBudgetHeight), nameof(Globals.ContractSendsPerReadHeight), nameof(Globals.SeatRollCallHeight), nameof(Globals.EarlyTermEndHeight), nameof(Globals.CheckpointFoldHeight) };
+            var gates = new[] { nameof(Globals.ContractTextBoundHeight), nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.MarkedReportCountsOnHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.RecoveryTokensNamedHeight), nameof(Globals.RecoveryOverflowStaysHeight), nameof(Globals.ContractTextReadCountHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.ContractSendsPerReadHeight), nameof(Globals.SeatRollCallHeight), nameof(Globals.EarlyTermEndHeight), nameof(Globals.CheckpointFoldHeight) };
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();

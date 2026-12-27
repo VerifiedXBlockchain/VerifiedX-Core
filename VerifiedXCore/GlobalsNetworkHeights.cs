@@ -586,11 +586,13 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetReportV3FollowUpRulesHeight = 200_500;
         /// <summary>
-        /// The rules answering the fourth report of the outside review (Version 4): one height on Marigold for all of them.
+        /// The first group of rules answering the fourth report of the outside review (Version 4) on Marigold.
         /// Provisional: set from Marigold's tip on the day the build carrying them rolls out. A seat change point
         /// (107,500 + 205 x 600).
         /// </summary>
         public const long CustomTestNetReportV4RulesHeight = 230_500;
+        /// <summary>Marigold starts the withdrawal matching budget separately, after the first group of rules.</summary>
+        public const long CustomTestNetWithdrawalMatchBudgetHeight = 245_000;
         /// <summary>
         /// Marigold's height for the least number of finality votes (Globals.FinalityLeastVotesHeight): about two days (7,200 blocks a
         /// day) after <see cref="CustomTestNetReportV4RulesHeight"/>, to upgrade every Marigold node first. Move it if the devnet
@@ -851,7 +853,7 @@ namespace VerifiedXCore
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
             Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;
-            Globals.WithdrawalMatchBudgetHeight = CustomTestNetReportV4RulesHeight;
+            Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;
             Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;
