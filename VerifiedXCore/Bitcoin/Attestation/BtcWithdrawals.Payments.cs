@@ -90,7 +90,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A spend the chain had not fixed, of a vault's coin, that no pinned transaction answers: it pays the open
-        /// withdrawal or exit part of the vault it matches, the oldest first, or is kept for one that comes later. True when
+        /// withdrawal or exit part of the vault it matches, the oldest first and those held for their own last, or is kept for one that comes later. True when
         /// it settled one. Nothing happens below the height, or for a spend-only event (no outputs to read).
         /// </summary>
         /// <paramref name="unmatched"/>: the transactions of this report an earlier coin matched to no open row, each with the
