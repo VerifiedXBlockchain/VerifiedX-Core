@@ -21,6 +21,8 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, long> _queries = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
         private long _withTransactions;
+        private long _keyPaymentQueries;
+        public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
 
         private CountedAttestStore() { }
 
@@ -48,6 +50,7 @@ namespace VerifiedXCore.Tests
         public void Reset()
         {
             Interlocked.Exchange(ref _withTransactions, 0);
+            Interlocked.Exchange(ref _keyPaymentQueries, 0);
             _queries.Clear();
             _documents.Clear();
         }
@@ -78,6 +81,13 @@ namespace VerifiedXCore.Tests
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
+                    if (collection == BtcAttestStore.Payments && args[1] is LiteDB.Query query)
+                        foreach (var test in query.Where)
+                            if (test.Source.Contains(".Outputs[", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref _counts._keyPaymentQueries);
+                                break;
+                            }
                     var counted = DispatchProxy.Create<IBsonDataReader, CountingReader>();
                     ((CountingReader)(object)counted).Init(reader, collection, _counts);
                     return counted;

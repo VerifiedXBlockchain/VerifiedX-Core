@@ -115,13 +115,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.ScriptRowsForVault(vault, db).OrderBy(k => k.CreatedAtVfxHeight)
                 .ThenBy(k => k.ScriptHex, StringComparer.Ordinal).ToList();
 
-        private static string ScriptStamp(IEnumerable<VaultDepositScriptRow> keys)
+        private static string ScriptStamp(IEnumerable<VaultDepositScriptRow> keys, Dictionary<int, string>? prefixes = null)
         {
             using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            var count = 0;
             foreach (var key in keys)
             {
+                // A prefix ends just before this script. GetCurrentHash leaves the running hash intact.
+                if (prefixes?.ContainsKey(count) == true) prefixes[count] = Convert.ToHexString(hash.GetCurrentHash());
                 // ScriptHex is hex. A zero byte separates the scripts even when their lengths differ.
                 hash.AppendData(System.Text.Encoding.UTF8.GetBytes(key.ScriptHex + "\0"));
+                count++;
             }
             return Convert.ToHexString(hash.GetHashAndReset());
         }
@@ -136,13 +140,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (_markedKeys.TryGetValue(key, out var known) && known.Version == version && known.All == all)
                     return (known.Count, known.Stamp);
             var keys = InCreationOrder(vault, db);
-            var stamp = ScriptStamp(keys);
+            var result = (keys.Count, ScriptStamp(keys));
+            RememberKeys(key, version, all, result);
+            return result;
+        }
+
+        private static void RememberKeys((long Store, string Vault) key, long version, long all, (int Count, string Stamp) keys)
+        {
             lock (_markedKeys)
             {
                 if (_markedKeys.Count >= 1_024) _markedKeys.Clear();
-                _markedKeys[key] = (version, all, keys.Count, stamp);
+                _markedKeys[key] = (version, all, keys.Count, keys.Stamp);
             }
-            return (keys.Count, stamp);
         }
 
         private static (int Count, string? Stamp) MatchedKeys(MatchMark mark) => (mark.KeyRows, mark.KeyStamp);
@@ -307,14 +316,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var row in BtcAttestStore.PassRowsOf(vault, db).Append(front).DistinctBy(r => r.Ref, StringComparer.Ordinal)) LeaveTurns(row, db);
                     continue;
                 }
-                if (!Matchable(front, vfxHeight) || front.MatchMark is not { Pass: > 0 } && MarkStands(front, ShortfallOf(vault, vfxHeight, db), KeyRowsOf(vault, db)))
+                if (!Matchable(front, vfxHeight))
                 {
                     LeaveTurns(front, db);
                     continue;
                 }
-                LargeTurnsForTests?.Add((vfxHeight, vault));
-                RunPart(vault, front, vfxHeight, db);
-                return;
+                if (RunPart(vault, front, vfxHeight, db)) return;
             }
         }
 
@@ -327,15 +334,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>One part of the vault's pass, started with <paramref name="front"/> and the vault's oldest held rows when it has none.</summary>
-        private static void RunPart(string vault, VaultWithdrawalRow front, long vfxHeight, LiteDatabase? db)
+        private static bool RunPart(string vault, VaultWithdrawalRow front, long vfxHeight, LiteDatabase? db)
         {
             var figure = ShortfallOf(vault, vfxHeight, db);
-            var keys = KeyRowsOf(vault, db);
             var pass = BtcAttestStore.PassRowsOf(vault, db);
+            var most = PassRowsForTests ?? PassRows;
+            // Collect the same first 2 * most candidates before looking at their stamps. This tells
+            // the single hash pass which prefixes to keep, including in a newly opened pass.
+            var candidates = pass.Count > 0 ? pass : BtcAttestStore.OldestHeldOf(vault, 2 * most,
+                r => r.Ref != front.Ref && Matchable(r, vfxHeight), db, 2 * most).Prepend(front).ToList();
+            var keyReads = new PartKeys(vault, candidates, vfxHeight, db);
+            var keys = keyReads.All;
+            if (front.MatchMark is not { Pass: > 0 } && MarkStands(front, figure, keys))
+            {
+                LeaveTurns(front, db);
+                // A stale leader has used this turn's key read even though its mark still stands.
+                var countedKeys = keyReads.Units / PartUnitsPerCharge;
+                ChargePart(countedKeys, vfxHeight, db);
+                return countedKeys >= PartShareNow || (_pinBudget?.StartWork ?? 0) >= StartShareNow;
+            }
+            LargeTurnsForTests?.Add((vfxHeight, vault));
             if (pass.Count == 0)
             {
-                var most = PassRowsForTests ?? PassRows;
-                pass = BtcAttestStore.OldestHeldOf(vault, most, r => r.Ref != front.Ref && Matchable(r, vfxHeight) && !MarkStands(r, figure, keys), db, 2 * most).Prepend(front).Take(most).ToList();
+                pass = candidates.Where(r => !MarkStands(r, figure, keys)).Take(most).ToList();
                 foreach (var row in pass)
                 {
                     // Matched so far is kept (a mark that fell void, or too much written since): the cover check below decides.
@@ -350,24 +371,41 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // A row whose cover the vault's figure has left (or what it was given back changed) starts again from the first payment. New keys
             // do not move its place: the kept payments that pay them, the only ones whose answer a key changes, are matched to it in addition
-            // (PaymentsPayingNewKeys), unless there are too many of them.
+            // (PartKeys.Paying), unless there are too many of them.
+            // If the added scripts do not fit, match just the newly covered interval against
+            // payments the rows have passed. Their places in the change index must not move.
             var shortNow = ShortSatsOf(figure);
-            long keyUnits = 0, extraPaymentUnits = 0;
+            var through = keyReads.Through(pass);
+            var partialKeys = through != keys;
             var payingNewKeys = new Dictionary<(int Count, string? Stamp), List<VaultPaymentRow>?>();
             var packedAgain = new Dictionary<string, KeptPaymentsCache.PackedPayment>(StringComparer.Ordinal);
+            var ready = new List<VaultWithdrawalRow>();
             foreach (var row in pass)
             {
                 var mark = row.MatchMark!;
+                var matched = MatchedKeys(mark);
+                if (partialKeys && matched.Count >= through.Count) continue;
+                if (ready.Count > 0 && keyReads.Spent) break;
                 var outside = mark.Covered && (shortNow > 0 && (shortNow > mark.ShortSats || figure.BackingSats < mark.BackingSats) && LargeRuleOffForTests != "cover");
                 List<VaultPaymentRow>? paying = null;
-                var matched = MatchedKeys(mark);
                 if (matched != keys && !payingNewKeys.TryGetValue(matched, out paying))
-                    payingNewKeys[matched] = paying = PaymentsPayingNewKeys(vault, matched, keys.Count, vfxHeight, db, ref keyUnits, ref extraPaymentUnits);
-                if (!outside && (matched == keys || paying != null) && mark.GivenBackSats == ShareGivenBackSats(row)) continue;
-                (mark.UptoHeight, mark.UptoId, mark.Covered, mark.ShortSats, mark.BackingSats) = (0, null, false, 0, 0);
-                (mark.KeyRows, mark.KeyStamp, mark.GivenBackSats) = (keys.Count, keys.Stamp, ShareGivenBackSats(row));
+                {
+                    if (ready.Count > 0 && !keyReads.FitsMark(matched.Count)) break;
+                    payingNewKeys[matched] = paying = keyReads.Paying(matched);
+                }
+                if (outside || matched != keys && paying == null || mark.GivenBackSats != ShareGivenBackSats(row))
+                {
+                    (mark.UptoHeight, mark.UptoId, mark.Covered, mark.ShortSats, mark.BackingSats) = (0, null, false, 0, 0);
+                    (mark.KeyRows, mark.KeyStamp, mark.GivenBackSats) = (keys.Count, keys.Stamp, ShareGivenBackSats(row));
+                }
+                ready.Add(row);
             }
-            var ordered = pass.OrderBy(r => r.MatchMark!.UptoHeight).ThenBy(r => r.MatchMark!.UptoId ?? "", StringComparer.Ordinal)
+            if (!partialKeys && keyReads.Spent && ready.Any(r => MatchedKeys(r.MatchMark!) != keys))
+            {
+                partialKeys = true;
+                ready.RemoveAll(r => MatchedKeys(r.MatchMark!) == keys);
+            }
+            var ordered = ready.OrderBy(r => r.MatchMark!.UptoHeight).ThenBy(r => r.MatchMark!.UptoId ?? "", StringComparer.Ordinal)
                 .ThenBy(r => r.MatchMark!.Since).ThenBy(r => r.Ref, StringComparer.Ordinal).ToList();
             var first = ordered[0].MatchMark!;
             // The part's payments: from where the furthest behind stopped, in the change index's order, whole payments within its size.
@@ -376,15 +414,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var placeOf = new Dictionary<string, (long Height, string Id)>(StringComparer.Ordinal);
             var (endHeight, endId) = (first.UptoHeight, first.UptoId);
             long units = 0;
-            var reachedEnd = true;
-            foreach (var (payment, height, id) in BtcAttestStore.EachPaymentChangedAfter(vault, first.UptoHeight, first.UptoId, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db))
+            var reachedEnd = !partialKeys;
+            var changes = partialKeys ? Enumerable.Empty<(VaultPaymentRow?, long, string)>() :
+                BtcAttestStore.EachPaymentChangedAfter(vault, first.UptoHeight, first.UptoId, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
+            foreach (var (payment, height, id) in changes)
             {
                 // Written in this block (claimed by its retry, or kept by a report): a part ends before them, as at the last payment, so its
                 // rows' marks stand and read them, with any this block writes later. A place among them would pass over a payment a later
                 // report of the block keeps with an id before it (the change index orders this block's writes by id, not by when).
                 if (height >= vfxHeight && LargeRuleOffForTests != "partInBlock") break;
                 var size = payment == null ? 1 : PaymentUnits(payment);
-                if (units > 0 && units + size > (TurnUnitsForTests ?? TurnUnits)) { reachedEnd = false; break; }
+                if (units > 0 && (units + size > (TurnUnitsForTests ?? TurnUnits) || !keyReads.Fits(units + size))) { reachedEnd = false; break; }
                 units += size;
                 (endHeight, endId) = (height, id);
                 if (payment == null) continue;
@@ -393,12 +433,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             TurnPartUnitsForTests = units;
             foreach (var inPart in packed) packedAgain[inPart.Id] = inPart; // one packed payment for every row of the part, whichever way it comes to it
-            units += keyUnits + extraPaymentUnits;
+            units += keyReads.Units;
             var set = KeptPaymentsCache.KeptSet.Of(packed);
-            var turnScripts = LargeTurnReadsAfreshForTests ? null : OwnScriptsOf(vault, db);
+            var turnScripts = LargeTurnReadsAfreshForTests ? null : keyReads.Own;
             long work = 0;
             var finished = 0;
-            VaultShortfall? current = null;
+            VaultShortfall? current = figure;
+            var earlier = new Dictionary<(int Count, long Height, string? Id), KeptPaymentsCache.KeptSet>();
             var outerScripts = _settlingScripts;
             long outputsViewed = 0;
             long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + outputsViewed / OutputsPerUnit + (_partCharges ?? 0);
@@ -423,16 +464,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     outputsViewed += OutputsTo(row.DestinationScriptHex, views);
                     var kept = views.Where(v => placeOf.TryGetValue(v.Id, out var place) && After(place, mark.UptoHeight, mark.UptoId)).ToList();
                     // Payments of new keys the row has gone by: matched again, as the new keys see them.
-                    if (MatchedKeys(mark) != keys && payingNewKeys.GetValueOrDefault(MatchedKeys(mark))?.Where(p => !After(BtcAttestStore.ChangePlaceOf(p), mark.UptoHeight, mark.UptoId)).ToList() is { Count: > 0 } behind)
+                    if (MatchedKeys(mark) != keys)
                     {
-                        // Packed once for the part, the part's own packing when it reads it too: a claim through one row's views is on the packed
-                        // payment, seen by every later row's (KeptPaymentsCache.NoteClaimed), so none claims it twice.
-                        var again = KeptPaymentsCache.Reduced(KeptPaymentsCache.KeptSet.Of(behind.Select(p => packedAgain.TryGetValue(p.Id, out var known) ? known : packedAgain[p.Id] = KeptPaymentsCache.PackOne(p, store)).ToList()),
-                            row.DestinationScriptHex!, own);
-                        outputsViewed += OutputsTo(row.DestinationScriptHex, again);
-                        kept = again.Concat(kept).ToList();
+                        var place = (mark.KeyRows, mark.UptoHeight, mark.UptoId);
+                        if (!earlier.TryGetValue(place, out var passed))
+                        {
+                            // Only a verified prefix gets here. Rows at the same key count and payment
+                            // cursor need the same set, including the last open payment of that set.
+                            var paying = payingNewKeys[MatchedKeys(mark)]!;
+                            var behind = paying.Where(p => !After(BtcAttestStore.ChangePlaceOf(p), mark.UptoHeight, mark.UptoId));
+                            passed = KeptPaymentsCache.KeptSet.Of(behind.Select(p => packedAgain.TryGetValue(p.Id, out var known)
+                                ? known : packedAgain[p.Id] = KeptPaymentsCache.PackOne(p, store)).ToList());
+                            earlier.Add(place, passed);
+                        }
+                        // Count the filtering work on every use, even on a hit. All sets share the part's
+                        // packed payments (including claims) and the same index of its own scripts.
+                        work += payingNewKeys[MatchedKeys(mark)]!.Count;
+                        if (passed.Payments.Count > 0)
+                        {
+                            var again = KeptPaymentsCache.Reduced(passed, row.DestinationScriptHex!, own, sameScriptsAs: set);
+                            outputsViewed += OutputsTo(row.DestinationScriptHex, again);
+                            kept = again.Concat(kept).ToList();
+                        }
+                        (mark.KeyRows, mark.KeyStamp) = through;
                     }
-                    (mark.KeyRows, mark.KeyStamp) = keys;
                     work += 1 + 2L * kept.Count;
                     finished++;
                     if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref at)) { current = null; continue; }
@@ -446,7 +501,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         (markShort, markBacking) = (shortSats + margin, Math.Max(0, backing - margin));
                     // The cover of every part so far: the strictest of them.
                     (mark.ShortSats, mark.BackingSats) = mark.Covered ? (Math.Min(mark.ShortSats, markShort), Math.Max(mark.BackingSats, markBacking)) : (markShort, markBacking);
-                    (mark.Covered, mark.UptoHeight, mark.UptoId, mark.Height) = (true, endHeight, endId, vfxHeight);
+                    (mark.Covered, mark.Height) = (true, vfxHeight);
+                    if (!partialKeys && After((endHeight, endId ?? ""), mark.UptoHeight, mark.UptoId))
+                        (mark.UptoHeight, mark.UptoId) = (endHeight, endId);
                     if (reachedEnd)
                     {
                         // Matched to every kept payment of the vault: its mark stands, and only those written from this block on are read for it.
@@ -463,11 +520,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 PartCountedForTests = counted = Counted();
                 _partCharges = null;
             }
-            if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
-            {
-                budget.Used += counted; // the part's share counts for the block's budget
-                budget.StartWork += counted; // and for the start's half (StartShare)
-            }
+            ChargePart(counted, vfxHeight, db);
             // Every row still in the pass goes behind the other vaults' rows in the turns.
             var left = BtcAttestStore.PassRowsOf(vault, db);
             foreach (var row in left.Where(r => r.TurnKey != TurnKeyOf(vfxHeight, r)))
@@ -478,54 +531,134 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (left.Count == 0)
             {
                 // The vault's next pass, led by its oldest held row that needs one (read past those whose marks stand, at most a pass's rows).
-                var figureAfter = ShortfallOf(vault, vfxHeight, db);
-                var keysAfter = KeyRowsOf(vault, db);
-                if (BtcAttestStore.OldestHeldOf(vault, 1, r => Matchable(r, vfxHeight) && !MarkStands(r, figureAfter, keysAfter), db, 2 * (PassRowsForTests ?? PassRows)).FirstOrDefault() is { } next)
+                var figureAfter = current ?? ShortfallOf(vault, vfxHeight, db);
+                if (BtcAttestStore.OldestHeldOf(vault, 1, r => Matchable(r, vfxHeight) && !MarkStands(r, figureAfter, keys), db, 2 * (PassRowsForTests ?? PassRows)).FirstOrDefault() is { } next)
                     EnterTurns(next, db);
             }
+            return true;
         }
 
         /// <summary>At a block's start: what this thread kept of an earlier block's reads is let go (it would be read again in any case, see their keys).</summary>
         internal static void ForgetLargeVaultReads() => (_changedReads, _largeAnswers) = (null, null);
 
+        private static void ChargePart(long counted, long vfxHeight, LiteDatabase? db)
+        {
+            if (_pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db))
+            {
+                budget.Used += counted; // the part's share counts for the block's budget
+                budget.StartWork += counted; // and for the start's half (StartShare)
+            }
+        }
+
         private static long PaymentUnits(VaultPaymentRow payment) =>
             1 + (BtcAttestStore.PaymentItems(payment) + OutputsPerUnit - 1) / OutputsPerUnit;
 
-        /// <summary>
-        /// The vault's kept payments in the window that pay a key the vault has had since a mark counted <paramref name="markKeys"/> keys, whenever
-        /// they were kept (a new key's address is known once its ceremony is done, before the re-key is mined): the only payments whose answer
-        /// a new key changes (an output to the vault's own key is change, not paid out). Found by script (BtcAttestStore.PaymentsPayingKeyScript),
-        /// sharing one allowance of <see cref="MarkUnits"/> payment units across the part. A missing key or
-        /// a set over that allowance starts the affected rows again from the first payment.
-        /// </summary>
-        private static List<VaultPaymentRow>? PaymentsPayingNewKeys(string vault, (int Count, string? Stamp) markKeys, int keys, long vfxHeight, LiteDatabase? db, ref long units, ref long paymentUnits)
+        /// <summary>The scripts of one part. The same ordered read supplies its stamps and its own-output set.
+        /// Only the count and stamp on the row survive the part. A restart thus resumes at the same key.</summary>
+        private sealed class PartKeys
         {
-            var limit = MarkUnitsForTests ?? MarkUnits;
-            if (paymentUnits > limit) return null;
-            if (markKeys.Count < 0 || markKeys.Count >= keys || markKeys.Stamp == null || LargeRuleOffForTests == "rekey") return null;
-            if (LargeRuleOffForTests == "rekeyLook") return new List<VaultPaymentRow>();
-            var rows = InCreationOrder(vault, db);
-            units += 1 + rows.Count / KeyRowsPerUnit;
-            if (rows.Count != keys || ScriptStamp(rows.Take(markKeys.Count)) != markKeys.Stamp) return null;
-            // The payment index contains only Taproot outputs. An unindexed script needs a fresh pass.
-            if (rows.Skip(markKeys.Count).Any(k => k.ScriptHex.Length != 68 || !k.ScriptHex.StartsWith("5120", StringComparison.Ordinal))) return null;
-            var (collation, seenFrom) = ((db ?? BtcAttestStore.Db).Collation, vfxHeight - BtcAttestRules.RememberedPaymentBlocks);
-            var found = new Dictionary<string, VaultPaymentRow>(StringComparer.Ordinal);
-            foreach (var added in rows.Skip(markKeys.Count))
-                foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(added.ScriptHex, db))
-                {
-                    paymentUnits += PaymentUnits(payment);
-                    if (paymentUnits > limit)
+            private readonly string _vault;
+            private readonly LiteDatabase? _db;
+            private readonly long _seenFrom;
+            private readonly List<VaultDepositScriptRow> _rows;
+            private readonly Dictionary<int, string> _prefixes = new();
+            private readonly int _lastUnindexed;
+            private readonly long _room;
+            private readonly int _span;
+            private int _from;
+            private long _payments;
+            private readonly List<(int Position, VaultPaymentRow Payment)> _hits = new();
+            public readonly (int Count, string Stamp) All;
+            public readonly HashSet<string> Own = new(StringComparer.OrdinalIgnoreCase);
+            public long Units { get; private set; }
+            public bool Spent => Units >= _room;
+            public bool Fits(long more) => Units + more <= _room;
+
+            // A script can have many payments. Reserve the rest of the mark allowance, including
+            // the one unit for overflow, before opening its cursor. Never split an unordered answer.
+            public bool FitsMark(int count) => Fits(Math.Max(0L, (long)_from - count)
+                + Math.Max(0, (MarkUnitsForTests ?? MarkUnits) + 1 - _payments));
+
+            public PartKeys(string vault, List<VaultWithdrawalRow> candidates, long height, LiteDatabase? db)
+            {
+                _vault = vault;
+                _db = db;
+                _seenFrom = height - BtcAttestRules.RememberedPaymentBlocks;
+                _room = Math.Min(PartShareNow, StartShareNow - (_pinBudget?.StartWork ?? 0)) * PartUnitsPerCharge;
+                var store = BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db);
+                var (version, all) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion);
+                _rows = InCreationOrder(vault, db);
+                Units = 1 + _rows.Count / KeyRowsPerUnit;
+                // Leave room for the payments returned by the script index. As for a whole payment
+                // and a whole request, always allow the first script so a very small share advances.
+                var left = Math.Max(1, _room - Units);
+                _span = (int)Math.Min(_rows.Count, Math.Max(1, left - (MarkUnitsForTests ?? MarkUnits) - 1));
+                foreach (var row in candidates)
+                    if (row.MatchMark is { KeyRows: >= 0 } m && m.KeyRows < _rows.Count)
                     {
-                        // An index can return the same set in a different order. Discard the partial
-                        // result and charge one over the limit regardless of which row crossed it.
-                        paymentUnits = limit + 1;
-                        return null;
+                        _prefixes[m.KeyRows] = "";
+                        if (_span < _rows.Count - m.KeyRows) _prefixes[m.KeyRows + _span] = "";
                     }
-                    if (!string.IsNullOrEmpty(payment.SmartContractUID) && collation.Compare(payment.SmartContractUID, vault) == 0 && payment.SeenAtVfxHeight >= seenFrom)
-                        found[payment.Id] = payment;
+                _lastUnindexed = -1;
+                for (var i = 0; i < _rows.Count; i++)
+                {
+                    var script = _rows[i].ScriptHex;
+                    Own.Add(script);
+                    if (script.Length != 68 || !script.StartsWith("5120", StringComparison.Ordinal)) _lastUnindexed = i;
                 }
-            return found.Values.OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
+                All = (_rows.Count, ScriptStamp(_rows, _prefixes));
+                RememberKeys((store, vault), version, all, All);
+            }
+
+            public (int Count, string Stamp) Through(List<VaultWithdrawalRow> pass)
+            {
+                var first = All.Count;
+                foreach (var row in pass)
+                    if (row.MatchMark is { } m && m.KeyRows >= 0 && m.KeyRows < first) first = m.KeyRows;
+                _from = first + Math.Min(All.Count - first, _span);
+                return _from == All.Count ? All : (_from, _prefixes[_from]);
+            }
+
+            /// <summary>Each mark needs a suffix of the same interval. Extend it backwards only
+            /// when a mark needs earlier keys. Remember hits in descending key order, so a miss is
+            /// never visited again. Each distinct mark still counts all its payments, before
+            /// filtering by vault and window and removing duplicates.</summary>
+            public List<VaultPaymentRow>? Paying((int Count, string? Stamp) mark)
+            {
+                var limit = MarkUnitsForTests ?? MarkUnits;
+                if (_payments > limit || mark.Count < 0 || mark.Count >= All.Count || mark.Stamp == null || LargeRuleOffForTests == "rekey") return null;
+                if (LargeRuleOffForTests == "rekeyLook") return new List<VaultPaymentRow>();
+                if (mark.Count <= _lastUnindexed || _prefixes[mark.Count] != mark.Stamp) return null;
+                var collation = (_db ?? BtcAttestStore.Db).Collation;
+                var found = new Dictionary<string, VaultPaymentRow>(StringComparer.Ordinal);
+                bool Take(VaultPaymentRow payment)
+                {
+                    // An index may return these in either order. Charge exactly one over on overflow.
+                    var before = _payments;
+                    _payments = Math.Min(limit + 1, before + PaymentUnits(payment));
+                    Units += _payments - before;
+                    if (_payments > limit) return false;
+                    if (!string.IsNullOrEmpty(payment.SmartContractUID) && collation.Compare(payment.SmartContractUID, _vault) == 0 && payment.SeenAtVfxHeight >= _seenFrom)
+                        found[payment.Id] = payment;
+                    return true;
+                }
+                foreach (var (index, payment) in _hits)
+                {
+                    if (index < mark.Count) break;
+                    if (!Take(payment)) return null;
+                }
+                while (_from > mark.Count)
+                {
+                    Units++; // one index lookup, including a miss
+                    var added = _rows[--_from];
+                    foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(added.ScriptHex, _db))
+                    {
+                        if (!Take(payment)) return null;
+                        _hits.Add((_from, payment));
+                    }
+                }
+                return found.Values.OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
+            }
         }
 
         /// <summary>Whether a payment's place in the change index is after the place a row was matched up to.</summary>

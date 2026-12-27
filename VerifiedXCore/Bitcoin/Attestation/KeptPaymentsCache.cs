@@ -407,7 +407,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// them is asked when matching a row to that destination. The views of the last destination asked are kept until a kept payment is
         /// written. Tests: matching on them gives what matching on whole views gives (KeptPaymentsMatchedAsKeptInMemory_..., the histories).
         /// </summary>
-        internal static List<VaultPaymentRow> Reduced(KeptSet set, string destination, HashSet<string> ownScripts, byte[]? askedAs = null)
+        internal static List<VaultPaymentRow> Reduced(KeptSet set, string destination, HashSet<string> ownScripts, byte[]? askedAs = null, KeptSet? sameScriptsAs = null)
         {
             lock (Gate)
             {
@@ -423,7 +423,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // with when none pays it): matching a row reads no other, so no other is made a view of. Each view costs the payment's outputs
                 // to the destination, found by the index: its total and what it paid the vault's own keys are worked out once a key version.
                 var lastOpen = LastOpenOf(set);
-                var own = OwnSumsOf(set, ownScripts);
+                var own = OwnSumsOf(set, ownScripts, sameScriptsAs);
                 var destinationIsOwn = asked != null && own.Keys.Contains(asked);
                 var payers = PayersOf(set, asked, destination);
                 if (lastOpen >= 0 && !payers.ContainsKey(lastOpen)) payers[lastOpen] = new List<(int, int)>();
@@ -568,12 +568,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What each payment of the set paid the vault's own keys, in all, and those keys' bytes: worked out once for a set of keys, kept while
         /// no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>), each output looked up in a set, not compared with every key.
         /// </summary>
-        private static (long[] ToOwn, OwnKeys Keys) OwnSumsOf(KeptSet set, HashSet<string> ownScripts)
+        private static (long[] ToOwn, OwnKeys Keys) OwnSumsOf(KeptSet set, HashSet<string> ownScripts, KeptSet? sameScriptsAs)
         {
             var version = BtcAttestStore.ScriptsVersion;
             if (set.Own is { } kept && (ReferenceEquals(kept.Scripts, ownScripts) || kept.Version == version && kept.Scripts.Count == ownScripts.Count))
                 return (kept.ToOwn, kept.Keys);
-            var keys = new OwnKeys(ownScripts);
+            // A turn can revisit earlier payments in several sets. Only the byte index of the exact
+            // same script set is shared. The sums and last open payment belong to this set alone.
+            var keys = sameScriptsAs?.Own is { } shared && ReferenceEquals(shared.Scripts, ownScripts)
+                ? shared.Keys : new OwnKeys(ownScripts);
             var toOwn = new long[set.Payments.Count];
             for (var at = 0; at < set.Payments.Count; at++)
             {
