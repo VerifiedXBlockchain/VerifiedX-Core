@@ -340,6 +340,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             var held = 0;
             var c = Coll() ?? throw new System.IO.IOException("the vBTC store is not open");
+            // A move held from an earlier rewind as well: a set its owner names at a height this one gives up is named after it.
+            if (keptUpTo is { } kept)
+                lock (Gate)
+                    foreach (var row in c.FindAll().Where(r => r.KeptUpTo > kept).ToList())
+                    {
+                        (row.KeptUpTo, row.HeldAt) = (kept, TimeUtil.GetTime());
+                        c.Update(row);
+                    }
             foreach (var block in removed)
             {
                 foreach (var tx in block.Transactions ?? new List<Transaction>())
@@ -969,18 +977,21 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A held move of an S3C vault's key: let go once this chain has it, for the key it was asked for, otherwise put back until
         /// then, or made again by its owner's wallet within <see cref="ReportAfterSeconds"/> (later its owner may want the key where
         /// it is). The set named last is the one that makes the key: it takes the place of one named before it, never of one its
-        /// owner has named since. So of several held for one key the wallet makes only the last again: any other would be the
-        /// last then. Returns the hash put back, or null.
+        /// owner has named since, so it waits while one of those is in the mempool. Of several held for one key the wallet makes
+        /// only the last again, and none goes back as signed where it would use up the nonce of a later one. Returns the hash
+        /// put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitMoveAsync(ILiteCollection<Carried> c, Carried row, Transaction held, bool letGoOnly)
         {
             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(held) is not { } uid) return null;
+            bool Later(Transaction? other) => other != null && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NamedLater(other, held);
+            bool LaterHeld(long upToNonce) => c.FindAll().ToList().Any(r => r.Id != row.Id && r.MovedGeneration == row.MovedGeneration && TransactionOf(r) is { } other && other.Nonce <= upToNonce && Later(other));
             var name = $"The move {held.Hash} of vault {uid}'s key";
             if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, row.KeptUpTo)) || letGoOnly || Waits(held)) return null;
             var (waits, forGood) = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(held, row.MovedGeneration, row.KeptUpTo);
-            bool LaterHeld() => c.FindAll().ToList().Any(r => r.Id != row.Id && r.MovedGeneration == row.MovedGeneration && TransactionOf(r) is { } other
-                && other.FromAddress == held.FromAddress && other.Timestamp > held.Timestamp && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(other) == uid);
-            var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row) && !LaterHeld()));
+            if (waits == null && TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList().Any(Later)) waits = "a set its owner named later waits to be mined";
+            if (waits == null && Globals.LastBlock.Height > Globals.TXHeightRule4 && LaterHeld(held.Nonce)) waits = "a set its owner named later, at a nonce this one would use up, is held as well";
+            var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row) && !LaterHeld(long.MaxValue)));
             if (sent != null) return BackAs(row, name, sent.Hash);
             NotPutBack(c, row, name, why, HeldTooLong(row) || forGood || waits == null && await GoneOldAsync(held, why),
                 "Bitcoin paid to a key made for it is not the vault's here until this chain has the move and that key's re-key. The vault's owner can ask for the move again, and run the key ceremony again if that key is refused as too old.");

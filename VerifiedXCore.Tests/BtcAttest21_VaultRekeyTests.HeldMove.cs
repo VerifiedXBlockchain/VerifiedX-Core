@@ -345,6 +345,218 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>A pass, then blocks made of the mempool as the node makes them, until none is left: the set the move ends with, and how many went in.</summary>
+        private async Task<(string Set, int Mined)> PassesAndBlocks(SendingAs node, string vault, int passes)
+        {
+            var mined = 0;
+            for (var i = 0; i < passes; i++)
+            {
+                await node.Pass();
+                foreach (var tx in await TransactionData.ProcessTxPool())
+                {
+                    await MineAndKeep(tx);
+                    TransactionData.GetPool().DeleteManySafe(x => x.Hash == tx.Hash);
+                    mined++;
+                }
+            }
+            return (SetOfTheMove(vault), mined);
+        }
+
+        private static async Task InThePool(VfxTx tx)
+        {
+            tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+            TransactionData.GetPool().InsertSafe(tx);
+        }
+
+        /// <summary>Another set named since the rewind still waits to be mined, in the mempool or in the block being made: the held move does not go in before or behind it.</summary>
+        [Theory]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(false, false, true)]
+        public async Task ASetNamedSince_ThatStillWaits_IsNotReplaced(bool wallet, bool nonces, bool beingMined)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                if (wallet) CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, wallet ? 7_200 : 60));
+                await GoBackTo(slot);
+                TransactionData.GetPool().DeleteAll();
+                await InThePool(ToTheOtherPool(vault));
+                if (beingMined)
+                {
+                    var block = await TransactionData.ProcessTxPool();
+                    await node.Pass();
+                    foreach (var tx in block)
+                    {
+                        await MineAndKeep(tx);
+                        TransactionData.GetPool().DeleteManySafe(x => x.Hash == tx.Hash);
+                    }
+                }
+                Assert.Equal(("other", beingMined ? 0 : 1), await PassesAndBlocks(node, vault, 3));
+                Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>
+        /// The chain goes back twice, the second time further, before the held move is back. A set named at a height that only the first rewind
+        /// had kept was named since.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task ASetNamedSinceADeeperRewind_Stays(bool wallet, bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var (vault, _) = await RewoundTwice(wallet, nonces, v => new[] { SignedAgo(MoveBy(Minter, v), Minter, wallet ? 7_200 : 60) });
+                await MineAndKeep(ToTheOtherPool(vault));
+                Assert.Empty(await PassAndMined(node));
+                Assert.Equal("other", SetOfTheMove(vault));
+                Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>The same, and the chain gone back to has both of the owner's moves, below the height of the first rewind: neither is made again, and none stays held.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task MovesTheOtherChainHas_AreNotMadeAgain_AfterADeeperRewind(bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var (vault, moves) = await RewoundTwice(wallet: true, nonces, v => new[] { SignedAgo(MoveBy(Minter, v), Minter, 7_300), SignedAgo(ToTheOtherPool(v), Minter, 7_200) });
+                foreach (var move in moves)
+                {
+                    await Apply(Tip + 1, move);
+                    BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+                }
+                for (var i = 0; i < 3; i++) Assert.Empty(await PassAndMined(node));
+                Assert.Equal("other", SetOfTheMove(vault));
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>A vault and its owner's moves, four blocks above a snapshot; a rewind takes the moves, and a second one, before a pass, those four blocks.</summary>
+        private async Task<(string Vault, VfxTx[] Moves)> RewoundTwice(bool wallet, bool nonces, Func<string, VfxTx[]> asked)
+        {
+            var vault = await S3CVaultAndANewPool();
+            if (wallet) CreatorsWallet();
+            Globals.S3CVaultMoveHeight = Tip + 1;
+            if (nonces) Globals.TXHeightRule4 = Tip - 1;
+            var slot = await SnapshotAtTheTip();
+            for (var i = 0; i < 4; i++) await Apply(Tip + 1);
+            var first = Tip;
+            var moves = new List<VfxTx>();
+            foreach (var move in asked(vault))
+            {
+                moves.Add(move);
+                await Apply(Tip + 1, move);
+            }
+            await GoBackTo(first, slot);
+            Assert.Equal(first, Tip);
+            Assert.NotNull(BlockchainData.GetBlockByHeight(first));
+            await GoBackTo(slot);
+            Assert.Null(BlockchainData.GetBlockByHeight(first));
+            return (vault, moves.ToArray());
+        }
+
+        /// <summary>The first rewind took a move, the second the one its owner named since at the same nonce. Only one of them can go back as signed: the later one.</summary>
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task TwoMovesTakenByTwoRewinds_EndWithTheSetNamedLast(bool wallet, bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                if (wallet) CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, 300));
+                await GoBackTo(slot);
+                await Apply(Tip + 1, SignedAgo(ToTheOtherPool(vault), Minter, 100));
+                await GoBackTo(slot);
+                TransactionData.GetPool().DeleteAll();
+                Assert.Equal("other", (await PassesAndBlocks(node, vault, 4)).Set);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>The owner named another set since, sold the vault, which closes that move, and has it back: the held move does not open one again.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AMoveReplacedSince_IsNotOpenedAgain_AfterASaleAndBack(bool wallet)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                if (wallet) CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, wallet ? 7_200 : 60));
+                await GoBackTo(slot);
+                await MineAndKeep(ToTheOtherPool(vault));
+                BtcVaultKeys.CloseMoveOnChangeOfHands(vault);
+                Assert.Empty(await PassAndMined(node));
+                Assert.Equal("none", SetOfTheMove(vault));
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>Two moves signed in one second: the nonce says which was named last.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoMovesOfOneSecond_EndWithTheOneOfTheLaterNonce(bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                CreatorsWallet();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                var slot = await SnapshotAtTheTip();
+                var second = TimeUtil.GetTime() - 7_200;
+                foreach (var ask in new Func<VfxTx>[] { () => MoveBy(Minter, vault), () => ToTheOtherPool(vault) })
+                {
+                    var move = ask();
+                    move.Timestamp = second;
+                    await Apply(Tip + 1, SignedAgo(move, Minter, 0));
+                }
+                await GoBackTo(slot);
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var put = new List<int>();
+                for (var i = 0; i < 3; i++) put.Add((await PassAndMined(node)).Length);
+                Assert.Equal(new[] { 1, 0, 0 }, put);
+                Assert.Equal("other", SetOfTheMove(vault));
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
         /// <summary>
         /// Days after the rewind the owner may want the vault's key where it is (it may have sold the vault and have it back): the wallet
         /// makes a move again within three days, and leaves it to its owner after that.

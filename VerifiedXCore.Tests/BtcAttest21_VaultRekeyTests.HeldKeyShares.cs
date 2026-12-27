@@ -70,9 +70,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The node goes back to the snapshot: the blocks applied since are stored, as the node stores them, and removed by the restore.</summary>
-        private static async Task GoBackTo(long slot)
+        /// <param name="snapshot">The height of the snapshot, for one below <paramref name="slot"/>: the restore runs the stored blocks between them again.</param>
+        private static async Task GoBackTo(long slot, long? snapshot = null)
         {
-            StoreApplied(slot);
+            StoreApplied(snapshot ?? slot);
+            AppliedBlocks.Clear();
             try { Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot)); }
             finally { SnapshotRestoreUtility.ClearStateDestroyed(); }
             Globals.LastBlock = BlockchainData.GetBlockByHeight(slot)!;

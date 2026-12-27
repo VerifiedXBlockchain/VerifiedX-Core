@@ -113,7 +113,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool NamedBefore(VaultDepositScriptRow key, Transaction move, long keptUpTo) =>
             key.MoveRequestedAtVfxHeight is { } at && at > 0 && (at <= keptUpTo
-                || VerifiedXCore.Data.BlockchainData.GetBlockByHeight(at)?.Transactions?.LastOrDefault(t => MoveVaultOf(t) == key.SmartContractUID) is { } named && named.Timestamp < move.Timestamp);
+                || VerifiedXCore.Data.BlockchainData.GetBlockByHeight(at)?.Transactions?.LastOrDefault(t => MoveVaultOf(t) == key.SmartContractUID) is { } named && NamedLater(move, named));
+
+        /// <summary>Whether <paramref name="move"/> was signed after <paramref name="other"/>, or in the same second at a later nonce, for the same vault by the same owner.</summary>
+        internal static bool NamedLater(Transaction move, Transaction other) => move.TransactionType == other.TransactionType && move.FromAddress == other.FromAddress
+            && (move.Timestamp, move.Nonce).CompareTo((other.Timestamp, other.Nonce)) > 0 && MoveVaultOf(move) is { } vault && vault == MoveVaultOf(other);
 
         /// <summary>Whether a re-key's key was made by a set named for the move of the vault's key as the chain has it.</summary>
         internal static bool MovedBy(BtcRekey rekey) =>
@@ -130,7 +134,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (BtcAttestStore.ScriptRowForVault(MoveVaultOf(move)) is not { } key) return ("its vault is not on this chain yet", false);
             if (generation >= 0 && key.Generation < generation) return ("the key it was asked for is not on this chain yet", false);
             if (generation >= 0 && key.Generation > generation) return ("the key it was asked for has been replaced on this chain", true);
-            return key.MoveTo != null && string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal) && !NamedBefore(key, move, keptUpTo)
+            // A sale of the vault clears the set, not the height it was named at.
+            return key.MoveRequestedAtVfxHeight > 0 && (key.MoveTo == null || string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)) && !NamedBefore(key, move, keptUpTo)
                 ? ("the vault's owner has named other validators for the move since", true) : (null, false);
         }
 
