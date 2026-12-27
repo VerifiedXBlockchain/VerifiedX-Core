@@ -596,17 +596,34 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// From the membership chain's start: puts an election or a seed reset that seats this node and extends the chain's
-        /// record (<see cref="HeadToExtend"/>) in place of the run records (promotions, demotions, departures, holds) this node
+        /// What an election or a seed reset made now would take the place of: the election or reset this node holds on the
+        /// chain's record (<see cref="HeadToExtend"/>). No block carries it yet, however many records its members signed over it
+        /// since. Without one, and before the membership chain's start, the record under the head's holds.
+        /// </summary>
+        internal static CasterMembershipRecord? HeldElection()
+        {
+            var head = GetCurrent();
+            if (head != null && MembershipChain.ChainBefore((Globals.LastBlock?.Height ?? -1) + 1) is { Count: > 0 } chain
+                && GetBySeq(chain[^1].RecordSeq + 1) is { } next && MembershipChain.IsCarriedType(next.ChangeType)
+                && string.Equals(next.PrevRecordHash, chain[^1].RecordHash, StringComparison.OrdinalIgnoreCase)) return next;
+            return VreeElection.UnderHolds(head, GetBySeq);
+        }
+
+        /// <summary>
+        /// From the membership chain's start: puts an election, or a seed reset that seats this node, on the chain's record
+        /// (<see cref="HeadToExtend"/>) in place of the run records (promotions, demotions, departures, holds) this node
         /// holds from its sequence up, none of which a block carries. A committee that stalled after signing a record no block has carried yet is replaced by an election made on
-        /// the chain's record; its members must hold that election to make its first block. Called under the store's lock.
+        /// the chain's record; its members must hold that election to make its first block, and every elector must know of it to
+        /// find them down when they never do (VreeElection.NeverBegan). Called under the store's lock.
         /// </summary>
         private static bool ReplacesUncarried(CasterMembershipRecord candidate, out string reason)
         {
             reason = "";
             if (!VreeElection.IsElectionRecord(candidate) && candidate.ChangeType != BootstrapResetChangeType) return false;
             var self = Globals.ValidatorAddress;
-            if (string.IsNullOrEmpty(self) || candidate.Casters == null || !candidate.Casters.Any(c => c.Address == self)) return false;
+            if (candidate.Casters == null) return false;
+            // An election has the signatures of two thirds of the electors. A reset has a few seeds', and lifts no hold on a node it does not seat.
+            if (candidate.ChangeType == BootstrapResetChangeType && (string.IsNullOrEmpty(self) || !candidate.Casters.Any(c => c.Address == self))) return false;
             var tip = Globals.LastBlock?.Height ?? -1;
             if (MembershipChain.ChainBefore(tip + 1) is not { Count: > 0 } chain) return false;
             var onChain = chain[^1];
@@ -625,7 +642,7 @@ namespace VerifiedXCore.Services
             foreach (var r in held.Where(r => r.RecordSeq != candidate.RecordSeq)) col.Delete(r.RecordSeq);
             col.Upsert(candidate.RecordSeq, candidate);
             _cachedHead = candidate;
-            VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
+            VreeElection.NoteRatified(candidate);
             CasterLogUtility.Log($"MEMBERSHIP: {candidate.ChangeType} seq={candidate.RecordSeq} on the chain's record replaces {held.Count} record(s) no block carried, from seq {candidate.RecordSeq}.", "MEMBERSHIP");
             reason = "replaced records no block carries";
             return true;
@@ -683,13 +700,13 @@ namespace VerifiedXCore.Services
         /// <summary>The record at a sequence number, or null.</summary>
         public static CasterMembershipRecord? GetBySeq(long seq) => seq < 0 ? null : Collection()?.FindById(seq);
 
-        /// <summary>The record whose members hold the seats now: the head, unless the head is a rotation not in force yet (or a hold over one).</summary>
+        /// <summary>The record whose members hold the seats now: the head, unless this node holds a rotation not in force yet, whatever its members signed over it.</summary>
         public static CasterMembershipRecord? GetSeatRecord()
         {
             var head = GetCurrent();
-            if (!VreeElection.RotationPending(head, Globals.LastBlock?.Height ?? -1, GetBySeq)) return head;
-            var rotation = VreeElection.UnderHolds(head, GetBySeq)!;
-            return GetBySeq(rotation.RecordSeq - 1) ?? head;
+            var rotation = HeldElection();
+            if (!VreeElection.RotationPending(rotation, Globals.LastBlock?.Height ?? -1, GetBySeq)) return head;
+            return GetBySeq(rotation!.RecordSeq - 1) ?? head;
         }
 
         /// <summary>Committee addresses for a height, or null in the legacy era.</summary>
@@ -1003,8 +1020,9 @@ namespace VerifiedXCore.Services
                     if (ReplacesUncarried(candidate, out var uncarriedReason)) { reason = uncarriedReason; return true; }
                     // ROTATION-LIVENESS: adopt a canonical sibling of our head (same seq, same
                     // predecessor, same caster set, lower hash) when it carries a valid majority.
-                    // Membership is unchanged; only the hash chain converges.
-                    if (IsCanonicalSibling(head, candidate))
+                    // Membership is unchanged; only the hash chain converges. Not two rungs of an election with the same members:
+                    // those go by the rung (below), and with both orders a member went from one to the other for ever.
+                    if (!VreeElection.IsElectionRecord(candidate) && IsCanonicalSibling(head, candidate))
                     {
                         var prevOfHead = Collection()?.FindById(head.RecordSeq - 1);
                         var siblingReason = "no predecessor record";
@@ -1024,28 +1042,29 @@ namespace VerifiedXCore.Services
                         CasterLogUtility.Log($"MEMBERSHIP: sibling at seq={candidate.RecordSeq} NOT adopted — {siblingReason}.", "MEMBERSHIP");
                     }
 
-                    // From MembershipUncarriedReplaceHeight the sibling rules below judge the record under the head's holds: a rung
-                    // that never started, with holds its members signed over it, is still the record a later rung or the seeds'
-                    // reset replaces at its sequence. The holds go with it (ReplaceSibling). Below the height, the head itself.
+                    // From MembershipUncarriedReplaceHeight the sibling rules below judge the election under what its members signed
+                    // over it: a rung that never started is still the record a later rung or the seeds' reset replaces at its
+                    // sequence. What was signed over it goes with it (ReplaceSibling). Below the height, the head itself.
                     var sibling = head;
-                    if ((Globals.LastBlock?.Height ?? -1) + 1 >= Globals.MembershipUncarriedReplaceHeight && VreeElection.IsHoldRecord(head)
-                        && VreeElection.UnderHolds(head, GetBySeq) is { } underHolds)
-                        sibling = underHolds;
+                    if ((Globals.LastBlock?.Height ?? -1) + 1 >= Globals.MembershipUncarriedReplaceHeight && HeldElection() is { } held)
+                        sibling = held;
 
                     // Rungs of one election are siblings. A rung seen here starts the signers' hold. It replaces a head that has
                     // not started only if the head is the seed reset of the same stall (an election outranks it), or the rung
                     // names this node and the head does not: its members must all install it to reach their quorum, and one
                     // member's announce is how the others hear of it, and a member of both rungs takes the higher: nobody signs
-                    // it until the lower has had its hold. Everyone else waits for its first block (AdoptCarried).
+                    // it until the lower has had its hold. A member also of a rotation that has not taken over yet takes the
+                    // election, which is for this very tip. Everyone else waits for its first block (AdoptCarried).
                     if (VreeElection.IsElectionRecord(candidate) && candidate.RecordSeq == sibling.RecordSeq
                         && !string.Equals(candidate.RecordHash, sibling.RecordHash, StringComparison.OrdinalIgnoreCase)
                         && !EffectiveHeightHasPassed(candidate.EffectiveFromHeight, Globals.LastBlock?.Height ?? -1)
                         && GetBySeq(candidate.RecordSeq - 1) is { } siblingPrev && ValidateSuccessor(siblingPrev, candidate, out var electionReason))
                     {
-                        VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
+                        VreeElection.NoteRatified(candidate);
                         var self = Globals.ValidatorAddress;
                         var namesThisNode = !string.IsNullOrEmpty(self) && candidate.Casters.Any(c => c.Address == self)
-                            && (!sibling.Casters.Any(c => c.Address == self) || (VreeElection.IsElectionRecord(sibling) && candidate.Rung > sibling.Rung));
+                            && (!sibling.Casters.Any(c => c.Address == self) || (VreeElection.IsElectionRecord(sibling) && candidate.Rung > sibling.Rung)
+                                || (sibling.ChangeType == VreeElection.ScheduledRotationChangeType && candidate.ChangeType == VreeElection.EmergencyElectionChangeType));
                         if ((sibling.ChangeType == BootstrapResetChangeType || namesThisNode) && !EffectiveHeightHasPassed(sibling.EffectiveFromHeight, Globals.LastBlock?.Height ?? -1))
                         {
                             ReplaceSibling(candidate);
@@ -1105,7 +1124,7 @@ namespace VerifiedXCore.Services
                 if (candidate.RecordSeq == 0)
                     TryArmFromGenesis(); // Wave 6: installing genesis arms cert enforcement (where it fails, the next look at the records does)
                 _cachedHead = candidate;
-                if (VreeElection.IsElectionRecord(candidate)) VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
+                if (VreeElection.IsElectionRecord(candidate)) VreeElection.NoteRatified(candidate);
                 CasterLogUtility.Log(
                     $"MEMBERSHIP: appended record seq={candidate.RecordSeq} ({candidate.ChangeType} {candidate.ChangedAddress}) effective={candidate.EffectiveFromHeight} casters=[{string.Join(",", candidate.Casters.Select(c => c.Address))}]",
                     "MEMBERSHIP");
@@ -1115,7 +1134,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Puts <paramref name="candidate"/> in place of the sibling at its sequence, and drops the holds above it: they were
+        /// Puts <paramref name="candidate"/> in place of the sibling at its sequence, and drops the records above it: they were
         /// signed over the record it replaces (none is held above a sibling below MembershipUncarriedReplaceHeight). Under the
         /// store's lock.
         /// </summary>
@@ -1123,8 +1142,7 @@ namespace VerifiedXCore.Services
         {
             var col = Collection()!;
             BeginsToWrite();
-            foreach (var above in col.Query().Where(x => x.RecordSeq > candidate.RecordSeq).ToList())
-                if (VreeElection.IsHoldRecord(above)) col.Delete(above.RecordSeq);
+            foreach (var above in col.Query().Where(x => x.RecordSeq > candidate.RecordSeq).ToList()) col.Delete(above.RecordSeq);
             col.Update(candidate.RecordSeq, candidate);
             _cachedHead = candidate;
         }
@@ -1148,7 +1166,7 @@ namespace VerifiedXCore.Services
                 BeginsToWrite();
                 Collection()!.Update(candidate.RecordSeq, candidate);
                 _cachedHead = candidate;
-                VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
+                VreeElection.NoteRatified(candidate);
                 return true;
             }
             catch when (CountsAsAChange()) { throw; }
@@ -1196,7 +1214,7 @@ namespace VerifiedXCore.Services
                         CasterLogUtility.Log($"MEMBERSHIP: records seq {carried.RecordSeq + 1}..{replaced.Max(r => r.RecordSeq)} belonged to a branch this node left; dropped.", "MEMBERSHIP");
                 }
                 _cachedHead = carried;
-                VreeElection.NoteRatified(carried.EpochHash, carried.RecordHash);
+                VreeElection.NoteRatified(carried);
                 CasterLogUtility.Log($"MEMBERSHIP: adopted {carried.ChangeType} seq={carried.RecordSeq} rung {carried.Rung} from the block at {carried.EffectiveFromHeight}.", "MEMBERSHIP");
                 return true;
             }
@@ -1427,9 +1445,10 @@ namespace VerifiedXCore.Services
         /// After a block from the membership chain's start is written: this node's records are made to match the chain's
         /// (<paramref name="chain"/>, the records in force for <paramref name="nextHeight"/>), and the records it holds above
         /// the chain's that the chain can no longer carry go. Those are a promotion, demotion, departure or hold whose
-        /// carry window has passed, and everything signed on top of it: left as the head, every later proposal would build
-        /// on a record no block can carry and the committee could never change again (the head is the chain's record once
-        /// more). The marks this node keeps of what it signed are released for every sequence above the chain's record
+        /// carry window has passed, or an election or seed reset the chain went on without at its height, and everything signed
+        /// on top of it: left as the head, every later proposal would build on a record no block can carry, every later
+        /// election would be refused as an old one, and the committee could never change again (the head is the chain's record
+        /// once more). The marks this node keeps of what it signed are released for every sequence above the chain's record
         /// whose record can no longer be carried, so it can sign another set there. Returns whether the head changed.
         /// </summary>
         public static bool FollowChain(IReadOnlyList<CasterMembershipRecord> chain, long nextHeight)
@@ -1464,7 +1483,8 @@ namespace VerifiedXCore.Services
                 {
                     var first = pending[0];
                     var offChain = !string.Equals(first.PrevRecordHash, head.RecordHash, StringComparison.OrdinalIgnoreCase);
-                    if (MembershipChain.IsRunType(first.ChangeType) && (offChain || !MembershipChain.MayStillCarry(first, nextHeight)))
+                    if (MembershipChain.IsRunType(first.ChangeType) ? offChain || !MembershipChain.MayStillCarry(first, nextHeight)
+                        : MembershipChain.IsCarriedType(first.ChangeType) && first.EffectiveFromHeight < nextHeight)
                     {
                         BeginsToWrite();
                         foreach (var p in pending) col.Delete(p.RecordSeq);
@@ -1533,7 +1553,7 @@ namespace VerifiedXCore.Services
                 GetCurrent(); // loads the new head, and arms from a new genesis
                 var tip = Globals.LastBlock?.Height ?? -1;
                 foreach (var r in history.Where(r => r.RecordSeq >= fromSeq && VreeElection.IsElectionRecord(r) && r.EffectiveFromHeight > tip))
-                    VreeElection.NoteRatified(r.EpochHash, r.RecordHash); // as an append of it would: one not in force yet starts its signers' hold
+                    VreeElection.NoteRatified(r); // as an append of it would: one not in force yet starts its signers' hold
                 reason = "";
                 return true;
             }

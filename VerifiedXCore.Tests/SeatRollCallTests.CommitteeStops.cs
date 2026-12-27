@@ -353,7 +353,7 @@ namespace VerifiedXCore.Tests
             {
                 Globals.LastBlock.Timestamp = Globals.LastBlockAddedTimestamp = TimeUtil.GetTime() - stood;
                 if (CasterMembershipStore.GetCurrent() is { Rung: >= 0, ChangeType: VreeElection.EmergencyElectionChangeType } head)
-                    VreeElection.NoteRatified(head.EpochHash, $"{head.RecordHash}{stood}", TimeUtil.GetTime() - sinceRatified);   // seen ratified that long ago
+                    SeenRatified(head, TimeUtil.GetTime() - sinceRatified);
                 var seat = _seats.Single(s => s.Address == ranked[place]);
                 (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (seat.Address, seat.Key, seat.Pub), seat.Address);
                 TurnOf(9, second: 200);

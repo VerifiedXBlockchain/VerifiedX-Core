@@ -80,7 +80,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>Whether an election for this very tip was ratified and is about to begin. The record of a rotation takes effect on whichever block comes before it.</summary>
         private static bool Ratified(VreeElection.ElectionView view) =>
-            VreeElection.RatifiedIn(view.TipHash)?.EffectiveFromHeight == view.TipHeight + 1;
+            VreeElection.SawRatified(view.TipHash, view.TipHeight + 1);
 
         /// <summary>
         /// Goes over to the block of the elector whose turn it is, higher or lower, when it is not on this node's chain. Not away from a tip
