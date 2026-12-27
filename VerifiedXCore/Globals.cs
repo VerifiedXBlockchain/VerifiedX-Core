@@ -1900,7 +1900,8 @@ namespace VerifiedXCore
         /// stands still: once a checkpoint is a whole exit time (<see cref="SeatSuspendedExitBlocks"/>) above the last final one, the seats in force
         /// at it vote (Services.Finality.VotersAsOf). Before, a seat that joined since, or was suspended then and came back, got its vote with the
         /// next final checkpoint only, and none came when too few of the others were left. How many votes are needed does not
-        /// change. No earlier than FinalityLeastVotesHeight; on mainnet from the height finality is enforced. Unset (long.MaxValue) on mainnet and testnet.
+        /// change. No earlier than
+        /// FinalityLeastVotesHeight and SeatRollCallHeight; on mainnet from the later of the two. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long FinalityVotersRenewedHeight = long.MaxValue;
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;

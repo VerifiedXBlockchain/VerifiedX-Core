@@ -1116,11 +1116,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The seats in force voting after a whole exit time without a final checkpoint: unset on mainnet and testnet, and on Marigold from a
-        /// seat change point after the least number of votes. On mainnet it starts with the finality that is enforced, and on a
-        /// testnet never before the least number of votes, whatever a release sets.
+        /// seat change point after the least number of votes. Never before that or the seats' roll call, whatever a release sets, and on
+        /// mainnet with the later of the two.
         /// </summary>
         [Fact]
-        public void TheSeatsInForceVoting_StartsOnMarigoldAfterTheLeastVotes_AndOnMainnetWithFinality()
+        public void TheSeatsInForceVoting_StartsOnMarigoldAfterTheLeastVotes_AndNeverBeforeTheRollCall()
         {
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
@@ -1131,18 +1131,19 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(259_300, Globals.FinalityVotersRenewedHeight);
             Assert.True(VerifiedXCore.Services.ValidatorSeats.IsChangePoint(Globals.FinalityVotersRenewedHeight));
-            Assert.True(Globals.FinalityVotersRenewedHeight > Globals.FinalityLeastVotesHeight);
+            Assert.True(Globals.FinalityVotersRenewedHeight > Math.Max(Globals.FinalityLeastVotesHeight, Globals.SeatRollCallHeight));
 
             Globals.IsTestNet = false;
             Globals.IsCustomTestNet = false;
             const long low = 9_000_000L, enforced = 9_500_000L;
             (Globals.CanonicalSignatureHeight, Globals.DataDatesAsTextHeight) = (8_000_000L, 8_000_000L);
             (Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SlashableMessageV2Height, Globals.EvidenceRecordHeight, Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight) = (low, low, low, low, low, enforced);
-            foreach (var set in new[] { long.MaxValue, low })
+            (Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight) = (low, low);
+            foreach (var (set, rollCall, starts) in new[] { (low, enforced, enforced), (long.MaxValue, low, enforced), (low, 9_700_000L, 9_700_000L), (low, long.MaxValue, long.MaxValue) })
             {
-                Globals.FinalityVotersRenewedHeight = set;
+                (Globals.FinalityVotersRenewedHeight, Globals.SeatRollCallHeight) = (set, rollCall);
                 Globals.ApplyNetworkHeights();
-                Assert.Equal((enforced, enforced), (Globals.FinalityEnforceHeight, Globals.FinalityVotersRenewedHeight));
+                Assert.Equal((enforced, starts), (Globals.FinalityEnforceHeight, Globals.FinalityVotersRenewedHeight));
             }
         }
 

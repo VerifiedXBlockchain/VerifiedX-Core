@@ -316,14 +316,16 @@ namespace VerifiedXCore
             // Suspended seats are no voters from the enforce height: from there few voters could decide. On mainnet, which has no finality
             // yet, never without the rule against that.
             Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityLeastVotesHeight, Globals.FinalityEnforceHeight) : Globals.FinalityEnforceHeight;
-            // The seats in force vote after a whole exit time without a final checkpoint only where few voters never decide for all the seats. On
-            // mainnet, for the same reason, finality never runs without it.
-            Globals.FinalityVotersRenewedHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityVotersRenewedHeight, Globals.FinalityLeastVotesHeight) : Globals.FinalityLeastVotesHeight;
             // The seats' roll call replaces how a finality outage is judged, tells who is online by the finality votes heard, and
             // brings suspended seats back at once; the attestation outage, which also reads what the committee carried, has
             // ended by then: on any network.
             Globals.SeatRollCallHeight = Math.Max(Globals.SeatRollCallHeight, Math.Max(Globals.FinalityEnforceHeight,
                 Math.Max(Globals.SeatReturnsUnpacedHeight, Globals.BtcEventProofHeight)));
+            // The seats in force vote after a whole exit time without a final checkpoint only where few voters never decide for all the seats,
+            // and where the roll call tells a seat that had no vote yet from one that stopped voting: without it such seats were
+            // suspended at every second change point, and a few others could keep them out of the voters. On mainnet, which has no
+            // finality yet, together with the later of the two.
+            Globals.FinalityVotersRenewedHeight = Math.Max(Globals.IsTestNet ? Globals.FinalityVotersRenewedHeight : 0, Math.Max(Globals.FinalityLeastVotesHeight, Globals.SeatRollCallHeight));
             // A term is ended early on the proof the roll call's votes give, and only a drawn committee always has one. A node that goes over to
             // the elected branch must let go of the committee records of the branch it leaves: on any network.
             Globals.EarlyTermEndHeight = Math.Max(Globals.EarlyTermEndHeight, Math.Max(Globals.MembershipUncarriedReplaceHeight,
