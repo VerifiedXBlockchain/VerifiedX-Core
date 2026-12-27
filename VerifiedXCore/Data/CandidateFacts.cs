@@ -34,8 +34,8 @@ namespace VerifiedXCore.Data
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
         public bool MayReadCode { get; }
-        /// <summary>A recovery naming a stored body takes a reader's turn even before the block counts that read.</summary>
-        public bool ProposalReadsCode => MayReadCode || (ReserveCall == "Recover()" && StoredBody != null);
+        /// <summary>A priority candidate naming a stored body takes a reader's turn even before the block counts that read.</summary>
+        public bool ProposalReadsCode { get; }
         /// <summary>Whether the credit check can read a watched vault's ledger even without a code read.</summary>
         public bool MayReadVaultLedger => Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
             or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
@@ -126,6 +126,9 @@ namespace VerifiedXCore.Data
             NameClaim = TransactionData.ClaimOf(tx, forCache: true);
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
             ReserveCall = MempoolSizeUtility.ReserveCallOf(tx, forCache: true);
+            // Use the call just read. Asking the cache for this reserve here could build its facts again.
+            ProposalReadsCode = MayReadCode || StoredBody != null && (tx.TransactionType == TransactionType.RESERVE
+                ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx));
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
                 && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;

@@ -71,6 +71,9 @@ namespace VerifiedXCore.Utilities
 
         public static bool InPriorityLane(Transaction tx) => PriorityLaneRank(tx) != null;
 
+        internal static bool PriorityKind(Transaction tx) => InPriorityLane(tx)
+            || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType);
+
         /// <summary>The bridge transactions only a committee caster sends: pool unlocks, exits to Bitcoin, their completions
         /// and failures, and burn refunds.</summary>
         public static bool IsCasterBridgeTransaction(Transaction tx) => tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
@@ -427,8 +430,9 @@ namespace VerifiedXCore.Utilities
             /// the transactions taken before the parts (<see cref="TakenBeforeTheParts"/>) leave of the block.
             /// </summary>
             public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false) =>
-                FitsTheCut(_totalBytes, size) && (!ownPart || beforeTheParts || (_bytes[(int)lane] + size <= PartOf(PriorityLaneBytes - _beforeTheParts, lane)
-                    && (!aheadOfRecovers || _aheadOfRecovers + size <= AheadOfRecoversBytes(PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority)))));
+                FitsTheCut(_totalBytes, size) && (!ownPart || (lane == Lane.Priority && beforeTheParts)
+                    || (_bytes[(int)lane] + size <= PartOf(PriorityLaneBytes - _beforeTheParts, lane)
+                        && (lane != Lane.Priority || !aheadOfRecovers || _aheadOfRecovers + size <= AheadOfRecoversBytes(PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority)))));
 
             /// <summary>
             /// The room finality votes, burn attestations and exit controls take ahead of the Recover()s in the priority lane's part:
@@ -462,8 +466,8 @@ namespace VerifiedXCore.Utilities
             }
             public void Add(Lane lane, long size, bool beforeTheParts = false, bool aheadOfRecovers = false)
             {
-                if (beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
-                if (aheadOfRecovers) _aheadOfRecovers += size;
+                if (lane == Lane.Priority && beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
+                if (lane == Lane.Priority && aheadOfRecovers) _aheadOfRecovers += size;
                 _totalBytes += size;
             }
 
@@ -508,7 +512,13 @@ namespace VerifiedXCore.Utilities
                 var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
                 // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight).
                 eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(eligible, next);
+                // Every route into priority uses the same rule, including evidence and attestations.
+                // Select evidence once, preserving its per-offence, count and byte limits in either lane.
+                var priority = new List<Transaction>();
                 var rest = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
+                foreach (var tx in TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _))
+                    (Data.CandidateFacts.Of(tx).ProposalReadsCode ? rest : priority).Add(tx);
+                var quick = rest.Where(x => PriorityKind(x) && !Data.CandidateFacts.Of(x).ProposalReadsCode).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
                 foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
                 {
@@ -517,15 +527,9 @@ namespace VerifiedXCore.Utilities
                 }
                 // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
                 // timestamp their sender chose.
-                var stalledOrder = rest.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
+                var stalledOrder = quick.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
-                // A Recover(), a heartbeat or a validator registration whose judging may read contract code or carried text (its
-                // facts' ProposalReadsCode, read once) takes its turn with the rest lane's readers, as a payment that may read does
-                // (below): an honest one carries none and keeps its place here. At every height, as the proposal's time limits
-                // are: the block's read allowance itself starts at Globals.ContractBlockReadBudgetHeight (PoolContractReads).
-                bool PriorityThatReads(Transaction x) => x.TransactionType is TransactionType.RESERVE or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT
-                    or TransactionType.VBTC_V2_VALIDATOR_REGISTER && Data.CandidateFacts.Of(x).ProposalReadsCode;
-                var laneOrder = rest.Where(x => InPriorityLane(x) && !PriorityThatReads(x)).OrderBy(x => PriorityLaneRank(x))
+                var laneOrder = quick.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();
@@ -548,14 +552,13 @@ namespace VerifiedXCore.Utilities
                     if (i < exits.Count) byKind.Add(exits[i]);
                     if (i < recovers.Count) byKind.Add(recovers[i]);
                 }
-                var ahead = rest.Where(AheadOfRecovers).OrderBy(x => x.Timestamp).ToList();
+                var ahead = quick.Where(AheadOfRecovers).OrderBy(x => x.Timestamp).ToList();
                 laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(ahead).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
-                var priority = TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _);
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
                     if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) || placed.Add(tx.FromAddress ?? ""))
                         priority.Add(tx);
-                priority.AddRange(rest.Where(x => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(x.TransactionType) && !InPriorityLane(x) && !AheadOfRecovers(x)).OrderBy(x => x.Timestamp));
+                priority.AddRange(quick.Where(x => !InPriorityLane(x) && !AheadOfRecovers(x)).OrderBy(x => x.Timestamp));
                 var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
                 // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
                 // then by the sender's place (PlacesOf: alternately the sender whose first row this node saw earliest, and the
@@ -643,7 +646,7 @@ namespace VerifiedXCore.Utilities
             /// <summary>The lane a transaction is a candidate of; one the cut was not made with, by its type.</summary>
             public Lane LaneOf(Transaction tx) => _lanes.TryGetValue(tx, out var lane) ? lane
                 : tx.TransactionType == TransactionType.TX ? Lane.Payments
-                : InPriorityLane(tx) || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) ? Lane.Priority : Lane.Rest;
+                : PriorityKind(tx) ? Lane.Priority : Lane.Rest;
 
             /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover().</summary>
             public bool IsOpen(Transaction tx) => !_offered.Contains(tx) && !_withheld.Contains(tx);

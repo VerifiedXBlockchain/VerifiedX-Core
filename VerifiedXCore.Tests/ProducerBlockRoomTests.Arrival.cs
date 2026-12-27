@@ -40,6 +40,53 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task EveryPriorityKindNamingAStoredBody_TakesAReaderTurn(bool countingStoredBodies)
+        {
+            await Start();
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight);
+            try
+            {
+                Globals.StoredBodyReadCountHeight = Globals.VbtcV1RetirementHeight = Globals.ContractBlockReadBudgetHeight =
+                    countingStoredBodies ? 1 : long.MaxValue;
+                var uid = NewContractUid();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, MinterAddress = Producer.Address, OwnerAddress = Producer.Address,
+                    ContractData = VbtcTestContracts.BuildContractData(uid, Producer.Address, null, name: "Plain")
+                });
+                var checkedKinds = new List<TransactionType>();
+                foreach (var kind in Enum.GetValues<TransactionType>().Distinct())
+                {
+                    // Evidence goes through its own four-place selection. Its fixture supplies a readable pair.
+                    if (kind == TransactionType.VALIDATOR_EVIDENCE) continue;
+                    var data = new JObject();
+                    if (kind == TransactionType.RESERVE) data["Function"] = "Recover()";
+                    Transaction Row() => new Transaction
+                    {
+                        Hash = Guid.NewGuid().ToString("N"), FromAddress = Producer.Address, TransactionType = kind,
+                        TransactionRating = TransactionRating.A, Data = data.ToString(Newtonsoft.Json.Formatting.None)
+                    };
+                    var plain = Row();
+                    if (!MempoolSizeUtility.InPriorityLane(plain) && !Bitcoin.Attestation.BtcAttestTx.IsAttestationType(kind)) continue;
+                    checkedKinds.Add(kind);
+                    data["ContractUID"] = uid;
+                    var named = Row();
+                    var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { named, plain }, Globals.LastBlock.Hash);
+                    Assert.Same(plain, Assert.Single(cut.Order(MempoolSizeUtility.Lane.Priority)));
+                    var turn = Assert.Single(TransactionData.RestTurns(cut.Order(MempoolSizeUtility.Lane.Rest)));
+                    Assert.Same(named, turn.Tx);
+                    Assert.True(turn.ByPrice, kind.ToString());
+                }
+                Assert.Contains(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, checkedKinds);
+                Assert.Contains(TransactionType.RESERVE, checkedKinds);
+                Assert.Contains(TransactionType.VBTC_V2_BURN_ATTESTATION, checkedKinds);
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight) = prior; }
+        }
+
+        [Theory]
         [InlineData(0)]
         [InlineData(2)]
         public async Task ASmallPayment_HasAnArrivalPlaceEvenWhenLargerPaymentsKeepComing(int earlier)
