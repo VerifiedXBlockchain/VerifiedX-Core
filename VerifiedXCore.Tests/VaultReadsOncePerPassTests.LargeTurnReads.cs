@@ -12,15 +12,17 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A large vault's turn (from WithdrawalMatchBudgetHeight) reads the vault's key rows and figures once, not once for each row it matches:
     /// in one chain, three large vaults of eight keys each, with 5 rows, 50 rows, and 50 rows matched reading them again for every row.
-    /// The key rows a turn reads are the same for 5 rows as for 50, on a vault short or not; reading them for every row reads more and
-    /// decides the same.
+    /// With or without a shortfall, keep both the number of key queries and the rows returned constant from 5 to 50.
+    /// Asking again for each row must make more queries even when the stranded key index returns no documents.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ALargeVaultsTurn_ReadsItsKeyRowsOnce_WhateverTheNumberOfRows_AndDecidesAsReadingThemForEachRow(bool shortVault)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task ALargeVaultsTurn_ReadsItsKeyRowsOnce_WhateverTheNumberOfRows_AndDecidesAsReadingThemForEachRow(bool shortVault, bool stranded)
         {
             const int keys = 8;
             var prior = DevnetMatchHeights();
@@ -53,8 +55,19 @@ namespace VerifiedXCore.Tests
                 // Every vault's rows held in one block (its budget spent): their turns come one a block, in that order.
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
                 await ValidThenApply(Next(retry: false), vaults.SelectMany(v => v.Requests).ToArray());
+                if (stranded)
+                {
+                    foreach (var (vault, _) in vaults)
+                    {
+                        // One retired key with no coins affects only the documents returned by the balance lookup.
+                        var retired = BtcAttestStore.ScriptRowsForVault(vault.Uid).First(k => k.RetiredAtVfxHeight > 0);
+                        Assert.Equal(0, BtcVaultKeys.HeldUnder(retired));
+                        retired.StrandedSinceVfxHeight = Tip;
+                        BtcAttestStore.SaveScript(retired);
+                    }
+                }
                 BtcWithdrawals.LargeTurnsForTests = new();
-                var read = new (long KeyRows, string Outcome)[shapes.Length];
+                var read = new (long KeyRows, long Queries, long Figures, string Outcome)[shapes.Length];
                 for (var turn = 0; turn < shapes.Length; turn++)
                 {
                     // The vault of the first row in the turns has the next part.
@@ -62,23 +75,35 @@ namespace VerifiedXCore.Tests
                     var i = vaults.FindIndex(v => v.Vault.Uid == next);
                     BtcWithdrawals.LargeTurnReadsAfreshForTests = shapes[i].Afresh;
                     var counts = CountedAttestStore.Install();
+                    var before = BtcWithdrawals.OwnerFigureReads;
                     await Apply(Next(retry: false)); // the budget still spent: nothing but the turn reads a vault for its rows
                     var keyRows = counts.Documents(BtcAttestStore.Scripts);
+                    var queries = counts.Queries(BtcAttestStore.Scripts);
+                    var figures = BtcWithdrawals.OwnerFigureReads - before;
+                    Console.WriteLine($"Turn {shapes[i]}, short {shortVault}, stranded {stranded}: {keyRows} key rows, {queries} queries, {figures} figures");
                     BtcWithdrawals.LargeTurnReadsAfreshForTests = false;
                     var (vault, requests) = vaults[i];
                     Assert.Equal(vault.Uid, BtcWithdrawals.LargeTurnsForTests!.Last().Vault);
                     Assert.Equal(1, requests.Count(r => Row(r, vault.Uid).State == VaultWithdrawalState.Settled));
                     Assert.Equal(requests.Length - 1, requests.Count(r => Row(r, vault.Uid).MatchMark != null));
-                    read[i] = (keyRows, string.Join("\n", requests.Select(r => Row(r, vault.Uid)).Select(r =>
+                    read[i] = (keyRows, queries, figures, string.Join("\n", requests.Select(r => Row(r, vault.Uid)).Select(r =>
                         $"{r.State}|{r.ShortfallShareSats}|{r.MatchMark?.ShortSats}|{r.MatchMark?.BackingSats}|{r.MatchMark?.KeyRows}|{r.MatchMark?.GivenBackSats}").OrderBy(x => x, StringComparer.Ordinal)));
                 }
                 Assert.True(read[0].KeyRows == read[1].KeyRows, $"{read[0].KeyRows} key rows read in the turn of 5 rows, {read[1].KeyRows} in the turn of 50");
-                Assert.True(read[2].KeyRows > read[1].KeyRows, $"read again for every row, {read[2].KeyRows} key rows; held for the turn, {read[1].KeyRows}");
+                Assert.Equal(read[0].Queries, read[1].Queries);
+                Assert.Equal(read[0].Figures, read[1].Figures);
+                Assert.True(read[2].Queries > read[1].Queries);
+                Assert.True(read[2].Figures > read[1].Figures);
+                if (stranded || shortVault)
+                    Assert.True(read[2].KeyRows > read[1].KeyRows, $"read again for every row, {read[2].KeyRows} key rows; held for the turn, {read[1].KeyRows}");
+                else
+                    Assert.Equal(read[1].KeyRows, read[2].KeyRows);
                 Assert.Equal(read[1].Outcome, read[2].Outcome);
             }
             finally
             {
                 (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.LargeVaultUnitsForTests) = (null, null, null);
+                BtcWithdrawals.LargeTurnReadsAfreshForTests = false;
                 RestoreMatchHeights(prior);
             }
         }
