@@ -16,14 +16,15 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         /// <summary>A vault with <paramref name="payments"/> kept payments, each spending one of its coins to that many ordinary outputs elsewhere.</summary>
-        private async Task<(string Uid, Script Script)> AVaultWithKeptPaymentsOf(int payments, int outputsEach)
+        private async Task<(string Uid, Script Script)> AVaultWithKeptPaymentsOf(int payments, int outputsEach, bool shortScripts = false)
         {
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
             await OwnerBalanceHeld(vault.Uid, vault.Script);
             await MineAndReport(Pay(null, Enumerable.Range(0, payments).Select(_ => (vault.Script, outputsEach * 600L + 20_000)).ToArray()));
             foreach (var coin in BtcAttestStore.FreeCoinsOf(vault.Uid).Where(c => c.ValueSats == outputsEach * 600L + 20_000).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
             {
-                var outputs = Enumerable.Range(0, outputsEach).Select(_ => (Elsewhere(), 600L)).ToList();
+                var outputs = Enumerable.Range(0, outputsEach)
+                    .Select(_ => (shortScripts ? new NBitcoin.Key().PubKey.WitHash.ScriptPubKey : Elsewhere(), 600L)).ToList();
                 outputs.Add((vault.Script, coin.ValueSats - outputsEach * 600L - 10_000));
                 await MineAndReport(Pay(new[] { OutPointOf(coin) }, outputs.ToArray()));
             }

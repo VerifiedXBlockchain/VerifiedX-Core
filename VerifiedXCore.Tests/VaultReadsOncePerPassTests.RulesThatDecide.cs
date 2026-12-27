@@ -12,7 +12,7 @@ namespace VerifiedXCore.Tests
     /// From WithdrawalMatchBudgetHeight, rules that decide who is paid: a row whose cancel is taken is never fixed on coins; a held row
     /// past its window is not fixed on coins at its vault's turn; what a block reads of kept payments, and what is kept from block to
     /// block, is what a read of the store gives, after claims, drops and payments confirmed again, for scripts of every form; and a read
-    /// of kept payments counts one unit a payment and one for every 16 of their outputs and coins.
+    /// of kept payments counts both the transaction size and the number of outputs and coins, taking the larger.
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
@@ -200,19 +200,28 @@ namespace VerifiedXCore.Tests
             Assert.True(different.Count == 0, $"{different.Count} different: " + string.Join("\n", different.Take(6).Select(d => d.Length > 40 ? d[40..] : d)));
         }
 
-        [Fact]
-        public async Task AReadOfKeptPayments_CountsAUnitAPayment_AndOneForEvery16OfTheirOutputsAndCoins()
+        [Theory]
+        [InlineData(false, 110, 110)]
+        [InlineData(true, 100, 102)]
+        public async Task AReadOfKeptPayments_CountsAUnitAPayment_AndOneForEvery16Items(bool shortScripts, int chunks, int items)
         {
             const int payments = 5, outputsEach = 100;
             var prior = BudgetHeights();
             try
             {
                 await Start();
-                var vault = await AVaultWithKeptPaymentsOf(payments, outputsEach);
+                var vault = await AVaultWithKeptPaymentsOf(payments, outputsEach, shortScripts);
+                // The 100 outputs take 34 or 31 bytes each. Change and one input bring the totals to
+                // 3,494 or 3,194 bytes. The latter costs less by bytes than by its 101 outputs and one coin.
+                foreach (var payment in BtcAttestStore.PaymentsOf(vault.Uid))
+                {
+                    Assert.Single(payment.Inputs);
+                    Assert.Equal(outputsEach + 1, payment.Outputs.Count);
+                    Assert.Equal(chunks, (payment.TxHex.Length + 63) / 64);
+                }
                 BudgetFrom(true);
                 await ValidThenApply(Next(retry: false), Request(vault.Uid, 10_000, 5));
-                // Each payment: its outputs elsewhere, its change, and the coin it spent.
-                var units = payments + (payments * (outputsEach + 1 + 1) + 15) / 16;
+                var units = payments + (payments * items + 15) / 16;
                 Assert.Equal(units + BtcWithdrawals.PinMatchCharge, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
             }
             finally { RestoreBudgetHeights(prior); }
