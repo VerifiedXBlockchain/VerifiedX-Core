@@ -567,12 +567,51 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void BlockCommits_AReaderDefersLogMovesButTheQueueStillWaits()
+        {
+            var db = DbContext.DB_DNR;
+            Commits(db, 3);
+            Assert.Null(StoreCheckpoint.Try(db));
+            (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.MostWaiting) = (1, 1, 1);
+            StoreCheckpoint.AgainAfter = TimeSpan.FromMinutes(1);
+            Assert.False(StoreCheckpoint.LastStepFailedForTests(db));
+            var restore = SlowDisk.Under(db, TimeSpan.Zero, TimeSpan.FromMilliseconds(5));
+            var attempts = 0;
+            StoreCheckpoint.BeforeCheckpointForTests = store => { if (store == db) attempts++; };
+            try
+            {
+                using var block = StoreRoom.ForABlock();
+                var release = HoldAReadOf(db);
+                try
+                {
+                    Rows(db).Insert(Row(3, 3));
+                    Assert.True(StoreCheckpoint.LastStepFailedForTests(db));
+                }
+                finally { release(); }
+
+                // The lock is free now. Another checkpoint attempt would reach the hook.
+                for (var i = 4; i < 9; i++)
+                {
+                    Rows(db).Insert(Row(i, i));
+                    Assert.InRange(WaitingPages(db), 0, 1);
+                }
+                Assert.Equal(0, attempts);
+                Assert.True(StoreCheckpoint.LastStepFailedForTests(db));
+                Assert.Null(StoreCheckpoint.Try(db));
+                Assert.Equal(1, attempts);
+                Assert.Equal(9, Rows(db).Count());
+            }
+            finally { restore(); }
+        }
+
+        [Fact]
         public void BlockCommits_AFailedCheckpointPreservesBothWriteResults()
         {
             var db = DbContext.DB_DNR;
             var rows = Rows(db);
             Assert.Null(StoreCheckpoint.Try(db));
             (StoreCheckpoint.DuePages, StoreCheckpoint.LongPages, StoreCheckpoint.StepWait) = (1, 1, TimeSpan.Zero);
+            StoreCheckpoint.AgainAfter = TimeSpan.Zero; // exercise the maintenance exception on both commits
             var attempts = 0;
             StoreCheckpoint.BeforeCheckpointForTests = store =>
             {

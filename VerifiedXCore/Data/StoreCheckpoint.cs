@@ -638,6 +638,9 @@ namespace VerifiedXCore.Data
                         waiting = left;
                     } while (waiting > MostWaiting);
                 }
+                // A reader can hold the log over the limit for many commits. Keep waiting
+                // for the writer above, but give the failed checkpoint its usual retry delay.
+                if (DateTime.UtcNow < store.NotBefore) return;
                 if (inside.LogBytes / PageBytes < (behind ? DuePages : LongPages) || inside.Lock.IsReadLockHeld) return;
                 // As on the timer, wait outside the store lock and check again under it.
                 // A long block must not wait for the next block to try its checkpoint.
