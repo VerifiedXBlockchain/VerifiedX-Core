@@ -38,20 +38,21 @@ namespace VerifiedXCore.Tests
         /// votes signed over <paramref name="votedDestination"/> (by default the destination the refund names), for
         /// <paramref name="votedReason"/> (by default the refund's reason).
         /// </summary>
-        private VfxTx RefundNaming(string burn, long sats, string reason, string? destination, string? votedDestination = null, bool plainVotes = false, string? votedReason = null)
+        private VfxTx RefundNaming(string burn, long sats, string reason, string? destination, string? votedDestination = null, bool plainVotes = false, string? votedReason = null, string? burner = null)
         {
+            burner ??= Burner;
             var ts = TimeUtil.GetTime();
             var signed = plainVotes ? null : votedDestination ?? BridgeBurnRefundRules.VotedDestination(reason, destination);
             var votes = Signers.Select(v => new CasterConsensusVote
             {
                 CasterAddress = v.Address, BaseBurnTxHash = burn, BurnType = BridgeCasterConsensus.RefundBurnType, Timestamp = ts,
                 Signature = VerifiedXCore.Services.SignatureService.CreateSignature(!plainVotes && votedDestination == null
-                    ? BridgeBurnRefundRules.VoteMessage(burn, sats, Burner, votedReason ?? reason, destination, ts)
-                    : BridgeCasterConsensus.BuildRefundVoteMessage(burn, sats, Burner, signed, ts), v.Key, v.Pub),
+                    ? BridgeBurnRefundRules.VoteMessage(burn, sats, burner, votedReason ?? reason, destination, ts)
+                    : BridgeCasterConsensus.BuildRefundVoteMessage(burn, sats, burner, signed, ts), v.Key, v.Pub),
             }).ToList();
             object data = destination == null
-                ? new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = burn, BaseBurner = Burner, AmountSats = sats, Reason = reason, CasterConsensusVotes = votes }
-                : new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = burn, BaseBurner = Burner, AmountSats = sats, Reason = reason, Destination = destination, CasterConsensusVotes = votes };
+                ? new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = burn, BaseBurner = burner, AmountSats = sats, Reason = reason, CasterConsensusVotes = votes }
+                : new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = burn, BaseBurner = burner, AmountSats = sats, Reason = reason, Destination = destination, CasterConsensusVotes = votes };
             return SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, data, free: true);
         }
 

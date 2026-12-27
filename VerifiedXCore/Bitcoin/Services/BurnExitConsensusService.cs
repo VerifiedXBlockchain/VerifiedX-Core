@@ -573,12 +573,14 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task NoteStillQueued(ProcessedBurnRecord record, ConcurrentDictionary<string, BurnExitConfirmation> held)
         {
             var timestamp = TimeUtil.GetTime();
+            var next = VBTCService.NextBlockHeight;
+            if (WhyItWaitsForItsRefund(record, next) != null) return;            // signed anew, it would be for a payout now
             var notice = new BurnExitConfirmation
             {
                 BaseBurnTxHash = record.BaseBurnTxHash,
                 ConfirmingCasterAddress = Globals.ValidatorAddress,
                 AgreedHandlerAddress = Globals.ValidatorAddress,
-                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight)),
+                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, next)),
                 Timestamp = timestamp,
                 HandlerSignature = SignMessageWithValidatorKey(BridgeCasterConsensus.BuildConfirmationHandlerMessage(record.BaseBurnTxHash, Globals.ValidatorAddress, Globals.ValidatorAddress, timestamp)),
             };
@@ -757,6 +759,41 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} waits for the seats' attestation before its round: {waits}; asked again in {wait} s, or once the attestation is recorded.", "BurnExitConsensusService");
             return true;
+        }
+
+        /// <summary>
+        /// Whether a burn waits because it may have been given back on Base: a rewind removed its refund, or its holder's
+        /// cancellation, and this node still holds that (SignedRequestCarry). Until a refund of it is due again here, this caster
+        /// proposes, votes for and sends nothing that pays it: it would be paid twice. Also while what is held cannot be read.
+        /// </summary>
+        private static bool WaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            if (WhyItWaitsForItsRefund(record, next) is not { } why) return false;
+            var wait = NoteShortRound(record, TimeUtil.GetTime());
+            LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} is put to no payout ({why}); asked again in {wait} s.", "BurnExitConsensusService");
+            return true;
+        }
+
+        private static string? WhyItWaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            try
+            {
+                return RefundReasonFor(record, next) != null || !FROST.SignedRequestCarry.HoldsGivenBack(record.BaseBurnTxHash) ? null
+                    : "a rewind removed its refund or its cancellation, and it may have been given back on Base";
+            }
+            catch (Exception ex) { return $"what this node holds over a rewind could not be read: {ex.Message}"; }
+        }
+
+        /// <summary>
+        /// Takes up a burn whose refund a rewind removed and that cannot go back as it was signed, for a round on it with new votes.
+        /// Its refund was final, so no caster follows it any more. Read on Base again by its round, as any burn taken up.
+        /// </summary>
+        internal static async Task TakeUpAgain(BridgeBurnRefundRules.Refund refund)
+        {
+            if (!Globals.IsBlockCaster || Tracks(refund.BurnId)) return;
+            var vfxExit = BridgeBurnRefundRules.RefundsAVfxExit(refund.Reason);
+            await HandleDetectedBurn(refund.BurnId, vfxExit ? BurnExitType.VfxPoolUnlock : BurnExitType.BtcExit, "", vfxExit ? "" : refund.Destination,
+                refund.AmountSats / 100_000_000M, refund.Burner, vfxDestinationAddress: vfxExit ? refund.Destination : "");
         }
 
         /// <summary>How many burns one sweep takes (two waves of rounds): the rest wait for the next sweep, so a sweep ends and the stuck-exit check runs.</summary>
@@ -1207,6 +1244,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // From the seats' roles height the burn's attestation is recorded before its round.
             if (await WaitsForItsAttestation(record)) return;
+            if (WaitsForItsRefund(record, VBTCService.NextBlockHeight)) return;
 
             // Step 1: Generate deterministic proposal hash and sign the proposal
             var proposalTimestamp = TimeUtil.GetTime();
@@ -1257,11 +1295,15 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[BurnExitConsensus] Winner for {baseBurnTxHash}: {winner.ProposerCasterAddress} ({allProposals.Count} proposals)", "BurnExitConsensusService");
 
 
+            // Asked again after the wait for the proposals: a refund's reason may have gone meanwhile, and the vote is for what is due now.
+            var votedAt = VBTCService.NextBlockHeight;
+            if (WaitsForItsRefund(record, votedAt)) return;
+
             // Step 5: Broadcast confirmation (sign the vote so TryVerifyVotes can validate it)
             var timestamp = TimeUtil.GetTime();
             // Bound vote: commits to the burned amount and payout destination (a refund's: amount and burner) so the
             // consensus validator can refuse a transaction that pays a different amount/address than was burned.
-            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight));
+            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, votedAt));
             var confirmation = new BurnExitConfirmation
             {
                 BaseBurnTxHash = baseBurnTxHash,
@@ -1688,7 +1730,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // Asked again after the wait for the attestation: the chain may have moved meanwhile.
                 next = VBTCService.NextBlockHeight;
-                if (VotesNoLongerFit(record, next)) return;
+                if (VotesNoLongerFit(record, next) || WaitsForItsRefund(record, next)) return;
 
                 if (RefundReasonFor(record, next) is { } refundReason)
                     await ExecuteBurnRefund(record, refundReason);
