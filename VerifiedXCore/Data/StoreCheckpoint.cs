@@ -101,6 +101,43 @@ namespace VerifiedXCore.Data
 
         private enum WriterRecovery { Restarted, Busy, Failed }
 
+        // A writer gives its last page back before flushing. It can still be in that flush
+        // when the queue's newest task has ended. Watch the stream shared by all its writers.
+        private sealed class LogStream : Stream
+        {
+            private readonly Stream _file;
+            private int _flushing;
+            public LogStream(Stream file) => _file = file;
+            public bool Flushing => Volatile.Read(ref _flushing) != 0;
+
+            public override void Flush()
+            {
+                Interlocked.Increment(ref _flushing);
+                try
+                {
+                    // Preserve LiteDB's FlushToDisk when the log is a file.
+                    if (_file is FileStream file) file.Flush(flushToDisk: true);
+                    else _file.Flush();
+                }
+                finally { Interlocked.Decrement(ref _flushing); }
+            }
+
+            public override bool CanRead => _file.CanRead;
+            public override bool CanSeek => _file.CanSeek;
+            public override bool CanWrite => _file.CanWrite;
+            public override long Length => _file.Length;
+            public override long Position { get => _file.Position; set => _file.Position = value; }
+            public override int Read(byte[] buffer, int offset, int count) => _file.Read(buffer, offset, count);
+            public override void Write(byte[] buffer, int offset, int count) => _file.Write(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => _file.Seek(offset, origin);
+            public override void SetLength(long value) => _file.SetLength(value);
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) _file.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
         /// <summary>
         /// The parts of a store that LiteDB keeps to itself. Its lock: a read or a commit holds it shared from its beginning
         /// until its pages are queued and given back, a checkpoint holds it alone. Its log writer: a queue of pages and the
@@ -116,6 +153,7 @@ namespace VerifiedXCore.Data
             private readonly Func<int> _length;
             private readonly Func<bool> _running;
             private readonly Action _startAgain;
+            private readonly LogStream? _stream;
             private readonly Func<long> _logBytes;
             private readonly System.Collections.IDictionary _pages;
             private readonly object _log;
@@ -125,7 +163,7 @@ namespace VerifiedXCore.Data
 
             public readonly ReaderWriterLockSlim Lock;
 
-            public Inside(LiteDatabase db)
+            public Inside(LiteDatabase db, bool watchLog = false)
             {
                 var engine = EngineOf(db);
                 var locker = engine.GetType().GetField("_locker", Any)!.GetValue(engine)!;
@@ -150,6 +188,12 @@ namespace VerifiedXCore.Data
                 var disk = engine.GetType().GetField("_disk", Any)!.GetValue(engine)!;
                 var writer = disk.GetType().GetProperty("Queue", Any)!.GetValue(disk)!;
                 var type = writer.GetType();
+                if (watchLog)
+                {
+                    var stream = type.GetField("_stream", Any)!;
+                    _stream = new LogStream((Stream)stream.GetValue(writer)!);
+                    stream.SetValue(writer, _stream);
+                }
                 var task = type.GetField("_task", Any)!;
                 var length = type.GetProperty("Length", Any)!;
                 _queue = type.GetField("_queue", Any)!.GetValue(writer)!;
@@ -216,14 +260,14 @@ namespace VerifiedXCore.Data
                 {
                     var task = _task();
                     if (task is { IsFaulted: true }) throw task.Exception!;
-                    return _length() == 0 && !_running() && task is null or { IsCompleted: true };
+                    return _length() == 0 && !_running() && _stream?.Flushing != true && task is null or { IsCompleted: true };
                 }
             }
 
             /// <summary>
             /// LiteDB can start a task just as its predecessor empties the queue. The new task then
             /// returns without clearing its flag. Only after the watchdog's full wait, exclude new
-            /// commits, check that no page has been taken by another writer, and let Run take over.
+            /// commits, check that no writer holds a page or is still flushing, and let Run take over.
             /// An empty queue only needs its flag cleared. Never replace a live or faulted task.
             /// </summary>
             public WriterRecovery RestartEndedWriter(LiteDatabase db)
@@ -233,16 +277,17 @@ namespace VerifiedXCore.Data
                     // A reader can outlast the short lock wait. Retry on the next tick without
                     // resetting the watchdog or changing the writer while a commit can run.
                     lock (_queue)
-                        return _running() && _task() is { IsCompletedSuccessfully: true }
+                        return _stream is { Flushing: false } && _running() && _task() is { IsCompletedSuccessfully: true }
                             ? WriterRecovery.Busy : WriterRecovery.Failed;
                 }
                 try
                 {
                     lock (_queue)
                     {
-                        if (!_running() || _task() is not { IsCompletedSuccessfully: true }) return WriterRecovery.Failed;
+                        if (_stream is not { Flushing: false } || !_running() || _task() is not { IsCompletedSuccessfully: true })
+                            return WriterRecovery.Failed;
                         var now = Read(db);
-                        if (now.PagesInUse > now.Queued || now.Queued != _length()) return WriterRecovery.Failed;
+                        if (now.PagesInUse > now.Queued || now.Queued != _length() || _stream.Flushing) return WriterRecovery.Failed;
                         _startAgain();
                         return WriterRecovery.Restarted;
                     }
@@ -280,7 +325,7 @@ namespace VerifiedXCore.Data
             Inside inside;
             try
             {
-                inside = new Inside(db);
+                inside = new Inside(db, watchLog: true);
                 inside.Checkpoint(db);                                  // nothing to do for an empty log
             }
             catch (Exception ex)
@@ -730,6 +775,7 @@ namespace VerifiedXCore.Data
                 case WriterRecovery.Busy: return;
                 case WriterRecovery.Restarted:
                     store.Stuck = null;
+                    LogUtility.Log($"Restarted the log writer for {store.Name} after its task ended with the running flag set.", "StoreCheckpoint.WatchWriter()");
                     return;
             }
             WriterDied(db, store, $"its log has not been written to for {(DateTime.UtcNow - stuck.Since).TotalSeconds:0} s while {(now.LogBytes > written ? $"{(now.LogBytes - written) / PageBytes} page(s) wait" : "its last flush has not ended")}");

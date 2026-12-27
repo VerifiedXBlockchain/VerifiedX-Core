@@ -858,7 +858,13 @@ namespace VerifiedXCore.Tests
             private readonly TimeSpan _slower;
             private readonly TimeSpan _aPage;
             private SlowDisk(Stream file, TimeSpan slower, TimeSpan aPage) => (_file, _slower, _aPage) = (file, slower, aPage);
-            public override void Flush() { Thread.Sleep(_slower); _file.Flush(); }
+            private Action? _onFirstFlush;
+            public override void Flush()
+            {
+                Interlocked.Exchange(ref _onFirstFlush, null)?.Invoke();
+                Thread.Sleep(_slower);
+                _file.Flush();
+            }
             public override void Write(byte[] buffer, int offset, int count) { if (_aPage > TimeSpan.Zero) Thread.Sleep(_aPage); _file.Write(buffer, offset, count); }
             public override int Read(byte[] buffer, int offset, int count) => _file.Read(buffer, offset, count);
             public override long Seek(long offset, SeekOrigin origin) => _file.Seek(offset, origin);
@@ -870,14 +876,20 @@ namespace VerifiedXCore.Tests
             public override bool CanWrite => _file.CanWrite;
 
             /// <summary>The store writes its log to one from here on, until the returned action.</summary>
-            public static Action Under(LiteDatabase db, TimeSpan slower, TimeSpan aPage = default)
+            public static Action Under(LiteDatabase db, TimeSpan slower, TimeSpan aPage = default, Action? onFirstFlush = null)
             {
                 Assert.Null(StoreCheckpoint.OnDisk(db));
-                var queue = Get(Disk(db), "Queue");
-                var stream = queue.GetType().GetField("_stream", Any)!;
-                var file = (Stream)stream.GetValue(queue)!;
-                stream.SetValue(queue, new SlowDisk(file, slower, aPage));
-                return () => { Assert.Null(StoreCheckpoint.OnDisk(db, TimeSpan.FromSeconds(60))); stream.SetValue(queue, file); };
+                object owner = Get(Disk(db), "Queue");
+                var stream = owner.GetType().GetField("_stream", Any)!;
+                // Delay the file itself, below the node's flush counter when present.
+                if (stream.GetValue(owner) is Stream log && log.GetType().Name == "LogStream")
+                {
+                    owner = log;
+                    stream = owner.GetType().GetField("_file", Any)!;
+                }
+                var file = (Stream)stream.GetValue(owner)!;
+                stream.SetValue(owner, new SlowDisk(file, slower, aPage) { _onFirstFlush = onFirstFlush });
+                return () => { Assert.Null(StoreCheckpoint.OnDisk(db, TimeSpan.FromSeconds(60))); stream.SetValue(owner, file); };
             }
         }
 
@@ -1474,6 +1486,89 @@ namespace VerifiedXCore.Tests
                     queue.GetType().GetMethod("Run", Any)!.Invoke(queue, null);
                 }
             }
+        }
+
+        /// <summary>
+        /// The last task ended, but its predecessor still flushes. Keep one real writer, including when
+        /// more commits wait behind it. Work already under way can finish before the stores close.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(64)]
+        public async Task AnEarlierWriterStillFlushing_IsNeverRestarted(int during)
+        {
+            var db = DbContext.DB_AccountStateTrei;
+            var expected = new Dictionary<int, int>();
+            void Commit(int count)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var id = expected.Count;
+                    var value = id * 31 + 7;
+                    Rows(db).Insert(Row(id, value));
+                    expected.Add(id, value);
+                }
+            }
+            void Check(LiteDatabase store)
+            {
+                var actual = Rows(store).FindAll().ToDictionary(r => r["_id"].AsInt32, r => r["V"].AsInt32);
+                Assert.Equal(expected.Count, actual.Count);
+                foreach (var pair in expected) Assert.Equal(pair.Value, actual[pair.Key]);
+            }
+
+            Commit(4);
+            Assert.Null(StoreCheckpoint.Try(db));
+            using (var work = NodeShutdown.BeginStateWork())
+            {
+                Assert.NotNull(work);
+                using var entered = new ManualResetEventSlim();
+                using var release = new ManualResetEventSlim();
+                var restore = SlowDisk.Under(db, TimeSpan.Zero, onFirstFlush: () =>
+                {
+                    entered.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException("The held flush was never released");
+                });
+                var queue = Get(Disk(db), "Queue");
+                var task = queue.GetType().GetField("_task", Any)!;
+                Task? older = null;
+                try
+                {
+                    Commit(1);
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+                    older = (Task)task.GetValue(queue)!;
+                    Assert.False(older.IsCompleted);
+                    Assert.Equal(0, WaitingPages(db));
+                    // Only the identity of the last task is staged. The writer, file and commits are real.
+                    var ended = Task.CompletedTask;
+                    task.SetValue(queue, ended);
+                    Commit(during);
+                    Assert.Equal(during > 0, WaitingPages(db) > 0);
+                    StoreCheckpoint.WriterDeadAfter = TimeSpan.FromMilliseconds(300);
+                    StoreCheckpoint.Tick();
+                    Assert.False(NodeShutdown.Stopping);
+                    await Task.Delay(500);
+                    StoreCheckpoint.Tick();
+                    Assert.Same(ended, task.GetValue(queue));
+                    Assert.Equal(1, (int)Get(queue, "_running"));
+                    Assert.NotNull(StoreCheckpoint.OnDisk(db, TimeSpan.Zero));
+                    Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 5_000));
+                    Assert.False(older.IsCompleted);
+                }
+                finally
+                {
+                    release.Set();
+                    if (older != null) await older.WaitAsync(TimeSpan.FromSeconds(15));
+                    restore();
+                }
+                Commit(64);
+                AllWritten(db);
+                Assert.Null(StoreCheckpoint.Try(db));
+                Check(db);
+            }
+            Assert.Equal(NodeShutdown.StayDownCode, await Ended());
+            Assert.False(MarkedCleanAtTheEnd());
+            using var reopened = StoreCheckpoint.Open(Path.Combine(_filesAtTheEnd, DbContext.RSRV_DB_ASTATE_TREI));
+            Check(reopened);
         }
 
         /// <summary>Also one that wrote its last page and whose flush does not end: no page waits, and nothing is known to be on disk any more.</summary>
