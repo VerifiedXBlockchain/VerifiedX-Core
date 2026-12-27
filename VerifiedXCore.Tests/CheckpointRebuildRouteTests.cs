@@ -422,6 +422,7 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(before, CheckpointAccumulator.FromScratch(Fold - 1));
             Assert.Equal(whole, CheckpointAccumulator.FromScratch(115));
             Assert.Equal(place, Place());
+            Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("astate", SpeltThird)), place);
             Assert.Equal(commitments, Commitments(Tip));
         }
 
@@ -441,9 +442,16 @@ namespace VerifiedXCore.Tests
             try
             {
                 Globals.VaultAccountingV3Height = Fold;
+                var confirmations = new List<long>();
                 // Give all three routes the same Bitcoin view at the same heights.
                 StateData.ApplyStepForTests = h =>
                 {
+                    if (h == DueAt + 1) // Read before snapshot maintenance can discard the status change.
+                    {
+                        var id = ReserveTransactions.GetReserveTransactionsDb()!.FindAll().Single().Id;
+                        confirmations.AddRange(ReserveStatusChange.GetChanges()!.FindAll()
+                            .Where(c => c.RowId == id && c.Status == ReserveTransactionStatus.Confirmed).Select(c => c.Height));
+                    }
                     if (h != SentAt && h != DueAt) return;
                     using var stamp = StateWriteContext.WritingAt(h);
                     var events = h == SentAt ? 500L : 500L + BtcDepositMaturity.MostRequired;
@@ -472,6 +480,8 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(pending, contract.IsLocked);
                     var handover = Assert.Single(ReserveTransactions.GetReserveTransactionsDb()!.FindAll());
                     Assert.Equal(recovery, handover.ToAddress);
+                    Assert.Equal(SentAt, handover.LastModifiedHeight);
+                    if (!pending) Assert.Equal(DueAt + 1, contract.LastModifiedHeight);
                     Assert.Equal(pending ? ReserveTransactionStatus.Pending : ReserveTransactionStatus.Confirmed, handover.ReserveTransactionStatus);
                 }
 
@@ -487,6 +497,8 @@ namespace VerifiedXCore.Tests
                     if (h >= SentAt && h <= DueAt) CheckHandover(h < DueAt);
                 }
 
+                Assert.Equal(DueAt, Assert.Single(confirmations));
+                confirmations.Clear();
                 var (rows, commitments) = (Rows(), Commitments(Tip));
                 Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
                 if (restore)
@@ -496,6 +508,7 @@ namespace VerifiedXCore.Tests
                 }
                 else await RebuildAtStartup();
                 CheckHandover(false);
+                Assert.Equal(DueAt, Assert.Single(confirmations));
                 AssertSame(rows, Rows());
                 Assert.Equal(commitments, Commitments(Tip));
             }
