@@ -384,11 +384,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The kept value an update brings to each checkpoint is the one it gave before its writes went in transactions and its
-        /// key reads took the key as a parameter: the commitments of a run of checkpoints over many shapes of change (rows
+        /// The commitments from the fold height are pinned to whole builds with uppercase account keys.
+        /// This run of checkpoints covers many shapes of change (rows
         /// added, changed, emptied and filled again, a contract held twice and removed, keys of every sort of character, more
         /// keys than one transaction takes, a row changed without a write height and taken in when read again, a checkpoint with
-        /// nothing written) are those the earlier update gave, and each is the one built whole: whether each update reads the
+        /// nothing written). Each commitment matches the whole build whether the update reads the
         /// keys one by one, in one pass in key order, or as the rule chooses (the pass for the 4,596 rows changed at once).
         /// </summary>
         [Theory]
@@ -463,12 +463,12 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[]
             {
-                "91867ea741ebd6148d96342cb4d6b5690148e0ce88ef131ade7e823dae3dc054",
-                "27e4c4a67ffbd14a4d789dd293503fbfca71fde44e018a3b9ce4b2c0307fa483",
-                "6c980d19e5e81f2ed5e4788d95e21943ae3ab910112b8836e75acc96fef50bb9",
-                "00ec0a55d2f454634a24dcbd5602535cc43328e758f6d1ecd8c55f0994172205",
-                "ae62691f573ffd674c2e80c8bd5f9470bbdfa0889e4a13960f8dad2f58c4be32",
-                "3b777358d77308b1bd5af99b42ec55508b952f3938a75da65723d75561019891",
+                "1997d56a9060500b2092a0120f91388535ae95d1355a6215b48bfd1abebdba53",
+                "7527567f39ad4bec90aee67591f39e43851c4700062e4cb755b478eacba9a94b",
+                "3a2c514ceea01ca3f4b4e756874fdfdfd49d62d5258e8358807cb7dea943fafb",
+                "6b9cd54bc084dbaf51678931d8ed6dce75affa4c5a409d163b1aa9186959ba18",
+                "88ec5abc68bb35b622c277fda2718e6de41beabc0c7f1ba6e7d6498b499c5c03",
+                "1c4899c4cd0e0ec07c814de4bdcd59ccd49fa1887909667ee7cc44d11afbe754",
             }, commitments);
         }
 
@@ -476,7 +476,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Keys the store's collation takes as one (they differ in case, or by a character it ignores) are read as the reads a key
         /// read them, in one pass or one by one: changed together, or one changed beside another left as it was. The commitments
-        /// are pinned (each such key's element under the spelling SpelledAs gives), and the whole build gives them too.
+        /// are pinned to the whole build with uppercase account keys, including the keys in the rows.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -506,13 +506,12 @@ namespace VerifiedXCore.Tests
                 Next(Gate + 40);
                 Assert.Equal(new[]
                 {
-                    "9f7c1bb159a27d09459ae287823a0f293a313c572cccc237dcd326554eabf0cf",
-                    "adacc557bb8efcd6f22b1a8fa42d96abb27d0e07818d667ba46390887518ca1c",
-                    "fecfbaf92d95d581360924ccbf96316016b0f8bf2b09f10ed792e3ebf7b8e251",
-                    "3fb062eaa362f7fd886280b3d5cc76668e7177e17d091bf069f9486f1b5c83b2",
+                    "e9e09840da32901275a11e1ea7c7e33b7735fd97c692b2757cb1b7f21d777877",
+                    "951e57b676edcc1155a7141e08b955409dea08f915d4cee708047d0c52b368fd",
+                    "c03f519e51cf2904a5a14a946bb97692f4f151443ea417b6df6f7f54fd7f91b4",
+                    "03b04b949193f0a40ad6c612932b57623bad5b6effbfe51769be624968c59e66",
                 }, commitments);
-                // From the fold height the whole build takes these keys as the update does (one element under the greatest
-                // spelling of the rows it hashes): the same value and the same number of elements.
+                // From the fold height both paths take each group as one element, with the same value and count.
                 var last = CheckpointCommitment.At(Gate + 40)!;
                 Assert.Equal(CheckpointCommitment.Compute(Gate + 40, last.Previous).Commitment, last.Commitment);
                 Assert.Equal(CheckpointAccumulator.FromScratch(Gate + 40).Count, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Count"].AsInt64);
