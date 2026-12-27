@@ -196,10 +196,37 @@ namespace VerifiedXCore.Services
         private static (long Height, string Hash, string Signature) _ownSignature = (-1, "", "");
         private static readonly object OwnLock = new();
 
-        /// <summary>This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.</summary>
-        public static Answer Own(long height)
+        /// <summary>The last answer with a block that was given to a caller, and its text.</summary>
+        private static (Answer Answer, byte[] Text)? _given;
+        private static readonly object Giving = new();
+
+        /// <summary>
+        /// <see cref="Own"/> as UTF-8 text, for whoever asks. Anyone may, and a block can be long: while this caster's answer is the
+        /// one given last, that text is given again, and one caller at a time makes it.
+        /// </summary>
+        public static byte[] OwnText(long height)
         {
-            var answer = new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) };
+            lock (Giving)
+            {
+                if (_given is { } given && given.Answer.Height == height && given.Answer.Hash == AttestationGuard.SignedAt(height))
+                {
+                    var now = WithSignature(new Answer { Height = height, Hash = given.Answer.Hash, Block = given.Answer.Block });
+                    if (now.Text == given.Answer.Text && now.Signature == given.Answer.Signature) return given.Text;
+                }
+                var answer = Own(height);
+                var text = System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(answer));
+                if (answer.Block != null) _given = (answer, text);
+                return text;
+            }
+        }
+
+        /// <summary>This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.</summary>
+        public static Answer Own(long height) =>
+            WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) });
+
+        private static Answer WithSignature(Answer answer)
+        {
+            var height = answer.Height;
             if (answer.Block == null || string.IsNullOrEmpty(answer.Hash)) return answer;
             if (ConsensusMessageFormatter.NamesTheChainAt(height))
             {
