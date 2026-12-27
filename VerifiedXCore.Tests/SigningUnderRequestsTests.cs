@@ -418,6 +418,50 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// While the records are replaced by the peers' history nobody is given the old newest record, which would be read together
+        /// with the new ones; and where it fails, the old ones are read again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheNewestRecord_IsNotGiven_WhileTheHistoryIsReplaced(bool fails)
+        {
+            await Ready(records: 4, transactions: 1);
+            var (newest, kept) = (CasterMembershipStore.GetCurrent()!, CasterMembershipStore.AsStored);
+            var theirs = CasterMembershipStore.GetSince(-1);
+            theirs[^1].RecordHash = new string('e', 64);
+            Task<CasterMembershipRecord?>? asked = null;
+            var answeredMeanwhile = false;
+            var history = new HistoryRead(theirs, () =>
+            {
+                if (asked != null) return; // (it is read again once it is stored)
+                asked = Task.Run(CasterMembershipStore.GetCurrent);
+                answeredMeanwhile = asked.Wait(300);
+                if (fails) throw new InvalidOperationException("the store fails");
+            });
+            Assert.Equal(!fails, CasterMembershipStore.ReplaceHistory(history, 2, newest.RecordHash, Globals.LastBlock.Height, Globals.LastBlock.Hash, out var reason));
+            Assert.Equal(fails, reason.Contains("the store fails"));
+            Assert.False(answeredMeanwhile);
+            var hash = fails ? newest.RecordHash : theirs[^1].RecordHash;
+            Assert.Equal(hash, (await asked!.WaitAsync(TimeSpan.FromSeconds(10)))!.RecordHash);
+            Assert.Equal(hash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            Assert.Equal(hash, CasterMembershipStore.GetBySeq(newest.RecordSeq)!.RecordHash);
+            Assert.NotEqual(kept, CasterMembershipStore.AsStored);
+        }
+
+        /// <summary>Records of a peer that tell when they are read.</summary>
+        private sealed class HistoryRead : IReadOnlyList<CasterMembershipRecord>
+        {
+            private readonly List<CasterMembershipRecord> _records;
+            private readonly Action _read;
+            public HistoryRead(List<CasterMembershipRecord> records, Action read) => (_records, _read) = (records, read);
+            public CasterMembershipRecord this[int index] => _records[index];
+            public int Count => _records.Count;
+            public IEnumerator<CasterMembershipRecord> GetEnumerator() { _read(); return _records.GetEnumerator(); }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        /// <summary>
         /// The start of the committee's term is looked for once for each change of the records, however far back it lies, and the
         /// answer is the one a walk through the records gives.
         /// </summary>

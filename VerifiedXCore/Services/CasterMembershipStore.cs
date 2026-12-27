@@ -1513,6 +1513,7 @@ namespace VerifiedXCore.Services
                 var db = DbContext.DB_Config;
                 var col = Collection();
                 if (db == null || col == null) { reason = "db unavailable"; return false; }
+                BeginsToWrite(); // (its rows are seen from the commit on, which is before the new head is read)
                 var began = db.BeginTrans();
                 try
                 {
@@ -1522,7 +1523,6 @@ namespace VerifiedXCore.Services
                 }
                 catch (Exception ex)
                 {
-                    _cachedHead = null; // (also where the roll back fails)
                     if (began) db.Rollback();
                     _cachedHead = null;
                     reason = $"its records could not be written ({ex.Message})";
