@@ -977,24 +977,32 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// A held move of an S3C vault's key: let go once this chain has it, for the key it was asked for, otherwise put back until
         /// then, or made again by its owner's wallet within <see cref="ReportAfterSeconds"/> (later its owner may want the key where
         /// it is). The set named last is the one that makes the key: it takes the place of one named before it, never of one its
-        /// owner has named since, so it waits while one of those is in the mempool. Of several held for one key the wallet makes
-        /// only the last again, and none goes back as signed where it would use up the nonce of a later one. Returns the hash
-        /// put back, or null.
+        /// owner has named since, so it waits while one of those is in the mempool, or is held and would lose its nonce to it.
+        /// Not where a key made for it is held too: that key may hold the vault's Bitcoin, and the chain takes it only once it has
+        /// had this move, so the move goes in while it can as signed; its owner can name the later set again. Of several held for
+        /// one key the wallet makes only the last again. Returns the hash put back, or null.
         /// </summary>
         private static async Task<string?> ResubmitMoveAsync(ILiteCollection<Carried> c, Carried row, Transaction held, bool letGoOnly)
         {
             if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(held) is not { } uid) return null;
             bool Later(Transaction? other) => other != null && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NamedLater(other, held);
-            bool LaterHeld(long upToNonce) => c.FindAll().ToList().Any(r => r.Id != row.Id && r.MovedGeneration == row.MovedGeneration && TransactionOf(r) is { } other && other.Nonce <= upToNonce && Later(other));
+            bool OtherHeld(Func<Carried, Transaction, bool> which) => c.FindAll().ToList().Any(r => r.Id != row.Id && TransactionOf(r) is { } other && which(r, other));
+            bool LaterHeld(long upToNonce) => OtherHeld((r, other) => r.MovedGeneration == row.MovedGeneration && other.Nonce <= upToNonce && Later(other));
+            // A set named, replaced and named again: the first naming on this chain does not stand for the last while the one between can still follow it.
+            bool EarlierToCome() => OtherHeld((r, other) => r.MovedGeneration == row.MovedGeneration && other.Data != held.Data && VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NamedLater(held, other)
+                && !VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(other, r.MovedGeneration, r.KeptUpTo).ForGood);
+            string? ALaterOneComes() =>
+                TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList().Any(Later) ? "a set its owner named later waits to be mined"
+                : Globals.LastBlock.Height > Globals.TXHeightRule4 && LaterHeld(held.Nonce) ? "a set its owner named later, at a nonce this one would use up, is held as well" : null;
             var name = $"The move {held.Hash} of vault {uid}'s key";
-            if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, row.KeptUpTo)) || letGoOnly || Waits(held)) return null;
+            if (OverNow(c, row, name, () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveStands(held, row.MovedGeneration, row.KeptUpTo), () => !EarlierToCome()) || letGoOnly || Waits(held)) return null;
             var (waits, forGood) = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HeldMoveWaits(held, row.MovedGeneration, row.KeptUpTo);
-            if (waits == null && TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE).ToList().Any(Later)) waits = "a set its owner named later waits to be mined";
-            if (waits == null && Globals.LastBlock.Height > Globals.TXHeightRule4 && LaterHeld(held.Nonce)) waits = "a set its owner named later, at a nonce this one would use up, is held as well";
+            if (waits == null && ALaterOneComes() is { } later
+                && (await TransactionData.IsTxTimestampStale(held) || !OtherHeld((_, other) => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyFor(other, held)))) waits = later;
             var (sent, why) = waits != null ? (null, waits) : await PutBackOrAnewAsync(held, row.RemovedAtHeight, () => Task.FromResult(!HeldTooLong(row) && !LaterHeld(long.MaxValue)));
             if (sent != null) return BackAs(row, name, sent.Hash);
             NotPutBack(c, row, name, why, HeldTooLong(row) || forGood || waits == null && await GoneOldAsync(held, why),
-                "Bitcoin paid to a key made for it is not the vault's here until this chain has the move and that key's re-key. The vault's owner can ask for the move again, and run the key ceremony again if that key is refused as too old.");
+                "Bitcoin paid to a key made for it is not the vault's here until this chain has the move and that key's re-key. The vault's owner can ask for the move again, before the key of another set is recorded, and run the key ceremony again if that key is refused as too old.");
             return null;
         }
     }

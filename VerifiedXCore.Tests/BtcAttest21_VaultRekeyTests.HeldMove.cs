@@ -526,6 +526,92 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary>The owner named a set and sold the vault, and its buyer named another. The chain has the first move and the sale again: the buyer's move was the last, and goes back.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheBuyersMove_GoesBack_AfterTheSellersMoveAndTheSale(bool sellerNamed)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight);
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight) = (Tip + 1, Tip + 1);
+                var slot = await SnapshotAtTheTip();
+                var buyer = Signers[1];
+                var sale = SignedBy(Minter, buyer.Address, TransactionType.TKNZ_TX, new[] { new { Function = "Transfer()", ContractUID = vault, ToAddress = buyer.Address,
+                    Data = SmartContractStateTrei.GetSmartContractState(vault)!.ContractData, MD5List = "NA" } });
+                if (sellerNamed) await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, 600));
+                await Apply(Tip + 1, sale);
+                await Apply(Tip + 1, SignedAgo(MoveBy(buyer, vault, _otherPool.Select(p => p.Address)), buyer, 60));
+                Assert.Equal("other", SetOfTheMove(vault));
+                await GoBackTo(slot);
+                Assert.Equal(Minter.Address, SmartContractStateTrei.GetSmartContractState(vault)!.OwnerAddress);
+
+                Assert.Equal(sellerNamed ? 1 : 0, (await PassAndMined(node)).Length);
+                await MineAndKeep(sale);
+                Assert.Single(await PassAndMined(node));
+                Assert.Equal("other", SetOfTheMove(vault));
+                Assert.Empty(await PassAndMined(node));
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.MoveClosedOnChangeOfHandsHeight) = prior; }
+        }
+
+        /// <summary>The owner named one set, then another, then the first again. The chain has the first naming back: that does not stand for the third, which the second may still go before.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASetNamedReplacedAndNamedAgain_EndsAsTheSetNamedLast(bool nonces)
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                if (nonces) Globals.TXHeightRule4 = Tip - 1;
+                var slot = await SnapshotAtTheTip();
+                foreach (var move in new Func<VfxTx>[] { () => SignedAgo(MoveBy(Minter, vault), Minter, 300), () => SignedAgo(ToTheOtherPool(vault), Minter, 200), () => SignedAgo(MoveBy(Minter, vault), Minter, 100) })
+                    await Apply(Tip + 1, move());
+                await GoBackTo(slot);
+                TransactionData.GetPool().DeleteAll();
+                Assert.Equal("first", (await PassesAndBlocks(node, vault, 5)).Set);
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
+        /// <summary>
+        /// A move and the key made for it are removed, and the vault's Bitcoin may be at that key. The set its owner names next waits in the
+        /// mempool: the held move goes in all the same, and so the chain takes the key made for it.
+        /// </summary>
+        [Fact]
+        public async Task AMoveWhoseKeyIsHeld_GoesBack_WhileALaterSetWaits()
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight);
+            using var node = new SendingAs(Signers[0].Address);
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = (Tip + 1, 1, 1);
+                var slot = await SnapshotAtTheTip();
+                await Apply(Tip + 1, SignedAgo(MoveBy(Minter, vault), Minter, 60));
+                var made = S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(_pool.Count), Minter.Address);
+                await Mine(RekeyTx(vault, made.Proof));
+                await GoBackTo(slot);
+                TransactionData.GetPool().DeleteAll();
+                await InThePool(ToTheOtherPool(vault));
+                Assert.Equal("other", (await PassesAndBlocks(node, vault, 3)).Set);
+                await MineAndKeep(RekeyTx(vault, S3C(vault, _otherPool, FrostDkgAttestation.RekeyThreshold(_otherPool.Count), Minter.Address).Proof));
+                await PassesAndBlocks(node, vault, 2);
+                Assert.Contains(BtcAttestStore.ScriptRowsForVault(vault), k => k.KeyUID == made.KeyUid);
+                Assert.Empty(SignedRequestCarry.Held());
+            }
+            finally { (Globals.S3CVaultMoveHeight, Globals.SiblingKeyHeight, Globals.ReplacedKeyCoinsHeight) = prior; }
+        }
+
         /// <summary>Two moves signed in one second: the nonce says which was named last.</summary>
         [Theory]
         [InlineData(false)]

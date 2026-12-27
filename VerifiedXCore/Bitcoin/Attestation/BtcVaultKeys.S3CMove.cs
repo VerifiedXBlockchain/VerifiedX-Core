@@ -119,6 +119,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool NamedLater(Transaction move, Transaction other) => move.TransactionType == other.TransactionType && move.FromAddress == other.FromAddress
             && (move.Timestamp, move.Nonce).CompareTo((other.Timestamp, other.Nonce)) > 0 && MoveVaultOf(move) is { } vault && vault == MoveVaultOf(other);
 
+        /// <summary>Whether <paramref name="tx"/> is a re-key of the vault of <paramref name="move"/> to a key made by the set the move names.</summary>
+        internal static bool IsRekeyFor(Transaction tx, Transaction move) => tx.TransactionType == TransactionType.VBTC_V2_VAULT_REKEY && MoveRequestOf(move) is { } asked
+            && BtcRekey.TryParse(tx.Data, out var rekey, out _) && rekey?.ContractUID == asked.Vault
+            && FrostDkgAttestation.ParseProof(rekey.DKGProof) is { } proof && FrostDkgAttestation.Canonical(proof.Participants).SequenceEqual(asked.To, StringComparer.Ordinal);
+
         /// <summary>Whether a re-key's key was made by a set named for the move of the vault's key as the chain has it.</summary>
         internal static bool MovedBy(BtcRekey rekey) =>
             BtcAttestStore.ScriptRowForVault(rekey.ContractUID) is { MoveRequestedAtVfxHeight: > 0 } key
@@ -134,8 +139,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (BtcAttestStore.ScriptRowForVault(MoveVaultOf(move)) is not { } key) return ("its vault is not on this chain yet", false);
             if (generation >= 0 && key.Generation < generation) return ("the key it was asked for is not on this chain yet", false);
             if (generation >= 0 && key.Generation > generation) return ("the key it was asked for has been replaced on this chain", true);
-            // A sale of the vault clears the set, not the height it was named at.
-            return key.MoveRequestedAtVfxHeight > 0 && (key.MoveTo == null || string.Equals(key.MoveRequestedBy, move.FromAddress, StringComparison.Ordinal)) && !NamedBefore(key, move, keptUpTo)
+            // A sale of the vault closes the move, and leaves the height it was named at (CloseMoveOnChangeOfHands).
+            var namedBy = key.MoveTo != null ? key.MoveRequestedBy : key.MovedToBefore?.LastOrDefault()?.Split('|')[0];
+            return key.MoveRequestedAtVfxHeight > 0 && string.Equals(namedBy, move.FromAddress, StringComparison.Ordinal) && !NamedBefore(key, move, keptUpTo)
                 ? ("the vault's owner has named other validators for the move since", true) : (null, false);
         }
 
