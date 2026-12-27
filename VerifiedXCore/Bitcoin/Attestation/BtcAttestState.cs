@@ -270,7 +270,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public string? RetryPassAfter { get; set; }
         public string? HeldPassAfter { get; set; }
+
+        /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
+        public WindowPass? Window { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>The original exclusive end of a pass and the last request examined, in request order.</summary>
+    public sealed class WindowPass
+    {
+        public long Before { get; set; }
+        public long Height { get; set; }
+        public string After { get; set; } = "";
     }
 
     /// <summary>The validators whose signatures count in one epoch (plan 3.5). The id is the epoch number.</summary>

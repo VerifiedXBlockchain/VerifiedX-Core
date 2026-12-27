@@ -665,11 +665,61 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: the requests one block's start closes from Globals.CoinsInValueOrderHeight, when not as many as a block may carry.</summary>
         internal static int? ClosedPerBlockForTests { get; set; }
 
+        // A request kept for a lower-fee pin still costs a look at its vault. Allow one block's
+        // worth of distinct vaults and bound the walk even when all requests are on one vault.
+        internal const int WindowVaultLimit = VerifiedXCore.Services.BlockWithdrawalCap.MaxWithdrawalsPerBlock;
+        internal const int WindowRowLimit = HeldRowsBudget;
+        internal static int? WindowVaultLimitForTests { get; set; }
+        internal static int? WindowRowLimitForTests { get; set; }
+
+        /// <summary>
+        /// From the matching height resume at the last (height, reference), even if the row has
+        /// since gone. Finish the original interval before taking in newly expired requests. That
+        /// gives a kept row another turn even under a continuous stream of newer requests.
+        /// Exit parts still come from the entire interval ending at this block.
+        /// </summary>
+        private static IEnumerable<VaultWithdrawalRow> WindowRequests(long before, int page, Func<bool> closesMore, LiteDatabase? db)
+        {
+            var prior = BtcAttestStore.GetMeta(db)?.Window;
+            var end = prior?.Before ?? before;
+            var from = prior?.Height ?? 0;
+            var vaults = new HashSet<string>(StringComparer.Ordinal);
+            var examined = 0;
+            VaultWithdrawalRow? last = null;
+            while (BtcAttestStore.OldestWaitingRequests(from, end, page, db) is { Count: > 0 } requests)
+            {
+                foreach (var row in requests)
+                {
+                    if (prior != null && row.RequestVfxHeight == prior.Height && string.CompareOrdinal(row.Ref, prior.After) <= 0) continue;
+                    if (!closesMore() || examined >= (WindowRowLimitForTests ?? WindowRowLimit)
+                        || (vaults.Add(row.SmartContractUID) && vaults.Count > (WindowVaultLimitForTests ?? WindowVaultLimit)))
+                    {
+                        if (last != null && BtcAttestStore.GetMeta(db) is { } meta)
+                        {
+                            meta.Window = new WindowPass { Before = end, Height = last.RequestVfxHeight, After = last.Ref };
+                            BtcAttestStore.SaveMeta(meta, db);
+                        }
+                        yield break;
+                    }
+                    examined++;
+                    last = row;
+                    yield return row;
+                }
+                from = requests[^1].RequestVfxHeight + 1;
+            }
+            if (prior != null && BtcAttestStore.GetMeta(db) is { } finished)
+            {
+                finished.Window = null;
+                BtcAttestStore.SaveMeta(finished, db);
+            }
+        }
+
         /// <summary>
         /// The rows still waiting past their window at a block's start, the oldest first, then by reference. From
         /// Globals.CoinsInValueOrderHeight the requests among them are read <paramref name="page"/> at a time, and no more once
         /// <paramref name="closesMore"/> says the block closes none: what is left to the next blocks is not read by this one. A bridge
-        /// exit's parts are all read, as every block looks at each of them. Before it all of them at once.
+        /// exit's parts are all read, as every block looks at each of them. From the matching height
+        /// <see cref="WindowRequests"/> bounds the personal requests examined as well as those closed.
         /// </summary>
         internal static IEnumerable<VaultWithdrawalRow> PastTheirWindow(long vfxHeight, int page, Func<bool> closesMore, LiteDatabase? db)
         {
@@ -680,18 +730,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     yield return row;
                 yield break;
             }
-            var exits = new Queue<VaultWithdrawalRow>(BtcAttestStore.WaitingExitPartsBefore(before, db));
-            var from = 0L;
-            while (closesMore() && BtcAttestStore.OldestWaitingRequests(from, before, page, db) is { Count: > 0 } requests)
+            IEnumerable<VaultWithdrawalRow> AllRequests()
             {
-                foreach (var row in requests)
+                var from = 0L;
+                while (closesMore() && BtcAttestStore.OldestWaitingRequests(from, before, page, db) is { Count: > 0 } requests)
                 {
-                    while (exits.TryPeek(out var exit) && (exit.RequestVfxHeight < row.RequestVfxHeight
-                               || exit.RequestVfxHeight == row.RequestVfxHeight && string.CompareOrdinal(exit.Ref, row.Ref) < 0))
-                        yield return exits.Dequeue();
-                    yield return row;
+                    foreach (var row in requests) yield return row;
+                    from = requests[^1].RequestVfxHeight + 1;
                 }
-                from = requests[^1].RequestVfxHeight + 1;
+            }
+            var exits = new Queue<VaultWithdrawalRow>(BtcAttestStore.WaitingExitPartsBefore(before, db));
+            var personal = vfxHeight >= Globals.WithdrawalMatchBudgetHeight
+                ? WindowRequests(before, page, closesMore, db) : AllRequests();
+            foreach (var row in personal)
+            {
+                while (exits.TryPeek(out var exit) && (exit.RequestVfxHeight < row.RequestVfxHeight
+                           || exit.RequestVfxHeight == row.RequestVfxHeight && string.CompareOrdinal(exit.Ref, row.Ref) < 0))
+                    yield return exits.Dequeue();
+                yield return row;
             }
             foreach (var exit in exits) yield return exit;
         }
