@@ -194,6 +194,75 @@ namespace VerifiedXCore.Tests
 
         // ── Consensus: single request ───────────────────────────────────────────────────────────
 
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(40_000, false)]
+        [InlineData(80_000, true)]
+        [InlineData(90_000, true)]
+        public async Task AHolderWithdrawal_UsesTheMovedBalanceAndTheExistingNameLookup(int heldSats, bool covered)
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests);
+            const string uid = "conc:held";
+            var tx = SingleRequest(uid, 0.0008M, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                SeedContract(uid, ("+", Requestor, heldSats / 100_000_000M));
+                Assert.Equal(1, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.Equal(covered, valid);
+                if (!covered) Assert.Contains("Insufficient vBTC balance", reason);
+
+                CandidateFacts.Note(tx);
+                var reads = 0;
+                SmartContractStateTrei.HeaderReadForTests = key => { if (key == uid) reads++; };
+                var check = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                var refusal = check.DeadReason(tx);
+                Assert.Equal(1, reads);
+                if (covered) Assert.Null(refusal);
+                else Assert.Contains("vBTC balance", refusal);
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests) = prior;
+                CandidateFacts.Forget(tx.Hash);
+            }
+        }
+
+        [Fact]
+        public void AHolderWithdrawal_LeavesAnEmbeddedLedgerAnOwnerAndSeveralVaultsToTheFullCheck()
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight);
+            const string uid = "conc:embedded";
+            var single = SingleRequest(uid, 0.0008M, 30);
+            var multi = MultiRequest(new[] { (uid, 0.0008M), ("conc:other", 0.0008M) }, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                SeedContract(uid, ("+", Requestor, 0.001M));
+                SeedContract("conc:other", ("+", OtherHolder, 0.001M));
+                var height = Globals.LastBlock.Height + 1;
+                Assert.Null(new ProposalPrecheck(height).DeadReason(single));
+                Assert.Equal(2, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                Assert.Null(new ProposalPrecheck(height).DeadReason(multi));
+
+                var other = SmartContractStateTrei.GetSmartContractState("conc:other")!;
+                other.OwnerAddress = Requestor;
+                SmartContractStateTrei.GetSCST().UpdateSafe(other);
+                var owner = SingleRequest("conc:other", 0.0008M, 30);
+                try { Assert.Null(new ProposalPrecheck(height).DeadReason(owner)); }
+                finally { CandidateFacts.Forget(owner.Hash); }
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight) = prior;
+                CandidateFacts.Forget(single.Hash);
+                CandidateFacts.Forget(multi.Hash);
+            }
+        }
+
         [Fact]
         public async Task Single_Active_DustRequestRejectedAtConsensus()
         {

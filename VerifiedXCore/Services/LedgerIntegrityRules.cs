@@ -3002,13 +3002,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>The reason <paramref name="uid"/> names a stored contract under a different spelling (case, invisible
         /// characters), or null when it is exact or names no contract.</summary>
-        public static string? InexactReference(string uid)
-        {
-            var record = SmartContractStateTrei.GetSmartContractHeader(uid);
-            return record != null && !string.Equals(record.SmartContractUID, uid, StringComparison.Ordinal)
-                ? $"Contract UID '{uid}' does not match the stored contract '{record.SmartContractUID}' exactly."
+        public static string? InexactReference(string uid) =>
+            ReferenceSpelling(uid, SmartContractStateTrei.GetSmartContractHeader(uid)?.SmartContractUID);
+
+        internal static string? ReferenceSpelling(string uid, string? stored) =>
+            stored != null && !string.Equals(stored, uid, StringComparison.Ordinal)
+                ? $"Contract UID '{uid}' does not match the stored contract '{stored}' exactly."
                 : null;
-        }
 
         /// <summary>
         /// Multi-contract inputs must name distinct contracts, judged by the contract each one resolves to rather than

@@ -107,6 +107,16 @@ namespace VerifiedXCore.Models
         /// <summary>Called with the UID each time a header is read (tests count reads).</summary>
         internal static Action<string>? HeaderReadForTests;
 
+        /// <summary>For a proposal's spelling check, the same oldest document as GetSmartContractHeader.
+        /// Keep the owner only if balances are in the holder index. No code or ledger rows are needed here.</summary>
+        internal static (string? Uid, string? MovedOwner) ProposalReference(string uid)
+        {
+            HeaderReadForTests?.Invoke(uid);
+            var first = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.LedgerMoved, x.OwnerAddress }).FirstOrDefault();
+            return (first?.SmartContractUID, first?.LedgerMoved == true ? first.OwnerAddress : null);
+        }
+
         /// <summary>
         /// The contract's header: who holds it, whether it is changing hands, its code; not its ledger. A vault's ledger
         /// is a list inside its state document, one row a holder, and <see cref="GetSmartContractState"/> builds every row

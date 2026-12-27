@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Models;
 using VerifiedXCore.Privacy;
 using VerifiedXCore.Services;
@@ -41,7 +42,7 @@ namespace VerifiedXCore.Data
         private readonly long _height;
         private readonly Dictionary<string, bool> _paused = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string?> _creations = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string?> _inexact = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (string? Refusal, string? MovedOwner)> _references = new(StringComparer.Ordinal);
 
         /// <param name="height">The height of the block the proposal is for.</param>
         public ProposalPrecheck(long height) => _height = height;
@@ -116,6 +117,8 @@ namespace VerifiedXCore.Data
             // good (LedgerIntegrityRules.ContractUids), with the same look-up of each id, one indexed row an id.
             if (NamesAContractInAnotherSpelling(tx, facts) is { } inexact)
                 return inexact;
+            if (WithdrawalExceedsBalance(tx, facts))
+                return "its sender's vBTC balance does not cover the withdrawal";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && (facts.BridgeUnreadable ?? facts.BridgeNamesLockNotDrawn) is { } bridge)
@@ -152,11 +155,33 @@ namespace VerifiedXCore.Data
             {
                 if (uid == created) continue;
                 if (asked++ == MostNamedIdsAsked) return null;
-                if (!_inexact.TryGetValue(uid, out var refusal))
-                    _inexact[uid] = refusal = LedgerIntegrityRules.InexactReference(uid);
-                if (refusal != null) return refusal;
+                if (!_references.TryGetValue(uid, out var reference))
+                {
+                    var (stored, owner) = SmartContractStateTrei.ProposalReference(uid);
+                    _references[uid] = reference = (LedgerIntegrityRules.ReferenceSpelling(uid, stored), owner);
+                }
+                if (reference.Refusal != null) return reference.Refusal;
             }
             return null;
+        }
+
+        // The spelling check already established the stored UID, ledger format and owner. A single
+        // non-owner debit on a moved ledger needs one holder row. An owner may also have a deposit.
+        private bool WithdrawalExceedsBalance(Transaction tx, CandidateFacts facts)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
+                || facts.NamedUids.Length != 1 || facts.Dispatched.Function != "VBTCWithdrawalRequest()"
+                || facts.Dispatched.ContractUID is not { } uid || !_references.TryGetValue(uid, out var reference)
+                || reference.Refusal != null || string.IsNullOrEmpty(reference.MovedOwner)
+                || reference.MovedOwner == tx.FromAddress || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
+
+            foreach (var (key, amount) in facts.Debits)
+            {
+                if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.ContractUid != uid || key.Holder != tx.FromAddress) continue;
+                var id = VaultLedgerStore.EntryId(uid, tx.FromAddress);
+                return (VaultLedgerStore.Entries().FindById(id)?.Balance ?? 0M) < amount;
+            }
+            return false;
         }
 
         private string? CreationRefused(Transaction tx, CandidateFacts facts)
