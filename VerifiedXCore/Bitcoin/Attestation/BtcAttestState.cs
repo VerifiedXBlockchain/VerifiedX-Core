@@ -541,6 +541,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long UptoHeight { get; set; }
         public string? UptoId { get; set; }
+        /// <summary>When even one key's unordered payment list does not fit in a turn, check earlier
+        /// payments in change order. Keep progress in this second cursor until it catches Upto.</summary>
+        public long? RecheckHeight { get; set; }
+        public string? RecheckId { get; set; }
         /// <summary>Whether <see cref="ShortSats"/> and <see cref="BackingSats"/> hold the cover of the parts so far (none before the first).</summary>
         public bool Covered { get; set; }
     }

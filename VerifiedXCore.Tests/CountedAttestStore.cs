@@ -22,6 +22,8 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
         private long _withTransactions;
         private long _keyPaymentQueries;
+        private readonly ConcurrentDictionary<string, int> _scriptReads = new(StringComparer.Ordinal);
+        public int DistinctScripts => _scriptReads.Count;
         public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
 
         private CountedAttestStore() { }
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Tests
         {
             Interlocked.Exchange(ref _withTransactions, 0);
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
+            _scriptReads.Clear();
             _queries.Clear();
             _documents.Clear();
         }
@@ -86,6 +89,7 @@ namespace VerifiedXCore.Tests
                             if (test.Source.Contains(".Outputs[", StringComparison.Ordinal))
                             {
                                 Interlocked.Increment(ref _counts._keyPaymentQueries);
+                                _counts._scriptReads.AddOrUpdate(test.Parameters["0"].AsString, 1, (_, n) => n + 1);
                                 break;
                             }
                     var counted = DispatchProxy.Create<IBsonDataReader, CountingReader>();

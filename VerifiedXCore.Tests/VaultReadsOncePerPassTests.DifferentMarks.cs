@@ -11,9 +11,10 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task DifferentMarks_ShareTheKeyReads_AndFinishTheSameAcrossARestart(bool smallShare)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task DifferentMarks_ShareTheKeyReads_AndFinishTheSameAcrossARestart(bool smallShare, bool crowdedScript)
         {
             var prior = DevnetMatchHeights();
             var large = BtcWithdrawals.LargeVaultUnitsForTests;
@@ -36,6 +37,8 @@ namespace VerifiedXCore.Tests
                 // One kept payment for the last script is seen from every prefix. The others miss.
                 KeptAtHeight(vault, 1, Tip, last, 4_000);
                 KeptAtHeight(vault, 2, Tip, "0014" + new string('d', 40), 5_000);
+                if (crowdedScript)
+                    for (var n = 3; n <= 5; n++) KeptAtHeight(vault, n, Tip, last, 4_000 + n);
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
                 BtcWithdrawals.LargeVaultUnitsForTests = 1;
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
@@ -51,10 +54,14 @@ namespace VerifiedXCore.Tests
                     {
                         var row = BtcAttestStore.Withdrawal(refs[i])!;
                         Assert.Equal(VaultWithdrawalState.Waiting, row.State);
+                        // In the crowded case only the last reference needs a new script. Its
+                        // payment cursor comes first, so it gets the first part's allowance.
+                        var ahead = crowdedScript && i < refs.Length - 1;
+                        var prefix = ahead ? all : marks[i];
                         row.MatchMark = new MatchMark
                         {
                             Pass = height, Height = height, Since = height, Covered = true, ShortSats = long.MaxValue,
-                            KeyRows = marks[i].Count, KeyStamp = marks[i].Stamp, UptoHeight = height - 1, UptoId = "z"
+                            KeyRows = prefix.Count, KeyStamp = prefix.Stamp, UptoHeight = ahead ? height : height - 1, UptoId = "z"
                         };
                         row.TurnKey = BtcAttestStore.TurnKeyOf(height, row);
                         BtcAttestStore.SaveWithdrawal(row, null, reasonOnly: true);
@@ -67,6 +74,7 @@ namespace VerifiedXCore.Tests
                 List<string> Run(bool restart)
                 {
                     var history = new List<string>();
+                    var previous = refs.Select(r => BtcAttestStore.Withdrawal(r)!.MatchMark!).ToArray();
                     for (var part = 1; part <= 32; part++)
                     {
                         if (restart && part == 2)
@@ -81,7 +89,25 @@ namespace VerifiedXCore.Tests
                         finally { StateWriteContext.Clear(); }
                         Assert.Equal((long)all.Count, counts.Documents(BtcAttestStore.Scripts));
                         Assert.InRange(counts.KeyPaymentQueries, 0L, (long)marks.Count);
+                        Assert.Equal(counts.KeyPaymentQueries, (long)counts.DistinctScripts);
                         var rows = refs.Select(r => BtcAttestStore.Withdrawal(r)!).ToList();
+                        for (var i = 0; i < rows.Count; i++)
+                        {
+                            var old = previous[i];
+                            var now = rows[i].MatchMark!;
+                            Assert.True(now.KeyRows >= old.KeyRows);
+                            Assert.True(now.UptoHeight > old.UptoHeight || now.UptoHeight == old.UptoHeight
+                                && string.CompareOrdinal(now.UptoId, old.UptoId) >= 0);
+                            previous[i] = now;
+                        }
+                        if (part == 1 && crowdedScript)
+                        {
+                            Assert.Equal(1L, counts.KeyPaymentQueries);
+                            Assert.Equal(all.Count, rows.Last().MatchMark!.KeyRows);
+                            Assert.Equal(height - 1, rows.Last().MatchMark!.UptoHeight);
+                            Assert.Equal(0L, Newtonsoft.Json.Linq.JObject.FromObject(rows.Last().MatchMark!)["RecheckHeight"]?.ToObject<long>());
+                            Assert.All(rows, row => Assert.True(row.MatchMark!.Pass > 0));
+                        }
                         if (part == 1 && !smallShare)
                         {
                             Assert.Equal((long)marks.Count, counts.KeyPaymentQueries);
@@ -101,6 +127,7 @@ namespace VerifiedXCore.Tests
                         {
                             Assert.Null(r.TurnKey);
                             Assert.False(r.MatchMark!.Void);
+                            Assert.Null(Newtonsoft.Json.Linq.JObject.FromObject(r.MatchMark)["RecheckHeight"]?.ToObject<long?>());
                             Assert.Equal(all, (r.MatchMark.KeyRows, r.MatchMark.KeyStamp));
                         });
                         Assert.Empty(BtcAttestStore.FirstInTurns(1));
