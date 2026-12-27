@@ -157,7 +157,7 @@ namespace VerifiedXCore.BrowserWalletServices
                         state = held ? "waiting for its payment to be confirmed" : !pinned ? "waiting for coins" : says.NewestIsRelease ? "being given up, awaiting Bitcoin" : "awaiting Bitcoin",
                         amount = w.AmountSats / Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc,
                         feeRate = says.Pays ?? w.FeeRate,
-                        bitcoinTxid = w.HeldForTxid ?? says.NewestTxid,
+                        bitcoinTxid = held ? null : says.NewestTxid,
                         waitingFor = pinned ? null : w.WaitingReason,
                         canCancel = !pinned && !held,
                         canRaiseFee = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForPayment(says) && !says.LiveRelease,

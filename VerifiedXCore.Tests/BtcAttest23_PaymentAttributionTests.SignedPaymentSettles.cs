@@ -51,6 +51,15 @@ namespace VerifiedXCore.Tests
             {
                 Recorded(vault, request, payment);
                 if (_at.Count > 0) return;
+                await Register();
+                FrostPeerHttp.ShortHandlerForTests = new Answering(this);
+                Globals.ValidatorAddress = _signers[0].Address;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = _signers[0].Address, PublicKey = _signers[0].Pub, PrivateKey = "0" + _signers[0].Key.secret.ToString("x") });
+            }
+
+            /// <summary>The other holders register, each at an address of its own; again once they were not heard for many blocks.</summary>
+            public async Task Register()
+            {
                 for (var i = 1; i < 3; i++)
                 {
                     _at[$"10.0.9.{i}"] = _signers[i];
@@ -59,9 +68,6 @@ namespace VerifiedXCore.Tests
                     BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
                 }
                 VBTCValidatorRegistry.InvalidateCache();
-                FrostPeerHttp.ShortHandlerForTests = new Answering(this);
-                Globals.ValidatorAddress = _signers[0].Address;
-                AccountData.GetAccounts().InsertSafe(new Account { Address = _signers[0].Address, PublicKey = _signers[0].Pub, PrivateKey = "0" + _signers[0].Key.secret.ToString("x") });
             }
 
             /// <summary>This node's own record that it gave a share for the payment, with the coins it spends.</summary>
@@ -80,7 +86,7 @@ namespace VerifiedXCore.Tests
                     var holder = _of._at[request.RequestUri!.Host];
                     var asked = JObject.Parse(await request.Content!.ReadAsStringAsync(ct));
                     var (vault, txid, hash) = ((string)asked["SmartContractUID"]!, (string)asked["Txid"]!, (string)asked["RequestHash"]!);
-                    if (!_of._signed.Contains((txid, hash))) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{\"Success\":false}") };
+                    if (!_of._signed.Contains((txid, hash)) && !BtcPaymentBookingAttest.OwedTo(vault, txid).Contains(hash)) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{\"Success\":false}") };
                     var signature = VerifiedXCore.Services.SignatureService.CreateSignature(BtcPaymentBookingAttest.Message(vault, txid, hash), holder.Key, holder.Pub);
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new { Success = true, holder.Address, Signature = signature })) };
                 }
@@ -238,8 +244,13 @@ namespace VerifiedXCore.Tests
             await TheCarryBooks(node);
             PaidBy(payment, request, vault);
             Assert.Equal(before - 0.0003M, await Spendable(vault, _holder));
-            // The owner's own withdrawal was fixed on the coin the payment spent: refunded, and the owner carries nothing.
-            if (!movedAway) Assert.Equal((holder, owner + 0.0002M), (await Spendable(vault, _holder), await Spendable(vault, Minter)));
+            // The owner's own withdrawal was fixed on the coin the payment spent: refunded after its wait, and the owner carries nothing.
+            if (!movedAway)
+            {
+                Assert.Equal((holder, owner), (await Spendable(vault, _holder), await Spendable(vault, Minter)));
+                await Apply(Tip + BtcAttestRules.HeldForBookingBlocks + 1);
+                Assert.Equal((holder, owner + 0.0002M), (await Spendable(vault, _holder), await Spendable(vault, Minter)));
+            }
             Assert.Contains("already closed (Settled)", (await Verify(BtcPaymentBooking.Create(request, vault, IdOf(payment), Vouch(vault, IdOf(payment), request.Hash, Signers.Take(3)), onChain: true), Tip + 1)).Why);
         }
 
@@ -367,8 +378,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two equal requests of one requester, and one of them is paid. The holders' word is for the one they signed for, so the
-        /// payment books that one alone, once. Should they give it for the other, that one is settled and the first, whose coins the
-        /// payment took, is refunded at once: one payment closes one withdrawal, and one is debited.
+        /// payment books that one alone, once. Should they give it for the other, that one is settled, and the first, whose coins the
+        /// payment took, waits out its day for a payment of its own before it is refunded: one payment closes one withdrawal.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -389,6 +400,8 @@ namespace VerifiedXCore.Tests
             {
                 await Mine(Booking(second, second.Request.Hash));
                 PaidBy(first.Payment, second.Request, vault);
+                Assert.Equal((VaultWithdrawalState.Held, before), (Row(first.Request, vault).State, await Spendable(vault, _holder)));
+                await Apply(Row(first.Request, vault).HeldUntilVfxHeight!.Value + 1);
                 Assert.Equal(VaultWithdrawalState.Void, Row(first.Request, vault).State);
                 Assert.Equal(before + 0.0003M, await Spendable(vault, _holder));
                 return;
@@ -650,7 +663,7 @@ namespace VerifiedXCore.Tests
         /// Someone takes the coins of a stuck withdrawal for a request of its own to the same address and amount, and spends most of it
         /// on Bitcoin's miners. On a chain that has that request, the stuck one is refunded in the block that reports the payment, as
         /// before. After a rewind that lost it, the stuck one is held, no booking makes the payment its own, its holders' word or
-        /// not, and it is refunded in full: after the wait, or as soon as the request the payment was made for is back.
+        /// not, and it is refunded in full after the wait. The request the payment was made for is settled by its holders' word when it is back.
         /// </summary>
         [Theory]
         [InlineData(false, false)]
@@ -690,8 +703,13 @@ namespace VerifiedXCore.Tests
             Assert.Contains("more than the 154 sats", (await Verify(booking, Tip + 1)).Why);
             await Apply(Tip + 1, booking);
             Assert.Equal(VaultWithdrawalState.Held, Row(stuck, vault.Uid).State);
-            if (takerIsBack) { await Mine(take); PaidBy(payment, take, vault.Uid); }
-            else await Apply(Row(stuck, vault.Uid).HeldUntilVfxHeight!.Value + 1);
+            if (takerIsBack)
+            {
+                await Mine(take);
+                await Mine(BtcPaymentBooking.Create(take, vault.Uid, IdOf(payment), Vouch(vault.Uid, IdOf(payment), take.Hash, Signers), onChain: true));
+                PaidBy(payment, take, vault.Uid);
+            }
+            await Apply(Row(stuck, vault.Uid).HeldUntilVfxHeight!.Value + 1);
             Assert.Equal(VaultWithdrawalState.Void, Row(stuck, vault.Uid).State);
             Assert.Equal(before + 0.005M, await Spendable(vault.Uid, _holder));
         }

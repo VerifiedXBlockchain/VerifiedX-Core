@@ -49,6 +49,7 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.ScUID, false);
             c.EnsureIndex(x => x.WithdrawalRequestHash, false);
             c.EnsureIndex(x => x.VaultUID, false);
+            c.EnsureIndex(x => x.BtcTxId, false);
             c.EnsureIndex("RequestInAnySpelling", SpellingIndexExpression);
             return c;
         }
@@ -148,6 +149,27 @@ namespace VerifiedXCore.Bitcoin.Models
             try { return Coll()?.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash).ToList() ?? new(); }
             catch { return new(); }
         }
+
+        /// <summary>
+        /// The Bitcoin transactions this validator holds a record of having signed for a withdrawal request on a vault. Throws when the
+        /// records cannot be read, for a caller to whom "none" is a verdict.
+        /// </summary>
+        public static List<FrostSignedWithdrawalEvidence> SignedFor(string withdrawalRequestHash, string scUID)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            return c.Find(DbQuery.EQ(nameof(WithdrawalRequestHash), withdrawalRequestHash)).ToList().Where(e => e.IsOfVault(scUID)).ToList();
+        }
+
+        /// <summary>The withdrawal requests on a vault this validator gave its share of <paramref name="btcTxId"/> for. Throws when the records cannot be read.</summary>
+        public static List<string> RequestsSignedWith(string btcTxId, string scUID)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            return c.Find(DbQuery.EQ(nameof(BtcTxId), btcTxId.Trim().ToLowerInvariant())).ToList().Where(e => e.IsOfVault(scUID))
+                .Select(e => e.WithdrawalRequestHash).Distinct(StringComparer.Ordinal).OrderBy(h => h, StringComparer.Ordinal).ToList();
+        }
+
+        private bool IsOfVault(string scUID) =>
+            string.Equals(VaultUID, scUID, StringComparison.Ordinal) || string.Equals(FROST.FrostSigningAuthorization.VaultOf(ScUID), scUID, StringComparison.Ordinal);
 
         /// <summary>Whether a recorded reference may name the same payment of the same vault as <paramref name="reference"/>.</summary>
         internal static bool SamePayment(string? recorded, string reference)

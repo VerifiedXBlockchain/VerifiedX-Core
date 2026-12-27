@@ -1,0 +1,321 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using NBitcoin;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using BtcTx = NBitcoin.Transaction;
+using VfxTx = VerifiedXCore.Models.Transaction;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// After a rewind several withdrawals of a vault can have payments signed on the chain that was left: equal ones, ones mined again
+    /// on each other's coins, one that comes back later than the other's payment. From SignedPaymentSettlesHeight each payment
+    /// settles the withdrawal it was signed for, or one it pays the same, and no withdrawal is refunded while its own
+    /// payment is still to come: as many are debited as Bitcoin paid.
+    /// </summary>
+    public partial class BtcAttest23_PaymentAttributionTests
+    {
+        private static BtcTx NewestPaymentOf(VfxTx request, string vault) => BtcTx.Parse(Row(request, vault).Pins.Last(p => !p.Dead).TxHex, Network.Main);
+        private static List<string> CoinsOf(BtcTx tx) => tx.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N)).ToList();
+
+        private VfxTx Asks(V who, string vault, decimal amount, long feeRate) => SignedBy(who, who.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+            new { Function = "VBTCWithdrawalRequest()", ContractUID = vault, BTCAddress = BtcDest, Amount = amount, FeeRate = feeRate, UniqueId = Guid.NewGuid().ToString("N") });
+
+        private async Task CoinArrives(string vaultAddress, long sats = 100_000)
+        {
+            await MineAndReport(Pay(BitcoinAddress.Create(vaultAddress, Network.Main).ScriptPubKey, sats));
+            BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+        }
+
+        /// <summary>
+        /// A withdrawal loses its raise in a rewind, and its payment confirms at the raised fee; an equal withdrawal of the vault has a
+        /// transaction at that fee, or asks for it after the payment. The payment is not taken for the equal one: that left the
+        /// first to be refunded, and the equal one's own payment with nothing to settle. The holders' word settles each by its own.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnEqualWithdrawal_DoesNotTakeThePaymentOfAHeldOne(bool askedBefore)
+        {
+            using var node = new Settling(Signers);
+            var (vault, _, of) = await EqualRequestsWhoseRaisesAreGone(node, 2);
+            var first = of[0];
+            VfxTx equal;
+            if (askedBefore) await Mine(of[1].Raise);
+            var before = await Spendable(vault, _holder);
+            await MineAndReport(first.Payment);
+            if (askedBefore) equal = of[1].Request;
+            else
+            {
+                await MineStored(Transfer(vault, 0.0003M));
+                equal = await Mine(Asks(_holder, vault, 0.0003M, 40));
+            }
+            Assert.Equal(VaultWithdrawalState.Held, Row(first.Request, vault).State);
+            Assert.Equal(VaultWithdrawalState.Pinned, Row(equal, vault).State);
+            Assert.Null(BtcAttestStore.Payment(IdOf(first.Payment), vault)!.ClaimedByRef);
+            Assert.Equal(before, await Spendable(vault, _holder));
+
+            var own = NewestPaymentOf(equal, vault);
+            await MineAndReport(own);
+            PaidBy(own, equal, vault);
+            Assert.Null(Row(equal, vault).UnowedPaymentTxids);
+            await TheCarryBooks(node);
+            PaidBy(first.Payment, first.Request, vault);
+            Assert.Equal(before, await Spendable(vault, _holder));
+        }
+
+        /// <summary>
+        /// Two signed withdrawals are mined again in the other order, so each is fixed on the coin the other's payment spends. When the first
+        /// payment confirms, the withdrawal whose coin it took is not refunded: its own payment is still to come. That may
+        /// be at the end of its wait, which then goes on for as long again. Of equal ones each is settled by the payment signed for it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoWithdrawalsFixedOnEachOthersCoins_AreEachPaidByTheirOwnPayment(bool equal)
+        {
+            using var node = new Settling(Signers);
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            await CoinArrives(vault.Address);
+            await MineStored(Transfer(vault.Uid, 0.0001M));                                       // the holder has 0.0006
+            var slot = await Snapshot();
+            var one = await MineStored(equal ? RequestTx(vault.Uid, 0.0003M) : OwnersRequest(vault.Uid, 0.0002M));
+            var two = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            if (equal) foreach (var r in new[] { one, two }) await MineStored(Raise(vault.Uid, r.Hash, 40));
+            var (paysOne, paysTwo) = (NewestPaymentOf(one, vault.Uid), NewestPaymentOf(two, vault.Uid));
+            foreach (var (r, p) in new[] { (one, paysOne), (two, paysTwo) }) node.Recorded(vault.Uid, r, p);
+            await Restore(slot);
+            await MineStored(two);
+            await MineStored(one);
+            await node.HoldersSigned(vault.Uid, one, paysOne);
+            await node.HoldersSigned(vault.Uid, two, paysTwo);
+            Assert.Equal(CoinsOf(paysOne), Row(two, vault.Uid).Pins.Single().Inputs);
+            var (holder, owner) = (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter));
+
+            await MineAndReport(paysOne);
+            Assert.Equal(VaultWithdrawalState.Held, Row(two, vault.Uid).State);
+            if (equal) await TheCarryBooks(node);
+            PaidBy(paysOne, one, vault.Uid);
+            Assert.Equal((holder, owner), (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter)));
+
+            var until = Row(two, vault.Uid).HeldUntilVfxHeight!.Value;
+            await AdvanceTo(until - 1);
+            await MineAndReport(paysTwo);
+            if (equal)
+            {
+                Assert.Equal(until + BtcAttestRules.HeldForBookingBlocks, Row(two, vault.Uid).HeldUntilVfxHeight);
+                await Apply(until + 1);
+                Assert.Equal(VaultWithdrawalState.Held, Row(two, vault.Uid).State);
+                await node.Register();
+                await TheCarryBooks(node);
+            }
+            PaidBy(paysTwo, two, vault.Uid);
+            Assert.Equal((holder, owner), (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter)));
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Empty(SignedRequestCarry.Held());
+        }
+
+        /// <summary>
+        /// A withdrawal is not back on the chain when its payment confirms, and an equal one, the only one open, is settled by it. That one's
+        /// own payment then confirms as well: it is kept for the withdrawal that is not back, and settles it when it is mined
+        /// again, or is booked for it when no block takes it any more. It was noted as owed to nobody, and the other one
+        /// was paid without a debit, or stayed fixed on coins for good.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWithdrawalSettledByAnEqualOnesPayment_LeavesItsOwnToThatOne(bool tooOldForABlock)
+        {
+            using var node = new Settling(Signers);
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            await CoinArrives(vault.Address);
+            await MineStored(Transfer(vault.Uid, 0.0001M));
+            var slot = await Snapshot();
+            var here = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            var late = RequestTx(vault.Uid, 0.0003M, ageSeconds: tooOldForABlock ? LedgerIntegrityRules.AgedRequestMaxAgeSeconds + 600 : 0);
+            var (mined, whyNot) = await TransactionValidatorService.VerifyTX(late, false, true, false, null, false, Tip + 1, late.Timestamp + 5);
+            Assert.True(mined, whyNot);
+            await Apply(Tip + 1, late);
+            BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+            var (paysHere, paysLate) = (NewestPaymentOf(here, vault.Uid), NewestPaymentOf(late, vault.Uid));
+            node.Recorded(vault.Uid, here, paysHere);
+            node.Recorded(vault.Uid, late, paysLate);
+            await Restore(slot);
+            await MineStored(here);
+            await node.HoldersSigned(vault.Uid, late, paysLate);
+            var holder = await Spendable(vault.Uid, _holder);
+
+            await MineAndReport(paysLate);
+            PaidBy(paysLate, here, vault.Uid);
+            Assert.False(SignedRequestCarry.MayStillPay(late.Hash, vault.Uid));                     // it settled the other
+            await MineAndReport(paysHere);
+            Assert.Null(BtcAttestStore.Payment(IdOf(paysHere), vault.Uid)!.ClaimedByRef);
+            Assert.Null(Row(here, vault.Uid).UnowedPaymentTxids);
+            if (tooOldForABlock) Assert.Equal(1, Read(await TheCarryBooks(node)).V);
+            else await Mine(late);
+            PaidBy(paysHere, late, vault.Uid);
+            PaidBy(paysLate, here, vault.Uid);
+            Assert.Equal(holder - 0.0003M, await Spendable(vault.Uid, _holder));
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Empty(SignedRequestCarry.Held());
+        }
+
+        /// <summary>
+        /// A payment signed on a chain that was left, that spends more on Bitcoin's miners than a request's own fee rate allows, does not
+        /// settle that request though it pays its address and amount: its requester never signed for that fee.
+        /// </summary>
+        [Theory]
+        [InlineData(1, false)]
+        [InlineData(2_999, false)]
+        [InlineData(3_000, true)]
+        public async Task ARequestWithoutATransaction_TakesNoPaymentThatCostsMoreThanItsFeeRate(long asks, bool taken)
+        {
+            using var node = new Settling(Signers);
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await MineAndReport(Pay(vault.Script, 2_000_000));
+            await Mine(Transfer(vault.Uid, 0.005M));
+            var coin = BtcAttestStore.CoinsOf(vault.Uid).Single().Outpoint;
+            var payment = PaymentOf(new[] { coin }, 2_000_000, vault.Script, 500_000, BtcCanonicalWithdrawal.VSize(1) * 3_000);
+            await MineAndReport(payment);
+            var before = await Spendable(vault.Uid, _holder);
+            var request = await Mine(Asks(_holder, vault.Uid, 0.005M, asks));
+            Assert.Equal(before - 0.005M, await Spendable(vault.Uid, _holder));
+            if (taken) { PaidBy(payment, request, vault.Uid); return; }
+            Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);
+            Assert.Null(BtcAttestStore.Payment(IdOf(payment), vault.Uid)!.ClaimedByRef);
+        }
+
+        /// <summary>
+        /// The rewind leaves the request where it is and takes away the coin it was fixed on, so nothing of it is removed and no
+        /// validator holds it. It is cancelled or runs out on the new chain and is refunded, then its payment confirms: the validators
+        /// that signed book it from their records, and its requester is debited again.
+        /// </summary>
+        [Theory]
+        [InlineData("cancelled")]
+        [InlineData("expired")]
+        [InlineData("paid before the rewind")]
+        public async Task ARequestTheRewindDidNotRemove_IsBookedByThoseWhoSignedItsPayment(string how)
+        {
+            using var node = new Settling(Signers);
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            await MineStored(OwnersRequest(vault.Uid, 0.0002M));                                  // takes the only coin
+            var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            Assert.Equal(VaultWithdrawalState.Waiting, Row(request, vault.Uid).State);
+            var slot = await Snapshot();
+            var coinAt = await MineAndReport(Pay(vault.Script, 100_000));
+            BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+            var payment = NewestPaymentOf(request, vault.Uid);
+            node.Recorded(vault.Uid, request, payment);
+            var paidAt = 0L;
+            if (how == "paid before the rewind")
+            {
+                paidAt = await MineAndReport(payment);
+                BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+            }
+            await Restore(slot);
+            await node.HoldersSigned(vault.Uid, request, payment);
+            Assert.Empty(SignedRequestCarry.Held());
+            var holder = await Spendable(vault.Uid, _holder);
+            if (how == "expired") for (var i = 0; i < 3 && Row(request, vault.Uid).State == VaultWithdrawalState.Waiting; i++) await Apply(Tip + 400);
+            else await MineStored(Cancellation(vault.Uid, request));                              // in another validator's block
+            Assert.Equal(holder + 0.0003M, await Spendable(vault.Uid, _holder));
+
+            await ReportAgain(coinAt);
+            if (paidAt > 0) await ReportAgain(paidAt); else await MineAndReport(payment);
+            await TheCarryBooks(node);
+            PaidBy(payment, request, vault.Uid);
+            Assert.Equal(holder, await Spendable(vault.Uid, _holder));
+        }
+
+        /// <summary>
+        /// A second rewind removes the booking that settled a withdrawal, with the raise it carried, which had been let go. The validators
+        /// that signed hold the raise again from the booking, and book the payment again.
+        /// </summary>
+        [Fact]
+        public async Task ASecondRewindThatRemovesABooking_BooksItAgain_WithTheRaiseItCarried()
+        {
+            using var node = new Settling(Signers);
+            var (vault, request, raise, payment) = await ARaiseARewindRemoved(2 * 3_600);
+            await node.HoldersSigned(vault, request, payment);
+            var slot = await Snapshot();
+            var before = await Spendable(vault, _holder);
+            var paidAt = await MineAndReport(payment);
+            BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
+            var first = await TheCarryBooks(node);
+            await SignedRequestCarry.ResubmitDueAsync();
+            Assert.Empty(SignedRequestCarry.Held());
+
+            await Restore(slot);
+            Assert.Contains(SignedRequestCarry.Held(), h => h.TxHash == raise.Hash);
+            await ReportAgain(paidAt);
+            Assert.Equal(VaultWithdrawalState.Held, Row(request, vault).State);
+            Assert.Equal(Read(first).Raise, Read(await TheCarryBooks(node)).Raise);
+            PaidBy(payment, request, vault);
+            Assert.Equal(before, await Spendable(vault, _holder));
+        }
+
+        /// <summary>
+        /// The raise is on this chain, and the payment signed at its rate spends more coins than the withdrawal has here, so it pays
+        /// less. The chain has the raised rate itself: the payment is booked without the raise beside it, up to that rate.
+        /// </summary>
+        [Fact]
+        public async Task ARaiseThatIsOnTheChain_CoversAPaymentOnMoreCoins()
+        {
+            using var node = new Settling(Signers);
+            var vault = await StoredChainWithAVaultTheValidatorsHold();
+            await CoinArrives(vault.Address);
+            var request = await MineStored(RequestTx(vault.Uid, 0.0003M));
+            await MineStored(Raise(vault.Uid, request.Hash, 40));
+            var coins = BtcAttestStore.CoinsOf(vault.Uid).Select(c => c.Outpoint).OrderBy(o => o, StringComparer.Ordinal).ToList();
+            Assert.Equal(2, coins.Count);
+            BtcTx Signed(long aboveSats) => PaymentOf(coins, 200_000, vault.Script, 30_000, BtcCanonicalWithdrawal.VSize(2) * 40 + aboveSats);
+            var payment = Signed(0);
+            await node.HoldersSigned(vault.Uid, request, payment);
+            var before = await Spendable(vault.Uid, _holder);
+            // At its first rate it would be the withdrawal's own; at the raised one alone it is not.
+            var row = Row(request, vault.Uid);
+            row.Pins.RemoveAt(0);
+            BtcAttestStore.SaveWithdrawal(row);
+
+            await MineAndReport(payment);
+            Assert.Equal(VaultWithdrawalState.Held, Row(request, vault.Uid).State);
+            Assert.Null(Read(await TheCarryBooks(node)).Raise);
+            PaidBy(payment, request, vault.Uid);
+            Assert.Equal(before, await Spendable(vault.Uid, _holder));
+        }
+
+        /// <summary>
+        /// A validator that cannot read its signing records takes no cancellation: "none" from a failed read would refund a
+        /// withdrawal it signed a payment for. The wallet's own cancellation is refused before it is sent, with the reason.
+        /// </summary>
+        [Fact]
+        public async Task ACancellation_IsNotTaken_WhileTheSigningRecordsCannotBeRead()
+        {
+            using var node = new Settling(Signers);
+            var (vault, request, payment) = await ASignedRequestThatWaitsForCoins(node);
+            var cancel = Cancellation(vault, request);
+            AccountData.GetAccounts().InsertSafe(new Account { Address = _holder.Address, PublicKey = _holder.Pub, PrivateKey = "0" + _holder.Key.secret.ToString("x") });
+            var (sent, why) = await VerifiedXCore.Bitcoin.Services.VBTCService.CancelWithdrawal(vault, _holder.Address, request.Hash);
+            Assert.False(sent);
+            Assert.Contains("may still confirm", why);
+            Assert.Empty(TransactionData.GetPool().FindAll());
+
+            var records = DbContext.DB_vBTC.GetCollection(FrostSignedWithdrawalEvidence.CollectionName);
+            foreach (var record in records.FindAll().ToList()) { record["Timestamp"] = "not a time"; records.Update(record); }
+            Assert.Contains("cannot read just now", MempoolEvictionUtility.SenderLimitRefusal(cancel));
+            records.DeleteAll();                                                                  // it signed nothing: taken
+            Assert.Null(MempoolEvictionUtility.SenderLimitRefusal(cancel));
+        }
+    }
+}

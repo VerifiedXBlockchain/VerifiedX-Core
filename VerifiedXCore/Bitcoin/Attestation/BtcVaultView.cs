@@ -243,10 +243,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ExpiresAtVfxHeight = row.State != VaultWithdrawalState.Waiting ? (long?)null
                     : BtcWithdrawals.ExpiresAtVfxHeight(row),
                 WaitingFor = row.State == VaultWithdrawalState.Waiting || held ? row.WaitingReason : null,
-                // For one held for the payment that took its coins: refunded after this block unless that payment is booked as its own.
+                // For one whose coins a payment took that was signed before the chain was rewound: refunded after this block unless a payment settles it.
                 RefundedAfterVfxHeight = row.HeldUntilVfxHeight,
                 ClosedBecause = open || row.State == VaultWithdrawalState.Settled ? null : row.WaitingReason,
-                BitcoinTxid = row.SettledTxid ?? row.HeldForTxid ?? says.NewestTxid,
+                BitcoinTxid = held ? null : row.SettledTxid ?? says.NewestTxid,
                 row.SettledTxid,
                 ClosedAtVfxHeight = open ? (long?)null : row.ClosedAtVfxHeight,
                 CanCancel = row.State == VaultWithdrawalState.Waiting && !row.IsBridgeExit && !row.IsSweep,
@@ -292,7 +292,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return $"{what} is paid by Bitcoin transaction {says.NewestTxid}, fixed by the chain. The vault's signers sign and broadcast it on their own, and it completes when Bitcoin has confirmed it {BtcAttestRules.Depth} times. Nothing needs to be done."
                         + (row.IsBridgeExit ? "" : " If it is not confirming, its requester can raise the fee, or give the withdrawal up and have the vBTC back (a release).");
                 case VaultWithdrawalState.Held:
-                    return $"{what}'s coins were spent by Bitcoin transaction {row.HeldForTxid}, which pays its destination and may be its payment, signed before the chain was rewound. If the vault's signers confirm that, it is completed; if not, the vBTC is returned to its requester after block {row.HeldUntilVfxHeight}. Nothing needs to be done.";
+                    return $"{what}'s coins were spent by Bitcoin transaction {row.HeldForTxid}, which the vault's signers signed before the chain was rewound, for it or for another withdrawal. If they confirm a payment they signed for this one, it is completed; if not, the vBTC is returned to its requester after block {row.HeldUntilVfxHeight}. Nothing needs to be done.";
                 case VaultWithdrawalState.Settled:
                     return $"{what} was paid by Bitcoin transaction {row.SettledTxid}.";
                 case VaultWithdrawalState.Released:
@@ -330,7 +330,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case VaultWithdrawalState.Waiting:
                     return (false, "", "", $"{WaitingForPinMarker} {summary}");
                 case VaultWithdrawalState.Held:
-                    return (false, "", row.HeldForTxid ?? "", $"{VBTCService.AwaitingConfirmationMarker} {summary}");
+                    return (false, "", "", $"{VBTCService.AwaitingConfirmationMarker} {summary}");
                 default:
                     return (false, "", "", summary);
             }

@@ -313,10 +313,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         Released = 6,
         /// <summary>
-        /// From Globals.SignedPaymentSettlesHeight: its coins were spent by a payment the chain never fixed that pays its destination
-        /// and amount, and may be the one its key holders signed for it on a chain that was left. Not refunded yet: a payment
-        /// booking settles it with that payment, and without one it is closed (Void) and refunded once
-        /// <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins.
+        /// From Globals.SignedPaymentSettlesHeight: its coins were spent by a payment the chain never fixed, so signed on a chain that was
+        /// left: for this withdrawal, or for another one, and then its own, signed there too, may still confirm. Not refunded yet:
+        /// its own payment settles it, by what it pays or by a payment booking, and without one it is closed (Void) and
+        /// refunded once <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins.
         /// </summary>
         Held = 7,
     }
@@ -326,8 +326,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         public string Txid { get; set; } = "";
         /// <summary>
-        /// From Globals.VaultAccountingV3Height: true when the pin is a Bitcoin transaction the chain did not fix for the row,
-        /// that paid it (BtcWithdrawals.SettleByPayment); its rate is the requested one. Null otherwise and before the height.
+        /// From Globals.VaultAccountingV3Height or Globals.SignedPaymentSettlesHeight, whichever is first: true when the pin is a Bitcoin transaction the chain did not fix for the row,
+        /// that paid it (BtcWithdrawals.SettleByPayment); its rate is the requested one. Null otherwise and before them.
         /// </summary>
         public bool? ByUnfixedPayment { get; set; }
         /// <summary>The unsigned transaction without witness data: what the vault's signers sign.</summary>
@@ -463,7 +463,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long OwnVaultFeeSats { get; set; }
         /// <summary>For a held withdrawal (<see cref="VaultWithdrawalState.Held"/>): the last block a booking may settle it in; it is refunded at the start of the next. Null for any other row.</summary>
         public long? HeldUntilVfxHeight { get; set; }
-        /// <summary>For a held withdrawal: the Bitcoin transaction that took its coins and may be its payment. Null for any other row.</summary>
+        /// <summary>For a held withdrawal: the Bitcoin transaction that took its coins, its own payment or another's. Null for any other row.</summary>
         public string? HeldForTxid { get; set; }
         public long LastModifiedHeight { get; set; }
     }
@@ -588,6 +588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A vault's kept payments still claimable are read without the vault's older ones, which are kept for good.
             try { payments.EnsureIndex(PaymentSeenIndexName, PaymentSeenIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and height index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            payments.EnsureIndex(x => x.SeenAtVfxHeight);
             payments.EnsureIndex(x => x.BitcoinHeight);
             payments.EnsureIndex(x => x.LastModifiedHeight);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
@@ -1309,6 +1310,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         public static List<VaultPaymentRow> PaymentsOf(string scUID, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(x => x.SmartContractUID == scUID).ToList();
+
+        /// <summary>
+        /// Every vault's kept payments seen at or above <paramref name="seenFrom"/> that settled nothing yet and are on Bitcoin, the
+        /// oldest first.
+        /// </summary>
+        public static List<VaultPaymentRow> UnclaimedPaymentsSeenSince(long seenFrom) =>
+            Db.GetCollection<VaultPaymentRow>(Payments).Find(DbQuery.GTE(nameof(VaultPaymentRow.SeenAtVfxHeight), seenFrom))
+                .Where(x => x.ClaimedByRef == null && !x.Dropped)
+                .OrderBy(x => x.SeenAtVfxHeight).ThenBy(x => x.Id, StringComparer.Ordinal).ToList();
 
         /// <summary>
         /// The index on a kept payment's vault and the VFX height it was seen at: the vault UID (at most 200 characters,

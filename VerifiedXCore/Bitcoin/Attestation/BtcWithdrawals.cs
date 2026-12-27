@@ -133,7 +133,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         {
                             VaultWithdrawalState.Waiting => null,
                             VaultWithdrawalState.Pinned => "This withdrawal's Bitcoin transaction is fixed and may already be signed, so it cannot be cancelled. It completes when Bitcoin confirms it.",
-                            VaultWithdrawalState.Held => $"Bitcoin transaction {row.HeldForTxid} may have paid this withdrawal, so it cannot be cancelled. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm that payment.",
+                            VaultWithdrawalState.Held => $"Bitcoin transaction {row.HeldForTxid}, signed before the chain was rewound, spent this withdrawal's coins, and a payment signed for it then may have confirmed or still confirm, so it cannot be cancelled. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm one.",
                             _ => $"This withdrawal is already closed ({row.State}).",
                         };
                     }
@@ -417,18 +417,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!answered && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
                         {
                             var (inputs, inputSats) = SpendsOf(spend.Txid, coin.SmartContractUID, effects);
-                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
-                            if (paid != null)
+                            var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, coins: inputs.Count);
+                            if (paid != null && !LeftToItsHolders(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db))
                             {
                                 answered = true;
                                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs, inputSats, spend.Outputs, paid, report, vfxHeight, db);
                                 continue;
                             }
-                            if (MayBeItsPayment(row, spend, inputs, inputSats, vfxHeight, db))
-                            {
-                                HoldForBooking(row, spend.Txid, vfxHeight, db);
-                                continue;
-                            }
+                        }
+                        if (TakenByAPaymentNeverFixed(row, spend.Txid, effects, vfxHeight, db))
+                        {
+                            HoldForBooking(row, spend.Txid, vfxHeight, db);
+                            continue;
                         }
                         foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
                             pin.Dead = true;
@@ -458,13 +458,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Bitcoin shows a transaction of a withdrawal that did not hold the coin it spends: one voided by a spend that a
         /// Bitcoin reorganisation later dropped (#262). A withdrawal still open is paid by it, and settled: its other
         /// transactions' coins are freed, so no validator signs them. One already paid or closed was paid again from the
-        /// vault: nothing was owed for it, and the payment is recorded on it (<see cref="VaultWithdrawalRow.UnowedPaymentTxids"/>).
+        /// vault: nothing was owed for it, and the payment is recorded on it (<see cref="VaultWithdrawalRow.UnowedPaymentTxids"/>), unless
+        /// what paid it may have been an equal withdrawal's.
         /// A transaction of no row at all pays the open row it matches, or is kept for one (payment attribution).
         /// </summary>
         private static void ShownWithoutAHolder(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db,
             Dictionary<string, long>? unmatched = null)
         {
             var ofARow = false;
+            var owedToAnother = false;
             // Only a row with a pin of this transaction can match: those are read through the pin index (not every row of
             // the vault, in every state, once for each coin a transaction spends), and walked as before, state by state in
             // the enum's order, each state's rows as they stand when it is reached, by reference.
@@ -515,6 +517,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         NothingToWrite(row);
                         continue;
                     }
+                    // Settled by a payment the chain never fixed, taken for it by what that pays: it may have been signed for an equal withdrawal
+                    // that was not back yet, and this one, its own, is owed to that one instead (from SignedPaymentSettlesHeight).
+                    if (vfxHeight >= Globals.SignedPaymentSettlesHeight && row.State == VaultWithdrawalState.Settled && !row.IsBridgeExit && !row.IsSweep
+                        && row.Pins.Any(p => p.Txid == row.SettledTxid && p.ByUnfixedPayment == true))
+                    {
+                        owedToAnother = true;
+                        continue;
+                    }
                     row.UnowedPaymentTxids ??= new List<string>();
                     if (row.UnowedPaymentTxids.Contains(spend.Txid, StringComparer.Ordinal))
                     {
@@ -526,7 +536,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ErrorLogUtility.LogError($"UNOWED PAYMENT: vault {row.SmartContractUID} paid withdrawal {row.Ref}{(row.IsBridgeExit ? $" (bridge exit {row.ExitBurnHash})" : "")} again: Bitcoin transaction {spend.Txid} confirmed after it was {row.State}{(row.SettledTxid != null ? $" by {row.SettledTxid}" : "")}. {pin.DestinationSats} sats left the vault for nothing owed.",
                         "BtcWithdrawals.ShownWithoutAHolder()");
                 }
-            if (!ofARow)
+            if (!ofARow || owedToAnother)
                 AttributeSpend(coin, spend, effects, report, vfxHeight, db, unmatched);
         }
 

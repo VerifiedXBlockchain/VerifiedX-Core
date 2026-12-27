@@ -77,10 +77,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var signed = FrostSignedWithdrawalEvidence.AllFor(requestHash).Any(e =>
                 string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal)
                 && string.Equals(e.BtcTxId, txid, StringComparison.OrdinalIgnoreCase));
+            if (!signed && VBTCService.NextBlockHeight >= Globals.SignedPaymentSettlesHeight)
+                try { signed = OwedTo(scUID, txid).Contains(requestHash, StringComparer.Ordinal); } catch { } // its records cannot be read: no word
             if (!signed) return null;
             // Signed as the holder: after it stops validating, it has no validator address to sign with.
             var signature = VerifiedXCore.Services.SignatureService.AddressSignature(me, Message(scUID, txid, requestHash));
             return string.IsNullOrEmpty(signature) || signature == "ERROR" ? null : new BtcPaymentBooking.Attestation { ValidatorAddress = me, Signature = signature };
+        }
+
+        /// <summary>
+        /// The requests this chain has not paid, on it or not, that a payment this validator gave its share for is owed to: the one it signed it for, or,
+        /// where another payment settled that one, the one it signed that other for. The chain takes a payment for a withdrawal it
+        /// pays by destination and amount, so of two equal withdrawals one can be settled by the other's payment while the
+        /// other is not back on the chain yet: each is then paid by the other's. Throws when its records cannot be read.
+        /// </summary>
+        internal static List<string> OwedTo(string scUID, string txid)
+        {
+            var owed = new List<string>();
+            var asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var next = new Queue<string>(new[] { txid });
+            while (next.TryDequeue(out var payment))
+            {
+                if (!asked.Add(payment)) continue;
+                foreach (var requestHash in FrostSignedWithdrawalEvidence.RequestsSignedWith(payment, scUID))
+                    if (BtcVaultView.Row(scUID, requestHash) is { State: VaultWithdrawalState.Settled } settled) next.Enqueue(settled.SettledTxid ?? payment);
+                    else if (!owed.Contains(requestHash, StringComparer.Ordinal)) owed.Add(requestHash);
+            }
+            return owed;
         }
 
         /// <summary>POST /frost/booking/attest: this validator's attestation for the request in the body, from its own record.</summary>
