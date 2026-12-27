@@ -868,9 +868,19 @@ namespace VerifiedXCore.Tests
             var none = CheckpointAccumulator.FoldsForTests;
             Start(Gate + 22);
             Assert.Equal(none, CheckpointAccumulator.FoldsForTests);
+            // Moving the gate back above this checkpoint restores the old account spelling.
+            // This changes the format of every cached account, including the ones left untouched.
             Checkpoint(Gate + 30);
             Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
-            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
+
+            // Now below the gate, the next update again uses the kept value without a fold or rebuild.
+            At(Gate + 31, () => { var a = Account("xA016"); a.Nonce = 78; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 32);
+            Checkpoint(Gate + 40);
+            Assert.Equal(none, CheckpointAccumulator.FoldsForTests);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+            Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
         }
 
         /// <summary>

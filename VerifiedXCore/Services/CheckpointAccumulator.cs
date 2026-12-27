@@ -148,8 +148,11 @@ namespace VerifiedXCore.Services
         internal static long RowsVisitedForTests;
         internal static long ElementsVisitedForTests;
         internal static long KeysReadAloneForTests;
-        /// <summary>Raised when the canonical form of a row changes: a value of another format is built whole again.</summary>
-        private const int Format = 1;
+        /// <summary>
+        /// Local cache format. Uppercase account keys change the canonical row. Rebuild once when
+        /// crossing the fold height or when a changed activation puts the next checkpoint below it.
+        /// </summary>
+        private static int FormatAt(long height) => height >= Globals.CheckpointFoldHeight ? 2 : 1;
         private const string ElementDomain = "VFX_CHECKPOINT_ELEMENT_V1";
 
         /// <summary>The collections hashed whole at each checkpoint rather than kept: bounded, or written without a write height.</summary>
@@ -748,7 +751,7 @@ namespace VerifiedXCore.Services
         private static BsonDocument MetaDoc(BigInteger value, long count, long through = -1, string throughHash = "", bool updating = true) => new()
         {
             ["_id"] = 1,
-            ["Format"] = Format,
+            ["Format"] = FormatAt(through),
             ["Through"] = through,
             ["ThroughHash"] = throughHash,
             ["Updating"] = updating,
@@ -777,7 +780,7 @@ namespace VerifiedXCore.Services
         private static string? NotUsable(BsonDocument? meta, long checkpoint)
         {
             if (meta == null) return "none is kept";
-            if (meta["Format"].AsInt32 != Format) return "it is of another format";
+            if (meta["Format"].AsInt32 != FormatAt(checkpoint)) return "it is of another format";
             if (meta["Updating"].AsBoolean) return "an update of it did not finish";
             var through = meta["Through"].AsInt64;
             if (through < 0 || through > checkpoint) return $"it was brought to block {through}";
