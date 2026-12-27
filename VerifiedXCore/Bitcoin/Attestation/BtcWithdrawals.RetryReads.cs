@@ -699,9 +699,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // Count once in the same interval as the figures. A request can read the keys before it needs the figures.
         private static void ChargeVaultKeys(string scUID, long vfxHeight, LiteDatabase? db)
         {
-            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || _pinBudget == null || _retryReads == null) return;
-            if (!(_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add("keys|" + scUID)) return;
-            ChargePinWork(vfxHeight, BtcAttestStore.ScriptRowCountForVault(scUID, db) / KeyRowsPerUnit);
+            if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || _pinBudget == null) return;
+            // A close has its own allowance. A try on this vault does not pay for the close or vice
+            // versa. Outside a pass (e.g. ordinary expiry) each close makes its own read.
+            if (_retryReads == null && !_chargingCloses) return;
+            var prefix = _chargingCloses ? "closeKeys|" : "keys|";
+            if (_retryReads != null && !(_chargedVaults ??= new HashSet<string>(StringComparer.Ordinal)).Add(prefix + scUID)) return;
+            var units = BtcAttestStore.ScriptRowCountForVault(scUID, db) / KeyRowsPerUnit;
+            if (_chargingCloses) ChargeMatch(scUID, units);
+            else ChargePinWork(vfxHeight, units);
         }
 
         /// <summary>From Globals.WithdrawalMatchBudgetHeight: how many of a vault's key rows its figures' read counts as one (<see cref="ChargeVaultRead"/>).</summary>

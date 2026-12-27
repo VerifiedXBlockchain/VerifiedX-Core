@@ -532,7 +532,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ResolveExitCancel(VaultWithdrawalRow anyPart, List<VaultWithdrawalRow> parts, long vfxHeight, LiteDatabase? db)
         {
             // Each waiting part on a large vault matched at its vault's turn first, and its mark standing (HeldForVaultTurn).
-            if (ClosesSpent(vfxHeight, db) || parts.Any(p => HeldForVaultTurn(p, vfxHeight, db)))
+            if (ClosesSpent(vfxHeight, db) || ChargingCloses(() => parts.Any(p => HeldForVaultTurn(p, vfxHeight, db))))
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;

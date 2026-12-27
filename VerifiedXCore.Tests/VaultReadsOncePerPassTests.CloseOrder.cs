@@ -16,6 +16,57 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        public async Task ACloseReadsKeysOnlyForAKeptPayment_AndCountsThemBeforeRefund(bool cancel, bool kept, bool retry)
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                var vault = await VaultOfKeys(4);
+                await MineAndReport(Pay(vault.Script, 50_000_000));
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.1M, Signers[0]));
+                if (kept)
+                {
+                    await MineAndReport(Pay(vault.Script, 20_000));
+                    var small = BtcAttestStore.FreeCoinsOf(vault.Uid).Single(c => c.ValueSats == 20_000);
+                    await MineAndReport(Spending(small, (Elsewhere(), 5_000L), (vault.Script, 14_000L)));
+                    Assert.Single(BtcAttestStore.PaymentsOf(vault.Uid));
+                }
+                else Assert.Empty(BtcAttestStore.PaymentsOf(vault.Uid));
+                BudgetFrom(true);
+                var request = RequestBy(Signers[0], vault.Uid, 100_000, 5);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
+                await ValidThenApply(Next(retry: false), request);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                var row = Row(request, vault.Uid);
+                Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, row.WaitingReason);
+                if (cancel) row.CancelRequestedAtVfxHeight = Tip;
+                else row.RequestVfxHeight = Tip - VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS - 1;
+                BtcAttestStore.SaveWithdrawal(row);
+                var before = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                await Apply(Next(retry));
+                var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests - before;
+                var after = Row(request, vault.Uid);
+                Assert.Equal(cancel ? VaultWithdrawalState.Cancelled : VaultWithdrawalState.Waiting, after.State);
+                Assert.Empty(after.Pins);
+                if (!cancel) Assert.Null(BtcWithdrawals.HeldSince(after));
+                // A retry block also plans sweeps over retired keys. Ordinary starts only need a
+                // list for the change across the kept payment's outputs, never for an empty vault.
+                if (!retry) Assert.Equal(kept ? 1L : 0L, lists);
+                var expected = BtcWithdrawals.PinMatchCharge + (cancel ? BtcWithdrawals.CloseCharge : 0)
+                    + (kept ? 2 + 4 / BtcWithdrawals.KeyRowsPerUnit : 0);
+                Assert.Equal(expected, BtcWithdrawals.ClosesUsedForTests);
+            }
+            finally { BtcWithdrawals.PinBudgetStartsUsedForTests = null; RestoreBudgetHeights(prior); }
+        }
+
+        [Theory]
         [InlineData(0)]
         [InlineData(500)]
         public async Task ManyCancelsOnOneVault_CloseWithinTheAllowance_RoundTheVaults_AnotherVaultsCancelInTheFirstBlock(int keptToTheAddress)

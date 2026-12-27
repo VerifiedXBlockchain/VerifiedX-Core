@@ -905,7 +905,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             // Within the closes' allowance (CloseAllowance), not the vault's share: closes never hold back the vault's other rows.
             // A large vault's row without a standing mark: closed at its vault's turn, when it has been matched to every payment.
-            if (ClosesSpent(vfxHeight, db) || HeldForVaultTurn(row, vfxHeight, db))
+            if (ClosesSpent(vfxHeight, db) || ChargingCloses(() => HeldForVaultTurn(row, vfxHeight, db)))
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;

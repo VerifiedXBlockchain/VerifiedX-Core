@@ -971,11 +971,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (budgeted && !evenIfSpent && MatchSpent(row.SmartContractUID, vfxHeight, db)) return false;
             if (budgeted) ClaimsMatchedForTests++;
+            if (_chargingCloses && (budgeted || MatchCountedOutsidePass(vfxHeight, db)))
+            {
+                // The same rule for expiry, cancellation and each waiting part of a cancelled exit.
+                // No payment in the window means no match to build and no key history to read.
+                if (!HasRememberedPayment(row, vfxHeight, db))
+                {
+                    ChargeMatch(row.SmartContractUID, PinMatchCharge);
+                    return false;
+                }
+                ChargeVaultKeys(row.SmartContractUID, vfxHeight, db);
+            }
             // A large vault's row: matched at its vault's turn, and between turns to the payments written since (from the height).
             if (IsLargeVault(row.SmartContractUID, vfxHeight, db)) return ClaimOnLargeVault(row, vfxHeight, db, ref figure, budgeted || MatchCountedOutsidePass(vfxHeight, db));
             var set = PaymentsSeenSince(row.SmartContractUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
             // What matching this row reads of them: the views of its destination (KeptPaymentsCache.Reduced), the same answers as whole ones.
-            var kept = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+            var kept = set.PaymentCount == 0 ? new List<VaultPaymentRow>()
+                : KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
             if (CheckKeptAgainstStoreForTests) CheckKeptAgainstStore(row, kept, vfxHeight, db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
