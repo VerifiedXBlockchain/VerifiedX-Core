@@ -762,7 +762,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The vault's current key: its newest generation. Null when the chain does not watch the vault.</summary>
         public static VaultDepositScriptRow? ScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
-            string.IsNullOrEmpty(scUID) ? null : ScriptRowsForVault(scUID, db).LastOrDefault();
+            string.IsNullOrEmpty(scUID) ? null : EndKey(scUID, true, db).Key;
+
+        /// <summary>The first row in the vault's key order, including the tie order for a generation.</summary>
+        public static VaultDepositScriptRow? FirstScriptRowForVault(string? scUID, LiteDatabase? db = null) =>
+            string.IsNullOrEmpty(scUID) ? null : EndKey(scUID, false, db).Key;
+
+        /// <summary>The script is compared as written. The vault name follows the store's collation, as in ScriptRowsForVault.</summary>
+        internal static bool HasScript(string? scUID, string? scriptHex, LiteDatabase? db = null, bool ignoreCase = false)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(scriptHex)) return false;
+            var d = db ?? Db;
+            return ScriptRow(scriptHex, d) is { } key
+                && string.Equals(key.ScriptHex, scriptHex, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                && d.Collation.Compare(key.SmartContractUID, scUID) == 0;
+        }
 
         /// <summary>
         /// Every key the vault has had, oldest first. A key made on another branch for a replaced key comes before the key of
@@ -833,7 +847,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
-            finally { NoteScriptsWritten(row.SmartContractUID); }
+            finally { NoteScriptsWritten(row.SmartContractUID, db); }
         }
 
         /// <summary>
@@ -860,15 +874,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <paramref name="vault"/>: the one vault whose key was written (<see cref="KeysVersionOf"/>); none for every vault's (a
         /// wipe, a restore, a rollback: <see cref="AllKeysVersion"/>).
         /// </summary>
-        internal static void NoteScriptsWritten(string? vault = null)
+        internal static void NoteScriptsWritten(string? vault = null, LiteDatabase? db = null)
         {
-            if (vault == null)
+            if (vault == null || (db ?? Db) == null)
             {
                 Interlocked.Increment(ref _withdrawalWrites); // a wipe, a restore, a rollback: the withdrawal rows too may have changed
                 Interlocked.Increment(ref _allKeysVersion); // before the per-vault counts are let go: a reader that saw them sees this moved
                 _keysVersionOf.Clear();
             }
-            else _keysVersionOf.AddOrUpdate(vault, 1, (_, n) => n + 1);
+            else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
             Interlocked.Increment(ref _scriptsVersion);
             NoteWritten();
         }
@@ -878,13 +892,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _allKeysVersion;
 
         /// <summary>
-        /// Moves on after every key row saved for <paramref name="vault"/> (<see cref="SaveScript"/>), under the vault UID the row
-        /// is stored with (a reader looks it up under the UIDs of the rows it read, not the spelling it asked with). With
-        /// <see cref="AllKeysVersion"/>, a reader of one vault's keys reads them again only when they may have changed
-        /// (VaultKeyCheckReads). Let go of when every vault's keys may have changed. Node-local.
+        /// A write under another spelling of a vault can change either end of its keys. Use the same equality
+        /// as the store even when no row bearing that spelling was present at the time of the earlier read.
         /// </summary>
-        public static long KeysVersionOf(string vault) => _keysVersionOf.TryGetValue(vault, out var n) ? n : 0;
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _keysVersionOf = new(StringComparer.Ordinal);
+        public static long KeysVersionOf(string vault) => Db is { } db && KeyVersions(db).TryGetValue(vault, out var n) ? n : 0;
+
+        private static System.Collections.Concurrent.ConcurrentDictionary<string, long> KeyVersions(LiteDatabase db) =>
+            _keysVersionOf.GetValue(db, d => new(StringComparer.Create(d.Collation.Culture, d.Collation.SortOptions)));
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
+            System.Collections.Concurrent.ConcurrentDictionary<string, long>> _keysVersionOf = new();
 
         /// <summary>
         /// Moves on after every write to the coins, totals, keys, meta, withdrawals or kept payments, through this class (and

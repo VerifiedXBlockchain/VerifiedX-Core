@@ -10,12 +10,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private const string GenerationExpression = VaultKeyExpression + " + '|' + FORMAT(IIF($.Generation = null, 0, $.Generation), 'D19')";
 
+        internal static long EndKeyCallsForTests => Interlocked.Read(ref _endKeyCalls);
+        private static long _endKeyCalls;
+
         // The same ends as ScriptRowsForVault. The store only orders generations. Order the keys of
         // that generation here, including keys from another branch and any tie on a single generation.
         internal static (VaultDepositScriptRow? Key, bool Several) EndKey(string uid, bool newest, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(uid)) return (null, false);
             var d = db ?? Db;
+            Interlocked.Increment(ref _endKeyCalls);
             var prefix = VaultKeyOf(uid) + "|";
             var rows = d.GetCollection<VaultDepositScriptRow>(Scripts).Query()
                 .Where(DbQuery.Between(GenerationExpression, prefix + D19(0), prefix + D19(int.MaxValue)));

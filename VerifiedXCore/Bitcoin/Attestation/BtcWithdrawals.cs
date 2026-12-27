@@ -166,7 +166,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (address != address!.Trim())
                 return "The withdrawal's Bitcoin address has spaces around it.";
             foreach (var vault in vaults)
-                if (BtcAttestBalance.IsAttestedVault(Stored(vault)) && BtcAttestStore.ScriptRowsForVault(Stored(vault)).Any(k => k.ScriptHex == script))
+                if (BtcAttestBalance.IsAttestedVault(Stored(vault)) && BtcAttestStore.HasScript(Stored(vault), script))
                     return $"The withdrawal's Bitcoin address is the deposit address of vault {vault}, which it withdraws from. Bitcoin that is to stay in the vault is not withdrawn.";
             return null;
         }
@@ -438,7 +438,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                 var (inputs, inputSats) = ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects);
                                 // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
                                 ChargeReport(vfxHeight, db, PinMatchCharge);
-                                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db)); // the vault's scripts once for the report
+                                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db);
                                 if (paid != null)
                                 {
                                     answered = true;
@@ -709,8 +709,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never
                 // a fixed row, the script a coin pays nor a vault's keys.
                 var waitedForByVault = new Dictionary<string, long>(StringComparer.Ordinal);
-                // And each vault's key scripts, read once for all its waiting rows (each row read every key row of its vault).
-                var ownScriptsByVault = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 // From Globals.CoinsInValueOrderHeight as many as a block may carry, the oldest first, the rest by the next blocks:
                 // what becomes of one withdrawal can end the wait of the requests kept for it all at once.
                 var closed = 0;
@@ -726,7 +724,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))
                             waitedForByVault[row.SmartContractUID] = waitedFor =
                                 LowestRateWaitedFor(row.SmartContractUID, FixedWithdrawal.OfVault(row.SmartContractUID, db), vfxHeight);
-                        if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight, ownScriptsByVault)) continue;
+                        if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight)) continue;
                         if (CheckPaymentBeforeRefund(row, vfxHeight, db)) { closed++; continue; }
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");
                         closed++;
@@ -956,7 +954,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static string? OwnVaultDestination(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.WithdrawalDestinationRecheckHeight || string.IsNullOrEmpty(row.DestinationScriptHex)) return null;
-            return ScriptsOf(row.SmartContractUID, db).Any(k => k.ScriptHex == row.DestinationScriptHex)
+            return BtcAttestStore.HasScript(row.SmartContractUID, row.DestinationScriptHex, db)
                 ? $"its Bitcoin destination is an address of vault {row.SmartContractUID}, which pays it; a payment there cannot be told from the vault's change"
                 : null;
         }

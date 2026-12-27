@@ -526,7 +526,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var paidTo = new HashSet<string>(StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(btcDestination) && Attestation.BtcCanonicalWithdrawal.TryDestinationScript(btcDestination, out var script))
                 foreach (var vault in watched)
-                    if (Attestation.BtcAttestStore.ScriptRowsForVault(vault).Any(k => k.ScriptHex == script))
+                    if (Attestation.BtcAttestStore.HasScript(vault, script))
                         paidTo.Add(vault);
             // A vault whose key cannot sign is left out: its part could never be paid, and the exit would wait out its
             // window and fail (and from BridgeAllocationsSignableHeight consensus refuses it).

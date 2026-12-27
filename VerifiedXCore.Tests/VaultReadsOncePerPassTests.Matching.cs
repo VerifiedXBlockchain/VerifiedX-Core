@@ -183,7 +183,9 @@ namespace VerifiedXCore.Tests
             using (VaultKeyCheckReads.Open())
             {
                 Assert.NotNull(VaultKeyCheckReads.CurrentKey(vault.Uid));
-                var reads = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                Assert.Equal(ownKey.CreatedAtVfxHeight, VerifiedXCore.Bitcoin.Services.VBTCService.WatchedSince(vault.Uid));
+                var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                var reads = BtcAttestStore.EndKeyCallsForTests;
                 // Another vault's key written (as a move request of that vault writes it), between checks of this one.
                 for (var i = 0; i < 10; i++)
                 {
@@ -191,11 +193,12 @@ namespace VerifiedXCore.Tests
                     Assert.NotNull(VaultKeyCheckReads.CurrentKey(vault.Uid));
                     Assert.Equal(ownKey.CreatedAtVfxHeight, VerifiedXCore.Bitcoin.Services.VBTCService.WatchedSince(vault.Uid));
                 }
-                Assert.Equal(0, BtcAttestStore.ScriptRowsForVaultCallsForTests - reads);
+                Assert.Equal(0, BtcAttestStore.EndKeyCallsForTests - reads);
                 // Its own key written: read again.
                 BtcAttestStore.SaveScript(ownKey);
                 Assert.NotNull(VaultKeyCheckReads.CurrentKey(vault.Uid));
-                Assert.Equal(1, BtcAttestStore.ScriptRowsForVaultCallsForTests - reads);
+                Assert.Equal(1, BtcAttestStore.EndKeyCallsForTests - reads);
+                Assert.Equal(lists, BtcAttestStore.ScriptRowsForVaultCallsForTests);
             }
         }
 

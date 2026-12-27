@@ -44,6 +44,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool TakeableKeptAcrossFix;
             /// <summary>The vault's key scripts, as a set (<see cref="OwnScriptsOf"/>).</summary>
             public HashSet<string>? OwnScripts;
+            public VaultDepositScriptRow? CurrentKey;
             /// <summary>Whether the vault's current key can sign was worked out (<see cref="CannotSignRead"/>), and its answer.</summary>
             public bool SignChecked;
             public string? CannotSign;
@@ -235,11 +236,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The vault's current key (<see cref="BtcAttestStore.ScriptRowForVault"/>): the last of its keys (<see cref="ScriptsOf"/>),
         /// read once per pass. Read for each request, every key row the vault has had was read for each of them.
         /// </summary>
-        internal static VaultDepositScriptRow? CurrentKeyRead(string? scUID, LiteDatabase? db) =>
-            string.IsNullOrEmpty(scUID) ? null
-            : RetryReadsOf(scUID, db) != null ? ScriptsOf(scUID, db).LastOrDefault()
-            : db == null ? VaultKeyCheckReads.CurrentKey(scUID) // outside a pass: once per vault in a check or a block's apply
-            : BtcAttestStore.ScriptRowForVault(scUID, db);
+        internal static VaultDepositScriptRow? CurrentKeyRead(string? scUID, LiteDatabase? db)
+        {
+            if (string.IsNullOrEmpty(scUID)) return null;
+            VaultDepositScriptRow? Read() =>
+                !KeepAcrossWritesOffForTests && !LargeTurnReadsAfreshForTests && (db == null || ReferenceEquals(db, BtcAttestStore.Db))
+                    ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, db);
+            if (RetryReadsOf(scUID, db) is not { } reads) return Read();
+            return reads.CurrentKey ??= reads.Scripts?.LastOrDefault() ?? Read();
+        }
 
         /// <summary>The vault's key scripts (<see cref="ScriptsOf"/>), as a set whose lookups ignore case, made once per pass.</summary>
         private static HashSet<string> OwnScriptsOf(string? scUID, LiteDatabase? db)
@@ -320,7 +325,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether this is the vault's first key, under which its coins recorded without a script are held (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).</summary>
         internal static bool IsFirstKey(VaultDepositScriptRow key, LiteDatabase? db) =>
-            (KeysOfPlan(key.SmartContractUID, db) ?? ScriptsOf(key.SmartContractUID, db)).FirstOrDefault()?.ScriptHex == key.ScriptHex; // or as a sweep plan read them
+            (KeysOfPlan(key.SmartContractUID, db) is { } keys ? keys.FirstOrDefault()
+                : db == null ? VaultKeyCheckReads.FirstKey(key.SmartContractUID)
+                : BtcAttestStore.FirstScriptRowForVault(key.SmartContractUID, db))?.ScriptHex == key.ScriptHex;
 
         // ── The block's budget for reading free coins (from Globals.VaultPinBudgetHeight) ──────────────────
 
@@ -1033,7 +1040,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // read before it are what a read now gives (each fix made the next row read them all again).
                 var reads = KeepAcrossWritesOffForTests ? new VaultReads { Version = afterFix } : new VaultReads
                 {
-                    Version = afterFix, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
+                    Version = afterFix, Scripts = old.Scripts, CurrentKey = old.CurrentKey, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };
                 if (takeableOk && (old.Takeable != null || old.Held != null || old.Pinned != null) && old.TakeableHeight == vfxHeight)
@@ -1057,7 +1064,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     reads.Held = old.Held;
                     keptTakeable = true;
                 }
-                else if (reads.Scripts == null && reads.OwnScripts == null && !reads.SignChecked && reads.Payments == null) continue;
+                else if (reads.Scripts == null && reads.CurrentKey == null && reads.OwnScripts == null && !reads.SignChecked && reads.Payments == null) continue;
                 _retryReads![vault] = reads;
             }
             if (keptTakeable) TakeableKeptAcrossFixes++;
@@ -1134,7 +1141,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var (vault, old) in kept)
                 _retryReads[vault] = new VaultReads
                 {
-                    Version = afterWrites, Scripts = old.Scripts, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
+                    Version = afterWrites, Scripts = old.Scripts, CurrentKey = old.CurrentKey, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
                     Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null,
                     TakeableHeight = old.TakeableHeight,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,

@@ -452,21 +452,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             !waiting.IsBridgeExit && waiting.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(waiting.DestinationScriptHex)
             && OwnVaultDestination(waiting, vfxHeight, null) == null;
 
-        /// <summary>
-        /// <see cref="CanWaitForTakeover(VaultWithdrawalRow, long)"/> with each vault's key scripts read once into
-        /// <paramref name="ownScriptsByVault"/> for all its waiting rows (a block start's): the same answer as
-        /// <see cref="OwnVaultDestination"/> gives, as nothing a block start writes between its rows changes a vault's keys.
-        /// </summary>
-        private static bool CanWaitForTakeover(VaultWithdrawalRow waiting, long vfxHeight, Dictionary<string, HashSet<string>> ownScriptsByVault)
-        {
-            if (waiting.IsBridgeExit || waiting.State != VaultWithdrawalState.Waiting || string.IsNullOrEmpty(waiting.DestinationScriptHex)) return false;
-            if (vfxHeight < Globals.WithdrawalDestinationRecheckHeight) return true;
-            if (!ownScriptsByVault.TryGetValue(waiting.SmartContractUID, out var own))
-                ownScriptsByVault[waiting.SmartContractUID] = own =
-                    BtcAttestStore.ScriptRowsForVault(waiting.SmartContractUID).Select(k => k.ScriptHex).ToHashSet(StringComparer.Ordinal);
-            return !own.Contains(waiting.DestinationScriptHex);
-        }
-
         /// <summary>The coins of the newest transaction of each fixed withdrawal that can be taken once it stops moving, the fee rate it pays, and the last block one that pays more is kept for it.</summary>
         private static IEnumerable<(List<string> Coins, long Pays, long Until)> PinsWaitedFor(IEnumerable<FixedWithdrawal> pinnedRows, long vfxHeight)
         {

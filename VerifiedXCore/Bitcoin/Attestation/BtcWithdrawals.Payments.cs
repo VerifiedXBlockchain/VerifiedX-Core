@@ -31,7 +31,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         /// <remarks>
         /// Every output looked at pays the row's destination, so whether it pays the row's own vault is the same for all of them:
-        /// worked out at the first, with the vault's scripts read once per pass (<see cref="OwnScriptsOf"/>) or given in
+        /// worked out at the first, looking up just that destination unless the caller already has the scripts in
         /// <paramref name="ownScripts"/>. Before, every key row of the vault was read again for each such output.
         /// </remarks>
         internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db,
@@ -186,10 +186,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// own after it was mined or fixed, and every release and sweep pays the vault's current key: matched by script,
         /// one of them settled that withdrawal while nothing reached its requester. False below the height.
         /// </summary>
-        /// <remarks>The vault's scripts as a set, read once per pass (<see cref="OwnScriptsOf"/>), or the caller's (<paramref name="ownScripts"/>).</remarks>
+        /// <remarks>A single destination needs only the script index. Reuse the set when matching many outputs.</remarks>
         private static bool PaysOwnVault(VaultWithdrawalRow row, string? scriptHex, long vfxHeight, LiteDatabase? db, HashSet<string>? ownScripts = null) =>
             vfxHeight >= Globals.WithdrawalOwnScriptAttributionHeight && !string.IsNullOrEmpty(scriptHex)
-            && (ownScripts ?? OwnScriptsOf(row.SmartContractUID, db)).Contains(scriptHex);
+            && (ownScripts?.Contains(scriptHex) ?? BtcAttestStore.HasScript(row.SmartContractUID, scriptHex, db, ignoreCase: true));
 
         /// <summary>Whether a transaction already settled a row of the vault: one transaction pays one, whichever of its coins is looked at.</summary>
         /// The transaction that settled a row is always among its pins (a pin is never removed), so the rows read are those
@@ -227,7 +227,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private Dictionary<string, SortedSet<string>>? _waitingExits;
             /// <summary>The fixed ones again, at each destination by the amounts each accepts (<see cref="FixedByAmount"/>).</summary>
             private Dictionary<string, FixedByAmount>? _fixedByAmount;
-            public HashSet<string> OwnScripts { get; }
+            private HashSet<string>? _ownScripts;
+            public HashSet<string> OwnScripts => _ownScripts ??= BtcAttestStore.ScriptRowsForVault(_vault, _db)
+                .Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             /// <summary>The height of the report being applied: what a fixed row's floor is worked out at (<see cref="FixedByAmount"/>).</summary>
             private readonly long _vfxHeight;
@@ -235,7 +237,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public ReportOpenRows(string vault, LiteDatabase? db, long vfxHeight)
             {
                 (_vault, _db, _vfxHeight) = (vault, db ?? BtcAttestStore.Db, vfxHeight);
-                OwnScripts = BtcAttestStore.ScriptRowsForVault(vault, db).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
 
             /// <summary>Whether this is what the report read of <paramref name="db"/>.</summary>
@@ -804,7 +805,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 // The vault's open rows and scripts, read once for the report (ReportOpenRows).
                 rowsOfVault = ReportOpenRowsOf(vault, db);
-                ownScripts = rowsOfVault.OwnScripts;
                 if (!PaymentAmountsOffForTests && !PaymentIndexOffForTests && !rowsOfVault.AnyItCouldPay(spend.Outputs, fixedOnly))
                 {
                     noneItCouldPay = true;
@@ -865,6 +865,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // row is not saved, so the share it would have had is nowhere).
                 if (!(figures?.CouldPay(row) ?? CouldPay(row, spend.Outputs))) continue;
                 RowsMatchedForTests++;
+                ownScripts ??= rowsOfVault?.OwnScripts;
                 ShareOfWaiting(row, leftTheVault ??= figures != null && ownScripts != null ? figures.LeftTheVault(spend.Outputs, ownScripts)
                     : LeftTheVault(vault, inputSats, spend.Outputs, db, ownScripts), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts);

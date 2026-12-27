@@ -465,10 +465,10 @@ namespace VerifiedXCore.Tests
                 later = Task.Run(async () =>
                 {
                     await gate.Task;
-                    var before = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                    var before = BtcAttestStore.EndKeyCallsForTests;
                     VaultKeyCheckReads.CurrentKey(vault.Uid);
                     VaultKeyCheckReads.CurrentKey(vault.Uid);
-                    return BtcAttestStore.ScriptRowsForVaultCallsForTests - before;
+                    return BtcAttestStore.EndKeyCallsForTests - before;
                 });
             }
             gate.SetResult();
