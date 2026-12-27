@@ -279,7 +279,7 @@ namespace VerifiedXCore.Tests
             foreach (var (state, modifiedAt) in new[] { (SeatState.Suspended, Tip), (SeatState.Out, Tip), (SeatState.Suspended, at), (SeatState.Out, at + 1) })
             {
                 SeatRow(_voter.Address, state, modifiedAt);
-                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, null, at));
+                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, F + 1, null, at));
                 Assert.Null(await Refusal(DoubleVote(_voter, F, F + 1), at: at));
                 Assert.Null(await Refusal(DoubleVote(_voter, F, F + 1), at: at + 1));
             }
@@ -768,14 +768,14 @@ namespace VerifiedXCore.Tests
                 await AdvanceThrough(suspendAt);
                 Assert.Equal((SeatState.Suspended, suspendAt), (ValidatorSeats.Row(_voter.Address)!.State, ValidatorSeats.Row(_voter.Address)!.SuspendedAtHeight));
                 Globals.FinalityEnforceHeight = Tip + 1;
-                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, null, Tip + 1));
+                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, F + 1, null, Tip + 1));
                 Assert.Null(await Refusal(double1));
 
                 Globals.FinalityEnforceHeight = long.MaxValue;
                 await AdvanceThrough(suspendAt + Globals.SeatChangePointBlocks);
                 Assert.Equal(SeatState.Out, ValidatorSeats.Row(_voter.Address)!.State);
                 Globals.FinalityEnforceHeight = Tip + 1;
-                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, null, Tip + 1));
+                Assert.DoesNotContain(_voter.Address, Finality.VotersFor(F, F + 1, null, Tip + 1));
                 // To the last block of the window from the target, and not after it.
                 var lastInWindow = At(F + 1) + SlashingEvidence.WindowBlocks;
                 Assert.Null(SlashingEvidence.JudgeEvidence(double1, Tip + 1).Refusal);
@@ -860,7 +860,7 @@ namespace VerifiedXCore.Tests
             var bondedLater = new ValidatorBondRow { Address = _voter.Address, BondedAtHeight = At(F + 1) + 1, FundedSinceHeight = At(F + 1) + 1 };
             Bond(bondedLater);
             Assert.False(ValidatorBond.HeldAt(ValidatorBond.Row(_voter.Address), At(F + 1)));
-            Assert.True(Finality.Countable(_voter.Address, Finality.VotersFor(F, null, at), At(F + 1), null));
+            Assert.True(Finality.Countable(_voter.Address, Finality.VotersFor(F, F + 1, null, at), At(F + 1), null));
             Assert.Null(SlashingEvidence.JudgeEvidence(evidence, at).Refusal);
             Assert.Null(await Refusal(evidence, at: at));
 
