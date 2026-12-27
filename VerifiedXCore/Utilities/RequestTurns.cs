@@ -16,12 +16,21 @@ namespace VerifiedXCore.Utilities
     /// behind them, and one among many networks is not left behind by its neighbours' requests either.
     /// It has its turn for as long as it keeps a thread: until its action answers or first waits for something (another node, a delay), and
     /// not while its body comes in or its answer goes out, which a caller can make slow. One that keeps its thread longer than
-    /// <see cref="TurnMs"/> is not counted any more, so that nothing a route waits for closes this port.
+    /// <see cref="TurnMs"/> leaves its place to the next, so that nothing a route waits for closes this port.
     /// </summary>
     internal sealed class RequestTurns : IAsyncActionFilter
     {
         /// <summary>How many requests have a turn at a time. (Tests change it.)</summary>
         internal static int Places = 8;
+
+        /// <summary>Of these so many are kept for casters, who give each other a few seconds: they wait for no other's turn to end, however slow those are.</summary>
+        internal const int KeptForCasters = 2;
+
+        /// <summary>
+        /// The most turns of casters, and of the others, that are over while the request still keeps its thread: each is a thread more.
+        /// Where there are so many, the next such request keeps its place too. (Tests lower it.)
+        /// </summary>
+        internal static int MostOverdue = 64;
 
         /// <summary>
         /// How much may wait, of casters and of the others each: a request counts as one, and one more for each <see cref="BodyPart"/> of
@@ -48,7 +57,7 @@ namespace VerifiedXCore.Utilities
         private sealed class Side
         {
             public readonly LinkedList<Line> Lines = new();
-            public int Waiting;
+            public int Waiting, Turns, Overdue;
         }
 
         private sealed class Waiting : TaskCompletionSource<bool>
@@ -63,7 +72,11 @@ namespace VerifiedXCore.Utilities
         private readonly Dictionary<string, Line> _lines = new(StringComparer.Ordinal);
         private readonly Side _casters = new(), _others = new();
         private readonly LinkedList<Waiting> _longest = new();
-        private int _taken, _next;
+        private int _next;
+
+        /// <summary>Whether <paramref name="side"/> may have one more turn now.</summary>
+        private bool HasAPlaceFor(Side side) =>
+            _casters.Turns + _others.Turns < Places && (side == _casters || _others.Turns < Places - KeptForCasters);
 
         public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
         {
@@ -90,16 +103,16 @@ namespace VerifiedXCore.Utilities
             Waiting mine;
             lock (_sync)
             {
-                if (_taken < Places)
-                {
-                    _taken++;
-                    return (new Turn(this), false);
-                }
                 var side = caster ? _casters : _others;
+                if (HasAPlaceFor(side))
+                {
+                    side.Turns++;
+                    return (new Turn(this, side), false);
+                }
                 var known = _lines.TryGetValue(caller, out var line);
                 line ??= new Line(caller, side);
-                // At most half of what is left for one caller: there is room for the next, however many this one sends.
-                if (side.Waiting + size > MostWaiting || line.Waiting >= MostWaiting - side.Waiting) return (null, true);
+                // At most half of what is left for one caller: there is room for the next, however much this one sends.
+                if (line.Waiting + 2 * size > MostWaiting - side.Waiting) return (null, true);
                 if (!known)
                 {
                     _lines[caller] = line;
@@ -120,7 +133,7 @@ namespace VerifiedXCore.Utilities
                         mine.TrySetResult(false);
                     }
             });
-            return (await mine.Task ? new Turn(this) : null, false);
+            return (await mine.Task ? new Turn(this, mine.Line.Side) : null, false);
         }
 
         private void Remove(Waiting one)
@@ -134,60 +147,72 @@ namespace VerifiedXCore.Utilities
             _lines.Remove(one.Line.Caller);
         }
 
-        private void GiveBack()
+        /// <summary>A turn of <paramref name="of"/> ends: the next begins, if one waits that there is a place for. (With the lock held.)</summary>
+        private void GiveBack(Side of)
         {
-            lock (_sync)
+            of.Turns--;
+            for (var i = 0; i < 3; i++) // (where nobody waits, the turn is the one's after)
             {
-                for (var i = 0; i < 3; i++) // (where nobody waits, the turn is the one's after)
+                var next = (_next = (_next + 1) % 3) switch
                 {
-                    var next = (_next = (_next + 1) % 3) switch
-                    {
-                        0 => _casters.Lines.First?.Value.Requests.First?.Value,
-                        1 => _others.Lines.First?.Value.Requests.First?.Value,
-                        _ => _longest.First?.Value,
-                    };
-                    if (next == null) continue;
-                    Remove(next);
-                    if (next.Line.InSide.List is { } lines)
-                    {
-                        lines.Remove(next.Line.InSide);
-                        lines.AddLast(next.Line.InSide);
-                    }
-                    next.TrySetResult(true); // the place is that one's
-                    return;
+                    0 => _casters.Lines.First?.Value.Requests.First?.Value,
+                    1 => _others.Lines.First?.Value.Requests.First?.Value,
+                    _ => _longest.First?.Value,
+                };
+                if (next == null || !HasAPlaceFor(next.Line.Side)) continue;
+                Remove(next);
+                next.Line.Side.Turns++;
+                if (next.Line.InSide.List is { } lines)
+                {
+                    lines.Remove(next.Line.InSide);
+                    lines.AddLast(next.Line.InSide);
                 }
-                _taken--;
+                next.TrySetResult(true);
+                return;
             }
         }
 
         private sealed class Turn : IDisposable
         {
-            private const int Has = 0, KeepsItsThread = 1, Ended = 2;
             private readonly RequestTurns _turns;
+            private readonly Side _side;
             private readonly Timer _over;
-            private int _state;
+            private bool _overdue, _ended;
 
-            public Turn(RequestTurns turns)
+            public Turn(RequestTurns turns, Side side)
             {
-                _turns = turns;
-                _over = new Timer(turn => ((Turn)turn!).Over(), this, TurnMs, Timeout.Infinite);
+                (_turns, _side) = (turns, side);
+                _over = new Timer(turn => ((Turn)turn!).Over(), this, TurnMs, TurnMs);
             }
 
             /// <summary>The next has its place, and the pool one thread more until this one's is back.</summary>
             private void Over()
             {
-                if (Interlocked.CompareExchange(ref _state, KeepsItsThread, Has) != Has) return;
-                ContractRequestReads.Threads(1);
-                _turns.GiveBack();
+                lock (_turns._sync)
+                {
+                    if (_overdue || _ended || _side.Overdue >= MostOverdue) return; // (the last: it is asked again)
+                    _overdue = true;
+                    _side.Overdue++;
+                    ContractRequestReads.Threads(1);
+                    _turns.GiveBack(_side);
+                }
+                _over.Dispose();
             }
 
             public void Dispose()
             {
-                var was = Interlocked.Exchange(ref _state, Ended);
-                if (was == Ended) return;
+                lock (_turns._sync)
+                {
+                    if (_ended) return;
+                    _ended = true;
+                    if (_overdue)
+                    {
+                        _side.Overdue--;
+                        ContractRequestReads.Threads(-1);
+                    }
+                    else _turns.GiveBack(_side);
+                }
                 _over.Dispose();
-                if (was == Has) _turns.GiveBack();
-                else ContractRequestReads.Threads(-1);
             }
         }
     }

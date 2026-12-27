@@ -26,10 +26,17 @@ namespace VerifiedXCore.Tests
             return turn;
         }
 
+        /// <summary>Takes every place: those that others may have, then those kept for casters.</summary>
         private static async Task<List<IDisposable>> AllTaken(RequestTurns turns)
         {
             var taken = new List<IDisposable>();
-            for (var i = 0; i < RequestTurns.Places; i++) taken.Add((await Take(turns, "a"))!);
+            for (var i = 0; i < RequestTurns.Places; i++)
+            {
+                var caster = i >= RequestTurns.Places - RequestTurns.KeptForCasters;
+                var next = Take(turns, caster ? "9*" : "a", caster: caster);
+                Assert.True(next.IsCompleted);
+                taken.Add((await next)!);
+            }
             return taken;
         }
 
@@ -82,6 +89,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal("a 1* 2* 1* 1*", await Served("1*", "1*", "1*", "2*", "a"));
         }
 
+        /// <summary>However many others have or wait for a turn, and however long they keep it, a caster has one at once.</summary>
+        [Fact]
+        public async Task TwoPlacesAreKeptForCasters()
+        {
+            var turns = new RequestTurns();
+            using var left = new CancellationTokenSource();
+            var others = Enumerable.Range(0, 40).Select(i => Take(turns, $"n{i}", left.Token)).ToList();
+            Assert.Equal(RequestTurns.Places - RequestTurns.KeptForCasters, others.Count(o => o.IsCompleted));
+            for (var i = 0; i < 20; i++)
+            {
+                var caster = Take(turns, "1*", caster: true);
+                Assert.True(caster.IsCompleted);
+                (await caster)!.Dispose(); // (and it does not go to one of the others)
+            }
+            Assert.Equal(RequestTurns.Places - RequestTurns.KeptForCasters, others.Count(o => o.IsCompleted));
+            left.Cancel();
+            (await Task.WhenAll(others).WaitAsync(Long)).ToList().ForEach(o => o?.Dispose());
+        }
+
+        /// <summary>Requests that keep their threads for good take so many and no more; the next turn begins when one of them ends, and casters go on.</summary>
+        [Fact]
+        public async Task OnlySoManyKeepAThreadBeyondTheirTurn()
+        {
+            var most = RequestTurns.MostOverdue;
+            RequestTurns.MostOverdue = 2;
+            try
+            {
+                var turns = new RequestTurns();
+                using var left = new CancellationTokenSource();
+                var asked = Enumerable.Range(0, 20).Select(i => Take(turns, $"n{i}", left.Token)).ToList();
+                var places = RequestTurns.Places - RequestTurns.KeptForCasters;
+                int Begun() => asked.Count(a => a.IsCompleted);
+                Assert.Equal(places, Begun());
+                Assert.True(SpinWait.SpinUntil(() => Begun() == places + 2, Long));
+                await Task.Delay(1_500);
+                Assert.Equal(places + 2, Begun());
+                using (var caster = await Take(turns, "1*", caster: true).WaitAsync(TimeSpan.FromMilliseconds(900))) Assert.NotNull(caster);
+                (await asked[0])!.Dispose(); // (whether it is one of the two that are over, or has its turn still)
+                Assert.True(SpinWait.SpinUntil(() => Begun() == places + 3, Long));
+                left.Cancel();
+                (await Task.WhenAll(asked).WaitAsync(Long)).ToList().ForEach(a => a?.Dispose());
+            }
+            finally { RequestTurns.MostOverdue = most; }
+        }
+
         /// <summary>So much waits and no more, a caller's no more than half of what is left; casters have a line of their own.</summary>
         [Fact]
         public async Task TheLineIsFull_ForTheCallerThatFillsIt_First()
@@ -111,9 +163,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(4, await Fit("a"));
                 Assert.Equal(2, await Fit("b"));
                 Assert.Equal(1, await Fit("c"));
-                Assert.Equal(1, await Fit("d"));
-                Assert.Equal(0, await Fit("e"));
-                Assert.Equal(2, await Fit("1", caster: true, size: 3));
+                Assert.Equal(0, await Fit("d"));
+                Assert.Equal(1, await Fit("1", caster: true, size: 3));
+                Assert.Equal(2, await Fit("2", caster: true));
                 left.Cancel();
                 await Task.WhenAll(waiting).WaitAsync(Long);
                 left.Dispose();
@@ -131,7 +183,7 @@ namespace VerifiedXCore.Tests
         public async Task ACasterHasALineOfItsOwn_ByItsAddress()
         {
             var (most, casters) = (RequestTurns.MostWaiting, Globals.BlockCasters);
-            (RequestTurns.MostWaiting, Globals.BlockCasters) = (1, new System.Collections.Concurrent.ConcurrentBag<VerifiedXCore.Models.Peers> { new() { PeerIP = "10.7.7.1", ValidatorAddress = "x" } });
+            (RequestTurns.MostWaiting, Globals.BlockCasters) = (2, new System.Collections.Concurrent.ConcurrentBag<VerifiedXCore.Models.Peers> { new() { PeerIP = "10.7.7.1", ValidatorAddress = "x" } });
             try
             {
                 var turns = new RequestTurns();
@@ -172,7 +224,7 @@ namespace VerifiedXCore.Tests
             var kept = await AllTaken(turns);
             using var next = await Take(turns, "b").WaitAsync(Long);
             Assert.NotNull(next);
-            Assert.True(SpinWait.SpinUntil(() => More() == RequestTurns.Places, Long), $"{More()}");
+            Assert.True(SpinWait.SpinUntil(() => More() >= RequestTurns.Places, Long), $"{More()}");
             kept.ForEach(t => t.Dispose());
             next!.Dispose();
             Assert.Equal(0, More());

@@ -250,10 +250,10 @@ namespace VerifiedXCore.Tests
             try
             {
                 await Task.Delay(700);
-                // A busy machine can hold up any thread for a moment: once in five it must do.
+                // A busy machine can hold up any thread for a moment: once in three it must do.
                 var longest = new long[Steps.Length];
                 var height = 0L;
-                for (var round = 0; round < 5; round++)
+                for (var round = 0; round < 3; round++)
                 {
                     longest = new long[Steps.Length];
                     var (step, failed) = ("", (Exception?)null);
@@ -486,21 +486,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(kept, CasterMembershipStore.AsStored);
         }
 
-        /// <summary>Where the genesis that switches certificates on could not be read, the next look at the records does it.</summary>
-        [Fact]
-        public async Task CertificatesAreSwitchedOn_ByTheNextLook_WhereTheFirstFailed()
+        /// <summary>Where the genesis that switches certificates on could not be read, at the first look or as it was adopted, the next look at the records does it.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CertificatesAreSwitchedOn_ByTheNextLook_WhereTheFirstFailed(bool adopted)
         {
             await Start();
+            var seeds = Casters.Take(CasterMembershipStore.GenesisMinSeedSignatures).ToList();
+            seeds.ForEach(s => Globals.BootstrapCasterAddresses.Add(s.Address));
+            var genesis = Signed(CasterMembershipStore.BuildGenesisRecord(7), seeds);
             var enforced = Globals.CertEnforceHeight;
-            Hold(Signed(Record(0, 7, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
             try
             {
                 CasterMembershipStore.ClearAllForOperatorReset(); // (nothing is switched on)
-                DbContext.DB_Config!.GetCollection<CasterMembershipRecord>(MembershipRows).Insert(0L, Signed(Record(0, 7, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
+                if (!adopted) DbContext.DB_Config!.GetCollection<CasterMembershipRecord>(MembershipRows).Insert(0L, genesis);
                 CasterMembershipStore.InvalidateCache();
                 var looks = 0;
                 StoreRoom.OpenForTests = c => { if (c == MembershipRows && ++looks == 2) throw new InvalidOperationException("the store fails"); };
-                using (StoreRoom.ForARequest("a")) Assert.Throws<InvalidOperationException>(() => { CasterMembershipStore.GetCurrent(); });
+                using (StoreRoom.ForARequest("a"))
+                    Assert.Throws<InvalidOperationException>(() => { if (adopted) CasterMembershipStore.TryAppend(genesis, out _); else CasterMembershipStore.GetCurrent(); });
                 Assert.Equal(long.MaxValue, Globals.CertEnforceHeight);
                 Assert.NotNull(CasterMembershipStore.GetCurrent());
                 Assert.Equal(7, Globals.CertEnforceHeight);
@@ -508,6 +513,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 StoreRoom.OpenForTests = null;
+                seeds.ForEach(s => Globals.BootstrapCasterAddresses.Remove(s.Address));
                 CasterMembershipStore.ClearAllForOperatorReset();
                 Globals.CertEnforceHeight = enforced;
             }

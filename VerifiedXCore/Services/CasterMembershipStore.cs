@@ -1102,13 +1102,13 @@ namespace VerifiedXCore.Services
                 if (col == null) { reason = "db unavailable"; return false; }
                 BeginsToWrite();
                 col.Insert(candidate.RecordSeq, candidate);
+                if (candidate.RecordSeq == 0)
+                    TryArmFromGenesis(); // Wave 6: installing genesis arms cert enforcement (where it fails, the next look at the records does)
                 _cachedHead = candidate;
                 if (VreeElection.IsElectionRecord(candidate)) VreeElection.NoteRatified(candidate.EpochHash, candidate.RecordHash);
                 CasterLogUtility.Log(
                     $"MEMBERSHIP: appended record seq={candidate.RecordSeq} ({candidate.ChangeType} {candidate.ChangedAddress}) effective={candidate.EffectiveFromHeight} casters=[{string.Join(",", candidate.Casters.Select(c => c.Address))}]",
                     "MEMBERSHIP");
-                if (candidate.RecordSeq == 0)
-                    TryArmFromGenesis(); // Wave 6: installing genesis arms cert enforcement
                 return true;
             }
             catch when (CountsAsAChange()) { throw; }
@@ -1522,6 +1522,7 @@ namespace VerifiedXCore.Services
                 }
                 catch (Exception ex)
                 {
+                    _cachedHead = null; // (also where the roll back fails)
                     if (began) db.Rollback();
                     _cachedHead = null;
                     reason = $"its records could not be written ({ex.Message})";
