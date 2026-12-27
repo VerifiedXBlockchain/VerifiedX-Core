@@ -119,6 +119,7 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
             Startup.APIEnabled = true;
             StoreRoom.RequestWaitMs = 60_000; // however long this machine takes for the rest
+            VerifiedXCore.Utilities.RequestTurns.Places = 400; // (the validators' port lets so many no longer in at once)
             var block = MintBlock(21);
             var store = validatorPort ? DbContext.DB_BtcAttest : DbContext.DB_SmartContractStateTrei;
             var (room, own) = (RoomIn(store), store.GetCollectionNames().ToHashSet());

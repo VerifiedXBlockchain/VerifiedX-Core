@@ -11,15 +11,19 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using Xunit.Abstractions;
 using VfxBlock = VerifiedXCore.Models.Block;
@@ -147,17 +151,33 @@ namespace VerifiedXCore.Tests
             return routes;
         }
 
-        private static async Task<HttpStatusCode> Ask(HttpClient client, string route, string? body = null)
+        private static async Task<HttpStatusCode> Ask(HttpClient client, string route, string? body = null, CancellationToken left = default)
         {
             using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, "/valapi/Validator/" + route);
             if (body != null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
-            using var answer = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            using var answer = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, left);
             // Read as a caller elsewhere would: what it does with the answer is not this node's work.
             using var read = await answer.Content.ReadAsStreamAsync();
             var piece = ArrayPool<byte>.Shared.Rent(32 * 1024);
-            while (await read.ReadAsync(piece) > 0) { }
+            while (await read.ReadAsync(piece, left) > 0) { }
             ArrayPool<byte>.Shared.Return(piece);
             return answer.StatusCode;
+        }
+
+        /// <summary>Counts the requests a host is at work on; at its end it waits for the last, so that no store is closed under one.</summary>
+        private sealed class Inside : IStartupFilter, IDisposable
+        {
+            private int _requests;
+            public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+            {
+                app.Use(async (HttpContext _, Func<Task> rest) =>
+                {
+                    Interlocked.Increment(ref _requests);
+                    try { await rest(); } finally { Interlocked.Decrement(ref _requests); }
+                });
+                next(app);
+            };
+            public void Dispose() => Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref _requests) == 0, 60_000), "a request does not end");
         }
 
         private static readonly string[] Steps = { "may it sign", "does its committee stand", "its signature again", "the claim of a height" };
@@ -182,18 +202,28 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// 400 callers at once, on a thread pool that has grown, with a history of 1,000 records and a block of 800 KB: each step
-        /// of signing takes less than a second.
+        /// 400 callers at once, with a history of 1,000 records and blocks of 800 KB, while records change and blocks come in: each step
+        /// of signing takes less than a second. On a thread pool that has grown, and on one as a node starts with, where callers that
+        /// wait for what the validator holds must not keep the threads it needs itself.
         /// </summary>
         [Theory]
-        [InlineData("the history and health")]
-        [InlineData("a signed block")]
-        [InlineData("announced records")]
-        [InlineData("attestations sent on")]
-        [InlineData("every route")]
-        public async Task AValidatorSignsWithinASecond_Whatever400CallersAsk(string load)
+        [InlineData("the history and health", true)]
+        [InlineData("the history and health", false)]
+        [InlineData("a signed block", true)]
+        [InlineData("a signed block", false)]
+        [InlineData("announced records", true)]
+        [InlineData("attestations sent on", true)]
+        [InlineData("every route", true)]
+        [InlineData("every route", false)]
+        public async Task AValidatorSignsWithinASecond_Whatever400CallersAsk(string load, bool grown)
         {
             await Ready(records: 1_000, transactions: 400);
+            var chain = new List<CasterMembershipRecord> { _records[^1] };
+            var big = Relayed(_signed);
+            big.Height = 1;
+            var blocks = BlockchainData.GetBlocks();
+            blocks.DeleteManySafe(b => b.Height == 1);
+            blocks.InsertSafe(big);
             var asks = load switch
             {
                 "the history and health" => new[] { "GetMembershipRecord/-1", "GetMembershipRecord/1", "Health" }.Select(r => (r, (string?)null)).ToList(),
@@ -202,17 +232,18 @@ namespace VerifiedXCore.Tests
                 "attestations sent on" => _posts.Skip(3).Select(p => (p.Route, (string?)p.Body)).ToList(),
                 _ => Gets().Select(r => (r, (string?)null)).Concat(_posts.Select(p => (p.Route, (string?)p.Body))).ToList(),
             };
-            using var host = new TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            using var inside = new Inside();
+            using var host = new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(inside)).UseStartup<StartupP2PCaster>());
             using var client = host.CreateClient();
             ThreadPool.GetMinThreads(out var workers, out var io);
-            ThreadPool.SetMinThreads(450, io);
+            ThreadPool.SetMinThreads(grown ? 450 : Environment.ProcessorCount + RequestTurns.Places, io); // (as ValidatorService.CasterApiKestrel has it)
             using var stop = new CancellationTokenSource();
-            long answers = 0;
+            long answers = 0, given = 0;
             var callers = Enumerable.Range(0, 400).Select(i => Task.Run(async () =>
             {
                 for (var n = i; !stop.IsCancellationRequested; n++)
                 {
-                    try { await Ask(client, asks[n % asks.Count].Item1, asks[n % asks.Count].Item2); } catch { }
+                    try { if (await Ask(client, asks[n % asks.Count].Item1, asks[n % asks.Count].Item2, stop.Token) is HttpStatusCode.OK or HttpStatusCode.Conflict) Interlocked.Increment(ref given); } catch { }
                     Interlocked.Increment(ref answers);
                 }
             })).ToList();
@@ -220,7 +251,7 @@ namespace VerifiedXCore.Tests
             {
                 await Task.Delay(700);
                 // A busy machine can hold up any thread for a moment: once in three it must do.
-                var longest = Array.Empty<long>();
+                var longest = new long[Steps.Length];
                 var height = 0L;
                 for (var round = 0; round < 3; round++)
                 {
@@ -230,25 +261,68 @@ namespace VerifiedXCore.Tests
                     {
                         try
                         {
+                            CasterMembershipStore.InvalidateCache(); // as after a change of the records
                             for (var all = Stopwatch.StartNew(); all.ElapsedMilliseconds < 1_500 && height < Tip - 1; Thread.Sleep(20))
+                            {
+                                CasterMembershipStore.FollowChain(chain, Tip + 1); // as after a block
                                 longest = longest.Zip(SignOnce(++height, s => step = s), Math.Max).ToArray();
+                            }
                         }
                         catch (Exception ex) { failed = ex; }
-                    }) { IsBackground = true };
+                    }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }; // (the callers take this machine's time too)
                     own.Start();
-                    Assert.True(own.Join(8_000), $"{load}: the validator waits still: {step}");
+                    Assert.True(own.Join(20_000), $"{load}: the validator waits still: {step}");
                     Assert.True(failed == null, $"{load}: {step}: {failed}");
-                    _out.WriteLine($"{load}, {Interlocked.Read(ref answers)} answers: {string.Join(", ", Steps.Zip(longest, (s, ms) => $"{s} {ms} ms"))}");
-                    if (longest.All(ms => ms < 1_000)) return;
+                    _out.WriteLine($"{load}, {(grown ? "a grown pool" : "a pool as at the start")}, {Interlocked.Read(ref given)} of {Interlocked.Read(ref answers)} answers: {string.Join(", ", Steps.Zip(longest, (s, ms) => $"{s} {ms} ms"))}");
+                    if (longest.All(ms => ms < 1_000)) break;
                 }
-                Assert.True(false, $"{load}: {string.Join(", ", Steps.Zip(longest, (s, ms) => $"{s} {ms} ms"))}");
+                Assert.True(longest.All(ms => ms < 1_000), $"{load}: {string.Join(", ", Steps.Zip(longest, (s, ms) => $"{s} {ms} ms"))}");
+                Assert.True(Interlocked.Read(ref given) > 0, "the callers are not answered");
             }
             finally
             {
                 stop.Cancel();
-                await Task.WhenAny(Task.WhenAll(callers), Task.Delay(20_000));
+                await Task.WhenAll(callers);
                 ThreadPool.SetMinThreads(workers, io);
             }
+        }
+
+        /// <summary>
+        /// Requests that wait for a lock the validator signs under leave this node its threads: it needs one as it signs (LiteDB writes on
+        /// a thread of the pool), and did they hold them all, each would wait for the other.
+        /// </summary>
+        [Fact]
+        public async Task RequestsThatWaitForTheValidator_LeaveTheNodeItsThreads()
+        {
+            await Ready(records: 3, transactions: 1);
+            var mut = typeof(AttestationGuard).GetField("Mut", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            using var host = new TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            using var client = host.CreateClient();
+            Assert.Equal(HttpStatusCode.OK, await Ask(client, $"GetSignedBlock/{Tip + 1}"));
+            ThreadPool.GetMinThreads(out var workers, out var io);
+            ThreadPool.SetMinThreads(Environment.ProcessorCount + RequestTurns.Places, io);
+            var asked = new List<Task<HttpStatusCode>>();
+            try
+            {
+                var free = false;
+                for (var round = 0; round < 3 && !free; round++) // (a busy machine, as above)
+                {
+                    var signs = new Thread(() =>
+                    {
+                        lock (mut)
+                        {
+                            for (var i = 0; i < 400; i++) asked.Add(Task.Factory.StartNew(() => Ask(client, $"GetSignedBlock/{Tip + 1}"), CancellationToken.None, TaskCreationOptions.PreferFairness, TaskScheduler.Default).Unwrap());
+                            Thread.Sleep(300);
+                            free = Task.Factory.StartNew(() => { }, CancellationToken.None, TaskCreationOptions.PreferFairness, TaskScheduler.Default).Wait(400);
+                        }
+                    }) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+                    signs.Start();
+                    signs.Join();
+                    Assert.All(await Task.WhenAll(asked).WaitAsync(TimeSpan.FromSeconds(60)), status => Assert.Equal(HttpStatusCode.OK, status));
+                }
+                Assert.True(free, "no thread is left for the validator");
+            }
+            finally { ThreadPool.SetMinThreads(workers, io); }
         }
 
         /// <summary>
@@ -381,6 +455,26 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VreeElection.Lapsed(CasterMembershipStore.GetForHeight(h), h, CasterMembershipStore.GetBySeq), Asked(h, out _) != null);
             Assert.True(VreeElection.Lapsed(CasterMembershipStore.GetForHeight(Tip + 1), Tip + 1, CasterMembershipStore.GetBySeq));
             Assert.Contains("term is over", Asked(Tip + 1, out _));
+        }
+
+        /// <summary>A block that changes no record leaves what is kept of them; a change that fails half way does not.</summary>
+        [Fact]
+        public async Task WhatIsKeptOfTheRecords_OutlastsABlock_ButNotAChangeThatFailed()
+        {
+            await Ready(records: 5, transactions: 1);
+            (Globals.VreeActivationHeight, Globals.SlashableMessageV2Height, Globals.ReleaseProofHeight) = (_priorVree, _priorV2, _priorProof);
+            var kept = CasterMembershipStore.AsStored;
+            var tip = Tip;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Casters.Take(3), null)), false, skipCasterCheck: true));
+            Assert.Equal(tip + 1, Tip);
+            Assert.Equal(kept, CasterMembershipStore.AsStored);
+
+            var (newest, before) = (_records[^1], CasterMembershipStore.GetBySeq(4)!);
+            Assert.Equal(newest.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            before.RecordSeq = 5; // what it puts back in place of the newest, and then it fails
+            Assert.Throws<NullReferenceException>(() => { CasterMembershipStore.RestoreRecordsFrom(newest, new List<CasterMembershipRecord> { before, null! }); });
+            Assert.NotEqual(kept, CasterMembershipStore.AsStored);
+            Assert.Equal(before.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
         }
 
         /// <summary>The history is written out once for each change of the records, and an answer is what it was: the records after the one asked for.</summary>

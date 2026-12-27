@@ -335,7 +335,9 @@ namespace VerifiedXCore.Services
             var head = CasterMembershipStore.GetCurrent();
             var survey = _survey;
             var fresh = SurveyCounts(survey, view, 2 * SurveySeconds);
-            var recent = head == null ? new List<CasterMembershipRecord>() : CasterMembershipStore.GetSince(head.RecordSeq - 5);
+            // The last five, each by its key: anyone may ask for this while an election is open, and a query by range reads every record there is.
+            var recent = head == null ? new List<CasterMembershipRecord>()
+                : Enumerable.Range(0, 5).Select(i => CasterMembershipStore.GetBySeq(head.RecordSeq - 4 + i)).Where(r => r != null).Select(r => r!).ToList();
             var ended = TermEnd.Standing() != null;
             return new VreeElection.SignFacts
             {
