@@ -46,6 +46,43 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheTwoEnds_KeepGenerationTiesAndStoreSpelling_WhenAVaultCrossesTheIndexCutoff()
+        {
+            await Start();
+            var shortId = new string('a', 198) + ":1";
+            var longId = shortId.Insert(10, "\u00ad");
+            void Add(string uid, int generation, char digit, bool sibling = false) =>
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                {
+                    SmartContractUID = uid, Generation = generation, ScriptHex = "5120" + new string(digit, 64),
+                    SiblingOfScriptHex = sibling ? new string('0', 64) : null, CreatedAtVfxHeight = generation + 1,
+                });
+            Add(shortId, 0, '1');
+            Add(shortId, 1, 'f', sibling: true);
+            Add(shortId, 1, '2');
+            Add(longId, 2, 'd');
+            Add(longId, 2, 'e', sibling: true);
+            using (VaultKeyCheckReads.Open())
+            {
+                void Check(string uid)
+                {
+                    var ordered = BtcAttestStore.ScriptRowsForVault(uid);
+                    var before = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                    Assert.Equal(ordered[0].ScriptHex, VaultKeyCheckReads.FirstKey(uid)!.ScriptHex);
+                    Assert.Equal(ordered[^1].ScriptHex, VaultKeyCheckReads.CurrentKey(uid)!.ScriptHex);
+                    Assert.Equal(ordered.Count > 1, BtcAttestStore.EndKey(uid, true, null).Several);
+                    Assert.Equal(before, BtcAttestStore.ScriptRowsForVaultCallsForTests);
+                }
+                Check(shortId);
+                Check(longId);
+                Add(longId, 3, 'a');
+                Add(shortId, 0, '0', sibling: true);
+                Check(shortId);
+                Check(longId);
+            }
+        }
+
+        [Fact]
         public async Task AHealthCount_ReadsEachVaultOnceAcrossItsCurrentAndRetiredKeys_AndCountsAgainNextTime()
         {
             await Start();

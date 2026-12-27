@@ -47,10 +47,15 @@ namespace VerifiedXCore.Tests
                 var row = Row(request, vault.Uid);
                 Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, row.WaitingReason);
                 if (cancel) row.CancelRequestedAtVfxHeight = Tip;
-                else row.RequestVfxHeight = Tip - VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS - 1;
                 BtcAttestStore.SaveWithdrawal(row);
+                var height = Next(retry);
+                if (!cancel)
+                {
+                    height = row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1;
+                    if (height % BtcAttestRules.TakeRetryBlocks == 0) height++;
+                }
                 var before = BtcAttestStore.ScriptRowsForVaultCallsForTests;
-                await Apply(Next(retry));
+                await Apply(height);
                 var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests - before;
                 var after = Row(request, vault.Uid);
                 Assert.Equal(cancel ? VaultWithdrawalState.Cancelled : VaultWithdrawalState.Waiting, after.State);

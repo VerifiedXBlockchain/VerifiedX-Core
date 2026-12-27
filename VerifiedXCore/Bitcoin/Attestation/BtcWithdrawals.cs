@@ -686,6 +686,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var vaults = new HashSet<string>(StringComparer.Ordinal);
             var examined = 0;
             VaultWithdrawalRow? last = null;
+            void Pause()
+            {
+                if (last == null || BtcAttestStore.GetMeta(db) is not { } meta) return;
+                meta.Window = new WindowPass { Before = end, Height = last.RequestVfxHeight, After = last.Ref };
+                BtcAttestStore.SaveMeta(meta, db);
+            }
             while (BtcAttestStore.OldestWaitingRequests(from, end, page, db) is { Count: > 0 } requests)
             {
                 foreach (var row in requests)
@@ -694,11 +700,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (!closesMore() || examined >= (WindowRowLimitForTests ?? WindowRowLimit)
                         || (vaults.Add(row.SmartContractUID) && vaults.Count > (WindowVaultLimitForTests ?? WindowVaultLimit)))
                     {
-                        if (last != null && BtcAttestStore.GetMeta(db) is { } meta)
-                        {
-                            meta.Window = new WindowPass { Before = end, Height = last.RequestVfxHeight, After = last.Ref };
-                            BtcAttestStore.SaveMeta(meta, db);
-                        }
+                        Pause();
                         yield break;
                     }
                     examined++;
@@ -706,6 +708,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     yield return row;
                 }
                 from = requests[^1].RequestVfxHeight + 1;
+                if (from >= end || requests.Count < page) break;
+                if (!closesMore() || examined >= (WindowRowLimitForTests ?? WindowRowLimit))
+                {
+                    // An exact page boundary must neither fetch another page nor leave a phantom pass.
+                    if (BtcAttestStore.AnyWaitingRequests(from, end, db))
+                    {
+                        Pause();
+                        yield break;
+                    }
+                    break;
+                }
             }
             if (prior != null && BtcAttestStore.GetMeta(db) is { } finished)
             {

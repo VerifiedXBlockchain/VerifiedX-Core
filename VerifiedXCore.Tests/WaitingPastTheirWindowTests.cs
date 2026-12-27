@@ -149,6 +149,47 @@ namespace VerifiedXCore.Tests
             finally { (Globals.WithdrawalMatchBudgetHeight, BtcWithdrawals.WindowVaultLimitForTests) = prior; }
         }
 
+        [Theory]
+        [InlineData(10)]
+        [InlineData(40)]
+        public void AWindowPass_StopsReadingAtTheLastAllowedClosure_EvenAtAPageBoundary(int total)
+        {
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                Globals.WithdrawalMatchBudgetHeight = VfxHeight;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var expected = Enumerable.Range(0, total).Select(i => Saved($"r{i:D4}", Before - 50 + i).Ref).ToList();
+                var counts = CountedAttestStore.Install();
+                var taken = new List<string>();
+                Globals.CoinsInValueOrderHeight = 0;
+                foreach (var row in BtcWithdrawals.PastTheirWindow(VfxHeight, 10, () => taken.Count < 10, null))
+                    taken.Add(row.Ref);
+                Assert.Equal(expected.Take(10), taken);
+                // Reading a tied final height adds one row. The existence check may return one document.
+                Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 10, 12);
+                Assert.Equal(total == 10 ? null : taken[^1], BtcAttestStore.GetMeta()!.Window?.After);
+                Assert.Equal(total == 10 ? expected : expected.Skip(10), Read(rule: true, page: 10));
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
+        }
+
+        [Fact]
+        public void AWindowPass_WithTheProductionLimit_ResumesAtVault1001()
+        {
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                Globals.WithdrawalMatchBudgetHeight = VfxHeight;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var expected = Enumerable.Range(0, 1_001).Select(i => Saved($"w{i:D4}", Before - 3 + i / 500, vault: $"vault{i}:1").Ref).ToList();
+                Assert.Equal(expected.Take(1_000), Read(rule: true, page: 127));
+                Assert.Equal(expected.Skip(1_000), Read(rule: true, page: 127));
+                Assert.Equal(expected.Take(1_000), Read(rule: true, page: 127));
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
+        }
+
         [Fact]
         public void AWindowPass_StillReadsEveryExit_AndResumesAfterARemovedRow()
         {

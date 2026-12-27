@@ -20,23 +20,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (string.IsNullOrEmpty(uid)) return (null, false);
             var d = db ?? Db;
             Interlocked.Increment(ref _endKeyCalls);
-            var prefix = VaultKeyOf(uid) + "|";
-            var rows = d.GetCollection<VaultDepositScriptRow>(Scripts).Query()
-                .Where(DbQuery.Between(GenerationExpression, prefix + D19(0), prefix + D19(int.MaxValue)));
+            var keys = d.GetCollection<VaultDepositScriptRow>(Scripts);
             var order = BsonExpression.Create(GenerationExpression);
-            var end = newest ? rows.OrderByDescending(order) : rows.OrderBy(order);
             VaultDepositScriptRow? chosen = null;
             var several = false;
-            foreach (var key in end.ToEnumerable())
+            void ReadEnd(string bucket)
             {
-                if (string.IsNullOrEmpty(key.SmartContractUID) || d.Collation.Compare(key.SmartContractUID, uid) != 0) continue;
-                if (chosen == null) { chosen = key; continue; }
-                several = true;
-                if (key.Generation != chosen.Generation) break;
-                var compare = (key.SiblingOfScriptHex == null).CompareTo(chosen.SiblingOfScriptHex == null);
-                if (compare == 0) compare = string.CompareOrdinal(key.ScriptHex, chosen.ScriptHex);
-                if (newest ? compare > 0 : compare < 0) chosen = key;
+                var prefix = bucket + "|";
+                var rows = keys.Query().Where(DbQuery.Between(GenerationExpression, prefix + D19(0), prefix + D19(int.MaxValue)));
+                var end = newest ? rows.OrderByDescending(order) : rows.OrderBy(order);
+                int? generation = null;
+                foreach (var key in end.ToEnumerable())
+                {
+                    if (string.IsNullOrEmpty(key.SmartContractUID) || d.Collation.Compare(key.SmartContractUID, uid) != 0) continue;
+                    if (chosen != null) several = true;
+                    generation ??= key.Generation;
+                    if (key.Generation != generation) break;
+                    if (chosen == null) { chosen = key; continue; }
+                    var compare = key.Generation.CompareTo(chosen.Generation);
+                    if (compare == 0) compare = (key.SiblingOfScriptHex == null).CompareTo(chosen.SiblingOfScriptHex == null);
+                    if (compare == 0) compare = string.CompareOrdinal(key.ScriptHex, chosen.ScriptHex);
+                    if (newest ? compare > 0 : compare < 0) chosen = key;
+                }
             }
+            // The index buckets by length but the store can equate spellings of different lengths.
+            // Merge the two ends, as for payments, without sorting either vault history.
+            ReadEnd(uid);
+            if (d.Collation.Compare(uid, "|long") != 0) ReadEnd("|long");
             return (chosen, several);
         }
 

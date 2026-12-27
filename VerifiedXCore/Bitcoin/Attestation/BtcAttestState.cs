@@ -2047,6 +2047,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return InRequestOrder(rows);
         }
 
+        internal static bool AnyWaitingRequests(long from, long before, LiteDatabase? db) =>
+            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Exists(DbQuery.Between(WaitingSinceIndexExpression, from, before - 1));
+
         /// <summary>Every bridge exit's part still waiting whose exit was made before <paramref name="vfxHeight"/>, in the same order, read without the requests.</summary>
         internal static List<VaultWithdrawalRow> WaitingExitPartsBefore(long vfxHeight, LiteDatabase? db = null) =>
             vfxHeight <= 0 ? new List<VaultWithdrawalRow>()

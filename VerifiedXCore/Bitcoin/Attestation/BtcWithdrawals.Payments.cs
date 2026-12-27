@@ -865,7 +865,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // row is not saved, so the share it would have had is nowhere).
                 if (!(figures?.CouldPay(row) ?? CouldPay(row, spend.Outputs))) continue;
                 RowsMatchedForTests++;
-                ownScripts ??= rowsOfVault?.OwnScripts;
+                if (spend.Outputs.Count > 1) ownScripts ??= rowsOfVault?.OwnScripts;
                 ShareOfWaiting(row, leftTheVault ??= figures != null && ownScripts != null ? figures.LeftTheVault(spend.Outputs, ownScripts)
                     : LeftTheVault(vault, inputSats, spend.Outputs, db, ownScripts), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts);
@@ -951,8 +951,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
         private static long LeftTheVault(string vault, long inputSats, IReadOnlyList<BtcTxOutput>? outputs, LiteDatabase? db, HashSet<string>? ownScripts = null)
         {
+            if (outputs == null || outputs.Count == 0) return Math.Max(0, inputSats);
+            if (outputs.Count == 1 && ownScripts == null)
+                return Math.Max(0, inputSats - (BtcAttestStore.HasScript(vault, outputs[0].ScriptHex, db, ignoreCase: true) ? outputs[0].Sats : 0));
             var scripts = ownScripts ?? OwnScriptsOf(vault, db);
-            return Math.Max(0, inputSats - (outputs ?? Array.Empty<BtcTxOutput>()).Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
+            return Math.Max(0, inputSats - outputs.Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
         }
 
         /// <summary>
@@ -1523,6 +1526,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long ChangeToItsVault(string vault, IReadOnlyList<BtcTxOutput> outputs, BtcTxOutput paid, LiteDatabase? db, out int lookups)
         {
             lookups = 0;
+            // No change or a single possible change output needs no list. Charge the same
+            // candidate lookups as the set would have selected, including an equivalent UID.
+            if (outputs.Count <= 2 && outputs.Contains(paid) && !string.IsNullOrEmpty(vault))
+            {
+                var output = outputs.FirstOrDefault(o => o != paid);
+                if (output == null || BtcAttestStore.ScriptRow(output.ScriptHex, db) is not { } key
+                    || !string.Equals(key.ScriptHex, output.ScriptHex, StringComparison.OrdinalIgnoreCase)
+                    || (db ?? BtcAttestStore.Db).Collation.Compare(key.SmartContractUID, vault) != 0) return 0;
+                lookups = 1;
+                return key.SmartContractUID == vault ? output.Sats : 0;
+            }
             // Outside a pass and a report (an exit's own routes) the vault's keys are read once for it (OwnScriptsOf).
             var known = string.IsNullOrEmpty(vault) ? null : OwnScriptsOf(vault, db);
             var ofVault = new Dictionary<string, bool>(StringComparer.Ordinal);
