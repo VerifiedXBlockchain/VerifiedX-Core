@@ -1553,6 +1553,14 @@ namespace VerifiedXCore.Tests
                     Assert.NotNull(StoreCheckpoint.OnDisk(db, TimeSpan.Zero));
                     Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 5_000));
                     Assert.False(older.IsCompleted);
+                    if (during == 0)
+                    {
+                        // Even without the flag or any queued page, the held flush alone prevents a durable answer.
+                        var running = queue.GetType().GetField("_running", Any)!;
+                        running.SetValue(queue, 0);
+                        try { Assert.NotNull(StoreCheckpoint.OnDisk(db, TimeSpan.Zero)); }
+                        finally { running.SetValue(queue, 1); }
+                    }
                 }
                 finally
                 {
