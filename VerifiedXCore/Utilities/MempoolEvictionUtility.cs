@@ -237,6 +237,8 @@ namespace VerifiedXCore.Utilities
                 return copy;
             if (EvidencePendingRefusal(tx) is { } evidence)
                 return evidence;
+            if (VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
+                return signedFor;
             return null;
         }
 
@@ -426,6 +428,7 @@ namespace VerifiedXCore.Utilities
                 }
                 OnceItWaits(tx,
                     () => NoteInserted(tx),
+                    () => VerifiedXCore.Services.SeatRollCallService.NoteArrived(tx),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(tx),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
                     () => Evict(plan.victims),

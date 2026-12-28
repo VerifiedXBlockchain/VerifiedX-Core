@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly long _priorVote = Globals.FinalityVoteHeight;
         private readonly long _priorEpoch = Globals.FinalityEpochBlocks;
-        private readonly Func<string, long, bool> _priorIsVoter = FinalityVotePool.IsVoter;
+        private readonly Func<string, long, long, bool> _priorIsVoter = FinalityVotePool.IsVoter;
         private readonly PrivateKey _key = new("secp256k1");
         private readonly string _pub;
         private readonly string _me;
@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
             SigningRecord.ResetForTests();
             FinalityVoteRecord.UseMemoryForTests(true);
             FinalityVotePool.ResetForTests();
-            FinalityVotePool.IsVoter = (voter, _) => voter == _me;
+            FinalityVotePool.IsVoter = (voter, _, _) => voter == _me;
         }
 
         public void Dispose()

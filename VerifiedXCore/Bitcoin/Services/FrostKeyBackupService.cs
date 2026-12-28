@@ -462,10 +462,50 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// Count the queued work before the save returns. The registry and broadcast setup read the stores.
+        /// Once setup has handed the requests to the peers, a close need not wait for their replies.
+        /// </summary>
+        internal static async Task BackupAfterSaveAsync(FrostValidatorKeyStore share, Func<List<VBTCValidator>> readValidators, bool relabeled = false)
+        {
+            try
+            {
+                Task? sending = null;
+                using (var reads = DbBackgroundWork.Enter())
+                {
+                    if (!reads.Entered) return;
+                    await Task.Run(() =>
+                    {
+                        var validators = readValidators();
+                        if (validators is { Count: > 0 })
+                            sending = StartBroadcast(share.ValidatorAddress, share.SmartContractUID, share, validators);
+                    }).ConfigureAwait(false);
+                }
+                if (sending != null) await sending.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (relabeled)
+                    ErrorLogUtility.LogError($"Backup re-broadcast after SCUID update failed: {ex.Message}", "FrostValidatorKeyStore.UpdateSmartContractUID");
+                else
+                    ErrorLogUtility.LogError($"Backup broadcast failed: {ex.Message}", "FrostValidatorKeyStore.SaveKeyPackage");
+            }
+        }
+
+        /// <summary>
         /// Encrypt and broadcast a single key package backup to all peer validators.
         /// Called immediately after SaveKeyPackage() and after UpdateSmartContractUID().
         /// </summary>
-        public static async Task<(int successCount, int failCount)> BroadcastBackupToValidators(
+        public static Task<(int successCount, int failCount)> BroadcastBackupToValidators(
+            string validatorAddress, string smartContractUID,
+            FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
+        {
+            using var reads = DbBackgroundWork.Enter();
+            if (!reads.Entered) return Task.FromResult((0, validators.Count));
+            return StartBroadcast(validatorAddress, smartContractUID, keyStore, validators);
+        }
+
+        // All store reads run synchronously before the first await. Only the peer requests may outlive the scope.
+        private static async Task<(int successCount, int failCount)> StartBroadcast(
             string validatorAddress, string smartContractUID,
             FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
         {
@@ -650,7 +690,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// encryption has a fresh nonce, so nothing a peer holds can match: each peer is sent the backup itself
         /// and keeps it in place of its copy. The skip count stays for callers.
         /// </summary>
-        public static async Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
+        public static Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
+            string validatorAddress, string smartContractUID,
+            FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
+        {
+            using var reads = DbBackgroundWork.Enter();
+            if (!reads.Entered) return Task.FromResult((0, 0, validators.Count));
+            return StartSmartBroadcast(validatorAddress, smartContractUID, keyStore, validators);
+        }
+
+        // All store reads run synchronously before the first await. Only the peer requests may outlive the scope.
+        private static async Task<(int successCount, int skipCount, int failCount)> StartSmartBroadcast(
             string validatorAddress, string smartContractUID,
             FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
         {

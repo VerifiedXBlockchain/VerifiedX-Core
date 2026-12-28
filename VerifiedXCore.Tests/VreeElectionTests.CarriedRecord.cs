@@ -79,11 +79,11 @@ namespace VerifiedXCore.Tests
                 CasterMembershipStore.TryAppend(lateRung0, out _);
                 Assert.Equal(rung1.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
 
-                // A node the election does not seat keeps what it holds until the block that carries the election comes.
+                // A node the election does not seat holds it too: it waits for that committee, and finds it down when it never begins.
                 Store(Signed(demotion, _committee.Take(4)));
-                Globals.ValidatorAddress = _electors.First(e => election.Casters.All(c => c.Address != e.Address)).Address;
-                Assert.False(CasterMembershipStore.TryAppend(election, out _));
-                Assert.Equal(demotion.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+                Globals.ValidatorAddress = _electors.First(e => lateRung0.Casters.All(c => c.Address != e.Address)).Address;
+                Assert.True(CasterMembershipStore.TryAppend(lateRung0, out why), why);
+                Assert.Equal(lateRung0.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
             }
             finally
             {

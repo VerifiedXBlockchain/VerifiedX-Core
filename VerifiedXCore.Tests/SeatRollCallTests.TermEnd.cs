@@ -85,7 +85,7 @@ namespace VerifiedXCore.Tests
         {
             using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
             using var seats = new SeatsOverHttp(_seats, host.CreateHandler(), instead);
-            // The set in force was taken before the seats had announced where they are: this node's directory knows one of them.
+            // The set in force was taken before the seats had announced where they are: this node's directory knows one of them, the seats' rows the others.
             var directory = Globals.NetworkValidators;
             Globals.NetworkValidators = new(new[] { KeyValuePair.Create(_seats[6].Address, new NetworkValidator { Address = _seats[6].Address, IPAddress = AddressOf(6) }) });
             var (handler, factory) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory);
@@ -97,6 +97,16 @@ namespace VerifiedXCore.Tests
                 return seats.Asked;
             }
             finally { (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, Globals.NetworkValidators) = (handler, factory, directory); }
+        }
+
+        /// <summary>No row keeps an address, so this node can ask only the one seat its directory knows (<see cref="WithSeats"/>).</summary>
+        private static void OnlyTheDirectoryKnowsASeat()
+        {
+            foreach (var row in SeatRows.FindAll().ToList())
+            {
+                row.LastIPAddress = null;
+                SeatRows.Update(row);
+            }
         }
 
         private static async Task<(HttpStatusCode Code, string Body)> Announce(HttpClient client, string json, int to = 6)
@@ -172,11 +182,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The election at this tip as the electors sign it: each of <paramref name="signers"/> asked for rung 0 when the tip has stood for
-        /// seven minutes and the committee still answers. The refusals of those that do not sign.
+        /// <paramref name="stood"/> seconds and the committee still answers. The refusals of those that do not sign.
         /// </summary>
-        private (CasterMembershipRecord? Record, List<string> Refusals) ElectedAtTheTip(IEnumerable<Seat> signers)
+        private (CasterMembershipRecord? Record, List<string> Refusals) ElectedAtTheTip(IEnumerable<Seat> signers, long stood = 420)
         {
-            TipMade(420);
+            TipMade(stood);
             VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
             var (key, address) = (VreeService.LocalKey, Globals.ValidatorAddress);
             var answers = new List<VreeSignatureAnswer>();
@@ -484,6 +494,7 @@ namespace VerifiedXCore.Tests
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));          // a wallet: no part of the seats' own exchange
             await RunCommittee(781 + past, _ => _seats, Dishonest(Carrying.EveryOther), Snapshots);
             Assert.Equal(640, StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid).Min(x => x.Height));
+            OnlyTheDirectoryKnowsASeat();
             var order = JsonConvert.SerializeObject(Order(750, Outside.Take(4)));
             var replies = new Queue<string>(new[] { "", "{\"Checkpoint\":", new string('x', TermEndService.MaxOrderBytes + 1), "0", JsonConvert.SerializeObject(Order(750, Outside.Take(3))), order });
             while (replies.Count > 0)

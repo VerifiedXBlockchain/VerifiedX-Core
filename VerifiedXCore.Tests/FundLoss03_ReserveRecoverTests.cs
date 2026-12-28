@@ -274,9 +274,11 @@ namespace VerifiedXCore.Tests
         /// address too, and keeps everything else it holds.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task Recover_MakesTheRecoveryAddressTheOwnerInTheWalletsRecord(bool beingSent)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task Recover_MakesTheRecoveryAddressTheOwnerInTheWalletsRecord(bool beingSent, bool inTurn)
         {
             var uid = Guid.NewGuid().ToString("N") + ":1";
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 0M, Nonce = 0 });
@@ -301,7 +303,15 @@ namespace VerifiedXCore.Tests
             var recover = Recover(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = RecoverySig(sigTime, _recoveryAddress), SignatureTime = sigTime });
             var height = Math.Max(Globals.PathAuditRulesHeight, Gate);
             recover.Height = height;
-            await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } });
+            var prior = (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight);
+            try
+            {
+                if (inTurn) (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight) = (height, Math.Min(Globals.ReserveRecoverReadsEveryRowHeight, height));
+                await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } });
+                // Moved at the start of the blocks after it.
+                if (inTurn) await StateData.UpdateTreis(new Block { Height = height + 1, StateRoot = "root", PrevHash = "recover", Transactions = new List<Transaction>() });
+            }
+            finally { (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight) = prior; }
 
             Assert.Equal(_recoveryAddress, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
             var record = VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)!;

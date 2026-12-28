@@ -16,7 +16,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var chainLock = string.IsNullOrEmpty(lockId) ? null : VBTCBridgeLockState.GetByLockId(lockId);
             if (chainLock == null || chainLock.LockBlockHeight <= 0) return null;
-            var hash = BlockchainData.GetBlockByHeight(chainLock.LockBlockHeight)?.Hash;
+            var hash = BlockchainData.StoredBlockHashAt(chainLock.LockBlockHeight);
             return string.IsNullOrEmpty(hash) ? null : (chainLock.LockBlockHeight, hash);
         }
 

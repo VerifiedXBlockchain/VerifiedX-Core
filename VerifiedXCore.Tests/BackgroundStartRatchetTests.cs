@@ -17,8 +17,8 @@ namespace VerifiedXCore.Tests
     /// touches the stores inside DbBackgroundWork, which CloseDB waits for. The starts were classified when the gate came in
     /// (20 Dec 2026), and those that tests reach and that read the stores often were put inside it. Known still outside it,
     /// each touching the stores between waits on the network or a timer: the bridge mint's background steps and retries
-    /// (UserBridgeMintService), an exit's consensus round (BurnExitConsensusService.RunConsensusRound), a key package's
-    /// backup broadcast (FrostValidatorKeyStore), a background DKG (VBTCController), and the recoveries
+    /// (UserBridgeMintService), an exit's consensus round (BurnExitConsensusService.RunConsensusRound), a background DKG
+    /// (VBTCController), and the recoveries
     /// BlockValidatorService.ValidateBlock starts after repeated refusals. The starts of each file are held to
     /// <see cref="BackgroundStartBaseline"/>: a file with one more, or a new
     /// such file, fails here until the new start is checked (its work touches no store, is awaited or waited for, or enters
