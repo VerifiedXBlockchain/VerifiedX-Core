@@ -528,6 +528,59 @@ namespace VerifiedXCore.Services
             return col.Query().Where(x => x.RecordSeq > sinceSeq).OrderBy(x => x.RecordSeq).ToList();
         }
 
+        /// <summary>The stored records, oldest first and by their sequence, as they stood at <paramref name="At"/> (<see cref="AsStored"/>). <paramref name="InOrder"/> is null where they could not all be read.</summary>
+        private sealed record AllRecords((LiteDB.LiteDatabase? Db, long Change) At, List<CasterMembershipRecord>? InOrder, Dictionary<long, CasterMembershipRecord> BySeq);
+        private static AllRecords? _kept;
+        private static readonly object KeptRead = new();
+
+        /// <summary>
+        /// The stored records from memory, or null where the store itself has to be asked. Anyone may name the height a tip or a block is
+        /// judged at, and who may certify there is looked up in the records, one after the other back to the start of the committee's term.
+        /// So they are read once for each change of them, not for each question.
+        /// The store is asked from the start of a change until the newest record is known again (whoever makes the change sees it), while
+        /// another thread reads them (who signs waits for no request), and as long as one of them cannot be read (the others still can).
+        /// A record is given as it is kept: nobody may alter it.
+        /// </summary>
+        private static AllRecords? Kept()
+        {
+            if (Volatile.Read(ref _headToRead) == null) return null;
+            var at = AsStored;
+            var kept = Volatile.Read(ref _kept);
+            if (kept == null || !kept.At.Equals(at))
+            {
+                if (!Monitor.TryEnter(KeptRead)) return null;
+                try
+                {
+                    kept = _kept;
+                    if (kept == null || !kept.At.Equals(at))
+                    {
+                        kept = ReadAll(at);
+                        if (Volatile.Read(ref _headToRead) == null || !at.Equals(AsStored)) return null; // they changed meanwhile
+                        Volatile.Write(ref _kept, kept);
+                    }
+                }
+                finally { Monitor.Exit(KeptRead); }
+            }
+            return kept.InOrder == null ? null : kept;
+        }
+
+        private static AllRecords ReadAll((LiteDB.LiteDatabase? Db, long Change) at)
+        {
+            var bySeq = new Dictionary<long, CasterMembershipRecord>();
+            try
+            {
+                using var own = NodeStateFaultException.ReadingOwnRecord();
+                var records = GetSince(long.MinValue);
+                foreach (var record in records) bySeq[record.RecordSeq] = record;
+                return new AllRecords(at, records, bySeq);
+            }
+            catch (Exception ex) when (!StateData.IsStoreFull(ex)) // (there is room again in a moment)
+            {
+                ErrorLogUtility.LogError($"Not every membership record could be read, so each is looked up in the store: {ex.Message}", "CasterMembershipStore.ReadAll()");
+                return new AllRecords(at, null, bySeq);
+            }
+        }
+
         /// <summary>All stored records as one answer to a peer, as they were after <paramref name="Change"/> changes, and where in it the record of each sequence begins.</summary>
         private sealed record History(LiteDB.LiteDatabase Db, long Change, byte[] Text, List<(long Seq, int At)> Starts);
         private static History? _history;
@@ -678,6 +731,7 @@ namespace VerifiedXCore.Services
             var head = GetCurrent();
             if (head == null) return null;
             if (head.EffectiveFromHeight <= height) return head;
+            if (Kept() is { } kept) return kept.InOrder!.LastOrDefault(r => r.EffectiveFromHeight <= height);
             var col = Collection();
             if (col == null) return null;
             return col.Query().Where(x => x.EffectiveFromHeight <= height)
@@ -698,7 +752,8 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The record at a sequence number, or null.</summary>
-        public static CasterMembershipRecord? GetBySeq(long seq) => seq < 0 ? null : Collection()?.FindById(seq);
+        public static CasterMembershipRecord? GetBySeq(long seq) =>
+            seq < 0 ? null : Kept() is { } kept ? kept.BySeq.GetValueOrDefault(seq) : Collection()?.FindById(seq);
 
         /// <summary>The record whose members hold the seats now: the head, unless this node holds a rotation not in force yet, whatever its members signed over it.</summary>
         public static CasterMembershipRecord? GetSeatRecord()
