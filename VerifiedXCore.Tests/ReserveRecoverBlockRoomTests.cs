@@ -1524,7 +1524,9 @@ namespace VerifiedXCore.Tests
         public async Task TransfersThatFailTheirFullCheck_LeaveThePaymentsTheirChecks(bool unreadable)
         {
             var prior = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            var (clock, checking) = (TransactionData.ProposalMilliseconds, TransactionData.FullCheckingForTests);
             MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 25;
+            TransactionData.ProposalMilliseconds = () => 0;
             try
             {
                 const string token = "cd:2";
@@ -1553,14 +1555,24 @@ namespace VerifiedXCore.Tests
                 var payment = OtherSend(0);
                 Assert.True(await PeerTakes(payment));
 
+                var checkedInFull = new HashSet<string>(StringComparer.Ordinal);
+                TransactionData.FullCheckingForTests = tx => { checking?.Invoke(tx); lock (checkedInFull) checkedInFull.Add(tx.Hash); };
                 var chosen = await TransactionData.ProcessTxPool();
 
                 Assert.Contains(chosen, x => x.Hash == payment.Hash);
-                Assert.InRange(group.Count(InPool), 30 - (MempoolSizeUtility.MaxCandidatesCheckedPerBlock - 1), 29); // checked ones left the pool
+                Assert.Contains(payment.Hash, checkedInFull);
+                Assert.Equal(24, group.Count(t => checkedInFull.Contains(t.Hash)));
+                Assert.Equal(6, group.Count(InPool));
+                Assert.All(group, t =>
+                {
+                    Assert.DoesNotContain(chosen, x => x.Hash == t.Hash);
+                    Assert.Equal(!checkedInFull.Contains(t.Hash), InPool(t));
+                });
             }
             finally
             {
                 MempoolSizeUtility.MaxCandidatesCheckedPerBlock = prior;
+                (TransactionData.ProposalMilliseconds, TransactionData.FullCheckingForTests) = (clock, checking);
             }
         }
 
