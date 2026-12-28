@@ -58,15 +58,32 @@ namespace VerifiedXCore.Services
         /// second in one block is refused by the block's own rule (LedgerIntegrityRules.RegisterNftStepInBlock). An exit is
         /// never limited.
         /// </summary>
-        internal static string? ValidatorTxRateRefusal(Transaction tx, long height)
+        internal static string? ValidatorTxRateRefusal(Transaction tx, long height, ProposalReceipts? proposal = null)
         {
             if (height < Globals.CsReportV3RulesHeight || string.IsNullOrEmpty(tx.FromAddress)) return null;
             if (tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER && tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT) return null;
             if (height - 1 < 0 || ValidatorTxMinBlocks < 2) return null;
-            var last = VBTCValidatorRegistry.ValidatorTxsWithin(height - 1, (int)(ValidatorTxMinBlocks - 2))
-                .Where(x => (x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER || x.Tx.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
-                    && string.Equals(x.Tx.FromAddress, tx.FromAddress, StringComparison.Ordinal))
-                .Select(x => (long?)x.Height).LastOrDefault();
+            IEnumerable<(long Height, Transaction Tx)> Recent() =>
+                VBTCValidatorRegistry.ValidatorTxsWithin(height - 1, (int)(ValidatorTxMinBlocks - 2))
+                    .Where(x => x.Tx.TransactionType is TransactionType.VBTC_V2_VALIDATOR_REGISTER or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT);
+
+            long? last;
+            if (proposal != null && Globals.LastBlock is { Hash: { Length: > 0 } hash } parent && parent.Height == height - 1)
+            {
+                if (proposal.ValidatorWindow is not { } window || window.Height != parent.Height || window.Hash != hash)
+                {
+                    // Oldest first, so the last entry for an address wins just as in the ordinary check.
+                    var latest = new Dictionary<string, long>(StringComparer.Ordinal);
+                    foreach (var (block, row) in Recent())
+                        if (!string.IsNullOrEmpty(row.FromAddress)) latest[row.FromAddress] = block;
+                    window = (parent.Height, hash, latest);
+                    proposal.ValidatorWindow = window;
+                }
+                last = window.Latest.TryGetValue(tx.FromAddress, out var seen) ? seen : null;
+            }
+            else
+                last = Recent().Where(x => string.Equals(x.Tx.FromAddress, tx.FromAddress, StringComparison.Ordinal))
+                    .Select(x => (long?)x.Height).LastOrDefault();
             return last is long at
                 ? $"A validator sends one registration or heartbeat every {ValidatorTxMinBlocks} blocks; {tx.FromAddress} sent one at block {at}."
                 : null;
@@ -3734,7 +3751,7 @@ namespace VerifiedXCore.Services
             // VBTC V2 Validator Registration
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_REGISTER)
             {
-                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight, proposalReceipts) is { } tooSoon)
                     return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)
@@ -3888,7 +3905,7 @@ namespace VerifiedXCore.Services
             // or when the validator's IP address has changed since last registration.
             if (txRequest.TransactionType == TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)
             {
-                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight) is { } tooSoon)
+                if (ValidatorTxRateRefusal(txRequest, dataReaderHeight, proposalReceipts) is { } tooSoon)
                     return (txResult, tooSoon);
                 var txData = txRequest.Data;
                 if (txData != null)

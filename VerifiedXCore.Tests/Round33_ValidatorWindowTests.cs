@@ -8,6 +8,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -63,6 +64,42 @@ namespace VerifiedXCore.Tests
                 below = hash;
             }
         }
+
+        [Fact]
+        public void OneProposalReadsTheValidatorWindowOnceUntilTheTipChanges()
+        {
+            var prior = (Globals.LastBlock, Globals.CsReportV3RulesHeight);
+            var a = NewKey();
+            var b = NewKey();
+            var first = Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, a, 111);
+            var second = Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, b, 111);
+            try
+            {
+                Globals.CsReportV3RulesHeight = 111;
+                Chain(0, 110, "first", h => h == 110 ? Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, a, h) : null);
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(110)!;
+                var proposal = new ProposalReceipts(100);
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(first, 110, proposal));
+                var expected = TransactionValidatorService.ValidatorTxRateRefusal(first, 111);
+                Assert.NotNull(expected);
+                var before = VBTCValidatorRegistry.BlocksReadOnThisThread;
+                Assert.Equal(expected, TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, proposal));
+                Assert.Equal(expected, TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.Equal(1, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+
+                BlockchainData.GetBlocks().DeleteManySafe(x => x.Height == 110);
+                Chain(110, 110, "replacement", h => Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, b, h));
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(110)!;
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.NotNull(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, proposal));
+                Assert.Equal(2, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+                Assert.NotNull(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, new ProposalReceipts(100)));
+                Assert.Equal(3, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+            }
+            finally { (Globals.LastBlock, Globals.CsReportV3RulesHeight) = prior; }
+        }
+
 
         [Fact]
         public void ANewHeight_ReadsItsNewBlockOnly_AndARewrittenTailIsReadAgain()

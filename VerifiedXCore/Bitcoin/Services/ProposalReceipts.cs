@@ -18,6 +18,9 @@ namespace VerifiedXCore.Bitcoin.Services
         // give the same refusal, so the producer cannot recover this from the message.
         internal string? FrozenPaymentUid { get; set; }
 
+        // A proposal checks its candidates in sequence. Only reuse the sender window at the same parent.
+        internal (long Height, string Hash, Dictionary<string, long> Latest)? ValidatorWindow { get; set; }
+
         internal ProposalReceipts(long milliseconds) => _allowance = TimeSpan.FromMilliseconds(milliseconds);
 
         internal async Task<T> Read<T>(Func<Task<T>> read, T pending, Action<Task<T>>? timedOut = null)
