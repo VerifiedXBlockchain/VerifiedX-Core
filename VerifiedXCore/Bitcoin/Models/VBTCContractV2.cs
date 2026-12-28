@@ -172,9 +172,11 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Save vBTC V2 smart contract to local database (for contract owners)
+        /// Save vBTC V2 smart contract to local database (for contract owners). A record made for a vault on chain names the owner the state
+        /// has once the record is there (<see cref="FollowChainOwner"/>); one of a vault this node is making (<paramref name="madeHere"/>)
+        /// names the owner it is made for, and who made the vault that is then found on chain is compared with it.
         /// </summary>
-        public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
+        public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null, bool madeHere = false)
         {
             var contracts = GetDb();
 
@@ -219,6 +221,7 @@ namespace VerifiedXCore.Bitcoin.Models
                             // One record for a vault, also when a received transfer, a restore and the backfill save it at once.
                             lock (_oneRecord)
                                 if (GetContract(contract.SmartContractUID) == null) contracts.InsertSafe(contract);
+                            if (!madeHere) FollowChainOwner(contract.SmartContractUID);
                         }
                         else
                         {
@@ -255,7 +258,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 // No contract record exists - create the canonical record using SaveSmartContract
                 // This ensures consistent contract data (FROST keys, deposit address, etc.)
-                // Note: The OwnerAddress will be the contract minter, not the token holder
+                // Note: The OwnerAddress will be the contract's owner, not the token holder
                 // Token holder balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes
                 await SaveSmartContract(scMain, scText, null);
             }
@@ -467,6 +470,34 @@ namespace VerifiedXCore.Bitcoin.Models
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.KeepBounded()");
             }
             return vault || ownerWritten;
+        }
+
+        /// <summary>
+        /// Writes the owner of a vault to its record, that field only, where the record names another: for a block that changed the owner,
+        /// after its write to the state. Whether it was written. A fault of the store is the caller's.
+        /// </summary>
+        internal static bool SetOwner(string smartContractUID, string? owner)
+        {
+            if (RecordedText(owner) is not { } now || GetContract(smartContractUID) is not { } record || record.OwnerAddress == now) return false;
+            return UpdateFields(x => new VBTCContractV2 { OwnerAddress = now }, x => x.SmartContractUID == smartContractUID) > 0;
+        }
+
+        /// <summary>
+        /// Brings a record made or kept from an earlier read to the owner the state has. A block writes the state first and then the record
+        /// (<see cref="SetOwner"/>), so whichever of the two comes last finds the other: it is asked again until nothing was left to write.
+        /// The record of a vault this node made or expects (as <see cref="SetVaultFieldsFrom"/> says) is left as it is.
+        /// </summary>
+        internal static void FollowChainOwner(string smartContractUID)
+        {
+            try
+            {
+                while (GetContract(smartContractUID) is { } record && string.IsNullOrEmpty(record.CreateTxHash) && string.IsNullOrEmpty(record.FrostPubkeyPackage)
+                    && SetOwner(smartContractUID, SmartContractStateTrei.GetSmartContractHeader(smartContractUID)?.OwnerAddress)) { }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.FollowChainOwner()");
+            }
         }
 
         // A local operation can finish after a transfer or a block's withdrawal update.

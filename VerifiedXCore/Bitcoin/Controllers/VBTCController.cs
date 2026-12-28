@@ -1219,7 +1219,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Save smart contract to databases
                 SmartContractMain.SmartContractData.SaveSmartContract(result.Item2, result.Item1);
-                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress);
+                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress, madeHere: true);
 
                 // Create and broadcast mint transaction
                 var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
@@ -1553,7 +1553,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // Save smart contract to databases
                 SmartContractMain.SmartContractData.SaveSmartContract(result.Item2, result.Item1);
-                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress);
+                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress, madeHere: true);
 
                 // Create and broadcast mint transaction
                 var scTx = await SmartContractService.MintSmartContractTx(result.Item2, TransactionType.VBTC_V2_CONTRACT_CREATE);
@@ -4681,7 +4681,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Failed to generate smart contract code" });
 
                 SmartContractMain.SmartContractData.SaveSmartContract(result.Item2, result.Item1);
-                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress);
+                await VBTCContractV2.SaveSmartContract(result.Item2, result.Item1, payload.OwnerAddress, madeHere: true);
 
                 // Build unsigned deploy TX (instead of calling MintSmartContractTx which signs internally)
                 // Compress and Base64 encode the Trillium code (same as NFT mint pipeline)
@@ -5121,6 +5121,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // A vault the chain watches: its balance is its attested Bitcoin (not saved here either).
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(scUID))
                     contract.Balance = VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.DepositBtc(contract.SmartContractUID);
+                // ... its owner is the state's (not saved), which a record of an earlier build can lack.
+                contract.OwnerAddress = SmartContractStateTrei.GetSmartContractHeader(scUID)?.OwnerAddress ?? contract.OwnerAddress;
                 // ... and the address to deposit to is its newest key's (round 16; not saved).
                 contract.DepositAddress = Services.VBTCService.CurrentDepositAddress(scUID, contract.DepositAddress);
                 // The record keeps no key ceremony proof (VBTCContractV2.RecordedValidators): it is the chain's vault's.

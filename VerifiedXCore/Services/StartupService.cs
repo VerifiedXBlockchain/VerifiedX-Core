@@ -1949,16 +1949,17 @@ namespace VerifiedXCore.Services
                         {
                             SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
                             VBTCContractV2.DeleteContract(vaultUid);
+                            continue;
                         }
-                        else if (VBTCContractV2.GetContract(vaultUid) is { } record && !VBTCContractV2.IsBounded(record))
+                        // One an address here owns: a record an earlier build left with the owner before a sale or a recovery.
+                        if (ownerLocal) VBTCContractV2.FollowChainOwner(vaultUid);
+                        if (VBTCContractV2.GetContract(vaultUid) is { } record && !VBTCContractV2.IsBounded(record))
                         {
                             // Pending recipients can keep a record which the owner and ledger backfill will never visit.
                             VBTCContractV2.KeepBounded(record, scStateTreiRec.OwnerAddress);
                         }
                         // Balance holders and pending recipients keep their rows.
-                        // (No owner re-sync here: consumers OR the state trei for ownership,
-                        // and rewriting OwnerAddress would break owner-keyed lookups for a
-                        // wallet that minted, transferred away, and kept a balance.)
+                        // (No owner re-sync for a vault owned elsewhere: consumers OR the state trei for ownership.)
                     }
                 }
             }
