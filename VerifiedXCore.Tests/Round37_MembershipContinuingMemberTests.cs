@@ -409,6 +409,55 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AFailedMembershipInsertReportsStorageAndReturnsNoSignature()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            var attempts = 0;
+            DbContext.DB_Config = WatchedStore.InPlaceOf(DbContext.DB_Config, DbContext.RSRV_DB_CONFIG, (method, collection) =>
+            {
+                if (method == "Insert" && collection == "rsrv_membership_signed" && ++attempts == 1)
+                    throw new IOException("The marker insert did not reach the file.");
+            });
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "insert.log");
+            try
+            {
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
+                Assert.Null(await Sign(next));
+                Assert.Equal(1, attempts);
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.DoesNotContain("already signed", message);
+                Assert.Contains("could not persist the signing record", message);
+            }
+            finally
+            {
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+            }
+            Assert.NotNull(await Sign(next));
+            Assert.Equal(2, attempts);
+        }
+
+        [Fact]
+        public void DifferentGenesisBoundariesConflictEvenWithTheSameCasters()
+        {
+            var casters = _head.Casters.ToArray();
+            var first = Record(0, 2_000, "", "Genesis", "", casters);
+            var later = Record(0, 2_100, "", "Genesis", "", casters);
+            Assert.NotEqual(first.RecordHash, later.RecordHash);
+            string? Refusal(CasterMembershipRecord r) =>
+                CasterMembershipStore.SigningRefusal(0, r.RecordHash, r.RecordHash, r.EffectiveFromHeight);
+            Assert.Null(Refusal(first));
+            Assert.Equal("already signed a different genesis record", Refusal(later));
+            Assert.Null(Refusal(first));
+        }
+
+        [Fact]
         public async Task MembershipRetriesRequireADurableMarkEvenIfTheRowAlreadyExists()
         {
             var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
