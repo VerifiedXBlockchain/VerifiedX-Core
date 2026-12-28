@@ -73,5 +73,70 @@ namespace VerifiedXCore.Tests
                 RestoreBudgetHeights(prior);
             }
         }
+
+        [Fact]
+        public async Task SmallWindows_RecordedCancelsFinishWhileOtherRequestsExpireEveryBlock()
+        {
+            const int budget = 5_000, blocks = 8;
+            var prior = BudgetHeights();
+            var started = BtcWithdrawals.PinBudgetStartsUsedForTests;
+            try
+            {
+                await Start();
+                var expiring = new List<string>();
+                for (var i = 0; i < 2; i++)
+                {
+                    var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                    await OwnerBalanceHeld(vault.Uid, vault.Script);
+                    expiring.Add(vault.Uid);
+                }
+                var empty = await CreateVault(Tip + 1, keyHolders: Signers);
+                var small = await CreateVault(Tip + 1, keyHolders: Signers);
+                foreach (var vault in new[] { empty, small })
+                {
+                    await OwnerBalanceHeld(vault.Uid, vault.Script);
+                    await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[0]));
+                }
+                BudgetFrom(true, blockBudget: budget);
+                var expiry = Tip + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 2;
+                while (expiry % BtcAttestRules.TakeRetryBlocks >= BtcAttestRules.TakeRetryBlocks - blocks
+                    || expiry % BtcAttestRules.TakeRetryBlocks <= 2) expiry++;
+                for (var i = 0; i < blocks; i++)
+                {
+                    var rows = expiring.SelectMany(v => Enumerable.Range(0, 7).Select(_ => Request(v, 10_000, 2))).ToArray();
+                    await ValidThenApply(expiry - VBTCWithdrawalRequest.EXPIRY_BLOCKS - 1 + i, rows);
+                }
+                // Record the two cancels before the first expiry. The following blocks start empty.
+                var a = RequestBy(Signers[0], empty.Uid, 10_000, 2);
+                var b = RequestBy(Signers[0], small.Uid, 10_000, 2);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = budget;
+                await ValidThenApply(expiry - 2, a, b);
+                await ValidThenApply(expiry - 1, Cancel(Signers[0], empty.Uid, a.Hash), Cancel(Signers[0], small.Uid, b.Hash));
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                Assert.Equal(expiry - 1, Row(a, empty.Uid).CancelRequestedAtVfxHeight);
+                Assert.Equal(expiry - 1, Row(b, small.Uid).CancelRequestedAtVfxHeight);
+                foreach (var uid in expiring.Append(small.Uid)) KeptAtHeight(uid, 1, Tip, "51", 501);
+                var counts = CountedAttestStore.Install();
+                var closed = 0;
+                for (var i = 0; i < blocks; i++)
+                {
+                    counts.Reset();
+                    await Apply(expiry + i);
+                    var now = expiring.Sum(v => CountOf(v, VaultWithdrawalState.Expired));
+                    Assert.True(now > closed, $"No ordinary expiry in block {Tip}");
+                    closed = now;
+                    Assert.Equal(VaultWithdrawalState.Cancelled, Row(a, empty.Uid).State);
+                    Assert.Equal(VaultWithdrawalState.Cancelled, Row(b, small.Uid).State);
+                    Assert.InRange(BtcWithdrawals.ClosesUsedForTests, 1L, budget / 5L);
+                    Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests, 0L, budget);
+                    Assert.InRange(counts.Documents(BtcAttestStore.Payments), 0L, 3L);
+                }
+            }
+            finally
+            {
+                BtcWithdrawals.PinBudgetStartsUsedForTests = started;
+                RestoreBudgetHeights(prior);
+            }
+        }
     }
 }

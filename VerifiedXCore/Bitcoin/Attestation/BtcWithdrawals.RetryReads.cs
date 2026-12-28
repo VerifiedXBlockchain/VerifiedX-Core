@@ -416,6 +416,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _largest = Math.Max(_largest, used);
             }
 
+            public long ExpiryRoom(string vault) =>
+                Math.Min(CloseAllowanceNow * 3 / 4 - Used, VaultLimit * 3 / 4 - _byVault.GetValueOrDefault(vault));
+
             public bool Spent(string? vault) =>
                 Used - Math.Max(0, _largest - VaultLimit) >= CloseAllowanceNow
                 || vault != null && _byVault.GetValueOrDefault(vault) >= VaultLimit;
@@ -537,6 +540,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether this block's allowance for closes is spent, so rows to close wait for a later block.</summary>
         private static bool ClosesSpent(long vfxHeight, LiteDatabase? db, string? vault = null) =>
             _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) && budget.Closes.Spent(vault);
+
+        // Ordinary expiries run before the held pass. Leave the last quarter for
+        // recorded cancels, including a cancel on the same vault. The first close
+        // can always run, even when its own read alone would exceed the allowance.
+        private static bool ExpiryShareSpent(VaultWithdrawalRow row, long height, LiteDatabase? db)
+        {
+            if (!MatchBudgeted(height, db) && !MatchCountedOutsidePass(height, db)) return false;
+            var closes = _pinBudget!.Closes;
+            if (closes.Used == 0) return false;
+            var left = closes.ExpiryRoom(row.SmartContractUID);
+            if (left < CloseCharge + PinMatchCharge) return true;
+            var vault = row.SmartContractUID;
+            var from = height - BtcAttestRules.RememberedPaymentBlocks;
+            if (closes.Payments.Contains($"{from}|{vault}")) return false;
+            var units = PaymentWindowUnits(vault, height, db);
+            return units <= LargeUnits && units + CloseCharge + PinMatchCharge > left;
+        }
 
         /// <summary>Runs <paramref name="close"/> with what it counts going to the closes' allowance.</summary>
         private static T ChargingCloses<T>(Func<T> close)
@@ -921,6 +941,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else if (row.CancelRequestedAtVfxHeight is { } cancelled) closes.Add((row, row.SmartContractUID ?? "", cancelled));
                 else if (PastItsWindow(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
             }
+            // Finish the recorded cancels before using the remaining allowance on held
+            // expiries. An exit in this list always has a recorded cancel on a part.
             // The vaults' order in a round is drawn from the block's height and each vault's id (as HeldInTurnByVault's): of any two vaults
             // with closes waiting, each comes first in about half of the blocks, whatever other vaults have closes waiting: the order
             // follows from the height and the ids alone, the same on every node. By how long their closes had waited, a vault whose every
@@ -929,9 +951,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // other vault's place.
             var place = closes.Select(c => c.Vault).Distinct(StringComparer.Ordinal).ToDictionary(v => v, v => TurnOf($"{vfxHeight}|{v}"), StringComparer.Ordinal);
             return closes
-                .GroupBy(c => c.Vault, StringComparer.Ordinal)
-                .SelectMany(vault => vault.OrderBy(c => c.Since).ThenBy(c => c.Row.Ref, StringComparer.Ordinal).Select((c, round) => (c.Row, c.Vault, Round: round)))
-                .OrderBy(c => c.Round).ThenBy(c => place[c.Vault], StringComparer.Ordinal).ThenBy(c => c.Vault, StringComparer.Ordinal).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
+                .GroupBy(c => (Expiry: !c.Row.IsBridgeExit && c.Row.CancelRequestedAtVfxHeight == null, c.Vault))
+                .SelectMany(vault => vault.OrderBy(c => c.Since).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
+                    .Select((c, round) => (c.Row, c.Vault, vault.Key.Expiry, Round: round)))
+                .OrderBy(c => c.Expiry).ThenBy(c => c.Round).ThenBy(c => place[c.Vault], StringComparer.Ordinal).ThenBy(c => c.Vault, StringComparer.Ordinal).ThenBy(c => c.Row.Ref, StringComparer.Ordinal)
                 .Select(c => c.Row).ToList();
         }
 

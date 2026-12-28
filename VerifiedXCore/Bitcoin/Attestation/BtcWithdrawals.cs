@@ -832,7 +832,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!HasRememberedPayment(row, height, db)) return false;
             return ChargingCloses(() =>
             {
-                if (ClosesSpent(height, db, row.SmartContractUID) || (cancel && PinBudgetSpent(height, db)) || HeldForVaultTurn(row, height, db))
+                if (ClosesSpent(height, db, row.SmartContractUID)
+                    || (cancel ? PinBudgetSpent(height, db) : ExpiryShareSpent(row, height, db))
+                    || HeldForVaultTurn(row, height, db))
                 {
                     if (cancel) row.CancelRequestedAtVfxHeight = height;
                     NoteWaiting(row, PinBudgetWaitingReason, height, db);
