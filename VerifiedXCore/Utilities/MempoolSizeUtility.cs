@@ -387,6 +387,23 @@ namespace VerifiedXCore.Utilities
                 foreach (var q in active) if (taken.Add(q[turn])) result.Add(q[turn]);
                 active = active.Where(q => q.Count > turn + 1).ToList();
             }
+            // Before nonce ordering, a rewind can return an older move after its
+            // replacement arrived. The last signed set must still be the last mined
+            // (SignedRequestCarry.ResubmitMoveAsync). Only exchange that owner's
+            // moves for the same vault, leaving all other turns where they were.
+            if (height - 1 <= Globals.TXHeightRule4)
+            {
+                var moves = result.Select((tx, slot) => (tx, slot))
+                    .Where(row => row.tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
+                    .GroupBy(row => (row.tx.FromAddress, Vault: Data.CandidateFacts.Of(row.tx).Groups[0]));
+                foreach (var group in moves)
+                {
+                    if (group.Count() < 2) continue;
+                    var ordered = group.OrderBy(row => row.tx.Timestamp).ThenBy(row => row.tx.Nonce).Select(row => row.tx).ToArray();
+                    var i = 0;
+                    foreach (var row in group) result[row.slot] = ordered[i++];
+                }
+            }
             return result;
         }
 

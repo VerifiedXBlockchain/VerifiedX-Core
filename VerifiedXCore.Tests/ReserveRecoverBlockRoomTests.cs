@@ -1770,6 +1770,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { lowerLater.Hash, between.Hash, seenFirst.Hash }, order);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AReturnedMove_KeepsTheOwnersTurns_AndUsesTheOrderInForce(bool nonces)
+        {
+            var prior = Globals.TXHeightRule4;
+            try
+            {
+                var tip = Globals.LastBlock.Height;
+                Globals.TXHeightRule4 = nonces ? tip - 1 : tip;
+                var now = TimeUtil.GetTime();
+                var owner = Funded();
+                var other = Funded();
+                Transaction Move((PrivateKey Key, string Pub, string Address) by, long nonce, long time, string to) =>
+                    Sign(new Transaction
+                    {
+                        Id = LiteDB.ObjectId.NewObjectId(), FromAddress = by.Address, ToAddress = by.Address,
+                        Nonce = nonce, TransactionType = TransactionType.VBTC_V2_S3C_VAULT_MOVE,
+                        Data = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveData("vault:1", new[] { to }),
+                    }, (by.Key, by.Pub), time);
+
+                var latest = Move(owner, 0, now, other.Address);
+                var between = Move(other, 0, now - 5, owner.Address);
+                var returned = Move(owner, 1, now - 60, _otherAddress);
+                var rows = new List<Transaction> { latest, between, returned };
+                var order = MempoolSizeUtility.TakeInTurns(rows, tip + 1, "a tip");
+                Assert.Equal(nonces ? new[] { latest, between, returned } : new[] { returned, between, latest }, order);
+            }
+            finally { Globals.TXHeightRule4 = prior; }
+        }
+
         private Transaction ReserveCreationRow(long nonce, string uid) => Sign(new Transaction
         {
             FromAddress = _owner.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
