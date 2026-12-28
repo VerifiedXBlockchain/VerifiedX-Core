@@ -648,6 +648,14 @@ namespace VerifiedXCore.Utilities
             }
             catch { return "Reserve settlements above the target could not be checked."; }
 
+            // A recovery of more than a block goes on at the start of the blocks after its own, whatever they carry.
+            try
+            {
+                if (ReserveRecovery.ChangedAbove(targetHeight))
+                    return $"A reserve's recovery went on above block {targetHeight}.";
+            }
+            catch { return "The reserves' recoveries above the target could not be checked."; }
+
             // A payment made by an older build has no insertion marker. Before changing any
             // store, check whether a balance or nonce proves that the account was already there.
             // Group different spellings by the row the store actually found.
@@ -839,6 +847,7 @@ namespace VerifiedXCore.Utilities
                 var reserveTxDb = ReserveTransactions.GetReserveTransactionsDb();
                 if (reserveTxDb != null) reserveTxDb.DeleteAllSafe();
                 DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll();
+                DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll();
             }
             catch (Exception ex)
             {

@@ -741,8 +741,8 @@ namespace VerifiedXCore.Controllers
             var remoteIp = HttpContext.Connection.RemoteIpAddress?.ToString().Replace("::ffff:", "");
             if (remoteIp != null && Globals.BannedIPs.ContainsKey(remoteIp))
                 return Unauthorized();
-            var answer = blockHeight > Globals.LastBlock.Height ? HeldClaimResolver.Own(blockHeight) : new HeldClaimResolver.Answer { Height = blockHeight };
-            return Ok(JsonConvert.SerializeObject(answer));
+            if (blockHeight > Globals.LastBlock.Height) return new SharedText(HeldClaimResolver.OwnText(blockHeight));
+            return Ok(JsonConvert.SerializeObject(new HeldClaimResolver.Answer { Height = blockHeight }));
         }
 
         [HttpPost]
@@ -1250,7 +1250,8 @@ namespace VerifiedXCore.Controllers
                 // 2. If this is a past block, look it up from the actual blockchain database
                 if (blockHeight < Globals.LastBlock.Height)
                 {
-                    var block = BlockchainData.GetBlockByHeight(blockHeight);
+                    // The two fields alone: anyone may ask, and peers ask for past heights often.
+                    var block = BlockchainData.GetBlocks().Query().Where(x => x.Height == blockHeight).Select(x => new { x.Hash, x.Validator }).Limit(1).ToList().FirstOrDefault();
                     if (block != null && !string.IsNullOrEmpty(block.Hash))
                     {
                         var result = new { Hash = block.Hash, Validator = block.Validator, Height = blockHeight, Committed = true };
@@ -1412,6 +1413,27 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
+        /// An answer as <c>Ok(text)</c> gives it, from UTF-8 text many answers share: sent a piece at a time as the caller takes it, so
+        /// that none has a copy of its own, however many ask at once or slowly they read.
+        /// </summary>
+        private sealed class SharedText : ActionResult
+        {
+            private const int PieceBytes = 32 * 1024;
+            private readonly ReadOnlyMemory<byte>[] _parts;
+            public SharedText(params ReadOnlyMemory<byte>[] parts) => _parts = parts;
+
+            public override async Task ExecuteResultAsync(ActionContext context)
+            {
+                var (response, gone) = (context.HttpContext.Response, context.HttpContext.RequestAborted); // (a caller that left is no error)
+                response.ContentType = "text/plain; charset=utf-8";
+                response.ContentLength = _parts.Sum(p => (long)p.Length);
+                foreach (var part in _parts)
+                    for (var at = 0; at < part.Length && !gone.IsCancellationRequested; at += PieceBytes)
+                        await response.Body.WriteAsync(part.Slice(at, Math.Min(PieceBytes, part.Length - at)), default);
+            }
+        }
+
+        /// <summary>
         /// Wave 3: returns the membership record head, or the chain after {sinceSeq} for catch-up.
         /// Records are hash-chained + majority-signed, so callers verify them independently —
         /// no trust in this server is required.
@@ -1420,14 +1442,10 @@ namespace VerifiedXCore.Controllers
         [Route("GetMembershipRecord/{sinceSeq?}")]
         public ActionResult<string> GetMembershipRecord(long? sinceSeq = null)
         {
+            if (sinceSeq.HasValue) return new SharedText(CasterMembershipStore.AnswerSince(sinceSeq.Value));
             var head = CasterMembershipStore.GetCurrent();
             var response = new MembershipRecordResponse { HeadSeq = head?.RecordSeq ?? -1 };
-            if (head != null)
-            {
-                response.Records = sinceSeq.HasValue
-                    ? CasterMembershipStore.GetSince(sinceSeq.Value)
-                    : new List<CasterMembershipRecord> { head };
-            }
+            if (head != null) response.Records = new List<CasterMembershipRecord> { head };
             return Ok(JsonConvert.SerializeObject(response));
         }
 
@@ -1695,6 +1713,8 @@ namespace VerifiedXCore.Controllers
             return refusal == null || refusal == "known" ? Ok(refusal ?? "held") : BadRequest(refusal);
         }
 
+        private static readonly object Announced = new();
+
         [HttpPost]
         [Route("AnnounceMembershipRecord")]
         public ActionResult<string> AnnounceMembershipRecord([FromBody] CasterMembershipRecord? record)
@@ -1707,7 +1727,12 @@ namespace VerifiedXCore.Controllers
 
             // Wave 6: a valid seed-signed GENESIS is accepted even when the local store is empty —
             // this is how adopting the record arms a node's era. TryAppend validates everything.
-            if (!CasterMembershipStore.TryAppend(record, out var reason))
+            // One announce at a time: its signatures are checked with the store's lock held, which this node's own work (the next
+            // block's, an election's signature) needs too and so finds one announce ahead of it at most, however many are sent.
+            bool appended;
+            string reason;
+            lock (Announced) appended = CasterMembershipStore.TryAppend(record, out reason);
+            if (!appended)
             {
                 // A stale announce (seq <= head) is normal gossip noise; anything else is logged loudly.
                 var head = CasterMembershipStore.GetCurrent();
@@ -1766,6 +1791,8 @@ namespace VerifiedXCore.Controllers
                 StateTreiSynced = StateTreiStatusService.IsSynced(),
                 Probation = new { Active = probation.Active, Streak = probation.Streak },
                 MembershipRecordSeq = CasterMembershipStore.GetCurrent()?.RecordSeq ?? -1L,
+                // The ratified election this node holds that has not begun: a node that passes one on leaves out who has it.
+                ElectionHeld = CasterMembershipStore.HeldElection() is { } elected && VreeElection.ElectionNotStarted(elected, lastBlock?.Height ?? -1L) ? elected.RecordHash : "",
                 ForkStatus = ForkDetectionService.ForkStatusText,
                 // STALL-RESOLVE: explicit self-report. SyncState is Healthy | Stalled | Recovering.
                 // A stalled node stops explorer check-ins and on-chain heartbeats, so an operator

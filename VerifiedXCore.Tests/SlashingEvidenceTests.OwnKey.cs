@@ -237,8 +237,11 @@ namespace VerifiedXCore.Tests
             DbContext.DB_Config.GetCollection<SigningRecord.SilenceRow>(SigningRecord.COLLECTION_NAME).FindById(1);
 
         /// <summary>This node's record as a wiped data folder leaves it: the missing-record wait, not yet counted.</summary>
-        private static void WipedRecord() =>
+        private static void WipedRecord()
+        {
             DbContext.DB_Config.GetCollection<SigningRecord.SilenceRow>(SigningRecord.COLLECTION_NAME).Upsert(new SigningRecord.SilenceRow { PendingNoRecord = true });
+            SigningRecord.ForgetReadForTests();
+        }
 
         private static VfxBlock CertifiedBy(long height, params CasterAttestation[] entries) => new()
         {

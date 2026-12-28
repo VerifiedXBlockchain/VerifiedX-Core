@@ -41,6 +41,8 @@ namespace VerifiedXCore.Utilities
         {
             var tip = Globals.LastBlock;
             if (tip != null && tip.Height == block.Height - 1 && tip.Hash == block.PrevHash) return tip;
+            // The hash first: a block that names another one before it does not make this node read its own with every transaction.
+            if (BlockchainData.StoredBlockHashAt(block.Height - 1) is not { } held || held != block.PrevHash) return null;
             var stored = BlockchainData.GetBlockByHeight(block.Height - 1);
             return stored != null && stored.Hash == block.PrevHash ? stored : null;
         }

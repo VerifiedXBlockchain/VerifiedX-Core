@@ -110,6 +110,7 @@ namespace VerifiedXCore.Services
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
             _electorViews.Clear();
+            ElectorTurns.ResetForTests();
         }
 
         internal static void NoteSurveyForTests(string tipHash, bool committeeUnreachable, HashSet<string>? down = null) =>
@@ -143,9 +144,9 @@ namespace VerifiedXCore.Services
         /// <summary>A rotation's reconcile was put off while it was pending (CasterMembershipService); it takes over at the block before its effective height.</summary>
         internal static void ReconcileWhenRotationTakesOver()
         {
-            var head = CasterMembershipStore.GetCurrent();
+            var head = CasterMembershipStore.HeldElection();
             if (head == null || head.RecordHash == _reconciledRecord) return;
-            if (VreeElection.UnderHolds(head, CasterMembershipStore.GetBySeq)?.ChangeType != VreeElection.ScheduledRotationChangeType) return;
+            if (head.ChangeType != VreeElection.ScheduledRotationChangeType) return;
             if (VreeElection.RotationPending(head, Globals.LastBlock?.Height ?? -1, CasterMembershipStore.GetBySeq)) return;
             _reconciledRecord = head.RecordHash;
             CasterMembershipService.ReconcileBlockCastersToRecord(head);
@@ -164,7 +165,8 @@ namespace VerifiedXCore.Services
         // ── Survey: rules 2, 3 and 8 ────────────────────────────────────────────────────────────
 
         /// <param name="Down">The election's candidates this probe found down at the tip (scheme 2: who a later rung may replace).</param>
-        private sealed record Survey(string TipHash, long At, bool CommitteeUnreachable, HashSet<string>? Down = null);
+        /// <param name="Tips">The tip each node that answered says it has, by address (<see cref="ElectorTurns"/>).</param>
+        private sealed record Survey(string TipHash, long At, bool CommitteeUnreachable, HashSet<string>? Down = null, Dictionary<string, (long Height, string Hash)>? Tips = null);
         private static volatile Survey? _survey;
         private static int _surveyRunning;
 
@@ -202,6 +204,14 @@ namespace VerifiedXCore.Services
         private static bool SurveyCounts(Survey? s, VreeElection.ElectionView view, long maxAge) =>
             s != null && (view.IsRotation || s.TipHash == view.TipHash) && TimeUtil.GetTime() - s.At < maxAge;
 
+        /// <summary>The tips the nodes said they have in a fresh survey of this election; null without one.</summary>
+        internal static IReadOnlyDictionary<string, (long Height, string Hash)>? SurveyedTips(VreeElection.ElectionView view) =>
+            _survey is { Tips: { } tips } survey && survey.TipHash == view.TipHash && SurveyCounts(survey, view, 2 * SurveySeconds) ? tips : null;
+
+        /// <summary>The tips the nodes said they have in the last survey, for whichever tip it was, when it is no older than <paramref name="maxAge"/> seconds.</summary>
+        internal static IReadOnlyDictionary<string, (long Height, string Hash)>? LastTips(long maxAge) =>
+            _survey is { Tips: { } tips } survey && TimeUtil.GetTime() - survey.At < maxAge ? tips : null;
+
         private static void StartSurveyIfDue(VreeElection.ElectionView view)
         {
             if (SurveyCounts(_survey, view, SurveySeconds)) return;
@@ -230,6 +240,9 @@ namespace VerifiedXCore.Services
             // Every candidate a rung open by now could seat is probed, so a later rung's replacements are this node's own findings.
             var candidates = Candidates(view);
             var probed = known.Select(k => k.Ip).ToHashSet(StringComparer.Ordinal);
+            // And every elector, as each may be the next whose block the others take (ElectorTurns).
+            known.AddRange(view.Epoch.Electors.Where(e => e.Key != self).Select(e => (Address: e.Key, Ip: ContactIp(e.Value) ?? ""))
+                .Where(e => e.Ip.Length > 0 && probed.Add(e.Ip)).Select(e => new NetworkStallSurvey.Node { Ip = e.Ip, Address = e.Address }));
             known.AddRange(candidates.Where(c => c.Ip.Length > 0 && probed.Add(c.Ip)).Select(c => new NetworkStallSurvey.Node { Ip = c.Ip, Address = c.Address }));
             var replies = await NetworkStallSurvey.CollectAsync(known, HttpTimeoutSeconds);
             var unreachable = CommitteeUnreachableAt(committee, known, replies, view.TipHeight);
@@ -238,7 +251,32 @@ namespace VerifiedXCore.Services
             // found down: no record seats it.
             var down = VreeElection.DownAmong(candidates, replies, view.TipHeight);
             down.UnionWith(ValidatorBond.DepartedAmong(candidates.Select(c => c.Address), view.TipHeight + 1));
-            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down);
+            down.UnionWith(VreeElection.NeverBegan(CasterMembershipStore.HeldElection(), view, TimeUtil.GetTime()));
+            var passedOn = PassOnRatifiedAsync(view, self, replies);
+            var tips = new Dictionary<string, (long Height, string Hash)>(StringComparer.Ordinal);
+            foreach (var r in replies.Where(r => r.Height >= 0)) tips[r.Ip] = (r.Height, r.TipHash);
+            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down, tips);
+            await passedOn;
+        }
+
+        /// <summary>
+        /// Passes each ratified rung of this election on once, when this node first sees it: to its members, or to every elector when it seats
+        /// this node. The one that collected it may tell whom it likes: a rung its own members never hear of begins nowhere, and one the electors
+        /// do not know of is not found to have never begun. Not to a node that holds it by its own word in <paramref name="replies"/>: a thousand
+        /// electors would send each member the same record.
+        /// </summary>
+        private static Task PassOnRatifiedAsync(VreeElection.ElectionView view, string? self, List<NetworkStallSurvey.Reply> replies) =>
+            Task.WhenAll(VreeElection.TakeToPassOn(view.Epoch.EpochHash).Select(record => AnnounceAsync(record, view, everyone: record.Casters.Any(c => c.Address == self),
+                replies.Where(r => string.Equals(r.ElectionHeld, record.RecordHash, StringComparison.OrdinalIgnoreCase)).Select(r => r.Ip).ToHashSet(StringComparer.Ordinal))));
+
+        private static async Task AnnounceAsync(CasterMembershipRecord record, VreeElection.ElectionView view, bool everyone, IReadOnlySet<string>? holders = null)
+        {
+            var json = JsonConvert.SerializeObject(record);
+            var targets = (everyone ? view.Epoch.Electors.Values.Select(ContactIp) : Enumerable.Empty<string?>())
+                .Concat(record.Casters.Select(c => c.PeerIP))
+                .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", ""))
+                .Where(ip => ip != Globals.ReportedIP && holders?.Contains(ip) != true).Distinct().ToList();
+            await Task.WhenAll(targets.Select(ip => HttpPost(ip, "AnnounceMembershipRecord", json)));
         }
 
         /// <summary>
@@ -255,13 +293,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The candidates a rung open by now could seat: the first five of the ranking and five more for each rung up to one
         /// past the one the tip's age opens, with the IP each is probed at. Whether one sits in a rung of this election already
-        /// in force: it must then be casting. This node is never a candidate to itself.
+        /// in force: it must then be casting, which a rotation's member does not before the handover. This node is never a candidate to itself.
         /// </summary>
         private static List<(string Address, string Ip, bool Seated)> Candidates(VreeElection.ElectionView view)
         {
-            var head = CasterMembershipStore.GetCurrent();
-            var seated = head != null && VreeElection.IsElectionRecord(head) && string.Equals(head.EpochHash, view.Epoch.EpochHash, StringComparison.OrdinalIgnoreCase)
-                ? head.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal);
+            var seated = VreeElection.RatifiedIn(view.Epoch.EpochHash) is { } held && held.EffectiveFromHeight == view.TipHeight + 1
+                ? held.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal);
             var count = (int)Math.Min(view.Epoch.Ranked.Count, (long)VreeElection.RungSize * (Math.Max(view.TimestampRung, 0) + 2L));
             return view.Epoch.Ranked.Take(count).Where(a => a != Globals.ValidatorAddress)
                 .Select(a => (a, RecoverySourcePolicy.Normalize(view.Epoch.Electors[a].IPAddress), seated.Contains(a))).ToList();
@@ -316,10 +353,14 @@ namespace VerifiedXCore.Services
         internal static VreeElection.SignFacts FactsFor(VreeElection.ElectionView view, string self)
         {
             var now = TimeUtil.GetTime();
-            var head = CasterMembershipStore.GetCurrent();
+            // What the members of an election signed over it before their first block holds nobody up: a hold there put off who replaces them.
+            var held = CasterMembershipStore.HeldElection();
+            var head = VreeElection.ElectionNotStarted(held, view.TipHeight) ? held : CasterMembershipStore.GetCurrent();
             var survey = _survey;
             var fresh = SurveyCounts(survey, view, 2 * SurveySeconds);
-            var recent = head == null ? new List<CasterMembershipRecord>() : CasterMembershipStore.GetSince(head.RecordSeq - 5);
+            // The last five, each by its key: anyone may ask for this while an election is open, and a query by range reads every record there is.
+            var recent = head == null ? new List<CasterMembershipRecord>()
+                : Enumerable.Range(0, 5).Select(i => CasterMembershipStore.GetBySeq(head.RecordSeq - 4 + i)).Where(r => r != null).Select(r => r!).ToList();
             var ended = TermEnd.Standing() != null;
             return new VreeElection.SignFacts
             {
@@ -327,8 +368,9 @@ namespace VerifiedXCore.Services
                 VerifiedEvidenceAgainstTip = HasEvidenceAgainst(view.TipHeight, view.TipHash),
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
-                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Globals.LastBlock?.Timestamp ?? 0, now, VreeElection.BlockAt),
-                RatifiedHold = VreeElection.WithinRatifiedHold(head, view.Epoch.EpochHash, now),
+                // Counted from the start of the stall: another block at the tip's height, made just now, begins no hold anew.
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.BlockAt),
+                RatifiedHold = VreeElection.WithinRatifiedHold(held, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
                 TermEnded = ended,
@@ -408,8 +450,10 @@ namespace VerifiedXCore.Services
                 return;
             StartSurveyIfDue(view);
             // Nobody signs another rung during the hold, and what was collected before it does not ratify one either.
-            if (VreeElection.WithinRatifiedHold(CasterMembershipStore.GetCurrent(), view.Epoch.EpochHash, TimeUtil.GetTime()))
+            if (VreeElection.WithinRatifiedHold(CasterMembershipStore.HeldElection(), view.Epoch.EpochHash, TimeUtil.GetTime()))
                 return;
+            // The tip may be another now, and so the election: by the turn, or because the chain went on meanwhile.
+            if (await ElectorTurns.TakeTurnAsync(view, self) || Globals.LastBlock.Hash != view.TipHash) return;
 
             // Rung r starts when r opens by this member's own clock, and r-1 stays open behind it. The signer's tolerance
             // is the signer's: a collector working ahead of the clock would ratify two rungs every time. Rung 0 stays open
@@ -435,12 +479,15 @@ namespace VerifiedXCore.Services
         /// members found down, so with all of rung 0's answering no later rung exists, and every elector still signs rung 0.
         /// Collected only in the two minutes after it opened, rung 0 was never collected again after a stall that outlasted
         /// them (a maintenance hold of more than about seven minutes), and the chain stayed halted.
+        /// It is also collected late in each later rung while its turn is still to come (<see cref="VreeElection.FirstRungIsDue"/>): a member of rung 0 that answers
+        /// some electors and not others, or the lack of a candidate to take its place, would otherwise keep every rung from being collected.
         /// </summary>
         internal static List<int> RungsToCollect(VreeElection.ElectionView view, VreeElection.SignFacts facts)
         {
             var rungs = new List<int> { view.ClockRung, view.ClockRung - 1 };
             if (!rungs.Contains(0) && !view.IsRotation && view.ReplacesUnreachable(0) && facts.SurveyFresh
-                && !VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains))
+                && (!VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains)
+                    || (view.SecondsOpen(view.ClockRung) >= (VreeElection.RungSize - 1) * CollectorStaggerSeconds && VreeElection.FirstRungIsDue(view.Epoch.EpochHash, view.TipHeight + 1))))
                 rungs.Add(0);
             return rungs.Where(r => r >= 0).Distinct().ToList();
         }
@@ -522,6 +569,7 @@ namespace VerifiedXCore.Services
             var head = CasterMembershipStore.GetCurrent();
             if (head != null && string.Equals(head.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase))
                 return; // installed
+            if (VreeElection.HoldsSameMembers(record)) return;                                                                      // they have a rung to begin under
 
             if (_collected.Count > 16) _collected.Clear();
             var signatures = _collected.GetOrAdd(record.RecordHash, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
@@ -572,12 +620,7 @@ namespace VerifiedXCore.Services
             CasterMembershipService.ReconcileBlockCastersToRecord(record);
 
             // The old committee is what the validators pull records from, and it is dead: this goes to all of them.
-            var json = JsonConvert.SerializeObject(record);
-            var targets = view.Epoch.Electors.Values.Select(ContactIp)
-                .Concat(record.Casters.Select(c => c.PeerIP))
-                .Where(ip => !string.IsNullOrEmpty(ip)).Select(ip => ip!.Replace("::ffff:", ""))
-                .Where(ip => ip != Globals.ReportedIP).Distinct().ToList();
-            await Task.WhenAll(targets.Select(ip => HttpPost(ip, "AnnounceMembershipRecord", json)));
+            await AnnounceAsync(record, view, everyone: true);
         }
 
         /// <summary>The record a block carries goes into the store once the block's certificate verifies under it. False: the block must wait.</summary>
@@ -658,9 +701,11 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// ProbeTip. An acknowledgement means "I verified this tip, and I will not sign an election against it": a validator
         /// holding the tip's block is at it, and one behind has a verified block above its tip, which refuses every election
-        /// for that tip (rule 2). So the validators a caster counts are ones that do not sign, even when they can hear the
-        /// caster and not reach it. A probe of the tip a validator already holds is no such evidence, since anyone can replay
-        /// one: it is acknowledged, and refuses nothing.
+        /// for that tip (rule 2) for longer than its acknowledgement counts: one that did not get that block for
+        /// <see cref="VreeElection.ElectSeconds"/> acknowledges it no more, and signs at <see cref="VreeElection.CommitteeWordSeconds"/>.
+        /// So the validators a caster counts are ones that do not sign, even when they can hear the caster and not reach it. A
+        /// probe of the tip a validator already holds is no such evidence, since anyone can replay one: it is acknowledged, and
+        /// refuses nothing.
         /// </summary>
         public static async Task<VreeProbeAnswer> AnswerProbeAsync(VreeProbe? probe, string? senderIp)
         {
@@ -716,8 +761,12 @@ namespace VerifiedXCore.Services
             if (TermEnd.Ended(next, CasterMembershipStore.GetForHeight(next))) return No("the electors ended this committee's term");
             // Having signed for this stall, this validator is not to be counted on the other side of it for the hold. The
             // committee it elected is not the other side: two thirds of the electorate signed, and it needs a third of them.
-            var elected = VreeElection.UnderHolds(CasterMembershipStore.GetCurrent(), CasterMembershipStore.GetBySeq) is { } current && VreeElection.IsElectionRecord(current) && current.Casters.Any(c => c.Address == probe.Prober);
+            var elected = CasterMembershipStore.HeldElection() is { } current && VreeElection.IsElectionRecord(current) && current.Casters.Any(c => c.Address == probe.Prober);
             if (!elected && TimeUtil.GetTime() - _lastSignedUnix < VreeElection.RatifiedHoldSeconds) return No("signed an election within the hold");
+
+            // A tip above this node's whose block it did not get for as long as it takes to elect: this validator may soon sign against it.
+            // Not the committee it elected, whose first block is on its way.
+            if (!elected && probe.Height > tip.Height && VreeElection.StallSeconds() >= VreeElection.ElectSeconds) return No("no block came here for too long");
 
             // A committee that keeps finality votes out of its blocks loses this validator: with two thirds holding the proof
             // it stands down, the chain stalls, and the electors replace it (rule 3).
@@ -787,14 +836,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Where this node contacts an elector: its address in the chain's registry, or, for a seat the registry has none for
-        /// (its heartbeats left out of recent blocks), the address this node's validator directory holds. Only whom this node
-        /// asks depends on it; the epoch, its ranking and every record stay chain-derived. Null when neither has one.
+        /// (its heartbeats left out of recent blocks), the address this node's validator directory holds, or the last one the seat
+        /// named on chain (BaseSignerSetPolicy.AddressToAskAt). Only whom this node
+        /// asks depends on it; the epoch, its ranking and every record stay chain-derived. Null when none has one.
         /// </summary>
         internal static string? ContactIp(VerifiedXCore.Bitcoin.Models.VBTCValidator elector)
         {
             var ip = elector?.IPAddress;
-            if (string.IsNullOrEmpty(ip) && elector != null && Globals.NetworkValidators.TryGetValue(elector.ValidatorAddress ?? "", out var known))
-                ip = known?.IPAddress;
+            if (string.IsNullOrEmpty(ip)) ip = VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.AddressToAskAt(elector?.ValidatorAddress);
             return string.IsNullOrEmpty(ip) ? null : ip.Replace("::ffff:", "");
         }
 
@@ -943,7 +992,7 @@ namespace VerifiedXCore.Services
         public static string? StandDownReason(long height)
         {
             if (!VreeElection.Active(height)) return null;
-            if (VreeElection.Lapsed(CasterMembershipStore.GetForHeight(height), height, CasterMembershipStore.GetBySeq))
+            if (VreeElection.Lapsed(TermBegan(CasterMembershipStore.GetForHeight(height)), height, _ => null))
                 return "this committee's term is over; a scheduled rotation replaces it";
             if (TermEnd.Ended(height, CasterMembershipStore.GetForHeight(height)))
                 return "the electors ended this committee's term; an election replaces it";
@@ -953,6 +1002,25 @@ namespace VerifiedXCore.Services
                 return null;
             var now = TimeUtil.GetTime();
             return StandDownDecision(true, Globals.IsBootstrapMode, Globals.IsBlockCaster, _firstProbeUnix, now, AckCount(now), _reachCount);
+        }
+
+        private sealed record Term(string Of, object Stored, CasterMembershipRecord Began);
+        private static Term? _term;
+
+        /// <summary>
+        /// The record <see cref="VreeElection.TermOf"/> walks back to from <paramref name="governing"/>: its answer for the one is its
+        /// answer for the other. A term can be thousands of records long, and every signature and every Health asks: it is walked
+        /// once for each change of the records.
+        /// </summary>
+        private static CasterMembershipRecord? TermBegan(CasterMembershipRecord? governing)
+        {
+            if (governing == null) return null;
+            var stored = CasterMembershipStore.AsStored; // before the walk: a change made meanwhile has it walked again
+            if (Volatile.Read(ref _term) is { } term && term.Of == governing.RecordHash && term.Stored.Equals(stored)) return term.Began;
+            var began = governing;
+            VreeElection.TermOf(governing, seq => CasterMembershipStore.GetBySeq(seq) is { } earlier ? began = earlier : null);
+            Volatile.Write(ref _term, new Term(governing.RecordHash, stored, began));
+            return began;
         }
 
         // ── Read-only ───────────────────────────────────────────────────────────────────────────

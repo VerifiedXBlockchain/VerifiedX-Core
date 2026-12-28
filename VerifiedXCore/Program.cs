@@ -735,6 +735,8 @@ namespace VerifiedXCore
             BroadcastTrackingCleanupService.Start();
             Bitcoin.Services.VBTCWithdrawalCleanupService.Start();
             Bitcoin.Services.VBTCDeferredCompletionService.Start();
+            // A wallet's own vault creations and fee raises that a rewind removed go on the chain again.
+            _ = Task.Run(Bitcoin.FROST.SignedRequestCarry.OwnLoop);
 
             // Base Bridge: Load configuration from environment variables
             Bitcoin.Services.BaseBridgeService.LoadConfig();

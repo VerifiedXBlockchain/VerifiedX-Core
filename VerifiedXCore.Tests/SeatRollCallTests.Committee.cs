@@ -271,7 +271,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = here[5].Address;
             await RunCommittee(1_200, _ => here, Honest, NotBlamed);
             Assert.Equal(6, Seated(_seats));
-            Assert.Equal(4, Finality.Need(Finality.VotersFor(62).Count));
+            Assert.Equal(4, Finality.Need(Finality.VotersFor(62, 63).Count));
 
             await RunCommittee(Opens(123), _ => here, Honest, NotBlamed);
             Assert.True(Finality.LastFinal()!.Epoch >= 121);

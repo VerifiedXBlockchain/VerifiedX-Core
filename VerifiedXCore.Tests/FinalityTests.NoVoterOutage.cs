@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
                 ValidatorSeats.OnBlockStart(10_500);
                 Assert.All(_seats, s => Assert.Equal(SeatState.Seat, ValidatorSeats.Row(s.Address)!.State));
                 Assert.Equal(_seats.Count, ValidatorSeats.SetAt(10_500)!.Members.Count);
-                Assert.Equal(_seats.Count, Finality.VotersFor(60).Count);
+                Assert.Equal(_seats.Count, Finality.VotersFor(60, 61).Count);
             }
             finally { (Globals.FinalityEnforceHeight, Globals.SeatSuspendBlocks, Globals.TrustModelRepairHeight) = prior; }
         }

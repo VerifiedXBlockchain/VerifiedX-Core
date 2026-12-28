@@ -1271,7 +1271,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// <summary>
         /// NEW-26 (follow-up): stores the creation transaction on the local contract record (see VBTCContractV2.CreateTxTimestamp).
         /// </summary>
-        private static void RecordCreationTx(string scUID, string txHash, long txTimestamp)
+        internal static void RecordCreationTx(string scUID, string txHash, long txTimestamp)
         {
             try
             {

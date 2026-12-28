@@ -256,7 +256,7 @@ namespace VerifiedXCore.Tests
             }
             var voting = here.Take(oneCannotVote ? 3 : 4).ToList();
             await RunTerm(voting, here.Except(voting).ToList(), Voting.Stopped, 61, 1_901);
-            Assert.Equal(!oneCannotVote, Finality.VotersFor(Finality.LastJustified()!.Epoch).Contains(here[3].Address));
+            Assert.Equal(!oneCannotVote, Finality.VotersFor(Finality.LastJustified()!.Epoch, FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height)).Contains(here[3].Address));
             Assert.Equal((SeatState.Seat, 10), (StateOf(here[3]), ValidatorSeats.SetAt(1_800)!.Reference));
             Assert.Equal(gone.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), SilentAt(1_800));
             Assert.Equal((4, 1_900L), (KeyRow("aa").HealthyHolders, KeyRow("aa").RekeyDueSinceVfxHeight));
