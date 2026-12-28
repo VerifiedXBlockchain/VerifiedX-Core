@@ -629,12 +629,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The audit's shape for kept payments read in every block, scaled: one vault whose kept payments of its key hold many outputs
-        /// of nothing, many requests waiting on it with none of its coins free, and a budget whose vault share one read of them spends,
-        /// so its requests are held back and one is tried first at each block's start. The vault's kept payments read from the store
-        /// over that and the next blocks, and what became of the requests.
+        /// One vault with kept payments of many outputs and no free coin. A single read costs more than
+        /// the vault's share, so each block begins with requests still held for it.
         /// </summary>
-        private async Task<(long Reads, string Outcome)> HeldRequestsOfAVaultOfHeavyKeptPayments(int payments, int outputsEach, int requests, int blocks)
+        private async Task<string> PrepareVaultOfHeavyKeptPayments(int payments, int outputsEach)
         {
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
             await OwnerBalanceHeld(vault.Uid, vault.Script);
@@ -646,13 +644,7 @@ namespace VerifiedXCore.Tests
                 return Pay(new[] { OutPointOf(c) }, outputs.ToArray());
             }).ToArray());
             Assert.Equal(payments, BtcAttestStore.PaymentsOf(vault.Uid).Count);
-            var reads = KeptPaymentsCache.StoreReadsForTests;
-            var txs = Enumerable.Range(0, requests).Select(i => Request(vault.Uid, 10_000, 2 + i % 40)).ToArray();
-            await ValidThenApply(Next(retry: false), txs);
-            for (var b = 0; b < blocks; b++) await Apply(Next(retry: false));
-            reads = KeptPaymentsCache.StoreReadsForTests - reads;
-            var outcome = string.Join("\n", txs.Select(t => Row(t, vault.Uid)).Select(r => $"{r.State}|{r.WaitingReason}|{r.ShortfallShareSats}").OrderBy(l => l, StringComparer.Ordinal));
-            return (reads, outcome);
+            return vault.Uid;
         }
 
         [Fact]
@@ -660,21 +652,52 @@ namespace VerifiedXCore.Tests
         {
             const int payments = 50, outputsEach = 1_000, requests = 20, blocks = 5;
             var prior = BudgetHeights();
+            var priorOff = KeptPaymentsCache.OffForTests;
             try
             {
                 await Start();
-                BudgetFrom(true, blockBudget: 10_000); // a vault share of 1,000, which one read of them (about 1,300) spends
-                var kept = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
-                KeptPaymentsCache.OffForTests = true;
-                var readEachTime = await HeldRequestsOfAVaultOfHeavyKeptPayments(payments, outputsEach, requests, blocks);
-                KeptPaymentsCache.OffForTests = false;
+                BudgetFrom(true, blockBudget: 10_000);
+                var vault = await PrepareVaultOfHeavyKeptPayments(payments, outputsEach);
+                var txs = Enumerable.Range(0, requests).Select(i => Request(vault, 10_000, 2 + i % 40)).ToArray();
+                var before = Globals.LastBlock;
+                await VerifiedXCore.Services.StateSnapshotService.UpdateCycleAsync(Tip);
+                var slot = VerifiedXCore.Services.StateSnapshotService.GetSlots().First(x => x.Height == Tip);
+
+                // Each run starts with the same vault and no requests left over from another run.
+                async Task<(long Reads, string Outcome)> Run(bool off)
+                {
+                    VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
+                    Assert.True(VerifiedXCore.Services.StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                    Globals.LastBlock = before;
+                    BtcWithdrawals.ForgetNodeMemoryForTests();
+                    KeptPaymentsCache.ClearForTests();
+                    KeptPaymentsCache.OffForTests = off;
+                    var reads = KeptPaymentsCache.StoreReadsForTests;
+                    var history = new List<string>();
+                    for (var b = 0; b <= blocks; b++)
+                    {
+                        if (b == 0) await ValidThenApply(Next(retry: false), txs);
+                        else await Apply(Next(retry: false));
+                        // Keep request order and compare every block, including all waiting reasons.
+                        history.Add(Newtonsoft.Json.JsonConvert.SerializeObject(txs.Select(t => Row(t, vault))));
+                    }
+                    return (KeptPaymentsCache.StoreReadsForTests - reads, string.Join("\n", history));
+                }
+
+                var kept = await Run(false);
+                var readEachTime = await Run(true);
+                var readFirst = await Run(true);
+                var keptSecond = await Run(false);
                 Assert.Equal(readEachTime.Outcome, kept.Outcome);
+                Assert.Equal(readFirst.Outcome, keptSecond.Outcome);
+                Assert.Equal(kept.Outcome, keptSecond.Outcome);
                 Assert.Contains(BtcWithdrawals.PinBudgetWaitingReason, kept.Outcome);
-                // Read from the store in every block with a request tried on the vault; kept, once.
-                Assert.True(readEachTime.Reads >= blocks, $"{readEachTime.Reads} reads without keeping them");
-                Assert.True(kept.Reads <= 1, $"{kept.Reads} reads of the vault's kept payments over {blocks + 1} blocks");
+                foreach (var reads in new[] { readEachTime.Reads, readFirst.Reads })
+                    Assert.True(reads >= blocks, $"{reads} reads without keeping them");
+                foreach (var reads in new[] { kept.Reads, keptSecond.Reads })
+                    Assert.True(reads <= 1, $"{reads} reads of the vault's kept payments over {blocks + 1} blocks");
             }
-            finally { KeptPaymentsCache.OffForTests = false; RestoreBudgetHeights(prior); }
+            finally { KeptPaymentsCache.OffForTests = priorOff; RestoreBudgetHeights(prior); }
         }
 
         /// <summary>
