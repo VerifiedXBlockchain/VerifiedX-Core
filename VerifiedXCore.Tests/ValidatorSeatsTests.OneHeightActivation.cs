@@ -102,7 +102,7 @@ namespace VerifiedXCore.Tests
                 }
                 Assert.True(Finality.Checkpoint(60)!.Final);
                 // The first link's voters are the first set (#806), so finality can leave the gate.
-                Assert.Equal(seats, Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal).ToList());
+                Assert.Equal(seats, Finality.VotersFor(60, 61).OrderBy(a => a, StringComparer.Ordinal).ToList());
                 Assert.Equal(seatsVote ? 61L : 60L, Finality.LastFinal()!.Epoch);
 
                 // Three change points, each with the block its rotation opens at. By 900 finality has not moved for 24

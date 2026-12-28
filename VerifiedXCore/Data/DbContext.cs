@@ -30,7 +30,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
-        private static BsonMapper CreateDbMapper()
+        internal static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
             StringMapBson.Register(mapper);
@@ -354,6 +354,8 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.OwnerIdIndexName, SmartContractStateTrei.OwnerIdIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
+            try { StateData.EnsureRecoveryIndexes(DB_Reserve, DB_SmartContractStateTrei); } // what a reserve holds, in the order a recovery moves it
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reserve recovery indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
             DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
                 .EnsureIndexSafe(x => x.LastModifiedHeight, false);

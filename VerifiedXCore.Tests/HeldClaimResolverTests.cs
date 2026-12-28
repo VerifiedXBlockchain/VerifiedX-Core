@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
         private readonly bool _priorIsCaster = Globals.IsBlockCaster;
         private readonly string? _priorCustomPath = Globals.CustomPath;
-        private readonly Func<Peers, long, Task<Answer?>> _priorAsk = HeldClaimResolver.AskPeer;
+        private readonly Func<Peers, long, TimeSpan, Task<Answer?>> _priorAsk = HeldClaimResolver.AskPeer;
         private readonly Func<Block, Task> _priorCommit = HeldClaimResolver.Commit;
         private readonly Func<Block, Task<bool>> _priorTakes = ConsensusCertificateHelper.TakesAtTip;
         private readonly string _tempRoot;
@@ -122,7 +122,7 @@ namespace VerifiedXCore.Tests
 
         private void PeersAnswer(Dictionary<int, Answer?> byCaster)
         {
-            HeldClaimResolver.AskPeer = (peer, height) =>
+            HeldClaimResolver.AskPeer = (peer, height, _) =>
             {
                 var i = _casters.FindIndex(c => c.Address == peer.ValidatorAddress);
                 return Task.FromResult(byCaster.TryGetValue(i, out var a) ? a : new Answer { Height = height });
@@ -164,17 +164,23 @@ namespace VerifiedXCore.Tests
         [InlineData("A,A,A,A,-", 0, "c4", "A", "Resume", "A")]
         // Two hold A and three are free: the round's new block can still win, so the free casters cast as usual.
         [InlineData("A,A,-,-,-", 0, "c4", "A", "None", null)]
+        // Unless the two signatures are verified and in hand: the free caster's own finishes A at once.
+        [InlineData("A,A,-,-,-", 0, "c4", "A", "Resume", "A", "A")]
         [InlineData("A,A,-,-,-", 0, "c0", "A", "Resume", "A")]
         // A caster holding another block never signs A.
         [InlineData("A,A,A,B,-", 0, "c3", "AB", "None", null)]
         // Members that did not answer, or did not prove what they signed, may have signed anything.
         [InlineData("A,A,-", 2, "c2", "A", "None", null)]
+        [InlineData("A,A,-", 2, "c2", "A", "Resume", "A", "A")]
+        // What is in hand never makes a caster sign another block than its own.
+        [InlineData("A,A,B,-,-", 0, "c2", "AB", "None", null, "A")]
         // A held block nobody kept cannot be finished.
         [InlineData("A,A,A,A,-", 0, "c0", "", "None", null)]
-        public void TheDecision_FinishesAHeldBlockThatCanStillWin(string signed, int unknown, string self, string withBody, string step, string? hash)
+        public void TheDecision_FinishesAHeldBlockThatCanStillWin(string signed, int unknown, string self, string withBody, string step, string? hash, string inHand = "")
         {
             var claims = signed.Split(',').Select((h, i) => ("c" + i, h == "-" ? "" : h)).ToDictionary(x => x.Item1, x => (string?)x.Item2);
-            var decision = HeldClaimResolver.Decide(self, claims, unknown, required: 3, new HashSet<string>(withBody.Select(c => c.ToString()), StringComparer.Ordinal));
+            var decision = HeldClaimResolver.Decide(self, claims, unknown, required: 3, new HashSet<string>(withBody.Select(c => c.ToString()), StringComparer.Ordinal),
+                lacksOnlyThis: new HashSet<string>(inHand.Select(c => c.ToString()), StringComparer.Ordinal));
             Assert.Equal((Enum.Parse<Step>(step), hash), (decision.Step, decision.Hash));
         }
 
@@ -454,8 +460,8 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AnAnswerWhoseBlockCannotBeRead_CountsAsUnknown_AndTheRoundGoesOn()
         {
-            // Four hold A and answer; two of the answers carry A with a transaction list that cannot be read (a missing entry,
-            // a hash that is not hex). Those two count as unknown, A still has its holders, and the round is not ended.
+            // Three hold A and answer; two of the answers carry A with a transaction list that cannot be read (a missing entry,
+            // a hash that is not hex). Those two count as unknown, A still has its holder, and the round is not ended.
             CommitteeRecord();
             var a = NextBlock(3, 1_000);
             Answer Broken(int i, Transaction? tx)
@@ -465,12 +471,12 @@ namespace VerifiedXCore.Tests
                 copy.NumOfTx = 1;                                                          // the count agrees: only the list cannot be read
                 return new Answer { Height = H, Hash = a.Hash, Block = copy, Signature = SignedBy(i, a) };
             }
-            PeersAnswer(new() { [1] = Broken(1, null), [2] = Broken(2, new Transaction { Hash = "not-hex" }), [3] = Holding(3, a), [4] = Holding(4, a) });
-            HoldersSignAgain(a, 3, 4);
+            PeersAnswer(new() { [1] = Broken(1, null), [2] = Broken(2, new Transaction { Hash = "not-hex" }), [3] = Holding(3, a) });
+            HoldersSignAgain(a, 3);
 
             var resolved = await HeldClaimResolver.ResolveAsync(H);                       // returns; nothing thrown
 
-            Assert.False(resolved);                                                        // two holders known, three free: the round's block can win
+            Assert.False(resolved);                                                        // one holder known: the round's block can win
             Assert.False(AttestationGuard.TimeIsBound(Broken(1, null).Block));
             Assert.False(AttestationGuard.TimeIsBound(Broken(2, new Transaction { Hash = "not-hex" }).Block));
             Assert.Null(HeldClaimResolver.Proven(_casters[1].Address, Broken(1, null), H, _tip));
@@ -558,12 +564,11 @@ namespace VerifiedXCore.Tests
         {
             var a = NextBlock(3, 1_000);
             Assert.True(AttestationGuard.TryClaim(a));
-            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
-
-            var open = JsonConvert.DeserializeObject<Answer>((string)((OkObjectResult)controller.GetSignedBlock(H).Result!).Value!)!;
+            var open = AnsweredByTheRoute();
             Assert.Equal(a.Hash, HeldClaimResolver.Proven(_casters[0].Address, open, H, _tip));
 
             Globals.LastBlock = a;
+            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
             var committed = JsonConvert.DeserializeObject<Answer>((string)((OkObjectResult)controller.GetSignedBlock(H).Result!).Value!)!;
             Assert.Null(committed.Hash);
             Assert.Null(committed.Block);

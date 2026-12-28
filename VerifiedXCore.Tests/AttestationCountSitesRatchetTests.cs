@@ -42,8 +42,8 @@ namespace VerifiedXCore.Tests
             ("Utilities/ForkChoiceUtility.cs", "CountAttestationsAsAt(", 1, "CountValidCertWeight at a V2 height"),
             ("Services/VreeService.cs", "CountAttestationsAsAt(", 1, "the probe's trim of a stored certificate"),
 
-            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 6,
-                "the majority poll (the store); the attach (carried certificate, own entry); the top-up (carried, store); CountPolled, which every peer poll goes through (it shows the evidence watcher what it counted): each with TargetFor(block)"),
+            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 7,
+                "the majority poll (the store); the attach (carried certificate, own entry); CountInHand (what the caller holds and the store, for the attach and LacksOnlyThisCaster); the top-up (carried, store); CountPolled, which every peer poll goes through (it shows the evidence watcher what it counted): each with TargetFor(block)"),
 
             ("Services/ConsensusMessageFormatter.cs", "FormatAttestation(", 1, "its definition: it throws at a V2 height"),
             ("Services/ConsensusCertificateVerifier.cs", "FormatAttestation(", 4,

@@ -173,9 +173,9 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock;
             var parentHeight = block.Height - 1;
             if (tip == null || tip.Height < parentHeight) return false;
-            var parent = tip.Height == parentHeight ? tip : BlockchainData.GetBlockByHeight(parentHeight);
-            return parent != null && !string.IsNullOrEmpty(block.PrevHash)
-                && ConsensusMessageFormatter.NormalizeHash(parent.Hash) == ConsensusMessageFormatter.NormalizeHash(block.PrevHash);
+            var parentHash = tip.Height == parentHeight ? tip.Hash : BlockchainData.StoredBlockHashAt(parentHeight);
+            return !string.IsNullOrEmpty(block.PrevHash)
+                && ConsensusMessageFormatter.NormalizeHash(parentHash) == ConsensusMessageFormatter.NormalizeHash(block.PrevHash);
         }
 
         /// <summary>

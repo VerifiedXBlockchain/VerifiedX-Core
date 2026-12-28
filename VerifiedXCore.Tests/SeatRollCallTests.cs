@@ -38,7 +38,7 @@ namespace VerifiedXCore.Tests
         private readonly Func<IEnumerable<string>> _priorWaiting = SeatRollCallService.WaitingLife;
         private readonly Func<string, string, Task<string?>> _priorPost = FinalityVoteService.Post;
         private readonly Func<(string, PrivateKey?, string)> _priorKey = FinalityVoteService.LocalKey;
-        private readonly Func<string, long, bool> _priorIsVoter = FinalityVotePool.IsVoter;
+        private readonly Func<string, long, long, bool> _priorIsVoter = FinalityVotePool.IsVoter;
         private readonly (Func<(string, PrivateKey?, string)>, Func<string, string, Task<string?>>) _priorVree = (VreeService.LocalKey, VreeService.HttpGet);
         /// <summary>Block hashes differ from test to test: what a node keeps by hash is never another test's.</summary>
         private static string _chain = "";
@@ -52,7 +52,7 @@ namespace VerifiedXCore.Tests
             Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks,
             Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight,
             Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight, Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height,
-            Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight,
+            Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight, Globals.FinalityLeastVotesHeight, Globals.VreeRungReplaceHeight, Globals.FinalityVotersRenewedHeight,
         };
 
         private static void Write(long[] v)
@@ -60,7 +60,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = (v[0], v[1], v[2], v[3], v[4], v[5]);
             (Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight) = (v[6], v[7], v[8], v[9], v[10], v[11]);
             (Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight) = (v[12], v[13], v[14], v[15], v[16]);
-            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height, Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight) = (v[17], v[18], v[19], v[20], v[21], v[22]);
+            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height, Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight, Globals.FinalityLeastVotesHeight, Globals.VreeRungReplaceHeight, Globals.FinalityVotersRenewedHeight) = (v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25]);
         }
 
         public SeatRollCallTests(ITestOutputHelper output)
@@ -106,10 +106,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Seats bonded long ago, in P from the first change point, and registered in the first block.</summary>
-        private async Task Network(int seats, long ruleFrom)
+        private async Task Network(int seats, long ruleFrom, long epochBlocks = 10)
         {
             _seats = Enumerable.Range(0, seats).Select(_ => NewSeat()).ToList();
-            Write(new[] { Start, Start, 10L, Start, Start, Term, long.MaxValue, long.MaxValue, 1_800L, 100_000L, 1L, 1L, 1L, Start, 1_800L, 60L, ruleFrom });
+            Write(new[] { Start, Start, epochBlocks, Start, Start, Term, long.MaxValue, long.MaxValue, 1_800L, 100_000L, 1L, 1L, 1L, Start, 1_800L, 60L, ruleFrom });
             BlockchainData.GetBlocks().InsertSafe(new Block { Height = 0, Hash = Hex(0), Transactions = new List<Transaction>() });
             Globals.LastBlock = new Block { Height = Start - 1, Hash = Hex(Start - 1) };
             SeatRows.Upsert(new ValidatorSeatRow { Address = ValidatorSeats.SeededMarkerForTests, EnteredAtHeight = Start });
@@ -224,7 +224,7 @@ namespace VerifiedXCore.Tests
             {
                 var from = Start + term * Term;
                 var lapse = from + Term;
-                var voters = Finality.VotersFor(source);
+                var voters = Finality.VotersFor(source, source + 1);
                 var carried = bad.Concat(others.Where(s => voters.Contains(s.Address)).Take(Math.Max(0, Finality.Need(voters.Count) - group))).ToList();
                 var first = FinalityVote.EpochOf(from) + 1;
                 for (var t = first; Opens(t) < lapse - 20; t = t == first ? t + 1 : t + 5)
@@ -310,8 +310,11 @@ namespace VerifiedXCore.Tests
         /// One term as the nodes run it, from checkpoint <paramref name="first"/>: every vote is heard when it is cast and carried by
         /// the next block; heartbeats every 150 blocks, written by VBTCValidatorHeartbeatService.HeartbeatData for each seat. The node
         /// takes a turn of its vote loop at every block, but in the blocks it was <paramref name="behind"/>, when it hears nothing.
+        /// A heartbeat reaches its mempool before a block carries it, unless not <paramref name="heartbeatsArrive"/>: then it gets
+        /// them in blocks alone. The seats of <paramref name="onceVoters"/> vote for each checkpoint they have a vote for.
         /// </summary>
-        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null, bool carryOthersHeartbeats = true)
+        private static async Task RunTerm(List<Seat> voting, List<Seat> others, Voting how, long first, long changePoint, bool carryOthersVotes = true, (long From, long To)? behind = null, bool carryOthersHeartbeats = true, bool heartbeatsArrive = true,
+            List<Seat>? onceVoters = null)
         {
             var late = new List<FinalityVotePool.Received>();
             for (var h = Globals.LastBlock.Height + 1; h < changePoint; h++)
@@ -324,22 +327,32 @@ namespace VerifiedXCore.Tests
                 {
                     var source = Finality.LastJustified()!.Epoch;
                     var now = voting.Select(s => Vote(s, source, target)).ToList();
+                    if (onceVoters != null && Finality.VotersFor(source, target) is var voters) now.AddRange(onceVoters.Where(s => voters.Contains(s.Address)).Select(s => Vote(s, source, target)));
                     var theirs = others.Select(s => Vote(s, how == Voting.FromAnOlderSource ? 61 : source, target)).ToList();
                     if (how is Voting.FromAnOlderSource or Voting.Regular || (how == Voting.EveryOther && target % 2 == 0)) now.AddRange(theirs);
                     if (late.Count > 0) { foreach (var v in late.Where(_ => here)) FinalityVotePool.Receive(v.Vote.Text, v.Signature); txs.Add(VotesTx(late, h)); }
                     late = how == Voting.Late ? theirs : new List<FinalityVotePool.Received>();
                     foreach (var v in now.Where(_ => here)) FinalityVotePool.Receive(v.Vote.Text, v.Signature);
-                    txs.Add(VotesTx(carryOthersVotes ? now : now.Where(v => voting.Any(s => s.Address == v.Vote.Voter)), h));
+                    txs.Add(VotesTx(carryOthersVotes ? now : now.Where(v => voting.Concat(onceVoters ?? new List<Seat>()).Any(s => s.Address == v.Vote.Voter)), h));
                 }
                 if (h % 150 == 0)
                     foreach (var s in carryOthersHeartbeats ? voting.Concat(others) : voting)
                     {
                         Globals.ValidatorAddress = s.Address;
                         txs.Add(Signed(s, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, VBTCValidatorHeartbeatService.HeartbeatData(new { ValidatorAddress = s.Address, IPAddress = "8.8.8.8", FrostPublicKey = s.Pub, IsS3C = false }, h)));
+                        if (here && heartbeatsArrive) Arrives(txs[^1]);
                     }
                 _seconds += 12;
                 await Apply(h, txs.ToArray());
             }
+        }
+
+        /// <summary>The mempool takes a transaction, as it takes a peer's; a block carries it at once.</summary>
+        private static void Arrives(Transaction tx)
+        {
+            var pool = TransactionData.GetPool()!;
+            Assert.True(VerifiedXCore.Utilities.MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var why), why);
+            pool.DeleteManySafe(x => x.Hash == tx.Hash);
         }
     }
 }

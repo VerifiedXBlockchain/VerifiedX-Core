@@ -1299,6 +1299,14 @@ namespace VerifiedXCore.Data
                                 LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {namesLockNotDrawn}", "TransactionData.ProcessTxPool()");
                             }
 
+                            // Nor the cancellation of a withdrawal this validator signed a Bitcoin payment for that may still confirm: refunded
+                            // for it, the withdrawal would be paid as well. Another validator's block that carries it stays valid.
+                            if (!reject && VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
+                            {
+                                reject = true;
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {signedFor}", "TransactionData.ProcessTxPool()");
+                            }
+
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====
                             // For EXIT_TO_BTC transactions, check if:
                             // (a) BaseBurnTxHash already exists on-chain → stale, evict
@@ -2299,14 +2307,19 @@ namespace VerifiedXCore.Data
             try
             {
                 var txDb = Transaction.GetAll();
-                var rows = txDb.Query().Where(x => x.Hash == hash).ToList();
-                foreach (var row in rows)
+                foreach (var row in Rows())
                 {
                     row.TransactionStatus = status;
                     await txDb.UpdateSafeAsync(row);
                 }
             }
             catch { }
+
+            List<Transaction> Rows()
+            {
+                using var own = NodeStateFaultException.ReadingOwnRecord();
+                return Transaction.GetAll().Query().Where(x => x.Hash == hash).ToList();
+            }
         }
 
         public static IEnumerable<Transaction> GetTxByBlock(long height)

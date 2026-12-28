@@ -554,13 +554,13 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var me = Globals.ValidatorAddress ?? "";
             if (seat == me) return await SignAsync(c, epoch, me);
-            if (!Globals.NetworkValidators.TryGetValue(seat, out var known) || string.IsNullOrEmpty(known?.IPAddress)) return (null, "no address is known for the seat");
+            if (BaseSignerSetPolicy.AddressToAskAt(seat) is not { } ip) return (null, "no address is known for the seat");
             var time = TimeUtil.GetTime();
             var askSignature = VerifiedXCore.Services.SignatureService.ValidatorSignature(AskMessage(c, epoch, time, me, seat));
             if (string.IsNullOrEmpty(askSignature)) return (null, "this node could not sign the ask");
             var body = JsonConvert.SerializeObject(new { Claim = c, Epoch = epoch, Asker = me, Time = time, Signature = askSignature });
             string? text;
-            try { text = await NodeHttp.PostForShortReplyAsync($"http://{known.IPAddress.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body); }
+            try { text = await NodeHttp.PostForShortReplyAsync($"http://{ip.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/Validator/SignBurnAttestation", body); }
             catch (OperationCanceledException) { return (null, $"no answer within {NodeHttp.PeerReplyTimeout.TotalSeconds:0} s"); }
             catch (Exception) { return (null, "the seat could not be reached"); }
             if (string.IsNullOrEmpty(text)) return (null, "the seat's route did not answer the ask");

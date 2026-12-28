@@ -70,9 +70,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The node goes back to the snapshot: the blocks applied since are stored, as the node stores them, and removed by the restore.</summary>
-        private static async Task GoBackTo(long slot)
+        /// <param name="snapshot">The height of the snapshot, for one below <paramref name="slot"/>: the restore runs the stored blocks between them again.</param>
+        private static async Task GoBackTo(long slot, long? snapshot = null)
         {
-            StoreApplied(slot);
+            StoreApplied(snapshot ?? slot);
+            AppliedBlocks.Clear();
             try { Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(slot)); }
             finally { SnapshotRestoreUtility.ClearStateDestroyed(); }
             Globals.LastBlock = BlockchainData.GetBlockByHeight(slot)!;
@@ -332,8 +334,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault created in a block that a rewind removes: Bitcoin may have been paid to its address. A node with a share of
-        /// its key holds the creation and keeps the share, sends nothing, and lets it go once the vault is there again. The
-        /// creation of a vault it has no share of, it does not hold.
+        /// its key holds the creation and keeps the share, also when no block takes the creation any more, and lets it go once
+        /// the vault is there again. The creation of a vault it has no share of, it does not hold.
         /// </summary>
         [Fact]
         public async Task TheShareOfAVaultWhoseCreationARewindRemoves_IsKept()
@@ -342,7 +344,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 SignedRequestCarry.AtNetworkHeight = () => true;
-                SignedRequestCarry.Broadcast = _ => throw new InvalidOperationException("nothing is sent for a vault's creation");
+                SignedRequestCarry.Broadcast = _ => throw new InvalidOperationException("a creation that no block takes is sent");
                 await Start();
                 var slot = await SnapshotHere();
                 var vault = await CreateVault(Tip + 1, keyHolders: Signers);
@@ -427,6 +429,8 @@ namespace VerifiedXCore.Tests
         private static readonly TransactionType[] HeldTypes =
         {
             TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.VBTC_V2_VAULT_REKEY, TransactionType.VBTC_V2_CONTRACT_CREATE,
+            TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
+            TransactionType.VBTC_V2_BURN_ATTESTATION, TransactionType.VBTC_V2_S3C_VAULT_MOVE,
         };
 
         /// <summary>The types that go with their block today. Being here does not say that nothing is lost with one, only that it is not held.</summary>
@@ -440,11 +444,10 @@ namespace VerifiedXCore.Tests
             TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
             TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD, TransactionType.VFX_PRIVATE_TRANSFER,
             TransactionType.VBTC_V2_SHIELD, TransactionType.VBTC_V2_UNSHIELD, TransactionType.VBTC_V2_PRIVATE_TRANSFER,
-            TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+            TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
-            TransactionType.VBTC_V2_BTC_REPORT, TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_BTC_REORG, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
-            TransactionType.VBTC_V2_BURN_ATTESTATION, TransactionType.FINALITY_VOTES, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_BTC_STALLED_REPORT,
-            TransactionType.VBTC_V2_S3C_VAULT_MOVE, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
+            TransactionType.VBTC_V2_BTC_REPORT, TransactionType.VBTC_V2_BTC_REORG,
+            TransactionType.FINALITY_VOTES, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_BTC_STALLED_REPORT,
         };
 
         /// <summary>
@@ -470,11 +473,22 @@ namespace VerifiedXCore.Tests
                     {
                         TransactionType.VBTC_V2_PAYMENT_BOOKED => BtcPaymentBooking.Create(request, "vault", new string('a', 64)).Data,
                         TransactionType.VBTC_V2_CONTRACT_CREATE => JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = "body", MD5List = "NA" } }),
+                        TransactionType.VBTC_V2_COIN_PIN => JsonConvert.SerializeObject(new { Function = BtcWithdrawals.FeeBumpFunction, ContractUID = "vault", WithdrawalRequestHash = "request", FeeRate = 40 }),
+                        TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL => BtcWithdrawals.ExitControlData(new ExitControl("0x" + new string('b', 64), BtcWithdrawals.RateAction, 40, "signature")),
+                        TransactionType.VBTC_V2_BRIDGE_LOCK => JsonConvert.SerializeObject(new { Function = "VBTCBridgeLock()", ContractUID = "vault", LockId = "lock", Amount = 0.004M, AmountSats = 400_000L, EvmDestination = "0x" + new string('a', 40) }),
+                        TransactionType.VBTC_V2_BRIDGE_BURN_REFUND => JsonConvert.SerializeObject(new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = "0x" + new string('b', 64), BaseBurner = "0x" + new string('a', 40), AmountSats = 5_000L, Reason = "test", CasterConsensusVotes = new List<VerifiedXCore.Bitcoin.Models.CasterConsensusVote>() }),
+                        TransactionType.VBTC_V2_BURN_ATTESTATION => BurnAttestations.ToData(new BurnAttestations.Claim { BurnHash = "0x" + new string('b', 64), BurnType = BurnAttestations.BtcExit, AmountSats = 5_000 }, 1, new List<BurnAttestations.SeatSignature>()),
+                        TransactionType.VBTC_V2_S3C_VAULT_MOVE => BtcVaultKeys.MoveData("vault", _pool.Select(p => p.Address)),
                         _ => "{}",
                     };
                     var held = SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { new() { Hash = $"of-{type}", TransactionType = type, Data = data } } } });
                     Assert.True(held == (HeldTypes.Contains(type) ? 1 : 0), $"{type}: {held} held");
                 }
+                // Of what is held, a re-key and a creation name keys whose shares are kept; the others name none.
+                var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
+                var noRekey = $"of-{TransactionType.VBTC_V2_VAULT_REKEY}";                      // "{}" is none
+                rows.DeleteMany(r => r.TxHash == noRekey);
+                Assert.Equal(uid, Assert.Single(SignedRequestCarry.HeldKeys()).Uid);
             }
             finally { SignedRequestCarry.SignedFor = prior; }
         }

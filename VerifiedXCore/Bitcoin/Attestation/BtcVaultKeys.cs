@@ -144,15 +144,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static int SpareBeforeRekey(int holders, int minSigners) => Math.Max(1, (holders - minSigners + 1) / 2);
 
         /// <summary>
-        /// A holder that counts: an active validator now, its stake bonded and no exit sent. A bond slashed by a block below the
+        /// A holder that counts: an active validator now, its stake bonded and no exit in force (a seat that asked to leave is in the
+        /// registry no more, and its exit is recorded at its exit point). A bond slashed by a block below the
         /// height holds nothing (ValidatorBond.Holds), so from the block after a slash the share counts as gone.
         /// From Globals.CeremonyLivenessHeight a holder of an S3C key (<paramref name="s3c"/>) also counts once it has exited while
         /// its bond still holds the stake: the chain never replaces an S3C key, its holders keep their shares and are still
         /// asked to sign after an exit, and an exited validator sends no heartbeat. Counted out, a pool's own exits froze the
         /// vault's withdrawals for everyone holding its vBTC.
         /// From Globals.KeyHoldersBySeatHeight a public key's holder is active too while the seats hear from it
-        /// (<paramref name="heard"/>, ValidatorSeats.HeardFrom): the block committee chooses which heartbeats blocks carry, and
-        /// leaving the other seats' out for a registry window had every public vault read as unable to sign.
+        /// (<paramref name="heard"/>, ValidatorSeats.HeardFrom, less those that asked to leave): the block committee chooses which
+        /// heartbeats blocks carry, and leaving the other seats' out for a registry window had every public vault read as unable to sign.
         /// </summary>
         private static bool IsHealthy(string address, HashSet<string> active, HashSet<string>? heard, long height, LiteDatabase? db, bool s3c = false)
         {
@@ -175,7 +176,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly long _height;
             private readonly LiteDatabase? _db;
             private readonly HashSet<string> _active;
-            /// <summary>The seats that are online by the seats' own word, whatever blocks carried; null below Globals.KeyHoldersBySeatHeight.</summary>
+            /// <summary>The seats that are online by the seats' own word, whatever blocks carried, less those that asked to leave; null below Globals.KeyHoldersBySeatHeight.</summary>
             private readonly HashSet<string>? _heard;
             // Each validator is looked at once per count, however many keys it holds a share of: the same validators
             // hold most keys, and a lookup per key and holder grew with vaults times validators (fourth review, round 2).
@@ -197,6 +198,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _active = new HashSet<string>(VBTCValidatorRegistry.GetActiveValidatorsAt(vfxHeight - 1)
                     .Where(v => v != null && v.IsActive && !string.IsNullOrEmpty(v.ValidatorAddress)).Select(v => v.ValidatorAddress), StringComparer.Ordinal);
                 _heard = VerifiedXCore.Services.ValidatorSeats.HeardFrom(vfxHeight, db);
+                _heard?.ExceptWith(Leaving);                                                      // its own exit took it out of the registry, not the committee
             }
 
             private bool Counts(string address, bool s3c)
@@ -915,6 +917,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Re-key ───────────────────────────────────────────────────────────────────
 
+        /// <summary>Why a re-key is refused whose ceremony ran before the key it replaces fell due.</summary>
+        internal const string CeremonyBeforeDue = "the new key's ceremony was run before the key fell due";
+
         /// <summary>
         /// Why a re-key is refused against the state it lands on (before its block at validation, the same state at
         /// apply); null when it is valid, with the new key's row in <paramref name="newKey"/>.
@@ -1022,7 +1027,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (asWhenDue) dueTime = 0;
             if (dueTime > 0 && long.TryParse(KeyUidTime(keyUid), out var made)
                 && made < dueTime - Globals.MaxFutureSkewSeconds - 3600)
-                return "the new key's ceremony was run before the key fell due";
+                return CeremonyBeforeDue;
 
             // The rule a vault's creation follows, word for word: the address is the key's, every participant is an
             // eligible validator, a public ceremony includes nearly all of them, and each attested.
