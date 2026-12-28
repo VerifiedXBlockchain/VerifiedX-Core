@@ -63,12 +63,23 @@ namespace VerifiedXCore.Tests
                 var views = KeptPaymentsCache.ViewsVisitedForTests.Payments;
                 await Apply(Tip + 1);
                 var periodic = counts.Documents(BtcAttestStore.Payments);
+                var periodicUnits = BtcWithdrawals.VaultMatchUsedForTests(vault.Uid);
                 var periodicParts = KeptPaymentsCache.ViewsVisitedForTests.Payments - views;
                 // A report that touches the vault: its waiting rows tried again after it.
                 counts.Reset();
                 views = KeptPaymentsCache.ViewsVisitedForTests.Payments;
                 await Report(_btc.Mine(Pay(vault.Script, 2_000)));
                 var afterReport = counts.Documents(BtcAttestStore.Payments);
+                var depositUnits = BtcWithdrawals.VaultMatchUsedForTests(vault.Uid);
+                if (fromTheHeight)
+                {
+                    var rows = BtcAttestStore.PaymentsOf(vault.Uid);
+                    var units = (rows.Sum(BtcAttestStore.PaymentItems) + BtcWithdrawals.OutputsPerUnit - 1) / BtcWithdrawals.OutputsPerUnit;
+                    var matches = exits * BtcWithdrawals.PinMatchCharge;
+                    Assert.True(periodicUnits >= Math.Max(periodic, rows.Count) + units + matches, $"periodic units {periodicUnits}");
+                    Assert.True(depositUnits >= Math.Max(afterReport, rows.Count) + units + matches + exits, $"deposit units {depositUnits}");
+                }
+                else Assert.Equal((0L, 0L), (periodicUnits, depositUnits));
                 var reportParts = KeptPaymentsCache.ViewsVisitedForTests.Payments - views;
                 Assert.All(burns, b => Assert.Equal(VaultWithdrawalState.Waiting, Part(b, vault.Uid).State));
                 System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "exit-payment-reads.log"), $"from {fromTheHeight}: periodic {periodic} rows, {periodicParts} views; report {afterReport} rows, {reportParts} views\n");

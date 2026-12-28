@@ -624,11 +624,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// coins it writes: in a report for its budget, in a pass of a block's apply for the block's, and outside one (an exit's own
         /// routes) for the block's too, without holding anything back.
         /// </summary>
-        private static void ChargeSettlement(int coins, long vfxHeight, LiteDatabase? db, int keyLookups = 0)
+        private static void ChargeSettlement(string vault, int coins, long vfxHeight, LiteDatabase? db, int keyLookups = 0)
         {
             var units = PinFixCharge + PinCoinWriteCharge * coins + (vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? keyLookups : 0);
             if (_partCharges != null) { _partCharges += units; return; } // a large vault's part: counted against its own share
-            if (_chargingCloses && _pinBudget != null) { _pinBudget.Closes += units; return; } // a close matched first, settled
+            if (_chargingCloses && _pinBudget != null) { _pinBudget.Closes.Count(vault, units); return; } // a close matched first, settled
             if (ReportBudgeted(vfxHeight, db)) ChargeReport(vfxHeight, db, units);
             else if (MatchBudgeted(vfxHeight, db)) ChargePinWork(vfxHeight, units);
             else if (MatchCountedOutsidePass(vfxHeight, db)) _pinBudget!.Used += units;
@@ -994,12 +994,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (CheckKeptAgainstStoreForTests) CheckKeptAgainstStore(row, kept, vfxHeight, db);
             if (budgeted || MatchCountedOutsidePass(vfxHeight, db))
             {
-                // The vault's kept payments, counted for the vault's share once a pass (_chargedPayments), however often a node reads
-                // them in it. Outside a pass (an exit's own routes) each is counted, but nothing is held back (its exit is tried
-                // in full there).
+                // A close shares the window across passes and ordinary cancels in the same block.
                 var seenFrom = vfxHeight - BtcAttestRules.RememberedPaymentBlocks;
-                if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add($"{seenFrom}|{row.SmartContractUID}"))
-                    ChargePaymentsRead(row.SmartContractUID, SizeOf(set));
+                ChargePaymentsRead(row.SmartContractUID, $"{seenFrom}|{row.SmartContractUID}", SizeOf(set), budgeted);
                 ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsCharge(row, kept, db));
             }
             if (!PaymentIndexOffForTests) return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
@@ -1082,7 +1079,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What reading a vault's kept payments counts for the vault's share of the block's budget (<see cref="ChargeMatch"/>): one for
         /// each payment, and one for each <see cref="OutputsPerUnit"/> items (the larger of the item and transaction-byte counts), however
         /// many. A read larger than the share spends it, and the vault's rows after it wait for the next block (MatchHeldBack);
-        /// another vault's rows are not held back by it.
+        /// the block counts the full read even when it exceeds the vault's share.
         /// </summary>
         private static int SizeOf(KeptPaymentsCache.KeptSet kept) =>
             (int)Math.Min(kept.PaymentCount + (kept.Items + OutputsPerUnit - 1) / OutputsPerUnit, int.MaxValue); // as read whole
@@ -1565,7 +1562,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Transaction? report, long vfxHeight, LiteDatabase? db)
         {
             var change = ChangeToItsVault(row.SmartContractUID, outputs, paid, db, out var lookups);
-            ChargeSettlement(inputs.Count, vfxHeight, db, lookups); // from Globals.WithdrawalMatchBudgetHeight, the key look-ups too
+            ChargeSettlement(row.SmartContractUID, inputs.Count, vfxHeight, db, lookups); // from Globals.WithdrawalMatchBudgetHeight, the key look-ups too
             row.Pins.Add(new VaultPin
             {
                 Txid = txid, TxHex = txHex, Inputs = inputs, DestinationSats = paid.Sats, ChangeSats = change, FeeSats = inputSats - outputs.Sum(o => o.Sats),

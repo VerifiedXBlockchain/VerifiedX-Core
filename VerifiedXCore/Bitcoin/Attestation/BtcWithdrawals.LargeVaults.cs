@@ -130,27 +130,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return Convert.ToHexString(hash.GetHashAndReset());
         }
 
-        private static readonly Dictionary<(long Store, string Vault), (long Version, long All, int Count, string Stamp)> _markedKeys = new();
+        private static readonly Dictionary<(long Store, string Vault), ((long Vault, long All, long Commits) Version, int Count, string Stamp)> _markedKeys = new();
+
+        private static (long Vault, long All, long Commits) MarkVersion(string vault, LiteDatabase? db) =>
+            (BtcAttestStore.KeysVersionOf(vault, db ?? BtcAttestStore.Db), BtcAttestStore.AllKeysVersion, BtcAttestStore.Commits);
 
         internal static (int Count, string Stamp) KeyRowsOf(string vault, LiteDatabase? db = null)
         {
             var key = (BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db), vault);
-            var (version, all) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion);
+            var version = MarkVersion(vault, db);
             lock (_markedKeys)
-                if (_markedKeys.TryGetValue(key, out var known) && known.Version == version && known.All == all)
+                if (_markedKeys.TryGetValue(key, out var known) && known.Version == version)
                     return (known.Count, known.Stamp);
             var keys = InCreationOrder(vault, db);
             var result = (keys.Count, ScriptStamp(keys));
-            RememberKeys(key, version, all, result);
+            RememberKeys(key, version, result);
             return result;
         }
 
-        private static void RememberKeys((long Store, string Vault) key, long version, long all, (int Count, string Stamp) keys)
+        private static void RememberKeys((long Store, string Vault) key, (long Vault, long All, long Commits) version, (int Count, string Stamp) keys)
         {
             lock (_markedKeys)
             {
                 if (_markedKeys.Count >= 1_024) _markedKeys.Clear();
-                _markedKeys[key] = (version, all, keys.Count, keys.Stamp);
+                _markedKeys[key] = (version, keys.Count, keys.Stamp);
             }
         }
 
@@ -201,7 +204,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             (readKey, unitsRead) = (null, 0);
             figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);
-            if (!MarkStands(row, figure.Value, KeyRowsOf(row.SmartContractUID, db)))
+            var keys = KeyRowsOf(row.SmartContractUID, db);
+            // Charge by the ordered list the block used, independent of the node's cache or commit count.
+            if (MatchBudgeted(vfxHeight, db) || MatchCountedOutsidePass(vfxHeight, db))
+            {
+                var counted = _pinBudget!.MarkKeys ??= new();
+                var key = (row.SmartContractUID, _chargingCloses);
+                if (!counted.TryGetValue(key, out var before) || before != keys)
+                {
+                    counted[key] = keys;
+                    ChargeMatch(row.SmartContractUID, 1 + keys.Count / KeyRowsPerUnit);
+                }
+            }
+            if (!MarkStands(row, figure.Value, keys))
             {
                 VoidMark(row, vfxHeight, db);
                 EnterTurns(row, db);
@@ -234,8 +249,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (readKey == null) return;
             var budgeted = MatchBudgeted(vfxHeight, db);
             if (!budgeted && !MatchCountedOutsidePass(vfxHeight, db)) return;
-            if (!budgeted || (_chargedPayments ??= new HashSet<string>(StringComparer.Ordinal)).Add("changed|" + readKey))
-                ChargePaymentsRead(row.SmartContractUID, (int)Math.Min(unitsRead, int.MaxValue));
+            ChargePaymentsRead(row.SmartContractUID, $"changed|{row.MatchMark!.Height}|{row.SmartContractUID}", unitsRead, budgeted);
         }
 
         /// <summary>A mark that no longer stands is kept void, with the place it holds (its row waits for its vault's next turn).</summary>
@@ -625,7 +639,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _seenFrom = height - BtcAttestRules.RememberedPaymentBlocks;
                 _room = Math.Min(PartShareNow, StartShareNow - (_pinBudget?.StartWork ?? 0)) * PartUnitsPerCharge;
                 var store = BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db);
-                var (version, all) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.AllKeysVersion);
+                var version = MarkVersion(vault, db);
                 _rows = InCreationOrder(vault, db);
                 Units = 1 + _rows.Count / KeyRowsPerUnit;
                 // Leave room for the payments returned by the script index. As for a whole payment
@@ -646,7 +660,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (script.Length != 68 || !script.StartsWith("5120", StringComparison.Ordinal)) _lastUnindexed = i;
                 }
                 All = (_rows.Count, ScriptStamp(_rows, _prefixes));
-                RememberKeys((store, vault), version, all, All);
+                RememberKeys((store, vault), version, All);
             }
 
             public (int Count, string Stamp) Through(MatchMark leading)

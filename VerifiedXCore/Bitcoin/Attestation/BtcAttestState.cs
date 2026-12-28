@@ -816,14 +816,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// How many key rows the vault has (<see cref="ScriptRowsForVault"/>), counted through the index without reading the rows, and kept
-        /// while no key of any vault is written (<see cref="ScriptsVersion"/>, <see cref="AllKeysVersion"/>).
+        /// until a key of this vault changes, a commit or a restore.
         /// </summary>
         public static int ScriptRowCountForVault(string? scUID, LiteDatabase? db = null)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
             var d = db ?? Db;
             var key = $"{StoreKey(d)}|{scUID}";
-            var version = (ScriptsVersion, AllKeysVersion);
+            var version = (KeysVersionOf(scUID, d), AllKeysVersion, Commits);
             lock (_scriptCounts)
                 if (_scriptCounts.TryGetValue(key, out var known) && known.Version == version) return known.Count;
             var count = d.GetCollection<VaultDepositScriptRow>(Scripts).Count(x => x.SmartContractUID == scUID);
@@ -834,7 +834,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             return count;
         }
-        private static readonly Dictionary<string, ((long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, ((long, long, long) Version, int Count)> _scriptCounts = new(StringComparer.Ordinal);
         /// <summary>Tests only: the key-row counts kept are let go (BtcWithdrawals.ForgetNodeMemoryForTests).</summary>
         internal static void ForgetKeptCountsForTests() { lock (_scriptCounts) _scriptCounts.Clear(); }
 
@@ -917,7 +917,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A write under another spelling of a vault can change either end of its keys. Use the same equality
         /// as the store even when no row bearing that spelling was present at the time of the earlier read.
         /// </summary>
-        public static long KeysVersionOf(string vault) => Db is { } db && KeyVersions(db).TryGetValue(vault, out var n) ? n : 0;
+        public static long KeysVersionOf(string vault) => KeysVersionOf(vault, Db);
+
+        internal static long KeysVersionOf(string vault, LiteDatabase? db) =>
+            db != null && KeyVersions(db).TryGetValue(vault, out var n) ? n : 0;
 
         private static System.Collections.Concurrent.ConcurrentDictionary<string, long> KeyVersions(LiteDatabase db) =>
             _keysVersionOf.GetValue(db, d => new(StringComparer.Create(d.Collation.Culture, d.Collation.SortOptions)));

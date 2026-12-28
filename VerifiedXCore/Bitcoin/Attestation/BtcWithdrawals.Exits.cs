@@ -532,7 +532,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ResolveExitCancel(VaultWithdrawalRow anyPart, List<VaultWithdrawalRow> parts, long vfxHeight, LiteDatabase? db)
         {
             // Each waiting part on a large vault matched at its vault's turn first, and its mark standing (HeldForVaultTurn).
-            if (ClosesSpent(vfxHeight, db) || ChargingCloses(() => parts.Any(p => HeldForVaultTurn(p, vfxHeight, db))))
+            if (parts.Any(p => ClosesSpent(vfxHeight, db, p.SmartContractUID)) || ChargingCloses(() => parts.Any(p => HeldForVaultTurn(p, vfxHeight, db))))
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
@@ -548,7 +548,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     VaultShortfall? figure = null;
                     if (ClaimRememberedPayment(part, vfxHeight, db, ref figure, evenIfSpent: true)) any = true;
                 }
-                ChargeMatch(anyPart.SmartContractUID, CloseCharge * parts.Count);
+                foreach (var part in parts) ChargeMatch(part.SmartContractUID, CloseCharge);
                 return any;
             });
             parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();

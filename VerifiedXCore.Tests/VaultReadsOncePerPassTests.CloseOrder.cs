@@ -132,13 +132,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// One vault whose every close counts the whole allowance (5,000 kept payments to the address its requests ask for): 40 of its
-        /// cancels taken, then an honest cancel on another vault. The vaults' order in a round is drawn from the block's height and their
-        /// ids, so the honest cancel is closed in the first block that puts its vault first, not after all the cancels before it. Which block
-        /// that is follows from the vaults' ids, which are new each run: the test works it out from them.
+        /// Even a first close larger than the whole allowance leaves another vault's cancel room in the same block.
         /// </summary>
-        [Fact]
-        public async Task OneVaultsCostlyCloses_HoldAnotherVaultsCancelOnlyUntilABlockPutsItsVaultFirst()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneVaultsCostlyCloses_LeaveRoomForAnotherVaultsCancelInTheFirstBlock(bool costlyFirst)
         {
             const int before = 40, kept = 5_000;
             var prior = DevnetMatchHeights();
@@ -171,13 +170,14 @@ namespace VerifiedXCore.Tests
                 await ValidThenApply(Tip + 1, flood.Select(t => Cancel(Signers[0], attacker.Uid, t.Hash)).ToArray());
                 await ValidThenApply(Tip + 1, Cancel(Signers[1], honest.Uid, mine.Hash));
                 (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
-                var expected = Tip + 1;
-                while (string.CompareOrdinal(BtcWithdrawals.TurnOf($"{expected}|{honest.Uid}"), BtcWithdrawals.TurnOf($"{expected}|{attacker.Uid}")) > 0) expected++;
-                Assert.True(expected - Tip < before, "the ids put the attacker's vault first in every block of the test; run it again");
-                var blocks = 0;
-                while (blocks < before + 5 && Row(mine, honest.Uid).State == VaultWithdrawalState.Waiting) { await Apply(Tip + 1); blocks++; }
+                var at = Tip + 1;
+                while (at - Tip < before && ((string.CompareOrdinal(BtcWithdrawals.TurnOf($"{at}|{honest.Uid}"), BtcWithdrawals.TurnOf($"{at}|{attacker.Uid}")) > 0) != costlyFirst
+                    || at % BtcAttestRules.TakeRetryBlocks == 0)) at++;
+                Assert.InRange(at - Tip, 1, before - 1);
+                await Apply(at);
                 Assert.Equal(VaultWithdrawalState.Cancelled, Row(mine, honest.Uid).State);
-                Assert.Equal(expected, Tip);
+                Assert.Equal(1, flood.Count(t => Row(t, attacker.Uid).State == VaultWithdrawalState.Cancelled));
+                Assert.True(BtcWithdrawals.ClosesUsedForTests > BtcWithdrawals.CloseAllowance);
             }
             finally { (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = (null, null); RestoreMatchHeights(prior); }
         }

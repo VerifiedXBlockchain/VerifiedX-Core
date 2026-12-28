@@ -832,7 +832,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!HasRememberedPayment(row, height, db)) return false;
             return ChargingCloses(() =>
             {
-                if (ClosesSpent(height, db) || (cancel && PinBudgetSpent(height, db)) || HeldForVaultTurn(row, height, db))
+                if (ClosesSpent(height, db, row.SmartContractUID) || (cancel && PinBudgetSpent(height, db)) || HeldForVaultTurn(row, height, db))
                 {
                     if (cancel) row.CancelRequestedAtVfxHeight = height;
                     NoteWaiting(row, PinBudgetWaitingReason, height, db);
@@ -918,7 +918,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             // Within the closes' allowance (CloseAllowance), not the vault's share: closes never hold back the vault's other rows.
             // A large vault's row without a standing mark: closed at its vault's turn, when it has been matched to every payment.
-            if (ClosesSpent(vfxHeight, db) || ChargingCloses(() => HeldForVaultTurn(row, vfxHeight, db)))
+            if (ClosesSpent(vfxHeight, db, row.SmartContractUID) || ChargingCloses(() => HeldForVaultTurn(row, vfxHeight, db)))
             {
                 NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
                 return false;

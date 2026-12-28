@@ -925,7 +925,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task FromTheHeight_OneVaultsReadLargerThanTheBlocksBudget_CountsOnlyItsShare_AndAnotherVaultsWithdrawalIsFixed()
+        public async Task FromTheHeight_OneVaultsReadLargerThanTheBlocksBudget_CountsInFull_AndAnotherVaultsWithdrawalIsFixed()
         {
             const int payments = 17, outputsEach = 2_500, requests = 5, budget = 1_000;
             var prior = BudgetHeights();
@@ -933,9 +933,10 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 BudgetFrom(true, blockBudget: budget);
-                // One read of the first vault's kept payments counts 17 + 17 x 2,502 / 40, over the block's whole budget.
+                // One whole read of the first vault's kept payments exceeds this block's test budget.
                 var (theirs, vault, other, otherVault) = await OneVaultsHeavyKeptPaymentsAndManyRequests(payments, outputsEach, requests);
                 Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault) > budget, $"{BtcWithdrawals.VaultMatchUsedForTests(vault)} counted for the vault");
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests >= BtcWithdrawals.VaultMatchUsedForTests(vault));
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(other, otherVault).State);
             }
             finally { RestoreBudgetHeights(prior); }
