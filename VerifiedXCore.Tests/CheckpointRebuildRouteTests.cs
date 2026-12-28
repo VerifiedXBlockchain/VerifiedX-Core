@@ -396,6 +396,32 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task AnEmptyTokenListProvesAnEarlierAccountWithoutASlot()
+        {
+            var recipient = NewKey().Address;
+            await StartTheChain(new AccountStateTrei { Key = recipient });
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            var target = Tip;
+            var row = StateData.GetSpecificAccountStateTrei(recipient)!;
+            row.TokenAccounts = new();
+            using (StateWriteContext.WritingAt(target))
+                Assert.True(StateData.GetAccountStateTrei().UpdateSafe(row));
+            await Take(Made(Signed(Casters[0], recipient, 0.25M, Tip + 1)));
+            var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            var document = raw.FindById(row.Id);
+            Assert.True(document.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
+            Assert.True(raw.Update(document));
+            Assert.Empty(StateData.GetSpecificAccountStateTrei(recipient)!.TokenAccounts!);
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(target, Tip);
+            var restored = StateData.GetSpecificAccountStateTrei(recipient)!;
+            Assert.Equal((row.Id, recipient, 0M, 0L), (restored.Id, restored.Key, restored.Balance, restored.Nonce));
+            Assert.Empty(restored.TokenAccounts!);
+        }
+
         private const string Spelt = "xSpeltOneWay", SpeltAgain = "xspeltoneway", SpeltThird = "XSPELTONEWAY";
 
         /// <summary>
