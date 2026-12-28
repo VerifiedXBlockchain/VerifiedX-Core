@@ -532,7 +532,10 @@ namespace VerifiedXCore.Tests
                     TransactionData.FullCheckRefusalForTests = t => t.Hash == early.Hash ? "still waiting" : null;
                 }
                 var large = AVaultCreation(440, 10M, sender, earlierWaiting ? 1 : 0);
-                var small = AMintAt(1M);
+                // The shared pass can leave almost one 27,000-byte payment free. Choose a
+                // second reader that fits its own part but cannot use that remainder.
+                var small = AVaultCreation(160, 1M);
+                Assert.InRange(PooledBytes(small), 28_000L, 125 * 1024L);
                 var (ok, why) = await TransactionValidatorService.VerifyTX(large);
                 Assert.True(ok, why);
                 Pooled(large);
