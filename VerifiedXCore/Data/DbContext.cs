@@ -30,7 +30,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
-        private static BsonMapper CreateDbMapper()
+        internal static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
             StringMapBson.Register(mapper);

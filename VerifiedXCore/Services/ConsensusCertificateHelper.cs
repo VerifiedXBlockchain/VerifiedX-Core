@@ -39,7 +39,8 @@ namespace VerifiedXCore.Services
         /// and a block on its tip that its validation takes; nothing else, as it cannot tell whether it would take it. A
         /// refusal is not remembered, so a block refused for a fault of this node's own is judged again at the next try.
         /// With <paramref name="thisCopy"/> the copy itself is validated, whatever other copy with its hash passed before: a
-        /// block's hash does not cover its transactions' signatures, so one copy can be sound and another not.
+        /// block's hash does not cover its transactions' signatures, so one copy can be sound and another not. It must also be
+        /// one the others can read when this caster offers it, as a copy fetched for a round is (HeldClaimResolver.CanBeOffered).
         /// </summary>
         internal static async Task<string?> WhyNotSign(Block block, bool thisCopy = false)
         {
@@ -54,6 +55,8 @@ namespace VerifiedXCore.Services
                 return "it has no hash";
             if (!thisCopy && _takenAtTip.TryGetValue(block.Hash, out var at) && at == block.Height)
                 return null;
+            if (thisCopy && !HeldClaimResolver.CanBeOffered(block))
+                return "the other casters could not read it when this one offers it";
             if (!await TakesAtTip(block))
                 return "this node's validation refuses it";
             _takenAtTip[block.Hash] = block.Height;

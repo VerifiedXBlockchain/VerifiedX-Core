@@ -75,6 +75,15 @@ namespace VerifiedXCore.Tests
             return copy;
         }
 
+        /// <summary>A copy that nobody could read again if this node offered it: a text three times as long when it is written.</summary>
+        private static Block TooLongToOffer(Block block)
+        {
+            var copy = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(Newtonsoft.Json.JsonConvert.SerializeObject(block))!;
+            copy.StateRoot = new string('\u0085', 32_700);
+            Assert.Equal(block.Hash, copy.GetBlockHash());
+            return copy;
+        }
+
         private static void ValidationRefusesSpoiledCopies() => ConsensusCertificateHelper.TakesAtTip = b => Task.FromResult(b.ValidatorSignature != "spoiled");
 
         private void Finished(Block block)
@@ -82,6 +91,7 @@ namespace VerifiedXCore.Tests
             var committed = Assert.Single(_committed);
             Assert.Equal(block.Hash, committed.Hash);
             Assert.NotEqual("spoiled", committed.ValidatorSignature);
+            Assert.True(HeldClaimResolver.CanBeOffered(committed));
             Assert.Equal(3, committed.ConsensusCertificate!.Attestations.Count(x => SignatureService.VerifySignature(x.CasterAddress, Message(block), x.Signature)));
             Assert.Equal(block.Hash, AttestationGuard.SignedAt(H));
         }
@@ -125,11 +135,14 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]   // the signatures were pushed here
-        [InlineData(true)]    // no push arrived: they come with the casters' answers, from the third round
-        public async Task EverySignersCopyIsTried_AndEachIsJudgedItself(bool pushesLost)
+        [InlineData(false, false)]   // the signatures were pushed here
+        [InlineData(true, false)]    // no push arrived: they come with the casters' answers, from the third round
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task EverySignersCopyIsTried_AndEachIsJudgedItself(bool pushesLost, bool tooLong)
         {
             using var required = NothingHeardYet();
+            Func<Block, Block> spoil = tooLong ? TooLongToOffer : Spoiled;
             ValidationRefusesSpoiledCopies();
             foreach (var spoiledBy in new[] { 1, 2 })
             {
@@ -137,7 +150,7 @@ namespace VerifiedXCore.Tests
                 var a = NextBlock(3, 1_000 + spoiledBy);
                 Assert.Null(await ConsensusCertificateHelper.WhyNotSign(a));    // a sound copy passed here before: it says nothing of another
                 if (!pushesLost) Pushed(a, 1, 2);
-                PeersAnswer(new() { [spoiledBy] = Holding(spoiledBy, Spoiled(a)), [3 - spoiledBy] = Holding(3 - spoiledBy, a) });
+                PeersAnswer(new() { [spoiledBy] = Holding(spoiledBy, spoil(a)), [3 - spoiledBy] = Holding(3 - spoiledBy, a) });
 
                 if (pushesLost) await HeldClaimResolver.ResolveAsync(H);
                 else await HeldClaimResolver.FinishInHandAsync(H);
@@ -149,7 +162,7 @@ namespace VerifiedXCore.Tests
             Again();
             var b = NextBlock(3, 5_000);
             if (!pushesLost) Pushed(b, 1, 2);
-            PeersAnswer(new() { [1] = Holding(1, Spoiled(b)), [2] = Holding(2, Spoiled(b)) });
+            PeersAnswer(new() { [1] = Holding(1, spoil(b)), [2] = Holding(2, spoil(b)) });
             if (pushesLost) await HeldClaimResolver.ResolveAsync(H);
             else await HeldClaimResolver.FinishInHandAsync(H);
             NothingSigned();
@@ -266,13 +279,13 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData(false)]
-        [InlineData(true)]    // no push had arrived: the two came with the casters' answers
+        [InlineData(true)]    // caster 1's push did not arrive: its signature came with its answer
         public async Task ASignerThatTakesItsSignatureBackOnceThisCasterSigned_DoesNotLeaveTheBlockHalfSigned(bool pushesLost)
         {
             using var required = NothingHeardYet();
             var a = NextBlock(3, 1_000);
-            if (!pushesLost) Pushed(a, 1, 2);
-            PeersAnswer(new() { [1] = Holding(1, a), [2] = pushesLost ? Holding(2, a) : new Answer { Height = H } });
+            Pushed(a, pushesLost ? new[] { 2 } : new[] { 1, 2 });
+            PeersAnswer(new() { [1] = Holding(1, a), [2] = new Answer { Height = H } });
             var others = Enumerable.Range(0, 8).Select(n => NextBlock(4, 9_000 + n)).ToList();
             Globals.HttpClientFactory = new OnPush(_casters[2].Ip, () => others.ForEach(b => Pushed(b, 2)));
 
@@ -360,51 +373,6 @@ namespace VerifiedXCore.Tests
             };
             Assert.False(await ConsensusCertificateHelper.TryAttachCertificateAsync(round, round.Validator, maxPollRounds: 0));
             NothingSigned();
-        }
-
-        /// <summary>
-        /// A block signed here can be read by the casters it is passed on to, whatever its producer put where the hash does not
-        /// reach: a text as long as a reader takes can be three times as long when it is written again. Every text of a block
-        /// and its certificate is tried.
-        /// </summary>
-        [Fact]
-        public void ASignedBlock_IsPassedOnSoThatTheOthersCanReadIt()
-        {
-            const string mark = "@@long@@";
-            var grows = "x" + new string('\u0085', 32_700) + "x";
-            var tried = new List<string>();
-            var time = 1_000;
-            foreach (var (name, set) in Texts())
-            {
-                AttestationGuard.ResetForTests();
-                var block = NextBlock(3, time++);
-                block.ConsensusCertificate = new ConsensusCertificate { BlockHeight = H, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash };
-                block.Transactions.Add(new Transaction { FromAddress = "Coinbase_BlkRwd", ToAddress = block.Validator, Hash = "00", Signature = "COINBASE_TX" });
-                block.NumOfTx = 1;
-                block.MerkleRoot = block.MerkleRootOf();
-                block.Hash = block.GetBlockHash();
-                set(block, mark);
-                if (!Utilities.ProofUtility.IsWholeCopy(block, out _)) continue;          // the hash covers this text
-                var served = Newtonsoft.Json.JsonConvert.SerializeObject(block).Replace(mark, grows);
-                Assert.Null(Utilities.ProofUtility.ServedBlockRefusal(served));          // a caster takes it from the producer
-                Assert.True(AttestationGuard.TryClaim(Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(served)!), name);
-
-                var answer = System.Text.Encoding.UTF8.GetString(HeldClaimResolver.OwnText(H));
-                Assert.True(Utilities.BoundedJson.Refusal(answer, Utilities.BoundedJson.ValidatorApi, typeof(Answer)) is null, name);
-                Assert.Equal(block.Hash, Newtonsoft.Json.JsonConvert.DeserializeObject<Answer>(answer)!.Block!.GetBlockHash());
-                tried.Add(name);
-            }
-            foreach (var name in new[] { "StateRoot", "AdjudicatorSignature", "ConsensusCertificate.BlockHash", "ConsensusCertificate.WinnerAddress", "Transaction.Signature" })
-                Assert.Contains(name, tried);
-
-            static IEnumerable<(string Name, Action<Block, string> Set)> Texts()
-            {
-                static IEnumerable<System.Reflection.PropertyInfo> Of(Type type) => type.GetProperties().Where(p => p.PropertyType == typeof(string) && p.CanWrite);
-                // Its producer's signature is outside the hash too, and checked: a copy with another one is no block of its producer's.
-                foreach (var p in Of(typeof(Block)).Where(p => p.Name != nameof(Block.ValidatorSignature))) yield return (p.Name, (b, text) => p.SetValue(b, text));
-                foreach (var p in Of(typeof(ConsensusCertificate))) yield return ("ConsensusCertificate." + p.Name, (b, text) => p.SetValue(b.ConsensusCertificate, text));
-                yield return ("Transaction.Signature", (b, text) => b.Transactions[0].Signature = text);
-            }
         }
 
         /// <summary>A caster that does not answer until the others have the signature keeps it from none of them.</summary>

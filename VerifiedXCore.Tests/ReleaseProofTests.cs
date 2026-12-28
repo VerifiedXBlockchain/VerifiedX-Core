@@ -518,7 +518,7 @@ namespace VerifiedXCore.Tests
                 HeldClaimResolver.Answer Holding(int i, VfxBlock block, string? text = null)
                 {
                     var t = text ?? Says(block);
-                    return new HeldClaimResolver.Answer { Height = block.Height, Hash = block.Hash, Block = block, Text = t, Signature = SignatureService.CreateSignature(t, _members[i].Key, _members[i].Pub) };
+                    return new HeldClaimResolver.Answer { Height = block.Height, Hash = block.Hash, Block = Relayed(block), Text = t, Signature = SignatureService.CreateSignature(t, _members[i].Key, _members[i].Pub) };
                 }
                 var answers = new Dictionary<string, HeldClaimResolver.Answer?>
                 {

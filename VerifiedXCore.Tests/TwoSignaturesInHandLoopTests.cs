@@ -116,9 +116,31 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 1, 2, 3);
         }
 
-        /// <summary>The sound copies carry a text outside the hash that is longer when it is written again than any caster reads.</summary>
+        /// <summary>
+        /// A block of the reward alone, whose producer chose a text in it: a space at the end of the reward's hash, which the block's
+        /// hash covers, is passed on with the block.
+        /// </summary>
         [Fact]
-        public async Task ASoundCopyThatGrowsWhenItIsPassedOn_TheHeightPasses()
+        public async Task ASoundCopyWithASpaceAtTheEndOfAText_IsPassedOnAsItIs()
+        {
+            var setup = await Blocks();
+            _block.Transactions = _block.Transactions.Take(1).ToList();
+            _block.NumOfTx = 1;
+            _block.Transactions[0].Hash += " ";
+            _block.MerkleRoot = _block.MerkleRootOf();
+            _block.Hash = _block.GetBlockHash();
+            _block.ValidatorSignature = SignatureService.CreateSignature(_block.Hash, Producers[0].Key, Producers[0].Pub);
+            var damaged = Relayed(_block);
+            damaged.Transactions[0].Amount = 1M;   // no reward is paid at this height
+            (_sound, _damaged) = (JsonConvert.SerializeObject(_block), JsonConvert.SerializeObject(damaged));
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
+            AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+        }
+
+        /// <summary>A copy that is longer when it is written again than any caster reads is signed by nobody: the next producer's block is taken.</summary>
+        [Fact]
+        public async Task ASoundCopyThatGrowsWhenItIsPassedOn_TheNextProducersBlockIsTaken()
         {
             var setup = await Blocks();
             var copy = JsonConvert.DeserializeObject<VfxBlock>(_sound)!;
@@ -126,7 +148,8 @@ namespace VerifiedXCore.Tests
             var sound = JsonConvert.SerializeObject(copy).Replace("@@long@@", "x" + new string('\u0085', 32_700) + "x");
             using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
             Assert.True(await Reach(cluster, caster => caster < 2 ? sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
-            AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+            var taken = Assert.Single(new[] { 0, 1, 2, 3 }.Select(i => cluster.At(i).Hash).Distinct());
+            Assert.Contains(taken, _others.Select(b => JsonConvert.DeserializeObject<VfxBlock>(b!)!.Hash));
         }
 
         /// <summary>All five answer; one helped two others to agree on the block, then the other two on the next, and shows no signature.</summary>

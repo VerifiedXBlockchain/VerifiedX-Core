@@ -195,11 +195,34 @@ namespace VerifiedXCore.Services
                 var ip = peer.PeerIP.Replace("::ffff:", "");
                 var body = await NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetSignedBlock/{height}",
                     default, within, NodeHttp.MaxBlockAnswerBytes);
-                if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, BoundedJson.ValidatorApi, typeof(Answer)) != null) return null;
-                var answer = JsonConvert.DeserializeObject<Answer>(body, JsonSecurityHelper.PeerObjectSettings);
-                return answer != null && answer.Height == height ? answer : null;
+                return Read(body, height);
             }
             catch { return null; }
+        }
+
+        /// <summary>A caster's answer at the height as this node reads it; null when the text is none, or holds more than one may.</summary>
+        private static Answer? Read(string? body, long height)
+        {
+            if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, BoundedJson.ValidatorApi, typeof(Answer)) != null) return null;
+            var answer = JsonConvert.DeserializeObject<Answer>(body, JsonSecurityHelper.PeerObjectSettings);
+            return answer != null && answer.Height == height ? answer : null;
+        }
+
+        /// <summary>
+        /// Whether the other casters read <paramref name="block"/> as the same copy when this caster offers it. A copy got from
+        /// another node is written again for that, and its producer wrote it at will: a text as long as a reader takes can be
+        /// three times as long, and a whole number is spelled another way. A caster takes and signs no other copy: the block it
+        /// signed could be had from nobody.
+        /// </summary>
+        internal static bool CanBeOffered(Block block)
+        {
+            try
+            {
+                if (BlockStaging.LocalSize(block) > PeerReplyLimits.MaxBlockBytes) return false;   // with room left for what goes out beside it
+                var read = Read(JsonConvert.SerializeObject(new Answer { Height = block.Height, Hash = block.Hash, Block = block }), block.Height);
+                return read?.Block != null && ProofUtility.CopyFingerprint(read.Block) == ProofUtility.CopyFingerprint(block);
+            }
+            catch { return false; }   // one that cannot be written, or read again
         }
 
         /// <summary>The signature this node gave in its answer at a height, so a request does not cost a signature each time.</summary>
@@ -230,21 +253,9 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>
-        /// This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.
-        /// The block goes out without what its hash does not cover: its producer wrote that at will, as long as a reader takes,
-        /// and written again it can be longer. The others would then refuse a block this caster signed.
-        /// </summary>
-        public static Answer Own(long height)
-        {
-            var block = AttestationGuard.SignedBlockAt(height);
-            if (block != null)
-            {
-                block.SetTextsOutsideTheHash();
-                block.ConsensusCertificate = null;   // whoever finishes the block makes its certificate
-            }
-            return WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = block });
-        }
+        /// <summary>This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.</summary>
+        public static Answer Own(long height) =>
+            WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) });
 
         private static Answer WithSignature(Answer answer)
         {
