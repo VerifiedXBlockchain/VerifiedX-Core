@@ -236,11 +236,7 @@ namespace VerifiedXCore.Utilities
                         if (!applied) replayFails++;
                         replayed++;
 
-                        if (!reservePendingPossible && block.Transactions != null &&
-                            block.Transactions.Any(t => t.FromAddress != null && t.FromAddress.StartsWith("xRBX") && t.TransactionType != TransactionType.RESERVE))
-                        {
-                            reservePendingPossible = true;
-                        }
+                        reservePendingPossible |= ReserveTransactions.PendingSaved();
 
                         if (reservePendingPossible)
                         {

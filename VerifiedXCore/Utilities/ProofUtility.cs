@@ -1175,6 +1175,7 @@ namespace VerifiedXCore.Utilities
         /// and stay the same block: that is seen on the copy fetched, and blames nobody);
         /// from the height attestations name their chain, it is one the signing guard signs for what it carries;
         /// it names a block before it (no block's hash is "0");
+        /// the other casters can read it when this one offers it (HeldClaimResolver.CanBeOffered);
         /// it follows this node's tip, and it is not stamped ahead of this node's clock. These two depend on this node
         /// (<paramref name="dependsOnThisNode"/>), so they say nothing about the producer.
         /// </summary>
@@ -1191,6 +1192,8 @@ namespace VerifiedXCore.Utilities
                 return "is not one a caster signs: its time is not bound by its hash";
             if (block.PrevHash == "0")
                 return "names no block before it";
+            if (!HeldClaimResolver.CanBeOffered(block))
+                return "the other casters could not read when this one offers it";
             dependsOnThisNode = true;
             var tip = Globals.LastBlock;
             if (tip != null && tip.Height + 1 == block.Height && block.PrevHash != tip.Hash)

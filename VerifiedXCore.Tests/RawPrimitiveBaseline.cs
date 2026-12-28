@@ -199,6 +199,7 @@ namespace VerifiedXCore.Tests
             ["Services/BlockTransactionValidatorService.cs|json-parse"] = 36,
             ["Services/BlockValidatorService.cs|contract-state"] = 3,
             ["Services/BlockValidatorService.cs|json-parse"] = 12,
+            ["Services/BlockWriteLimit.cs|contract-state"] = 1, // its tokens, topics and lists are counted, which a header does not have; its ledger has left the row by then
             ["Services/BootstrapCoordinationService.cs|json-parse"] = 2,
             ["Services/BootstrapCoordinationService.cs|peer-client"] = 4,
             ["Services/BootstrapResetService.cs|json-parse"] = 1,

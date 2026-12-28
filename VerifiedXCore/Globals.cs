@@ -1868,6 +1868,18 @@ namespace VerifiedXCore
         public static long CoinsInValueOrderHeight = long.MaxValue;
         public const long CoinsInValueOrderTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a block makes the nodes write no more than Services.BlockWriteLimit.MaxUnits, counted by what each of its
+        /// transactions writes and how large those rows are; one over it is not valid. And a reserve's Recover() moves its balances
+        /// in its own block and the rest in the blocks after it, the same everywhere, while the reserve is frozen: nothing is
+        /// sent from it and none of its waiting payments goes out until all of it has moved (StateData.StepRecoveries). Before it a
+        /// block was limited by what arrives, and one transaction could make every node write for longer than a block lasts.
+        /// Every node of a network has it before the height: one without it moves a recovery in one block. No earlier than the
+        /// contracts' ledgers are kept beside them (<see cref="VaultLedgerHeight"/>), nor than the rules a recovery is moved by
+        /// (GlobalsNetworkHeights). Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long BlockWriteLimitHeight = long.MaxValue;
+        public const long BlockWriteLimitTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -2945,7 +2957,6 @@ namespace VerifiedXCore
         
         // HAL-19 Fix: DoS protection settings for block validation
         public static int MaxBlockSizeBytes = 10485760; // 10MB default
-        public static int BlockValidationTimeoutMs = 5000;
         
         public static CancellationToken CancelledToken;
 

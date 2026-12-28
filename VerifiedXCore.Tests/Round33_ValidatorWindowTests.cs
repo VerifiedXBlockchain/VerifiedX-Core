@@ -86,6 +86,45 @@ namespace VerifiedXCore.Tests
             Assert.InRange(VBTCValidatorRegistry.BlocksReadOnThisThread - before, 9, 10);    // the new 33..41 (and 32, to see it follows)
         }
 
+        /// <summary>
+        /// A block's transactions ask at the block before it while others ask at the new tip. Asked in turn, neither reads its top
+        /// block again: each used to be read with every transaction in it. Another block in its place is read, and so is the same
+        /// hash in another store.
+        /// </summary>
+        [Fact]
+        public void TwoHeightsAskedInTurn_ReadNoBlockAgain_UntilAnotherTakesItsPlace()
+        {
+            var (at10, at11, other) = (NewKey(), NewKey(), NewKey());
+            Chain(0, 9, "a", _ => null);
+            Chain(10, 11, "a", h => Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, h == 10 ? at10 : at11, h));
+            List<string> Active(long height) => VBTCValidatorRegistry.GetActiveValidatorsAt(height).Select(v => v.ValidatorAddress).ToList();
+            Assert.Equal(new[] { at10.Address }, Active(10));
+            Assert.Equal(new[] { at10.Address, at11.Address }, Active(11));
+
+            var before = (VBTCValidatorRegistry.BlocksReadOnThisThread, BlockchainData.WholeBlockReadsForTests);
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.Equal(new[] { at10.Address }, Active(10));
+                Assert.Equal(new[] { at10.Address, at11.Address }, Active(11));
+            }
+            Assert.Equal(before, (VBTCValidatorRegistry.BlocksReadOnThisThread, BlockchainData.WholeBlockReadsForTests));
+
+            // Another block takes 11's place.
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height == 11);
+            Chain(11, 11, "b", h => Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, other, h));
+            Assert.Equal(new[] { at10.Address, other.Address }, Active(11));
+            Assert.Equal(new[] { at10.Address }, Active(10));
+
+            // The store is another one, whose block at 11 has the same hash: its own transactions are read.
+            var hash = BlockchainData.StoredBlockHashAt(11);
+            DbContext.CloseDB();
+            Globals.CustomPath = Path.Combine(_tempRoot, "another") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(Globals.CustomPath);
+            DbContext.Initialize();
+            BlockchainData.GetBlocks().InsertSafe(new Block { Height = 11, Hash = hash!, Transactions = new List<Transaction> { Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, at11, 11) } });
+            Assert.Equal(new[] { at11.Address }, Active(11));
+        }
+
         /// <summary>The list of who is active now is another one when another block takes the last one's place at its height.</summary>
         [Fact]
         public void TheActiveValidators_AreReadAgain_WhenAnotherBlockTakesTheTipsPlace()
@@ -256,9 +295,9 @@ namespace VerifiedXCore.Tests
             {
                 Chain(tip, tip, "w", _ => null);
                 Assert.Equal(1, Reads(() => Short(tip)));                              // the new block
-                Assert.Equal(1, Reads(() => Long(tip)));                               // again the new block only, after the short scan
-                Assert.InRange(Reads(() => VBTCValidatorRegistry.GetActiveValidatorsAt(boundary)), 0, 1);   // a scan below the tip: its own top block at most
-                Assert.Equal(1, Reads(() => Long(tip)));                               // and the tip's blocks are still kept
+                Assert.Equal(0, Reads(() => Long(tip)));                               // kept by the short scan
+                Assert.Equal(0, Reads(() => VBTCValidatorRegistry.GetActiveValidatorsAt(boundary)));        // a scan below the tip: kept by the long one
+                Assert.Equal(0, Reads(() => Long(tip)));                               // and the tip's blocks are still kept
             }
         }
 

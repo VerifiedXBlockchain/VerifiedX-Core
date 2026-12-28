@@ -1250,7 +1250,8 @@ namespace VerifiedXCore.Controllers
                 // 2. If this is a past block, look it up from the actual blockchain database
                 if (blockHeight < Globals.LastBlock.Height)
                 {
-                    var block = BlockchainData.GetBlockByHeight(blockHeight);
+                    // The two fields alone: anyone may ask, and peers ask for past heights often.
+                    var block = BlockchainData.GetBlocks().Query().Where(x => x.Height == blockHeight).Select(x => new { x.Hash, x.Validator }).Limit(1).ToList().FirstOrDefault();
                     if (block != null && !string.IsNullOrEmpty(block.Hash))
                     {
                         var result = new { Hash = block.Hash, Validator = block.Validator, Height = blockHeight, Committed = true };
@@ -1813,11 +1814,11 @@ namespace VerifiedXCore.Controllers
             return Ok(JsonConvert.SerializeObject(payload));
         }
 
-        /// <summary>A rung's member asks for this validator's signature on the rung its own chain gives. A read: the record is public, and the answer names the rule that refused.</summary>
+        /// <summary>The collector of a rung asks for this validator's signature on it. For a later rung it signs its request (<paramref name="asked"/>), and nobody else is given one; the answer names the rule that refused.</summary>
         [HttpGet]
         [Route("GetElectionSignature/{height}/{rung}")]
-        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null) =>
-            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced)));
+        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null, [FromQuery] string? asked = null) =>
+            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced, asked)));
 
         /// <summary>An elector that collects the end of the committee's term asks for this validator's signature. A read: what it signs is the same for every asker.</summary>
         [HttpGet]

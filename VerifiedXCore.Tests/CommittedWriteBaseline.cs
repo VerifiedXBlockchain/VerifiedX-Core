@@ -34,6 +34,7 @@ namespace VerifiedXCore.Tests
             ["Data/AccountData.cs"] = 6,
             ["Data/BlockchainData.cs"] = 1,
             ["Data/DbContext.cs"] = 1,
+            ["Data/StateData.Recoveries.cs"] = 1,
             ["Data/StateData.cs"] = 72,
             ["Data/TransactionData.cs"] = 17,
             ["Engines/AuctionEngine.cs"] = 4,

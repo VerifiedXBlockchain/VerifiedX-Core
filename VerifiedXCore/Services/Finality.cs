@@ -470,7 +470,7 @@ namespace VerifiedXCore.Services
         /// <summary>Whether a pinned checkpoint above <paramref name="targetHeight"/> names another block than this node holds there.</summary>
         private static bool PinOrders(long targetHeight) =>
             Globals.PinnedCheckpoints.Any(p => p.Height > targetHeight
-                && BlockchainData.GetBlockByHeight(p.Height)?.Hash is { } mine && !string.Equals(mine, p.Hash, StringComparison.OrdinalIgnoreCase));
+                && BlockchainData.StoredBlockHashAt(p.Height) is { } mine && !string.Equals(mine, p.Hash, StringComparison.OrdinalIgnoreCase));
 
         /// <summary>
         /// Why a block at <paramref name="height"/> with <paramref name="hash"/> is not this network's, or null: from the
@@ -673,7 +673,7 @@ namespace VerifiedXCore.Services
                 if (pin.Height < Globals.FinalityEnforceHeight || pin.Height > block.Height) continue;
                 var hash = pin.Height == block.Height ? block.Hash
                     : pin.Height == block.Height - 1 ? block.PrevHash
-                    : BlockchainData.GetBlockByHeight(pin.Height)?.Hash;
+                    : BlockchainData.StoredBlockHashAt(pin.Height);
                 if (CheckpointPinRefusal(pin.Height, hash ?? "(not held)") is { } refusal) return refusal;
             }
             return null;

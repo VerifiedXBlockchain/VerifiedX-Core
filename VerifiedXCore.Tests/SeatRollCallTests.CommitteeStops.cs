@@ -349,12 +349,13 @@ namespace VerifiedXCore.Tests
             var ranked = VreeService.CurrentView()!.Epoch.Ranked;
             Assert.Equal(15, ranked.Count);
 
-            async Task<CasterMembershipRecord> Collects(int place, long stood, long sinceRatified = 610)
+            // The one that collects the rung open then, or for the first one the first of the ranking.
+            async Task<CasterMembershipRecord> Collects(long stood, long sinceRatified = 610)
             {
                 Globals.LastBlock.Timestamp = Globals.LastBlockAddedTimestamp = TimeUtil.GetTime() - stood;
                 if (CasterMembershipStore.GetCurrent() is { Rung: >= 0, ChangeType: VreeElection.EmergencyElectionChangeType } head)
                     SeenRatified(head, TimeUtil.GetTime() - sinceRatified);
-                var seat = _seats.Single(s => s.Address == ranked[place]);
+                var seat = _seats.Single(s => s.Address == (CasterMembershipStore.GetCurrent()?.EffectiveFromHeight == 701 ? VreeService.CurrentView()!.CollectorOf(VreeElection.ClockRungAt(stood, rotation: false)) : ranked[0]));
                 (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (seat.Address, seat.Key, seat.Pub), seat.Address);
                 TurnOf(9, second: 200);
                 await SurveyAndTick(Enumerable.Range(0, 20).ToDictionary(i => i, _ => new Shown(700, Hex(700))), Array.Empty<Block>(), casting: _ => true);
@@ -362,14 +363,14 @@ namespace VerifiedXCore.Tests
             }
             List<string> Seated(CasterMembershipRecord r) => r.Casters.Select(c => c.Address).ToList();
 
-            var first = await Collects(0, 610);
+            var first = await Collects(610);
             Assert.Equal((0, 10), (first.Rung, first.Signatures.Count));
             Assert.Equal(ranked.Take(5).OrderBy(a => a), Seated(first).OrderBy(a => a));
 
-            Assert.Equal(first.RecordHash, (await Collects(5, 1_210, sinceRatified: 590)).RecordHash);
-            var second = await Collects(5, 1_270);
+            Assert.Equal(first.RecordHash, (await Collects(1_210, sinceRatified: 590)).RecordHash);
+            var second = await Collects(1_270);
             Assert.Equal(ranked.Skip(5).Take(5).OrderBy(a => a), Seated(second).OrderBy(a => a));
-            var third = await Collects(10, 1_930);
+            var third = await Collects(1_900);
             Assert.Equal(ranked.Skip(10).OrderBy(a => a), Seated(third).OrderBy(a => a));
         }
     }
