@@ -1509,12 +1509,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
+            WipeAll(d, (_, clear) => clear());
+        }
+
+        internal static void WipeAll(LiteDatabase d, Action<string, Action> attempt)
+        {
             try
             {
                 foreach (var name in AllCollections)
-                    d.GetCollection(name).DeleteAll();
-                d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
-                VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
+                    attempt($"DB_BtcAttest.{name}", () => d.GetCollection(name).DeleteAll());
+                attempt($"DB_BtcAttest.{FixedFigures.Collection}", () => d.GetCollection(FixedFigures.Collection).DeleteAll());
+                attempt("DB_BtcAttest.CheckpointAccumulator", () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

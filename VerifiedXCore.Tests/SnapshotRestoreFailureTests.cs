@@ -77,6 +77,64 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorBondHeight = 46;
         }
 
+        [Theory]
+        [InlineData(false, true, false)]
+        [InlineData(false, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, true, false)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        public async Task AFailedClear_StopsBeforeReplay_AndCanBeRetried(bool restore, bool contracts, bool attestations)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore)
+            {
+                await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+                Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(45));
+            }
+            Globals.LastBlock = AddBlock(46);
+            // The last table group must still be cleared after either earlier failure.
+            var pool = DbContext.DB_Privacy.GetCollection(VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE);
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "before" });
+            var prior = (DbContext.DB_SmartContractStateTrei, DbContext.DB_BtcAttest);
+            var closed = new LiteDB.LiteDatabase(Path.Combine(_tempRoot, "closed.db"));
+            closed.Dispose();
+            Task<bool> Run() => restore ? SnapshotRestoreUtility.TryRestoreAsync(46) : BlockRollbackUtility.ResetTreis();
+            var replayed = 0;
+            StateData.ApplyStepForTests = _ => replayed++;
+            try
+            {
+                if (contracts) DbContext.DB_SmartContractStateTrei = closed;
+                if (attestations) DbContext.DB_BtcAttest = closed;
+                Assert.False(await Run());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                (DbContext.DB_SmartContractStateTrei, DbContext.DB_BtcAttest) = prior;
+            }
+            Assert.Equal(0, replayed);
+
+            Assert.Null(pool.FindById("before"));
+            var failed = StateTreiStatusService.GetStatus()!;
+            Assert.False(failed.IsSynced);
+            Assert.True(restore ? failed.RestoreDestroyed : failed.RebuildInProgress);
+            if (contracts) Assert.Contains("SmartContractStateTrei", failed.LastFailureReason);
+            if (attestations) Assert.Contains("BtcAttest", failed.LastFailureReason);
+
+            // Reopen the stores and have startup recover the stop from the saved status.
+            DbContext.CloseDB();
+            SnapshotRestoreUtility.ClearStateDestroyed();
+            StartupService.StartupDatabase();
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.False(StateTreiStatusService.IsSynced());
+            Assert.True(await Run());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.Equal(46, Globals.LastBlock.Height);
+        }
+
         [Fact]
         public async Task FailedReplay_LeavesTheTipOnTheStoredChain_AndStopsValidation()
         {

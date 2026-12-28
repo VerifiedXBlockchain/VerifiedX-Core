@@ -753,217 +753,97 @@ namespace VerifiedXCore.Utilities
             StateData.NoteStateAppliedThrough(-1);
             // Also where that took nothing back: a state marked for repair before the tip was loaded is held at no height at all.
             Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(-1);
-            // Core state treis (state_trei_status in the same file is intentionally preserved —
-            // it is managed by StateTreiStatusService, not derived from blocks)
-            var stateTrei = StateData.GetAccountStateTrei();
-            var worldTrei = WorldTrei.GetWorldTrei();
-            stateTrei.DeleteAllSafe();
-            worldTrei.DeleteAllSafe();
-
-            // Smart contract state — clear all collections (preserve structure)
-            try
-            {
-                if (DbContext.DB_SmartContractStateTrei != null)
-                {
-                    foreach (var name in DbContext.DB_SmartContractStateTrei.GetCollectionNames().ToList())
-                    {
-                        var coll = DbContext.DB_SmartContractStateTrei.GetCollection(name);
-                        coll.DeleteAll();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe SmartContractStateTrei: {ex.Message}");
-            }
-
-            // DecShop state — clear all collections (preserve structure)
-            try
-            {
-                if (DbContext.DB_DecShopStateTrei != null)
-                {
-                    foreach (var name in DbContext.DB_DecShopStateTrei.GetCollectionNames().ToList())
-                    {
-                        var coll = DbContext.DB_DecShopStateTrei.GetCollection(name);
-                        coll.DeleteAll();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DecShopStateTrei: {ex.Message}");
-            }
-
-            // Topic trei
-            try
-            {
-                var topicTrei = TopicTrei.GetTopics();
-                if (topicTrei != null) topicTrei.DeleteAllSafe();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe TopicTrei: {ex.Message}");
-            }
-
-            // Vote
-            try
-            {
-                var votes = Vote.GetVotes();
-                if (votes != null) votes.DeleteAllSafe();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe Vote: {ex.Message}");
-            }
-
-            // Token governance votes — chain-derived (written by TokenVoteTopicCast during
-            // UpdateTreis) but stored in the wallet DB file; previously missed, which left
-            // duplicate votes behind after every replay.
-            try
-            {
-                DbContext.DB_Wallet.GetCollection(DbContext.RSRV_TOKEN_VOTE).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe TokenVote: {ex.Message}");
-            }
-
-            // DNR (Domain Name Records) — VFX and Bitcoin ADNRs share this file. The Bitcoin
-            // collection was previously missed, leaving stale BTC ADNRs to collide with replay.
-            try
-            {
-                var dnr = Adnr.GetAdnr();
-                if (dnr != null) dnr.DeleteAllSafe();
-                DbContext.DB_DNR.GetCollection(DbContext.RSRV_BITCOIN_ADNR).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DNR/ADNR: {ex.Message}");
-            }
-
-            // Reserve transactions (chain-derived) — rsrv_reserve_account (local keys) is preserved
-            try
-            {
-                var reserveTxDb = ReserveTransactions.GetReserveTransactionsDb();
-                if (reserveTxDb != null) reserveTxDb.DeleteAllSafe();
-                DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll();
-                DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe ReserveTransactions: {ex.Message}");
-            }
-
-            // vBTC V2 consensus state — named collections ONLY. This file also holds FROST
-            // signing keys, peer key backups, local bridge mint tracking, and the Base exit-scan
-            // cursor, none of which can be rebuilt from the chain. The previous wipe-all loop
-            // destroyed validator signing material on every rebuild.
-            var withdrawalStoreWipeFailed = false;
-            try
-            {
-                if (DbContext.DB_vBTC != null)
-                {
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).DeleteAll();
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll();
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll();
-                }
-            }
-            catch (Exception ex)
-            {
-                withdrawalStoreWipeFailed = true;   // the cancellations are part of the withdrawal store
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_vBTC consensus collections: {ex.Message}");
-            }
-
-            // Tokenized withdrawals
-            try
-            {
-                if (DbContext.DB_TokenizedWithdrawals != null)
-                    DbContext.DB_TokenizedWithdrawals.GetCollection(DbContext.RSRV_TOKENIZED_WITHDRAWALS).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_TokenizedWithdrawals: {ex.Message}");
-            }
-
-            // vBTC withdrawal requests + bridge lock/exit consensus state (all written from StateData)
+            // A failed clear leaves a partial state. Try the remaining tables, then stop both
+            // replay paths before either copies a snapshot or starts applying blocks.
+            var failed = new List<string>();
             WithdrawalStoreWiped = false;
-            try
+            void Attempt(string name, Action clear)
             {
-                if (DbContext.DB_VBTCWithdrawalRequests != null)
+                try { clear(); }
+                catch (Exception ex)
                 {
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll();
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll();
-                    VBTCBridgeLockState.NoteChanged(); // what is read from the locks is read again
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll();
-                    // Consumed Base burns are chain-derived too. Left in place, a full replay would find
-                    // every post-gate pool unlock "already consumed" and credit nothing (state divergence).
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName).DeleteAll();
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeRefundState.CollectionName).DeleteAll();
-                    WithdrawalStoreWiped = !withdrawalStoreWipeFailed;
+                    failed.Add(name);
+                    Console.WriteLine($"[WipeChainDerivedState] Could not clear {name}: {ex.Message}");
                 }
             }
-            catch (Exception ex)
-            {
-                withdrawalStoreWipeFailed = true;
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_VBTCWithdrawalRequests: {ex.Message}");
-            }
 
-            // Bitcoin facts in consensus (attested headers, vault scripts and coins, signer sets): rebuilt by the replay
-            // from the report, pin and vault-creation transactions.
-            try
+            // Keep the collection lock. DeleteAllSafe logs failures and otherwise returns
+            // the same result as an empty collection.
+            void ClearLocked(string name, Action clear) => Attempt(name, () =>
             {
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_BtcAttest: {ex.Message}");
-            }
+                using var errors = new DbExtensions.FailureScope(name);
+                clear();
+                if (errors.Count != 0) throw new System.IO.IOException($"Delete failed for {name}.");
+            });
 
-            // NOTE: DB_Shares (arbiter secret shares) is deliberately NOT wiped — it is local
-            // secret material, not chain-derived state, and was previously destroyed here in error.
+            static ILiteCollection<T> Required<T>(ILiteCollection<T>? rows) =>
+                rows ?? throw new System.IO.IOException("The collection could not be opened.");
 
-            // Shielded pool chain state — replay re-applies private TXs, and commitments insert
-            // blindly (no dedup), so skipping this wipe duplicates commitments and corrupts merkle
-            // roots. ShieldedWallets (local viewing/spend material) is intentionally preserved.
-            try
+            // Leave state_trei_status in the account file. It records the stop across a restart.
+            ClearLocked(DbContext.RSRV_ASTATE_TREI, () => Required(StateData.GetAccountStateTrei()).DeleteAllSafe());
+            ClearLocked(DbContext.RSRV_WSTATE_TREI, () => Required(WorldTrei.GetWorldTrei()).DeleteAllSafe());
+            Attempt("SmartContractStateTrei", () =>
             {
-                if (DbContext.DB_Privacy != null)
-                {
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_COMMITMENTS).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_NULLIFIERS).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_POOL_STATE).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_MERKLE_NODES).DeleteAll();
-                }
-            }
-            catch (Exception ex)
+                var db = DbContext.DB_SmartContractStateTrei;
+                foreach (var name in db.GetCollectionNames().ToList())
+                    Attempt($"SmartContractStateTrei.{name}", () => db.GetCollection(name).DeleteAll());
+            });
+            Attempt("DecShopStateTrei", () =>
             {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe shielded pool state: {ex.Message}");
-            }
+                var db = DbContext.DB_DecShopStateTrei;
+                foreach (var name in db.GetCollectionNames().ToList())
+                    Attempt($"DecShopStateTrei.{name}", () => db.GetCollection(name).DeleteAll());
+            });
+            ClearLocked(DbContext.RSRV_TOPIC_TREI, () => Required(TopicTrei.GetTopics()).DeleteAllSafe());
+            ClearLocked(DbContext.RSRV_VOTE, () => Required(Vote.GetVotes()).DeleteAllSafe());
+            Attempt(DbContext.RSRV_TOKEN_VOTE, () => DbContext.DB_Wallet.GetCollection(DbContext.RSRV_TOKEN_VOTE).DeleteAll());
+            ClearLocked(DbContext.RSRV_DNR, () => Required(Adnr.GetAdnr()).DeleteAllSafe());
+            Attempt(DbContext.RSRV_BITCOIN_ADNR, () => DbContext.DB_DNR.GetCollection(DbContext.RSRV_BITCOIN_ADNR).DeleteAll());
+            ClearLocked(DbContext.RSRV_RESERVE_TRANSACTIONS, () => Required(ReserveTransactions.GetReserveTransactionsDb()).DeleteAllSafe());
+            Attempt(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK, () => DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll());
+            Attempt(ReserveRecovery.CollectionName, () => DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll());
+            Attempt(DbContext.RSRV_TOKENIZED_WITHDRAWALS, () => DbContext.DB_TokenizedWithdrawals.GetCollection(DbContext.RSRV_TOKENIZED_WITHDRAWALS).DeleteAll());
 
-            // Checkpoint all touched databases
-            DbContext.DB_AccountStateTrei.Checkpoint();
-            DbContext.DB_WorldStateTrei.Checkpoint();
-            try { DbContext.DB_SmartContractStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_DecShopStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_TopicTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_Vote.Checkpoint(); } catch { }
-            try { DbContext.DB_DNR.Checkpoint(); } catch { }
-            try { DbContext.DB_Reserve.Checkpoint(); } catch { }
-            try { DbContext.DB_Wallet.Checkpoint(); } catch { }
-            try { DbContext.DB_vBTC?.Checkpoint(); } catch { }
-            try { DbContext.DB_TokenizedWithdrawals?.Checkpoint(); } catch { }
-            try { DbContext.DB_VBTCWithdrawalRequests?.Checkpoint(); } catch { }
-            try { DbContext.DB_BtcAttest?.Checkpoint(); } catch { }
-            try { DbContext.DB_Privacy?.Checkpoint(); } catch { }
+            // Only chain records in these stores. Keep the local key shares, backups and bridge tracking.
+            var beforeWithdrawals = failed.Count;
+            Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).DeleteAll());
+            Attempt(DbContext.RSRV_VBTC_V2_CANCELLATIONS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll());
+            Attempt(DbContext.RSRV_VBTC_V2_VALIDATORS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll());
+            Attempt(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll());
+            Attempt(VBTCBridgeLockState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll());
+            VBTCBridgeLockState.NoteChanged();
+            Attempt(VBTCBridgeBtcExitState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll());
+            Attempt(VBTCBridgeConsumedBurn.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName).DeleteAll());
+            Attempt(VBTCBridgeRefundState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeRefundState.CollectionName).DeleteAll());
+            Attempt("vBTC checkpoint", () => DbContext.DB_vBTC.Checkpoint());
+            Attempt("withdrawal checkpoint", () => DbContext.DB_VBTCWithdrawalRequests.Checkpoint());
+            WithdrawalStoreWiped = failed.Count == beforeWithdrawals;
 
-            // Withdrawal rows or cancellations left from before (a fork's, say) would be read with the replayed ones: a
-            // cancellation left behind kept the replayed chain's own from being recorded, and the withdrawal open here
-            // while its peers refunded it. The state rebuild or restore that asked for the wipe fails instead.
-            if (withdrawalStoreWipeFailed)
-            {
+            Attempt("DB_BtcAttest", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll(DbContext.DB_BtcAttest, Attempt));
+
+            // Replay inserts the commitments again. Leave the local shielded wallets intact.
+            Attempt(PrivacyDbContext.PRIV_COMMITMENTS, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_COMMITMENTS).DeleteAll());
+            Attempt(PrivacyDbContext.PRIV_NULLIFIERS, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_NULLIFIERS).DeleteAll());
+            Attempt(PrivacyDbContext.PRIV_POOL_STATE, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_POOL_STATE).DeleteAll());
+            Attempt(PrivacyDbContext.PRIV_MERKLE_NODES, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_MERKLE_NODES).DeleteAll());
+
+            Attempt("AccountStateTrei checkpoint", () => DbContext.DB_AccountStateTrei.Checkpoint());
+            Attempt("WorldTrei checkpoint", () => DbContext.DB_WorldStateTrei.Checkpoint());
+            Attempt("SmartContractStateTrei checkpoint", () => DbContext.DB_SmartContractStateTrei.Checkpoint());
+            Attempt("DecShopStateTrei checkpoint", () => DbContext.DB_DecShopStateTrei.Checkpoint());
+            Attempt("TopicTrei checkpoint", () => DbContext.DB_TopicTrei.Checkpoint());
+            Attempt("Vote checkpoint", () => DbContext.DB_Vote.Checkpoint());
+            Attempt("DNR checkpoint", () => DbContext.DB_DNR.Checkpoint());
+            Attempt("Reserve checkpoint", () => DbContext.DB_Reserve.Checkpoint());
+            Attempt("Wallet checkpoint", () => DbContext.DB_Wallet.Checkpoint());
+            Attempt("TokenizedWithdrawals checkpoint", () => DbContext.DB_TokenizedWithdrawals.Checkpoint());
+            Attempt("DB_BtcAttest checkpoint", () => DbContext.DB_BtcAttest.Checkpoint());
+            Attempt("Privacy checkpoint", () => DbContext.DB_Privacy.Checkpoint());
+
+            if (!WithdrawalStoreWiped)
                 VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkNeedsStateRebuild();
-                throw new System.IO.IOException("The vBTC withdrawal store could not be wiped; the state is not rebuilt on it.");
-            }
+            if (failed.Count != 0)
+                throw new System.IO.IOException($"Could not clear chain state in {string.Join(", ", failed)}.");
         }
 
         /// <summary>

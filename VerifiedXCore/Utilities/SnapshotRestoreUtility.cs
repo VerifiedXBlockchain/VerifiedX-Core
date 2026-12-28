@@ -176,6 +176,7 @@ namespace VerifiedXCore.Utilities
                 Globals.StopAllTimers = true;
             }
 
+            string? wipeFailure = null;
             var wiped = false;
             var restored = false;
             var replayedButUnverified = false;
@@ -205,7 +206,12 @@ namespace VerifiedXCore.Utilities
                 // 1) Wipe all chain-derived state, then copy the slot back into the live collections.
                 StateTreiStatusService.SetRestoreDestroyed(true); // before the wipe: a crash from here on keeps the stop
                 wiped = true;
-                BlockRollbackUtility.WipeChainDerivedState();
+                try { BlockRollbackUtility.WipeChainDerivedState(); }
+                catch (System.IO.IOException ex)
+                {
+                    wipeFailure = " " + ex.Message;
+                    throw;
+                }
                 if (!StateSnapshotService.RestoreSlotToLive(slot.SlotId))
                 {
                     ErrorLogUtility.LogError("[SnapshotRestore] Slot copy failed after wipe — state left dirty; caller must run ResetTreis.", "SnapshotRestoreUtility");
@@ -372,7 +378,7 @@ namespace VerifiedXCore.Utilities
                 if (wiped && !restored && !replayedButUnverified)
                 {
                     _stateDestroyed = true;
-                    StateTreiStatusService.SetFailed($"{StateDestroyedReason} (restore to {targetHeight}); restart with 'rebuildstate'.");
+                    StateTreiStatusService.SetFailed($"{StateDestroyedReason} (restore to {targetHeight}); restart with 'rebuildstate'.{wipeFailure}");
                     BlockRollbackUtility.RefreshInMemoryTip(targetHeight); // the tip the block store holds now, not the deleted one
                     ErrorLogUtility.LogError($"[SnapshotRestore] Restore to {targetHeight} failed after the state was wiped; this node stops validating blocks. Restart it with the 'rebuildstate' argument.", "SnapshotRestoreUtility");
                     Console.WriteLine("[SnapshotRestore] FAILED after wiping state: this node stops validating blocks. Restart it with the 'rebuildstate' argument.");
