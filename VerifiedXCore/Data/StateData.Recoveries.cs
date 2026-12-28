@@ -130,7 +130,8 @@ namespace VerifiedXCore.Data
                 }
                 catch (Exception ex) when (IsTransactionDataFault(ex)) { RecoverPartFailed(reserve, "balances", ex); }
                 new ReserveRecovery { Id = ReserveRecovery.IdOf(reserve), Reserve = reserve, Recovery = recoveryAddress, Height = block.Height, Timestamp = block.Timestamp, Open = true,
-                    Drawn = BtcWithdrawals.TurnOf($"{block.Height}|{block.PrevHash}|{reserve}") }.Save();
+                    // With the block's own hash, which is not known before the block is made; that of the block before it is known to who sends the Recover().
+                    Drawn = BtcWithdrawals.TurnOf($"{block.Height}|{block.Hash}|{reserve}") }.Save();
             }
             catch (Exception ex) { NoteApplyStepFailed(block.Height, ex); } // a fault of this node's storage is flagged (fourth review, round 6)
         }

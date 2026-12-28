@@ -30,7 +30,7 @@ namespace VerifiedXCore.Models
         public string After { get => _after; set => _after = value ?? ""; }
         private string _after = "";
         public bool Open { get; set; }
-        /// <summary>Its place among those of its block and in the draws, 64 hex digits: drawn with the hash of the block before its own.</summary>
+        /// <summary>Its place among those of its block and in the draws, 64 hex digits: drawn with its block's own hash.</summary>
         public string Drawn { get; set; } = "";
         public long LastModifiedHeight { get; set; }
 

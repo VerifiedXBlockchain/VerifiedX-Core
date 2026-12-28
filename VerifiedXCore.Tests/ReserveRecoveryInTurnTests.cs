@@ -375,6 +375,33 @@ namespace VerifiedXCore.Tests
             finally { ReserveRecovery.RowReadForTests = null; }
         }
 
+        /// <summary>
+        /// Where a recovery comes among the others is settled by the block it is in and nothing known before that: who begins others
+        /// beside it cannot tell which of them would come before it, and keep it waiting with those.
+        /// </summary>
+        [Fact]
+        public async Task ItsPlaceAmongTheOthers_IsNotKnownBeforeItsBlock()
+        {
+            async Task<List<string>> Order(string hash)
+            {
+                Close();
+                Open();
+                _tx = 0;
+                var reserves = Enumerable.Range(0, 20).Select(i => $"xRBXp{i:D4}{new string('1', 25)}").ToList();
+                foreach (var r in reserves) Holding(r, Recovery, 0, 0, 0, 0);
+                await MineTo(Recovers - 1);
+                var block = new Block { Height = Recovers, Hash = hash, PrevHash = $"b{Recovers - 1}", StateRoot = "r", Timestamp = TimeOf(Recovers), Transactions = reserves.Select(r => Recover(r, Recovery)).ToList() };
+                foreach (var tx in block.Transactions) tx.Height = Recovers;
+                Assert.True(await StateData.UpdateTreis(block));
+                var order = ReserveRecovery.ForABlock(100, "8").Select(r => r.Reserve).ToList();
+                Assert.Equal(reserves, order.OrderBy(r => r, StringComparer.Ordinal));
+                return order;
+            }
+            var one = await Order("one");
+            Assert.Equal(one, await Order("one"));       // the same on every node
+            Assert.NotEqual(one, await Order("another"));
+        }
+
         /// <summary>One that holds little is done as the next block starts, and the reserve is not frozen after it: it can be recovered again.</summary>
         [Fact]
         public async Task ASmallRecovery_IsDoneAsTheNextBlockStarts()
