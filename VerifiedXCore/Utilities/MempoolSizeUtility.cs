@@ -391,11 +391,11 @@ namespace VerifiedXCore.Utilities
             // replacement arrived. The last signed set must still be the last mined
             // (SignedRequestCarry.ResubmitMoveAsync). Only exchange that owner's
             // moves for the same vault, leaving all other turns where they were.
-            if (height - 1 <= Globals.TXHeightRule4)
+            if (result.Count > 1 && height - 1 <= Globals.TXHeightRule4)
             {
                 var moves = result.Select((tx, slot) => (tx, slot))
                     .Where(row => row.tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
-                    .GroupBy(row => (row.tx.FromAddress, Vault: Data.CandidateFacts.Of(row.tx).Groups[0]));
+                    .GroupBy(row => (row.tx.FromAddress, Data.CandidateFacts.Of(row.tx).Dispatched.ContractUID));
                 foreach (var group in moves)
                 {
                     if (group.Count() < 2) continue;

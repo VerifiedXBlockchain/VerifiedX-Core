@@ -1797,6 +1797,12 @@ namespace VerifiedXCore.Tests
                 var rows = new List<Transaction> { latest, between, returned };
                 var order = MempoolSizeUtility.TakeInTurns(rows, tip + 1, "a tip");
                 Assert.Equal(nonces ? new[] { latest, between, returned } : new[] { returned, between, latest }, order);
+
+                // The owner alone can pass both full checks. The closing passes have
+                // to choose just one move before the block is put in validation order.
+                var both = order.Where(t => t.FromAddress == owner.Address).ToList();
+                var selected = Assert.Single(TransactionData.ClosingPasses(both));
+                Assert.Equal(nonces ? latest.Hash : returned.Hash, selected.Hash);
             }
             finally { Globals.TXHeightRule4 = prior; }
         }

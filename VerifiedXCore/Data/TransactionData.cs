@@ -2469,12 +2469,25 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static List<Transaction> ClosingPasses(List<Transaction> approved)
         {
-            var inValidationOrder = RecoverAloneForItsReserve(BlockValidatorService.InValidationOrder(approved));
+            var inValidationOrder = RecoverAloneForItsReserve(BlockValidatorService.InValidationOrder(FirstMovePerVault(approved)));
             var kept = DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
             // Draw among the approvals that survived the other passes. A refusal spends neither a withdrawal
             // nor its share of the text allowance. Settle gives the space back before the next refill.
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             return BlockWriteLimit.WithinPool(BlockWithdrawalCap.WithinPool(kept, next), next);
+        }
+
+        // Before nonces are enforced, a block can still keep only one move per vault.
+        // Select it in proposal order (TakeInTurns) before a lower nonce can move a
+        // later choice ahead of it. The remaining guards still run in validation order.
+        private static List<Transaction> FirstMovePerVault(List<Transaction> approved)
+        {
+            if (Globals.LastBlock?.Height > Globals.TXHeightRule4 ||
+                !approved.Any(tx => tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)) return approved;
+            var seen = new HashSet<(string Owner, string Vault)>();
+            return approved.Where(tx => tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE
+                || CandidateFacts.Of(tx).Dispatched.ContractUID is not { } vault
+                || seen.Add((tx.FromAddress, vault))).ToList();
         }
 
         /// <summary>
