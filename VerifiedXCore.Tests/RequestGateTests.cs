@@ -46,6 +46,7 @@ namespace VerifiedXCore.Tests
         private readonly List<IWebHost> _hosts = new();
         private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
         private string _api = "", _peers = "", _hubs = "";
+        private volatile bool _streamEnded;
 
         private static string Answer() => StoresClosing ? "after the stores began to close" : "in time";
 
@@ -66,6 +67,14 @@ namespace VerifiedXCore.Tests
                 {
                     case "/held": Began.Set(); await Go.Task; await context.Response.WriteAsync(Answer()); break;
                     case "/body": Began.Set(); await context.Request.Body.CopyToAsync(Stream.Null); break;
+                    case "/explorer/api/stream":
+                        var explorer = new VerifiedXCore.Controllers.ExplorerController
+                        {
+                            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = context }
+                        };
+                        try { await explorer.Stream(context.RequestAborted); }
+                        finally { _streamEnded = true; }
+                        break;
                     case "/exit": await NodeShutdown.ExitAsync(99, "a request"); break;
                     default: await context.Response.WriteAsync("now"); break;
                 }
@@ -143,6 +152,34 @@ namespace VerifiedXCore.Tests
             await leaving;
             Assert.Equal(0, await _ended.Task);
             Assert.True(await NodeShutdown.CloseAsync("asked again"));       // it was a clean one
+        }
+
+        [Fact]
+        public async Task AnOpenExplorerStreamDoesNotDelayShutdownOrReleaseAnotherRequest()
+        {
+            var held = _http.GetStringAsync(_api + "/held");
+            Assert.True(Began.Wait(10_000));
+            Assert.Equal(1, RequestGate.CountUnderWay);
+
+            var url = _api + "/explorer/api/stream";
+            using var stream = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            stream.EnsureSuccessStatusCode();
+            Assert.Equal("text/event-stream", stream.Content.Headers.ContentType?.MediaType);
+            using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync());
+            Assert.Equal("data: {\"type\":\"ping\"}", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.False(_streamEnded);
+            Assert.Equal(1, RequestGate.CountUnderWay); // only the held request
+
+            var leaving = NodeShutdown.ExitAsync(0, "test");
+            Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+            using var refused = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, refused.StatusCode);
+            Assert.True(refused.Headers.Contains(RequestGate.ClosingHeader));
+            Assert.False(StoresClosing);
+            Go.SetResult();
+            Assert.Equal("in time", await held);
+            await leaving;
+            Assert.True(await NodeShutdown.CloseAsync("asked again"));
         }
 
         [Fact]
