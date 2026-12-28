@@ -46,6 +46,7 @@ namespace VerifiedXCore.Tests
 
         public override void Dispose()
         {
+            SnapshotRestoreUtility.ClearStateDestroyed();
             StateData.ApplyStepForTests = null;
             BlockRollbackUtility.StateWipedForTests = null;
             StateWriteContext.UnstampedWriteForTests = null;
@@ -478,6 +479,87 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task StartupRevertDoesNotRebuildWhenTheBlockIsStillStored()
+        {
+            await StartTheChain();
+            var target = Tip;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            var before = Rows();
+            var wiped = false;
+            BlockRollbackUtility.StateWipedForTests = () => wiped = true;
+            DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, (method, collection) =>
+            {
+                if (method == "DeleteMany" && collection == DbContext.RSRV_BLOCKS)
+                    throw new System.IO.IOException("Block store unavailable for deletion.");
+            });
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Program.RevertAndRebuild(target));
+            Assert.Contains("Blocks remain above the rollback target", error.Message);
+            Assert.True(StateTreiStatusService.GetStatus()!.RebuildInProgress);
+            Assert.False(wiped);
+            AssertSame(before, Rows());
+            Assert.NotNull(BlockchainData.GetBlockByHeight(target + 1));
+        }
+
+        [Fact]
+        public async Task AVerifiedSnapshotLiftsTheStopWhenTheSecondDeletionSucceeds()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var target = Tip;
+            var before = Rows();
+            await StateSnapshotService.UpdateCycleAsync(target, Globals.LastBlock.Hash);
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            var attempts = 0;
+            DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, (method, collection) =>
+            {
+                if (method == "DeleteMany" && collection == DbContext.RSRV_BLOCKS && ++attempts == 1)
+                    throw new System.IO.IOException("The first block deletion did not finish.");
+            });
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(2, attempts);
+            Assert.Equal(target, Tip);
+            AssertSame(before, Rows());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(StateTreiStatusService.IsBeingReplaced());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            await Take(Made(Signed(Casters[1], NewKey().Address, 0.25M, Tip + 1)));
+        }
+
+        [Fact]
+        public async Task TheFirstBalanceChangeAlreadyHasAStopOnDiskThatSurvivesRestart()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            StateSnapshotService.InvalidateAbove(-1);
+            var file = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_ASTATE_TREI;
+            var firstWrite = file + ".before-undo.db";
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, collection) =>
+            {
+                if (method != "Update" || collection != DbContext.RSRV_ASTATE_TREI || System.IO.File.Exists(firstWrite)) return;
+                // Only the checkpointed file, before the first reversal and before any failure handling.
+                using var source = System.IO.File.Open(file, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite);
+                using var copy = System.IO.File.Create(firstWrite);
+                source.CopyTo(copy);
+            });
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.True(System.IO.File.Exists(firstWrite));
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(StateTreiStatusService.IsBeingReplaced());
+            var live = DbContext.DB_AccountStateTrei;
+            using var reopened = new LiteDatabase(firstWrite);
+            try
+            {
+                DbContext.DB_AccountStateTrei = reopened;
+                SnapshotRestoreUtility.RecallStateDestroyed();
+                Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(Array.Empty<VfxBlock>(), Tip));
+            }
+            finally { DbContext.DB_AccountStateTrei = live; }
+        }
+
+        [Fact]
         public async Task RetryingAfterAFailedBlockRemovalDoesNotReverseTheSamePaymentAgain()
         {
             await StartTheChain();
@@ -509,6 +591,12 @@ namespace VerifiedXCore.Tests
             Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
             AssertSame(afterFirst, Rows());
             Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+            // Recovery can try to download even though rollback failed. No new block may be judged yet.
+            var next = Made(Signed(Casters[1], NewKey().Address, 0.25M, Tip + 1));
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(next), false));
+            Assert.Equal(tip.Height, Tip);
+            AssertSame(afterFirst, Rows());
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
         }
 
         [Theory]

@@ -248,6 +248,9 @@ namespace VerifiedXCore.Utilities
                         if (reversalBegan && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                             StateTreiStatusService.SetIncompleteApply($"A fast rollback from block {undoTip} that did not complete had begun reversing its blocks' balances and nonces: they may be partly reversed.");
                         PutBack();
+                        // A recovery caller can resume downloading after a refusal. Do not judge
+                        // its blocks on the partial balances. Evidence must be put back first.
+                        if (reversalBegan) SnapshotRestoreUtility.RecallStateDestroyed();
                         reversalBegan = false;
                     }
                     ClearEvidenceRollbackPending();
@@ -344,7 +347,13 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             ReverseTxForTests?.Invoke(tx);
-                            reversalBegan = true;
+                            if (!reversalBegan)
+                            {
+                                // The account and block stores checkpoint separately. Keep a durable stop
+                                // until both agree, even for a payment with no pending evidence row.
+                                StateTreiStatusService.SetRestoreDestroyed(true);
+                                reversalBegan = true;
+                            }
 
                             // Reverse From address: restore balance (add back amount + fee), decrement nonce
                             if (tx.FromAddress != "Coinbase_TrxFees" && tx.FromAddress != "Coinbase_BlkRwd")
@@ -417,6 +426,7 @@ namespace VerifiedXCore.Utilities
                 // Step 4: Delete the blocks from the block store
                 DropBlocksAbove(targetHeight);
                 DbContext.DB_AccountStateTrei.Checkpoint();
+                if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false);
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
                 try { StateSnapshotService.InvalidateAbove(targetHeight); }

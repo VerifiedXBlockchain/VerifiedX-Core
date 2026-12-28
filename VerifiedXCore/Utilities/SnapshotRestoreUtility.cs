@@ -44,8 +44,14 @@ namespace VerifiedXCore.Utilities
         {
             var status = StateTreiStatusService.GetStatus();
             // A rebuild that never ended (the node stopped mid-replay) left partial state in the same way.
-            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true))
+            if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true)
+            {
                 _stateDestroyed = true;
+                // An incremental rollback keeps the previous sync status until it ends. Finding
+                // its stop after a restart means the balances may only be partly reversed.
+                if (status.IsSynced)
+                    StateTreiStatusService.SetIncompleteApply("The node stopped while reversing its blocks.");
+            }
         }
 
         /// <summary>
