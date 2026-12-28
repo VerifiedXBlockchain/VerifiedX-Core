@@ -195,7 +195,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// As the node stops: writes a record that is still held in this process alone. False when the storage does not take a mark: the next start
-        /// would read the older record, so the stop is not noted as a good one (<see cref="Settings.InitiateShutdownUpdate"/>), and that start
+        /// would read the older record, so the stop is not noted as a good one (<see cref="NodeShutdown.CloseAsync"/>), and that start
         /// does not go by the state, as after a crash.
         /// </summary>
         public static bool WriteBeforeStop()
