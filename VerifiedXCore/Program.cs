@@ -482,9 +482,7 @@ namespace VerifiedXCore
                         VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
                         StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
 
-                        var revertBlocks = Block.GetBlocks();
-                        var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        DbContext.DB.Checkpoint();
+                        var deletedBlocks = BlockRollbackUtility.DropBlocksAbove(revertToHeight.Value);
 
                         var revertBlockchain = Blockchain.GetBlockchain();
                         var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;

@@ -457,24 +457,81 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AnAccountThatCannotBeRestoredDoesNotLoseItsBlock()
+        public async Task RevertBeforeRebuildChecksTheTipAndCountsOnlyRemovedBlocks()
+        {
+            await StartTheChain();
+            var target = Tip;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            var blocked = true;
+            DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, (method, collection) =>
+            {
+                if (blocked && method == "DeleteMany" && collection == DbContext.RSRV_BLOCKS)
+                    throw new System.IO.IOException("Block store unavailable for deletion.");
+            });
+            Assert.Throws<InvalidOperationException>(() => BlockRollbackUtility.DropBlocksAbove(target));
+            Assert.NotNull(BlockchainData.GetBlockByHeight(target + 1));
+            blocked = false;
+            Assert.Equal(1, BlockRollbackUtility.DropBlocksAbove(target));
+            Assert.Null(BlockchainData.GetBlockByHeight(target + 1));
+            Assert.NotNull(BlockchainData.GetBlockByHeight(target));
+            Assert.Equal(0, BlockRollbackUtility.DropBlocksAbove(target));
+        }
+
+        [Fact]
+        public async Task RetryingAfterAFailedBlockRemovalDoesNotReverseTheSamePaymentAgain()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var recipient = NewKey().Address;
+            await Take(Made(Signed(Casters[0], recipient, 0.5M, Tip + 1)));
+            var target = Tip;
+            await Take(Made(Signed(Casters[0], recipient, 0.25M, Tip + 1)));
+            var tip = Globals.LastBlock;
+            StateSnapshotService.InvalidateAbove(-1);
+            var attempts = 0;
+            DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, (method, collection) =>
+            {
+                if (method == "DeleteMany" && collection == DbContext.RSRV_BLOCKS && ++attempts == 1)
+                    throw new System.IO.IOException("The first block deletion did not finish.");
+            });
+            Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(1, attempts);
+            Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+            Assert.Equal(target + 1, Tip);
+            Assert.Equal(0.5M, StateData.GetSpecificAccountStateTrei(recipient)!.Balance);
+            var afterFirst = Rows();
+            var reversed = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try { Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(0, reversed);
+            Assert.Equal(1, attempts);
+            Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
+            AssertSame(afterFirst, Rows());
+            Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task AnAccountThatCannotBeRestoredDoesNotLoseItsBlock(int failAt)
         {
             await StartTheChain();
             Globals.FinalityVoteHeight = long.MaxValue;
             StateSnapshotService.InvalidateAbove(-1);
-            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            // A single payment reverses the sender first and the recipient second.
+            await ApplyStored(PaymentWithRoot(Tip + 1, (Spelt, 0.25M)));
             var tip = Globals.LastBlock;
-            var failed = false;
+            var updates = 0;
             DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, collection) =>
             {
-                if (method == "Update" && collection == DbContext.RSRV_ASTATE_TREI)
+                if (method == "Update" && collection == DbContext.RSRV_ASTATE_TREI && ++updates == failAt)
                 {
-                    failed = true;
                     throw new System.IO.IOException("Account store unavailable for update.");
                 }
             });
             var rolledBack = await BlockRollbackUtility.RollbackBlocksFast(1);
-            Assert.True(failed);
+            Assert.Equal(failAt, updates);
             Assert.False(rolledBack);
             Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
             Assert.Equal(tip.Height, Tip);

@@ -459,15 +459,16 @@ namespace VerifiedXCore.Utilities
             }
         }
 
-        /// <summary>Both routes must leave the block store at the rollback target before reporting success.</summary>
-        internal static void DropBlocksAbove(long targetHeight)
+        /// <summary>All rollback routes must leave the block store at the rollback target before reporting success.</summary>
+        internal static int DropBlocksAbove(long targetHeight)
         {
             var blocks = Block.GetBlocks();
             // A failed DeleteManySafe returns zero, also a valid result when restoring at the current tip.
-            blocks.DeleteManySafe(x => x.Height > targetHeight);
+            var deleted = blocks.DeleteManySafe(x => x.Height > targetHeight);
             if (blocks.Exists(DbQuery.GT(nameof(Block.Height), targetHeight)))
                 throw new InvalidOperationException($"Blocks remain above the rollback target {targetHeight}.");
             DbContext.DB.Checkpoint();
+            return deleted;
         }
 
         /// <summary>
@@ -562,6 +563,11 @@ namespace VerifiedXCore.Utilities
             // signing and applying. A snapshot restore and replay gives exactly the replayed state.
             if (Globals.FinalityVoteHeight != long.MaxValue)
                 return "Finality is configured: the state is committed, so a rollback restores and replays rather than undoing balances.";
+            // A previous attempt may already have reversed these payments while their blocks remain.
+            // GetStatus also reports an incomplete apply when the stored status is unknown.
+            if (SnapshotRestoreUtility.StateDestroyedByFailedRestore ||
+                StateTreiStatusService.GetStatus() is { IncompleteApply: true } or { RestoreDestroyed: true } or { RebuildInProgress: true })
+                return "The account state may already be partly reversed. Restore from a snapshot before replay.";
             foreach (var block in blocksToRemove)
                 foreach (var tx in block.Transactions)
                     if (!CanIncrementallyReverse(tx))
