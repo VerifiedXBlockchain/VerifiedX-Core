@@ -15,7 +15,6 @@ namespace VerifiedXCore.Tests
         {
             // Initialize global configuration for tests
             Globals.MaxBlockSizeBytes = 10485760; // 10MB
-            Globals.BlockValidationTimeoutMs = 5000;
         }
 
         [Fact]
@@ -216,8 +215,6 @@ namespace VerifiedXCore.Tests
             // Assert - Verify default configuration is secure
             Assert.True(Globals.MaxBlockSizeBytes > 0, "MaxBlockSizeBytes should be positive");
             Assert.True(Globals.MaxBlockSizeBytes <= 50 * 1024 * 1024, "MaxBlockSizeBytes should not exceed 50MB for security");
-            Assert.True(Globals.BlockValidationTimeoutMs > 0, "BlockValidationTimeoutMs should be positive");
-            Assert.True(Globals.BlockValidationTimeoutMs <= 30000, "BlockValidationTimeoutMs should not exceed 30 seconds");
         }
 
         [Fact]
@@ -225,17 +222,14 @@ namespace VerifiedXCore.Tests
         {
             // Arrange
             var originalMaxSize = Globals.MaxBlockSizeBytes;
-            var originalTimeout = Globals.BlockValidationTimeoutMs;
 
             try
             {
                 // Act - Change configuration
                 Globals.MaxBlockSizeBytes = 5242880; // 5MB
-                Globals.BlockValidationTimeoutMs = 3000; // 3 seconds
 
                 // Assert
                 Assert.Equal(5242880, Globals.MaxBlockSizeBytes);
-                Assert.Equal(3000, Globals.BlockValidationTimeoutMs);
 
                 // Test with new configuration
                 var block = new Block
@@ -253,7 +247,6 @@ namespace VerifiedXCore.Tests
             {
                 // Cleanup - Restore original values
                 Globals.MaxBlockSizeBytes = originalMaxSize;
-                Globals.BlockValidationTimeoutMs = originalTimeout;
             }
         }
     }

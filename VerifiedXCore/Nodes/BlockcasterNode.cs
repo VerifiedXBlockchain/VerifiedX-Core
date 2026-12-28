@@ -1474,9 +1474,10 @@ namespace VerifiedXCore.Nodes
 
                     _ = CleanupApprovedCasterBlocks();
 
-                    // A block signed here before every caster stopped is finished, or a claim that can never win is given
-                    // up, before a new block is picked for the height (HeldClaimResolver).
-                    if (LooksAtHeldClaims(Height) && await HeldClaimResolver.ResolveAsync(Height))
+                    // A block that lacks only this caster's signature, or one signed here before every caster stopped, is
+                    // finished, or a claim that can never win is given up, before a new block is picked for the height
+                    // (HeldClaimResolver).
+                    if (await HeldClaimResolver.FinishInHandAsync(Height) || (LooksAtHeldClaims(Height) && await HeldClaimResolver.ResolveAsync(Height)))
                         continue;
 
                     await ValidatorSnapshotService.RefreshSnapshotIfNeededAsync(Height);

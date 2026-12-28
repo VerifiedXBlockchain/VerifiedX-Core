@@ -135,6 +135,7 @@ namespace VerifiedXCore.Tests
                     txs.Add(Tx(Minter, by.Address, TransactionType.TX, decimal.MaxValue, null, 1));
                     break;
                 case "unsigned-transfer": txs.Add(Tx(Minter, by.Address, TransactionType.TX, 1.5M, null, 0, sign: false)); break;
+                case "longer-when-written-again": shape = b => b.StateRoot = new string('\u0085', 32_700); break;
                 case "a-transfer": txs.Add(Tx(Minter, by.Address, TransactionType.TX, 1.5M, null, 0)); break;
             }
             var block = new VfxBlock
@@ -220,6 +221,7 @@ namespace VerifiedXCore.Tests
         [InlineData("no-predecessor")]
         [InlineData("anothers-signature")]
         [InlineData("no-signature")]
+        [InlineData("longer-when-written-again")]   // the other casters could not read it from this one
         public async Task ABlockThisNodeRefusesBeforeItsTransactions_IsNotTakenAtTheFetch_AndTheNextProducerIsElected(string kind)
         {
             await StartElection();
@@ -759,7 +761,7 @@ namespace VerifiedXCore.Tests
             public string Version = "999.0.0", Ready = "true";
             public Producer(VfxBlock block)
             {
-                _block = JsonConvert.SerializeObject(block);
+                _block = JsonConvert.SerializeObject(block).Replace("\\u0085", "\u0085"); // served as it is, not as this node writes it
                 _vote = JsonConvert.SerializeObject(new { block.Hash, block.Validator, block.Height, Committed = false });
             }
             public HttpClient CreateClient(string name) => new HttpClient(new Handler(this));

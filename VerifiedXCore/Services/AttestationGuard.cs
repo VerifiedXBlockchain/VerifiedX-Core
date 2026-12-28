@@ -160,14 +160,25 @@ namespace VerifiedXCore.Services
 
             private static LiteDB.ILiteCollection<SignedBlock>? BlockCol() => DbContext.DB_Config?.GetCollection<SignedBlock>(BLOCK_COLLECTION_NAME);
 
+            // Every text is kept as it was signed. This database's own mapper trims them, and a block with a space at the end of
+            // one was no longer its own hash when this caster offered it again.
+            private static readonly LiteDB.BsonMapper AsGiven = MapperOfBlocks();
+
+            private static LiteDB.BsonMapper MapperOfBlocks()
+            {
+                var mapper = DbContext.CreateDbMapper();
+                mapper.EmptyStringToNull = false;
+                return mapper;
+            }
+
             public void SaveBlock(Block block)
             {
-                try { BlockCol()?.Upsert(new SignedBlock { Id = block.Height, Block = block }); } catch { }
+                try { DbContext.DB_Config?.GetCollection(BLOCK_COLLECTION_NAME).Upsert(AsGiven.ToDocument(new SignedBlock { Id = block.Height, Block = block })); } catch { }
             }
 
             public Block? LoadBlock(long height)
             {
-                try { return BlockCol()?.FindById(height)?.Block; }
+                try { return DbContext.DB_Config?.GetCollection(BLOCK_COLLECTION_NAME).FindById(height) is { } row ? AsGiven.ToObject<SignedBlock>(row).Block : null; }
                 catch { return null; }
             }
 
