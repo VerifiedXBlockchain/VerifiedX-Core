@@ -1574,6 +1574,17 @@ namespace VerifiedXCore
         public static long TakeoverPayoutBoundHeight = long.MaxValue;
         public const long TakeoverPayoutBoundTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a Bitcoin payment settles the withdrawal its key holders signed it for, whatever the chain the node is on
+        /// has of that withdrawal: a payment booking (version 2) also names a request that is on the chain and not paid, and
+        /// carries its requester's own signed raise where the payment's fee is above the request's rate. A withdrawal whose coins such a
+        /// payment took is held for <see cref="BtcAttestRules.HeldForBookingBlocks"/> blocks for that booking before it is refunded
+        /// (BtcWithdrawals.HoldForBooking). No earlier than OrphanedPaymentBookingHeight and VreeActivationHeight; on mainnet
+        /// TakeoverPayoutBoundHeight, from which such a payment is not the withdrawal's own by itself, starts no earlier than this.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long SignedPaymentSettlesHeight = long.MaxValue;
+        public const long SignedPaymentSettlesTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.

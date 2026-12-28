@@ -259,6 +259,20 @@ namespace VerifiedXCore.Tests
             Assert.All(auths, a => Assert.Same(key, a.Coordinator));                     // from the height: unchanged
         }
 
+        private static async Task WaitForRawCeremonyToEnd(string id)
+        {
+            // Execute returns as soon as it queues the work. Keep the fixture open for its last store reads.
+            for (var i = 0; i < 200; i++)
+            {
+                var status = JObject.Parse(VBTCController.GetCeremonyStatusStatic(id));
+                Assert.True(status["Success"]!.Value<bool>(), status.ToString());
+                if (status["Status"]!.Value<string>() is "Completed" or "Failed" or "TimedOut"
+                    && status["CompletedTimestamp"]?.Value<long?>() != null) return;
+                await Task.Delay(50);
+            }
+            Assert.True(false, $"The raw ceremony {id} did not end before teardown.");
+        }
+
         /// <summary>
         /// The raw creation route below the height: Prepare offers the delegation; Execute runs without one as before, takes
         /// one naming the key Prepare made, and refuses one that does not.
@@ -305,6 +319,7 @@ namespace VerifiedXCore.Tests
             var right = await Execute(uid, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, uid, coordinator.Address)));
             Assert.True(right["Success"]!.Value<bool>(), right.ToString());
             Assert.Null(FrostCoordinatorKeys.Peek(uid));                                   // its key taken by the ceremony
+            await WaitForRawCeremonyToEnd(uid);
         }
 
         /// <summary>The raw creation route: from the height Execute takes the owner's delegation to the key made at Prepare, and only that.</summary>
@@ -390,6 +405,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VerifiedXCore.Bitcoin.Controllers.VBTCController.CoordinatorKeysFull, prepared["Message"]!.Value<string>());
                 var executed = await Execute(waiting, SignedBy(owner, FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, waiting, waitingKey.Address)));
                 Assert.True(executed["Success"]!.Value<bool>(), executed.ToString());     // its user still executes
+                await WaitForRawCeremonyToEnd(waiting);
             }
             finally { FrostCoordinatorKeys.MaxPending = priorMax; }
         }
