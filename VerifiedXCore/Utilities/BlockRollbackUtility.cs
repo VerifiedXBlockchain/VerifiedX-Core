@@ -327,11 +327,11 @@ namespace VerifiedXCore.Utilities
                 {
                     // The same account may occur on either side of several transfers. Remove it once,
                     // after the last reversal in the block that first inserted it.
-                    var created = new Dictionary<long, string>();
+                    var created = new HashSet<long>();
                     void UndoFirstWrite(AccountStateTrei account)
                     {
                         if (account.FirstBlockWrite is not { } first || first.Height != block.Height) return;
-                        if (first.Created) created[account.Id] = account.Key;
+                        if (first.Created) created.Add(account.Id);
                         else account.FirstBlockWrite = null; // a replacement branch may first update it earlier
                     }
 
@@ -404,14 +404,12 @@ namespace VerifiedXCore.Utilities
                         }
                     }
 
-                    // InvalidateAbove drops every snapshot that could contain a row created here.
-                    // The remaining slots all predate its creation.
-                    foreach (var (id, key) in created)
-                    {
+                    // Every surviving snapshot and kept checkpoint predates these rows. StateTakenBackTo
+                    // unwinds later folds. Recording a removal with the discarded key would instead refresh
+                    // that spelling after a replacement payment found the same address under the collation.
+                    foreach (var id in created)
                         if (!accStTrei.DeleteSafe(id))
                             throw new InvalidOperationException($"Could not undo account insertion at height {block.Height}.");
-                        CheckpointAccumulator.NoteRemoved("astate", key);
-                    }
                 }
 
                 // Step 4: Delete the blocks from the block store
@@ -611,25 +609,36 @@ namespace VerifiedXCore.Utilities
             }
             catch { return "Reserve settlements above the target could not be checked."; }
 
-            // Before changing any store, check the earliest payment write being undone for each
-            // address. A row first observed on update was already there before that update, but
-            // nothing proves whether it existed before a still earlier payment on an older node.
-            var checkedAddresses = new HashSet<string>(StringComparer.Ordinal);
-            bool Unknown(string address, long height)
+            // A payment made by an older build has no insertion marker. Before changing any
+            // store, check whether a balance or nonce proves that the account was already there.
+            // Group different spellings by the row the store actually found.
+            var accounts = new Dictionary<string, AccountStateTrei?>(StringComparer.Ordinal);
+            var earlier = new Dictionary<long, (decimal Balance, long Nonce)>();
+            void Check(string address, long height, decimal reverse, bool sender)
             {
-                if (string.IsNullOrEmpty(address) || !checkedAddresses.Add(address)) return false;
-                var account = StateData.GetSpecificAccountStateTrei(address);
-                return account != null && (account.FirstBlockWrite == null || account.FirstBlockWrite.Height > height);
+                if (string.IsNullOrEmpty(address)) return;
+                if (!accounts.TryGetValue(address, out var row))
+                    accounts[address] = row = StateData.GetSpecificAccountStateTrei(address);
+                if (row == null) return;
+                if (!earlier.TryGetValue(row.Id, out var before))
+                {
+                    if (row.FirstBlockWrite is { } first && first.Height <= height) return;
+                    before = (row.Balance, row.Nonce);
+                }
+                earlier[row.Id] = (before.Balance + reverse, before.Nonce - (sender ? 1 : 0));
             }
             try
             {
                 foreach (var block in blocksToRemove.OrderBy(b => b.Height))
                 foreach (var tx in block.Transactions)
                 {
-                    if ((!LedgerIntegrityRules.IsCoinbase(tx) && Unknown(tx.FromAddress, block.Height)) ||
-                        (tx.TransactionType == TransactionType.TX && Unknown(tx.ToAddress, block.Height)))
-                        return $"Block {block.Height} predates the account’s recorded payment history.";
+                    if (!LedgerIntegrityRules.IsCoinbase(tx))
+                        Check(tx.FromAddress, block.Height, tx.Amount + tx.Fee, sender: true);
+                    if (tx.TransactionType == TransactionType.TX)
+                        Check(tx.ToAddress, block.Height, -tx.Amount, sender: false);
                 }
+                if (earlier.Values.Any(row => row.Balance <= 0 && row.Nonce <= 0))
+                    return "A payment may have created an account before its history was recorded.";
             }
             catch (Exception error) { return $"Account history could not be checked: {error.Message}"; }
             return null;

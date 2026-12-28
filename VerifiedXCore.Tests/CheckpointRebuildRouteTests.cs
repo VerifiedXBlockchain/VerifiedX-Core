@@ -478,41 +478,69 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ReversingAnInsertionRemovesItFromTheRetainedCheckpoint(bool folded)
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task ReversingAnInsertionRemovesItFromTheRetainedCheckpoint(bool folded, bool repay)
         {
             await StartTheChain();
             if (!folded) Globals.CheckpointFoldHeight = long.MaxValue;
+            CheckpointAccumulator.FoldBudget = 1_000 * CheckpointAccumulator.RowUnit;
             while (Tip < 106) await ApplyStored(Paying(Tip + 1));
-            var address = NewKey().Address;
-            await ApplyStored(PaymentWithRoot(Tip + 1, (address, 0.25M)));
             StateTreiStatusService.SetSynced(Tip);
-            CheckpointAccumulator.BuildAtStart();
-            IEnumerable<BsonDocument> Entries() => BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection)
-                .FindAll().Where(r => r["Tag"].AsString == "astate" && address.Equals(r["Key"].AsString, StringComparison.OrdinalIgnoreCase));
-            Assert.Single(Entries());
+            CheckpointAccumulator.BuildAtStart();                           // keep through 106, before the insertion
             var built = CheckpointAccumulator.BuiltWholeForTests;
+            var folds = CheckpointAccumulator.FoldsForTests;
+            await ApplyStored(PaymentWithRoot(Tip + 1, (Spelt, 0.25M)));
+            await ApplyStored(Paying(Tip + 1));                            // fold the payment, if active
+            if (folded) Assert.True(CheckpointAccumulator.FoldsForTests > folds);
             var reversed = 0;
             var votes = Globals.FinalityVoteHeight;
             Globals.FinalityVoteHeight = long.MaxValue;
             BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
-            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(2)); }
             finally
             {
                 Globals.FinalityVoteHeight = votes;
                 BlockRollbackUtility.ReverseTxForTests = null;
             }
             Assert.Equal(1, reversed);
-            Assert.Null(StateData.GetSpecificAccountStateTrei(address));
+            Assert.Null(StateData.GetSpecificAccountStateTrei(Spelt));
             _nonces.Clear();
-            await ApplyStored(PaymentWithRoot(Tip + 1, (NewKey().Address, 0.5M)));
+            await ApplyStored(PaymentWithRoot(Tip + 1, (repay ? SpeltAgain : NewKey().Address, 0.5M)));
             while (Tip < 111) await ApplyStored(Paying(Tip + 1));
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
-            Assert.Empty(Entries());
+            var entries = BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection)
+                .FindAll().Where(r => r["Tag"].AsString == "astate" && Spelt.Equals(r["Key"].AsString, StringComparison.OrdinalIgnoreCase));
+            if (repay) Assert.Equal(folded ? SpeltThird : SpeltAgain, Assert.Single(entries)["Key"].AsString);
+            else Assert.Empty(entries);
             var live = CheckpointCommitment.At(110)!.Commitment;
             await RebuildAtStartup();
             Assert.Equal(live, CheckpointCommitment.At(110)!.Commitment);
+        }
+
+        [Fact]
+        public async Task OlderFundedAccountsCanBeReversedAcrossAnUpgradeWithoutASlot()
+        {
+            await StartTheChain(new AccountStateTrei { Key = Spelt, Balance = 2M });
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            var target = Tip;
+            var sender = Casters[0].Address;
+            var balance = AccountStateTrei.GetAccountBalance(sender);
+            await ApplyStored(PaymentWithRoot(Tip + 1, (Spelt, 0.25M), (SpeltAgain, 0.125M)));
+            var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            foreach (var address in new[] { Spelt, sender })
+            {
+                var row = raw.FindById(StateData.GetSpecificAccountStateTrei(address)!.Id);
+                Assert.True(row.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
+                Assert.True(raw.Update(row));
+            }
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(target, Tip);
+            Assert.Equal(2M, AccountStateTrei.GetAccountBalance(Spelt));
+            Assert.Equal(balance, AccountStateTrei.GetAccountBalance(sender));
         }
 
         [Theory]
