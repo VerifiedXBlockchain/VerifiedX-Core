@@ -638,24 +638,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long FirstBlockNotListing(string address, long from, long until, LiteDatabase? db = null)
         {
             if (from >= until) return from;
-            var index = KeyHolderIndex.Of(db ?? BtcAttestStore.Db);
-            var spans = new List<KeyHolderIndex.Span>();
-            if (address != null && index.Listing.TryGetValue(address, out var listing))
-                foreach (var span in listing)
-                    if (span.Last >= from) spans.Add(span);
-            // A key recorded without its holders lists those of its contract, read as it stands.
-            foreach (var (key, span) in index.HoldersFromContract)
-                if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal)) spans.Add(span);
-            spans.Sort(KeyHolderIndex.Span.ByFirst);
-            var at = from;
-            foreach (var span in spans)
-            {
-                if (span.First > at) break;                       // a gap at `at`: the spans after this one start later still
-                if (span.Last == long.MaxValue) return long.MaxValue;
-                at = Math.Max(at, span.Last + 1);
-                if (at >= until) return until;
-            }
-            return at;
+            return KeyHolderIndex.Of(db ?? BtcAttestStore.Db).FirstGap(address, from, until);
         }
 
         /// <summary>
@@ -671,10 +654,68 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 internal static readonly Comparison<Span> ByFirst = (a, b) => a.First != b.First ? a.First.CompareTo(b.First) : a.Order.CompareTo(b.Order);
             }
 
-            /// <summary>Per address, the spans of the keys whose recorded holders list it (spans of no block left out).</summary>
-            internal Dictionary<string, Span[]> Listing { get; private init; } = new(StringComparer.Ordinal);
-            /// <summary>Keys recorded without holders: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
-            internal (VaultDepositScriptRow Key, Span Span)[] HoldersFromContract { get; private init; } = Array.Empty<(VaultDepositScriptRow, Span)>();
+            /// <summary>
+            /// A continuous listing, starting at First. End is exclusive and covers the finite spans
+            /// before the first current key. A scan reaching its limit by then returns that limit, even
+            /// if a later span in the same range would have kept the address listed indefinitely.
+            /// </summary>
+            internal readonly record struct ListingRange(long First, long End, bool Open);
+
+            internal Dictionary<string, ListingRange[]> Listing { get; private init; } = new(StringComparer.Ordinal);
+
+            // A key without recorded holders takes them from its contract as it stands. In that case
+            // keep the original order too, to interleave such a span at its exact place when needed.
+            private Dictionary<string, List<Span>>? _original;
+            private (VaultDepositScriptRow Key, Span Span)[] _fromContract = Array.Empty<(VaultDepositScriptRow, Span)>();
+
+            private static ListingRange[] Merge(List<Span> spans)
+            {
+                spans.Sort(Span.ByFirst);
+                var ranges = new List<ListingRange>();
+                foreach (var span in spans)
+                {
+                    var open = span.Last == long.MaxValue;
+                    var end = open ? span.First : span.Last + 1;
+                    if (ranges.Count == 0 || span.First > ranges[^1].End)
+                        ranges.Add(new ListingRange(span.First, end, open));
+                    else
+                    {
+                        var last = ranges[^1];
+                        ranges[^1] = new ListingRange(last.First, Math.Max(last.End, end), open);
+                    }
+                    if (open) break;
+                }
+                return ranges.ToArray();
+            }
+
+            internal long FirstGap(string address, long from, long until)
+            {
+                if (address == null) return from;
+                Listing.TryGetValue(address, out var ranges);
+                List<Span>? extra = null;
+                foreach (var (key, span) in _fromContract)
+                    if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal))
+                        (extra ??= new List<Span>()).Add(span);
+                if (extra != null)
+                {
+                    if (_original!.TryGetValue(address, out var recorded)) extra.AddRange(recorded);
+                    ranges = Merge(extra);
+                }
+                if (ranges == null) return from;
+
+                // Only the last range starting at or before 'from' can contain it.
+                int lo = 0, hi = ranges.Length;
+                while (lo < hi)
+                {
+                    var mid = lo + (hi - lo) / 2;
+                    if (ranges[mid].First <= from) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == 0) return from;
+                var range = ranges[lo - 1];
+                if (until <= range.End) return until;
+                return range.Open ? long.MaxValue : Math.Max(from, range.End);
+            }
 
             // ScriptsVersion covers replay stores, wipes, restores and rollbacks. The live store
             // also reports direct inserts and in-place changes, including at the same height.
@@ -731,8 +772,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 return new KeyHolderIndex
                 {
-                    Listing = listing.ToDictionary(e => e.Key, e => e.Value.ToArray(), StringComparer.Ordinal),
-                    HoldersFromContract = fromContract.ToArray(),
+                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value), StringComparer.Ordinal),
+                    _original = fromContract.Count == 0 ? null : listing,
+                    _fromContract = fromContract.ToArray(),
                     _version = version,
                 };
             }

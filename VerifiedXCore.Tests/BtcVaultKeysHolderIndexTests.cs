@@ -166,6 +166,44 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AHolderHasOneRangePerContinuousListingAndKeepsTheScansStoppingPoint()
+        {
+            // Two touching spans and an overlap. Then a gap and a finite span that overlaps a current one.
+            Save(Key("3301", "vC", 25, 50, "xA"));
+            Save(Key("1101", "vA", 10, 20, "xA"));
+            Save(Key("2201", "vB", 20, 30, "xA", "xA"));
+            Save(Key("4401", "vD", 55, 70, "xA"));
+            Save(Key("5501", "vE", 60, 0, "xA"));
+            Assert.Equal(51, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            Assert.Equal(54, BtcVaultKeys.FirstBlockNotListing("xA", 54, 100));
+            Assert.Equal(71, BtcVaultKeys.FirstBlockNotListing("xA", 61, 71));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 61, 72));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 71, 90));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+            Assert.Equal(2, BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db).Listing["xA"].Length);
+
+            Retire("5501", 75);
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+            Assert.Equal(76, BtcVaultKeys.FirstBlockNotListing("xA", 56, 100));
+            Assert.Equal(2, BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db).Listing["xA"].Length);
+        }
+
+        [Fact]
+        public void ManyListingsAtOneHeightLeaveOneRangeAndRetainTheOrderOfTheKeys()
+        {
+            Save(Key("0001", "retired", 10, 60, "finiteFirst"));
+            Save(Key("0002", "open", 10, 0, "finiteFirst", "openFirst"));
+            for (var i = 3; i < 67; i++)
+                Save(Key(i.ToString("x4"), "v" + i, 10, 90, "finiteFirst", "openFirst"));
+            Assert.Equal(40, BtcVaultKeys.FirstBlockNotListing("finiteFirst", 20, 40));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("openFirst", 20, 40));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+            var index = BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db);
+            Assert.Single(index.Listing["finiteFirst"]);
+            Assert.Single(index.Listing["openFirst"]);
+        }
+
+        [Fact]
         public void RepeatedUnlockChecks_ReadNoKeyRowsOrCountsUntilAKeyChanges()
         {
             var prior = Globals.KeyShareHoldHeight;
