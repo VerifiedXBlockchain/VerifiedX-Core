@@ -67,6 +67,7 @@ namespace VerifiedXCore.Tests
 
             // A second block at the height: once the clear made this node forget A and sign it. Now refused.
             _committed.Clear();
+            Globals.LastBlock = _tip;
             var b = NextBlock(4, 2_000);
             await OfferedToSign(b);
             Assert.Equal(a.Hash, AttestationGuard.SignedAt(H));
