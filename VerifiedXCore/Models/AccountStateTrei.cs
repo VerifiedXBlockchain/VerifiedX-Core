@@ -23,10 +23,16 @@ namespace VerifiedXCore.Models
         /// </summary>
         public long LastModifiedHeight { get; set; }
 
-        /// <summary>Local undo information. Later writes must preserve the height of the first insertion.
-        /// A row without a recorded creation height cannot be identified as new by its balance alone.</summary>
+        /// <summary>Local undo information. The first observed block either inserted this row or
+        /// changed one that already existed. An older block may predate this record.</summary>
         [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
-        public long? CreatedInBlock { get; set; }
+        public AccountWrite? FirstBlockWrite { get; set; }
+
+        public sealed class AccountWrite
+        {
+            public long Height { get; set; }
+            public bool Created { get; set; }
+        }
 
         public static decimal GetAccountBalance(string address)
         {

@@ -128,11 +128,11 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly Dictionary<string, string[]> PathFields = new(StringComparer.Ordinal)
         {
-            ["astate"] = new[] { "StateRoot", nameof(AccountStateTrei.CreatedInBlock) },
+            ["astate"] = new[] { "StateRoot", nameof(AccountStateTrei.FirstBlockWrite) },
         };
 
         // Undo metadata is local in every format, including those that still commit StateRoot.
-        private static readonly string[] AccountUndoFields = { nameof(AccountStateTrei.CreatedInBlock) };
+        private static readonly string[] AccountUndoFields = { nameof(AccountStateTrei.FirstBlockWrite) };
 
         /// <summary>
         /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and

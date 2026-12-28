@@ -387,6 +387,18 @@ namespace VerifiedXCore.Tests
             Assert.Equal(commitmentsLater, Commitments(Tip));
         }
 
+        private VfxBlock PaymentWithRoot(long height, params (string To, decimal Amount)[] payments)
+        {
+            var block = Paying(height, payments);
+            block.MerkleRoot = block.MerkleRootOf();
+            block.SetOwnStateRoot();
+            Assert.False(string.IsNullOrEmpty(block.StateRoot));
+            return block;
+        }
+
+        private static (string Commitment, int Rows)[] AllFormats() =>
+            new[] { 102L, 103L, 104L, 105L }.Select(h => CheckpointCommitment.Compute(h, "")).ToArray();
+
         [Theory]
         [InlineData(false, 1)]
         [InlineData(false, 2)]
@@ -402,7 +414,7 @@ namespace VerifiedXCore.Tests
             var removed = new List<VfxBlock>();
             for (var i = 0; i < depth; i++)
             {
-                var block = Paying(Tip + 1, (Spelt, 0.25M), (SpeltAgain, 0.125M));
+                var block = PaymentWithRoot(Tip + 1, (Spelt, 0.25M), (SpeltAgain, 0.125M));
                 removed.Add(block);
                 await ApplyStored(block);
             }
@@ -423,7 +435,7 @@ namespace VerifiedXCore.Tests
             }
 
             _nonces.Clear();
-            await ApplyStored(Paying(Tip + 1, (SpeltAgain, 0.5M)));
+            await ApplyStored(PaymentWithRoot(Tip + 1, (SpeltAgain, 0.5M)));
             static (string Key, decimal Balance, long Nonce) Recipient()
             {
                 var account = StateData.GetSpecificAccountStateTrei(SpeltAgain)!;
@@ -431,10 +443,58 @@ namespace VerifiedXCore.Tests
             }
             var live = Recipient();
             Assert.Equal((existed ? Spelt : SpeltAgain, 0.5M, 0L), live);
-            var commitment = CheckpointAccumulator.FromScratch(Tip);
+            var commitments = AllFormats();
             await RebuildAtStartup();
             Assert.Equal(live, Recipient());
-            Assert.Equal(commitment, CheckpointAccumulator.FromScratch(Tip));
+            Assert.Equal(commitments, AllFormats());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RollbackAcrossAnUpgradeUsesTheSlotBeforeTheFirstCredit(bool creditedAgain)
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var target = Tip;
+            await StateSnapshotService.UpdateCycleAsync(target, Globals.LastBlock.Hash);
+            var first = PaymentWithRoot(Tip + 1, (Spelt, 0.25M));
+            await ApplyStored(first);
+            // The older node applied the credit without recording when this account was created.
+            var account = StateData.GetSpecificAccountStateTrei(Spelt)!;
+            var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            var document = raw.FindById(account.Id);
+            Assert.True(document.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
+            Assert.True(raw.Update(document));
+            if (creditedAgain) await ApplyStored(PaymentWithRoot(Tip + 1, (SpeltAgain, 0.5M)));
+            Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(new[] { first }, target));
+            var reversed = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast((int)(Tip - target))); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(0, reversed);
+            Assert.Equal(target, Tip);
+            Assert.Null(StateData.GetSpecificAccountStateTrei(Spelt));
+        }
+
+        [Fact]
+        public async Task ConfiguredFinalityRestoresThePriorRootWhenTheReplacementSkipsTheRecipient()
+        {
+            await StartTheChain();
+            var recipient = NewKey().Address;
+            await Take(Made(Signed(Casters[0], recipient, 0.25M, Tip + 1)));
+            var firstRoot = StateData.GetSpecificAccountStateTrei(recipient)!.StateRoot;
+            Assert.False(string.IsNullOrEmpty(firstRoot));
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await Take(Made(Signed(Casters[0], recipient, 0.5M, Tip + 1)));
+            Assert.NotEqual(firstRoot, StateData.GetSpecificAccountStateTrei(recipient)!.StateRoot);
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(firstRoot, StateData.GetSpecificAccountStateTrei(recipient)!.StateRoot);
+            _nonces[Casters[0].Address] = 0;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.5M, Tip + 1)));
+            var after = AllFormats();
+            await RebuildAtStartup();
+            Assert.Equal(after, AllFormats());
         }
 
         [Fact]
@@ -443,15 +503,15 @@ namespace VerifiedXCore.Tests
             await StartTheChain();
             await ApplyStored(Paying(Tip + 1, (Spelt, 0.25M)));
             var row = StateData.GetSpecificAccountStateTrei(Spelt)!;
-            Assert.Equal(Tip, row.CreatedInBlock);
-            Assert.DoesNotContain(nameof(AccountStateTrei.CreatedInBlock), JsonConvert.SerializeObject(row));
-            var heights = new[] { 102L, 103L, 104L, 105L };
-            var withMarker = heights.Select(h => CheckpointCommitment.Compute(h, "")).ToList();
+            Assert.Equal(Tip, row.FirstBlockWrite!.Height);
+            Assert.True(row.FirstBlockWrite.Created);
+            Assert.DoesNotContain(nameof(AccountStateTrei.FirstBlockWrite), JsonConvert.SerializeObject(row));
+            var withMarker = AllFormats();
             var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
             var document = raw.FindById(row.Id);
-            Assert.True(document.Remove(nameof(AccountStateTrei.CreatedInBlock)));
+            Assert.True(document.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
             Assert.True(raw.Update(document));
-            Assert.Equal(withMarker, heights.Select(h => CheckpointCommitment.Compute(h, "")).ToList());
+            Assert.Equal(withMarker, AllFormats());
         }
 
         [Fact]
@@ -461,7 +521,7 @@ namespace VerifiedXCore.Tests
             Globals.FinalityVoteHeight = long.MaxValue;
             await ApplyStored(Paying(Tip + 1, (Spelt, 0.25M)));
             var first = StateData.GetSpecificAccountStateTrei(Spelt)!;
-            await ApplyStored(Paying(Tip + 1, (SpeltAgain, 0.5M)));
+            await ApplyStored(PaymentWithRoot(Tip + 1, (SpeltAgain, 0.5M)));
             Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
             var kept = StateData.GetSpecificAccountStateTrei(SpeltAgain)!;
             Assert.Equal((first.Id, first.Key, first.Balance), (kept.Id, kept.Key, kept.Balance));

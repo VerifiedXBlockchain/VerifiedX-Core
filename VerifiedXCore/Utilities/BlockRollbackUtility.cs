@@ -345,7 +345,7 @@ namespace VerifiedXCore.Utilities
                                 var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                                 if (from != null)
                                 {
-                                    if (from.CreatedInBlock == block.Height) created[from.Id] = from.Key;
+                                    if (from.FirstBlockWrite is { Created: true } origin && origin.Height == block.Height) created[from.Id] = from.Key;
                                     from.Balance += (tx.Amount + tx.Fee);
                                     from.Nonce = Math.Max(0, from.Nonce - 1);
                                     accStTrei.UpdateSafe(from);
@@ -370,7 +370,7 @@ namespace VerifiedXCore.Utilities
                                 var to = StateData.GetSpecificAccountStateTrei(tx.ToAddress);
                                 if (to != null)
                                 {
-                                    if (to.CreatedInBlock == block.Height) created[to.Id] = to.Key;
+                                    if (to.FirstBlockWrite is { Created: true } origin && origin.Height == block.Height) created[to.Id] = to.Key;
                                     to.Balance -= tx.Amount;
                                     // Don't go below zero due to floating point
                                     if (to.Balance < 0) to.Balance = 0;
@@ -603,6 +603,28 @@ namespace VerifiedXCore.Utilities
                 }
             }
             catch { return "Reserve settlements above the target could not be checked."; }
+
+            // Before changing any store, check the earliest payment write being undone for each
+            // address. A row first observed on update was already there before that update, but
+            // nothing proves whether it existed before a still earlier payment on an older node.
+            var checkedAddresses = new HashSet<string>(StringComparer.Ordinal);
+            bool Unknown(string address, long height)
+            {
+                if (string.IsNullOrEmpty(address) || !checkedAddresses.Add(address)) return false;
+                var account = StateData.GetSpecificAccountStateTrei(address);
+                return account != null && (account.FirstBlockWrite == null || account.FirstBlockWrite.Height > height);
+            }
+            try
+            {
+                foreach (var block in blocksToRemove.OrderBy(b => b.Height))
+                foreach (var tx in block.Transactions)
+                {
+                    if ((!LedgerIntegrityRules.IsCoinbase(tx) && Unknown(tx.FromAddress, block.Height)) ||
+                        (tx.TransactionType == TransactionType.TX && Unknown(tx.ToAddress, block.Height)))
+                        return $"Block {block.Height} predates the account’s recorded payment history.";
+                }
+            }
+            catch (Exception error) { return $"Account history could not be checked: {error.Message}"; }
             return null;
         }
 
