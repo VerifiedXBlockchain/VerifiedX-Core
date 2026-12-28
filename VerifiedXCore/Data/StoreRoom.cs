@@ -345,6 +345,12 @@ namespace VerifiedXCore.Data
 
         private T Write<T>(Func<T> write)
         {
+            try { return WriteInRoom(write); }
+            finally { Services.NodeShutdown.StoreWritten(); }
+        }
+
+        private T WriteInRoom<T>(Func<T> write)
+        {
             if (Work.Live is not { } work) return Found(write());
             if (work.Caller is not { } caller) return AskForABlock(write);
             if (_transaction.Value != null) return write();
@@ -406,6 +412,7 @@ namespace VerifiedXCore.Data
                     _transaction.Value = null;
                     room.Dispose();
                 }
+                Services.NodeShutdown.StoreWritten();
             }
         }
 

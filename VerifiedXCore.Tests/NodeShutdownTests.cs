@@ -68,6 +68,7 @@ namespace VerifiedXCore.Tests
             ValidatorService.BroadcastDeparture = _priorDeparture;
             Settings.StartWrittenForTests = null;
             NodeShutdown.BeforeTheMarkForTests = null;
+            NodeShutdown.AfterLogWaitsForTests = null;
             (Registered.Value, Announced.Value) = _priorNotice;
             VBTCWithdrawalStoreRebuildService.BlockScannedForTests = null;
             NodeShutdown.ResetForTests();
@@ -1026,6 +1027,40 @@ namespace VerifiedXCore.Tests
                 Console.SetIn(previous);
                 restore();
                 await command;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWriteAfterTheLastLogWaitIsOnDiskOrPreventsACleanMark(bool hold)
+        {
+            using var closed = new ManualResetEventSlim();
+            NodeShutdown.StoresClosedForTests = closed.Set;
+            if (hold) NodeShutdown.Limit = TimeSpan.FromSeconds(2);
+            var attempts = 0;
+            Action? release = null;
+            NodeShutdown.AfterLogWaitsForTests = () =>
+            {
+                if (++attempts != 1) return;
+                if (hold) release = HoldTheLogWriter(DbContext.DB_Mempool);
+                DbContext.DB_Mempool.GetCollection("late").Insert(new BsonDocument { ["_id"] = 42 });
+            };
+            try
+            {
+                await NodeShutdown.ExitAsync(0, "test");
+                Assert.Equal(0, await Ended());
+                Assert.True(attempts > 0);
+                Assert.Equal(!hold, _markAtTheEnd);
+                var present = FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_MEMPOOL,
+                    db => db.GetCollection("late").FindById(42) != null);
+                Assert.Equal(!hold, present);
+                if (!hold) Assert.True(attempts > 1);
+            }
+            finally
+            {
+                release?.Invoke();
+                Assert.True(closed.Wait(10_000));
             }
         }
 

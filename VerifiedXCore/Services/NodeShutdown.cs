@@ -54,6 +54,7 @@ namespace VerifiedXCore.Services
         internal static Action? BeforeStoresCloseForTests;
         /// <summary>Test seam: runs once every store had its last checkpoint, before the mark.</summary>
         internal static Action? BeforeTheMarkForTests;
+        internal static Action? AfterLogWaitsForTests;
         internal static Action? StoresClosedForTests;
 
         private static readonly object Gate = new();
@@ -370,6 +371,17 @@ namespace VerifiedXCore.Services
             return false;
         }
 
+        private static readonly object LastLogWait = new();
+        private static bool _writtenDuringWait;
+
+        // A write that finishes while another store is being flushed needs another pass.
+        // Once the clean mark starts, a later caller cannot report completion ahead of it.
+        internal static void StoreWritten()
+        {
+            if (!_begun) return;
+            lock (LastLogWait) _writtenDuringWait = true;
+        }
+
         /// <summary>
         /// Puts everything on disk, store by store, the settings last with the clean mark written in them. Null when all went
         /// well, or why not.
@@ -397,24 +409,34 @@ namespace VerifiedXCore.Services
                 catch (Exception ex) { failed ??= $"{store.Name}: {ex.Message}"; }
             }
             BeforeTheMarkForTests?.Invoke();
-            // A store can have received another commit while a later one was checkpointed.
-            foreach (var store in stores)
+            // Repeat only the log waits, never the checkpoints. The outer deadline still
+            // rejects a clean mark if active writers leave no quiet pass.
+            while (Volatile.Read(ref _verdict) == 0)
             {
-                try { store.Db.WaitForLog(); }
-                catch (Exception ex) { failed ??= $"{store.Name}: {ex.Message}"; }
-            }
-            if (failed != null)
-            {
-                // Before the start was recorded, the mark may still be the clean one of the run before.
-                if (!Settings.StartRecorded) Settings.TryRecordStart();
-                return failed;
-            }
+                lock (LastLogWait) _writtenDuringWait = false;
+                foreach (var store in stores)
+                {
+                    try { store.Db.WaitForLog(); }
+                    catch (Exception ex) { failed ??= $"{store.Name}: {ex.Message}"; }
+                }
+                AfterLogWaitsForTests?.Invoke();
+                if (failed != null)
+                {
+                    // Before the start was recorded, the mark may still be the clean one of the run before.
+                    if (!Settings.StartRecorded) Settings.TryRecordStart();
+                    return failed;
+                }
 
-            if (Interlocked.CompareExchange(ref _verdict, 1, 0) != 0) return "the stores did not close in time";
-            // A process that ends before its start was recorded leaves the mark of the run before it as it was.
-            if (Settings.StartRecorded) Settings.MarkCleanShutdown();
-            DbContext.DB_Settings.WaitForLog();
-            return null;
+                lock (LastLogWait)
+                {
+                    if (_writtenDuringWait) continue;
+                    if (Interlocked.CompareExchange(ref _verdict, 1, 0) != 0) break;
+                    if (Settings.StartRecorded) Settings.MarkCleanShutdown();
+                    DbContext.DB_Settings.WaitForLog();
+                    return null;
+                }
+            }
+            return "the stores did not close in time";
         }
 
         private static async Task WaitForOwnProofsAsync()
