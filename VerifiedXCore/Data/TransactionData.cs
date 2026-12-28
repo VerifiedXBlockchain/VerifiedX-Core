@@ -1205,7 +1205,9 @@ namespace VerifiedXCore.Data
                 foreach (var t in memPoolTxList.Where(t => t.TransactionType is TransactionType.ADNR or TransactionType.DSTR && MempoolSizeUtility.ArrivalKey(t).CompareTo(earliest) > 0))
                     unread.Add(t.Hash);
             }
-            var cut = new MempoolSizeUtility.BlockCut(EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList()), Globals.LastBlock?.Hash);
+            // Gathering balances for an embedded ledger must not refresh facts deferred at a rule height.
+            var prepared = EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList());
+            var cut = new MempoolSizeUtility.BlockCut(prepared, Globals.LastBlock?.Hash);
             var cutMs = ProposalMilliseconds() - cutStarted; // the facts read and the lanes' orders: counted in the lanes' time below
 
             var approvedMemPoolList = new List<Transaction>();
@@ -1290,7 +1292,7 @@ namespace VerifiedXCore.Data
             var removalsDeadline = proposalStarted + MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs;
             var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
             budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
-            var precheck = new ProposalPrecheck(proposedHeight, memPoolTxList);
+            var precheck = new ProposalPrecheck(proposedHeight, prepared);
             var receipts = new VerifiedXCore.Bitcoin.Services.ProposalReceipts(MempoolSizeUtility.ProposalTimeMs / 8);
             // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
             // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).

@@ -179,6 +179,50 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task AnEmbeddedLedgerAtARuleHeight_LeavesDeferredFactsUnread()
+        {
+            var prior = (Globals.ContractTextReadCountHeight, Globals.VaultLedgerHeight, CandidateFacts.ReadingForTests);
+            try
+            {
+                await Start();
+                Globals.VaultLedgerHeight = long.MaxValue;
+                Globals.ContractTextReadCountHeight = Tip + 1;
+                CandidateFacts.ReadRuleHeights();
+                var uid = TokenUid(801);
+                var holders = Enumerable.Range(0, 4).Select(_ => Funded()).ToList();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, OwnerAddress = AKey().Address, ContractData = VbtcTestContracts.VbtcV2ContractData,
+                    SCStateTreiTokenizationTXes = holders.Select(h => new SmartContractStateTreiTokenizationTX
+                        { FromAddress = "+", ToAddress = h.Address, Amount = 0.002M }).ToList()
+                });
+                var rows = holders.Select(h => VbtcShield(h, uid, 0.002M, Tip + 1)).ToList();
+                var tip = Globals.LastBlock;
+                try
+                {
+                    Globals.LastBlock = new Block { Height = tip.Height - 1, Hash = "before the rule" };
+                    foreach (var tx in rows) { Pooled(tx); CandidateFacts.Note(tx); }
+                }
+                finally { Globals.LastBlock = tip; }
+
+                // One read uses all the preparation time. Only that holder can be checked.
+                var reads = new List<string>();
+                CandidateFacts.ReadingForTests = tx => reads.Add(tx.Hash);
+                TransactionData.ProposalMilliseconds = () => (long)reads.Count * MempoolSizeUtility.FactsReadMsPerProposal;
+                var chosen = await Proposed();
+                var first = Assert.Single(reads);
+                Assert.Equal(first, Assert.Single(chosen).Hash);
+                Assert.All(rows.Where(tx => tx.Hash != first), tx => Assert.True(InPool(tx)));
+            }
+            finally
+            {
+                (Globals.ContractTextReadCountHeight, Globals.VaultLedgerHeight, CandidateFacts.ReadingForTests) = prior;
+                CandidateFacts.ReadRuleHeights();
+                RestoreLanes();
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
