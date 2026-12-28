@@ -901,7 +901,7 @@ namespace VerifiedXCore.Tests
             for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
             DbContext.DB_vBTC = WatchedStore.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC, (call, collection) =>
             {
-                if ((call, collection) == ("Update", DbContext.RSRV_VBTC_V2_CONTRACTS)) Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10);
+                if (call is "Update" or "UpdateMany" && collection == DbContext.RSRV_VBTC_V2_CONTRACTS) Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10);
             });
             using var server = new FakeElectrum(("a", true, 1M));
             var answer = DepositBalanceLookup.QueryServer;
