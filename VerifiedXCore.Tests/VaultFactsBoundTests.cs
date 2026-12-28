@@ -12,6 +12,7 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Services;
+using VerifiedXCore.Trillium;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -105,6 +106,72 @@ namespace VerifiedXCore.Tests
             Assert.Equal(listed, again.ValidatorAddressesSnapshot);
             Assert.Equal(first.DKGProof, again.DKGProof);
             Assert.NotSame(first, again);
+        }
+
+        [Fact]
+        public void ABlockStillReadsTheWholeVaultWhenPackingTheCachedCopyFails()
+        {
+            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
+            var pack = VBTCChainView.PackingForTests;
+            try
+            {
+                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
+                var proof = new string('p', 5_000);
+                var uid = StoreVault(Holders, proof: proof);
+                var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+                var attempts = 0;
+                VBTCChainView.PackingForTests = () =>
+                {
+                    attempts++;
+                    throw new OutOfMemoryException("No space for the optional copy.");
+                };
+                using var block = ContractClock.ForBlock(Globals.LastBlock.Timestamp, Globals.LastBlock.Height);
+                for (var readNumber = 1; readNumber <= 2; readNumber++)
+                {
+                    var vault = VBTCChainView.FromState(state, out var failed, out var read);
+                    Assert.NotNull(vault);
+                    Assert.False(failed);
+                    Assert.True(read);
+                    Assert.Equal(proof, vault!.Feature.DKGProof);
+                    Assert.Equal(Holders, vault.Feature.ValidatorAddressesSnapshot);
+                    Assert.Equal(readNumber, attempts);
+                    Assert.Equal(0L, VBTCChainView.KeptViewBytesForTests());
+                }
+            }
+            finally
+            {
+                VBTCChainView.PackingForTests = pack;
+                VBTCChainView.ViewBytesPerGenerationForTests = prior;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OnlyARequestUsesAReadPlaceWhileExpandingACachedVault(bool block)
+        {
+            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
+            var unpack = VBTCChainView.UnpackingForTests;
+            try
+            {
+                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
+                var proof = new string('p', 5_000);
+                var uid = StoreVault(Holders, proof: proof);
+                using var clock = block ? ContractClock.ForBlock(Globals.LastBlock.Timestamp, Globals.LastBlock.Height) : null;
+                Assert.Equal(proof, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
+                var places = new List<int>();
+                VBTCChainView.UnpackingForTests = () => places.Add(ContractRequestReads.NowForTests.Reading);
+                var answer = ContractRequestReads.As("wallet", () => VBTCChainView.GetVault(uid));
+                Assert.Equal(proof, answer!.Feature.DKGProof);
+                Assert.Equal(Holders, answer.Feature.ValidatorAddressesSnapshot);
+                Assert.Equal(block ? 0 : 1, Assert.Single(places));
+                Assert.Equal(0, ContractRequestReads.NowForTests.Reading);
+            }
+            finally
+            {
+                VBTCChainView.UnpackingForTests = unpack;
+                VBTCChainView.ViewBytesPerGenerationForTests = prior;
+            }
         }
 
         [Fact]

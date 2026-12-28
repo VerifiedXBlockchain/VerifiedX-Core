@@ -49,6 +49,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
         internal static long KeptViewBytesForTests() => _cache.ValuesForTests().Sum(v => v.Bytes);
 
+        internal static Action? PackingForTests;
+        internal static Action? UnpackingForTests;
+
         private static Entry ViewEntry(string uid, string digest, TokenizationV2Feature? feature, string name, string description)
         {
             // Compute the weight once outside the cache lock. Include the key, the other strings and
@@ -72,6 +75,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var limit = Math.Min(MaxEntryBytes, _cache.WeightPerGeneration);
             if (entry.Bytes <= limit) return entry;
             if (feature == null) return entry with { Bytes = long.MaxValue };
+            PackingForTests?.Invoke();
             var withoutTexts = feature.WithViewTexts(null, null);
             var small = entry with { Feature = withoutTexts, Bytes = entry.BytesWithoutTexts };
             if (small.Bytes >= limit) return entry with { Bytes = long.MaxValue };
@@ -103,9 +107,12 @@ namespace VerifiedXCore.Bitcoin.Services
             finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
         }
 
-        private static TokenizationV2Feature? ForReader(Entry entry)
+        private static TokenizationV2Feature? ForReader(Entry entry, bool forItself)
         {
             if (entry.Packed == null) return entry.Feature;
+            // A packed hit rebuilds both strings and the list. Wait outside the cache and contract locks.
+            using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(forItself);
+            UnpackingForTests?.Invoke();
             using var source = new MemoryStream(entry.Packed, writable: false);
             using var zip = new DeflateStream(source, CompressionMode.Decompress);
             using var input = new BinaryReader(zip);
@@ -222,7 +229,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             read = true;
-            return entry.Feature == null ? null : new Vault { State = state, Feature = ForReader(entry)!, Name = entry.Name, Description = entry.Description };
+            return entry.Feature == null ? null : new Vault { State = state, Feature = ForReader(entry, forItself)!, Name = entry.Name, Description = entry.Description };
         }
 
         /// <summary>The limits a watched vault's code is run with: those of the block it was made in (<paramref name="made"/>: VBTCService.WatchedSince).</summary>
@@ -264,9 +271,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                     entry = ViewEntry(key.Uid, digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
                     VBTCService.DecompileSucceeded(failureKey);
-                    if (fault == null) _cache.Set(key, ForCache(entry)); // (else this node could not read the text, which might say otherwise)
-                    failed = false;
-                    return true;
+                    break;
                 }
                 catch (NodeStateFaultException ex) when (forItself && VerifiedXCore.Services.LedgerIntegrityRules.IsLackOfMemory(ex)) { return false; } // (read three times by then)
                 catch (Exception ex) when (ex is not NodeStateFaultException && (tries < 3 || !VBTCService.DecompileFaultIsNodeLocal(ex)))
@@ -279,6 +284,21 @@ namespace VerifiedXCore.Bitcoin.Services
                     VBTCService.HoldDecompileFailure(failureKey);
                     return true;
                 }
+            }
+
+            // The contract has answered. A failure to keep an optional copy is not a failed read.
+            failed = false;
+            if (fault == null) KeepIfPossible(key, entry);
+            return true;
+        }
+
+        private static void KeepIfPossible((string Uid, bool RunLimited) key, Entry entry)
+        {
+            try { _cache.Set(key, ForCache(entry)); }
+            catch (OutOfMemoryException)
+            {
+                // Leave the original answer intact and let the next caller read it again.
+                return;
             }
         }
 
