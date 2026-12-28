@@ -74,16 +74,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool IsLargeVault(string? scUID, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight || string.IsNullOrEmpty(scUID)) return false;
+            return PaymentWindowUnits(scUID, vfxHeight, db) > LargeUnits;
+        }
+
+        // Admission uses the same upper bound as the large-vault decision, without opening a payment.
+        private static long PaymentWindowUnits(string scUID, long vfxHeight, LiteDatabase? db)
+        {
             // Asked for each row tried: the answer is kept while the sums are not written (one read of them per vault and block).
             var key = $"{BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db)}|{vfxHeight}|{LargeUnits}|{scUID}";
-            var known = _largeAnswers ??= new Dictionary<string, (long Sums, long Store, bool Large)>(StringComparer.Ordinal);
-            if (known.TryGetValue(key, out var answer) && answer.Sums == BtcAttestStore.PaymentSizesVersion && answer.Store == BtcAttestStore.AllKeysVersion) return answer.Large;
+            var known = _largeAnswers ??= new Dictionary<string, (long Sums, long Store, long Units)>(StringComparer.Ordinal);
+            if (known.TryGetValue(key, out var answer) && answer.Sums == BtcAttestStore.PaymentSizesVersion && answer.Store == BtcAttestStore.AllKeysVersion) return answer.Units;
             if (known.Count > 10_000) known.Clear();
             var (sums, store) = (BtcAttestStore.PaymentSizesVersion, BtcAttestStore.AllKeysVersion);
             var (payments, items) = BtcAttestStore.PaymentSizeSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
-            var large = payments + (items + OutputsPerUnit - 1) / OutputsPerUnit > LargeUnits;
-            known[key] = (sums, store, large);
-            return large;
+            var units = payments + (items + OutputsPerUnit - 1) / OutputsPerUnit;
+            known[key] = (sums, store, units);
+            return units;
         }
 
         /// <summary>
@@ -93,7 +99,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (<see cref="BtcAttestStore.AllKeysVersion"/>, moved by each: the sums are taken back with it without a write). An answer kept is
         /// then what a read now gives, whatever thread or block read it first. Let go at each block's start too.
         /// </summary>
-        [ThreadStatic] private static Dictionary<string, (long Sums, long Store, bool Large)>? _largeAnswers;
+        [ThreadStatic] private static Dictionary<string, (long Sums, long Store, long Units)>? _largeAnswers;
 
         /// <summary>
         /// Since when a row has waited for its large vault's turn: its last turn (its mark's block), or when it was first held, or asked for.

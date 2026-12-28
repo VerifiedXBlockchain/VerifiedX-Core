@@ -428,6 +428,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public CloseBudget Closes = new();
             // Count the full read. One indivisible payment set may exceed even half a block.
             public long LargestNewRead;
+            // All the work of a try, including coin selection and writes. A vault with no
+            // payments still spends units. Count its two turns separately.
+            public readonly Dictionary<(string Vault, bool Start), long> Tries = new();
             public Dictionary<(string Vault, bool Closing), (int Count, string Stamp)>? MarkKeys;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what matching to kept payments has counted for each vault (<see cref="ChargeMatch"/>).</summary>
             public Dictionary<string, long>? MatchByVault;
@@ -619,7 +622,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether a row of this vault is not matched now: the block's budget, or the vault's share of it, is spent.</summary>
         private static bool MatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
-            PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db) || HeldVaultsSpent(scUID, vfxHeight, db);
+            PinBudgetSpent(vfxHeight, db) || VaultMatchSpent(scUID, vfxHeight, db) || HeldVaultsSpent(scUID, vfxHeight, db)
+            || !string.IsNullOrEmpty(scUID) && MatchBudgeted(vfxHeight, db) && SmallWindowRoomOnly(scUID, _pinBudget!);
 
         /// <summary>
         /// Whether this vault has rows held from an earlier block and the matching of such vaults has counted its half
@@ -668,12 +672,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Tests only: what a block's budget has counted when it opens (work done before the try a test looks at).</summary>
         internal static int? PinBudgetStartsUsedForTests;
 
+        private static long PinRoom(PinBudget budget) =>
+            (PinCoinReadBudgetForTests ?? PinCoinReadBudget) - budget.Used
+            + Math.Max(0, budget.StartWork - StartShareNow) + Math.Max(0, budget.LargestNewRead - StartShareNow);
+
         /// <summary>Whether this block's budget is spent, so a withdrawal is not tried now.</summary>
         private static bool PinBudgetSpent(long vfxHeight, LiteDatabase? db) =>
-            _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
-            // Reserve room after one indivisible read. The next vault cannot renew that reservation.
-            && budget.Used - Math.Max(0, budget.StartWork - StartShareNow)
-                - Math.Max(0, budget.LargestNewRead - StartShareNow) >= (PinCoinReadBudgetForTests ?? PinCoinReadBudget);
+            _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) && PinRoom(budget) <= 0;
+
+        // Keep the last quarter of each half for small payment windows. Decide before
+        // loading a window, not after a full read has already taken the remaining room.
+        // No charge is discounted. A try which has started still finishes and counts in full.
+        private static bool SmallWindowRoomOnly(string vault, PinBudget budget)
+        {
+            var reserve = StartShareNow / 4;
+            var left = PinRoom(budget);
+            if (budget.InRetry) left = Math.Min(left, StartShareNow - budget.StartWork);
+            if (left >= StartShareNow || reserve == 0) return false;
+
+            // One vault cannot start more tries after spending a quarter of the reserve
+            // in this pass, even when the matching itself was free.
+            if (left <= reserve && budget.Tries.GetValueOrDefault((vault, budget.InRetry)) >= Math.Max(1, reserve / 4))
+                return true;
+
+            var units = PaymentWindowUnits(vault, budget.Height, budget.Db);
+            // Above LargeUnits the vault already has its own turn. A standing mark does
+            // not read this whole window and must be checked under its existing rule.
+            if (units > LargeUnits || units <= Math.Max(PinVaultCharge, reserve / 8)) return false;
+            return units + PinMatchCharge + PinVaultCharge + PinTryCharge > left - reserve;
+        }
 
         /// <summary>
         /// A step of a block's start whose tries are held back only once they themselves have spent as much as a block may

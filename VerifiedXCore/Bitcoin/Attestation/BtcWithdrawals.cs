@@ -943,6 +943,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static bool TryPin(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
+            if (!MatchBudgeted(vfxHeight, db)) return TryPinRow(row, vfxHeight, db);
+            var budget = _pinBudget!;
+            var before = budget.Used;
+            var result = TryPinRow(row, vfxHeight, db);
+            if (budget.Used > before)
+            {
+                var key = (row.SmartContractUID, budget.InRetry);
+                budget.Tries[key] = budget.Tries.GetValueOrDefault(key) + budget.Used - before;
+            }
+            return result;
+        }
+
+        private static bool TryPinRow(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        {
             if (row.IsBridgeExit)
             {
                 if (vfxHeight < Globals.CoinsInValueOrderHeight) return TryPinExitUnlessInVain(row, vfxHeight, db);
