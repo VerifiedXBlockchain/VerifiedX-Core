@@ -90,6 +90,7 @@ namespace VerifiedXCore.Tests
         {
             const int vaults = 60, waitingEach = 4, newEach = 30, blocks = 10;
             var prior = BudgetHeights();
+            var priorLarge = BtcWithdrawals.LargeVaultUnitsForTests;
             try
             {
                 await Start();
@@ -112,8 +113,15 @@ namespace VerifiedXCore.Tests
                     while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
                     await ValidThenApply(Tip + 1, some.Select(a => Request(a.Vault, 200_000, a.Rate)).ToArray());
                 }
-                // (A retry started by a 30th block on the way holds a few of them back: those wait as held rows.)
-                while ((Tip + 1) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
+                // A part waiting at the periodic retry gives the retry a quarter of the block.
+                // Without it the retry can now pass over every deferred window in a single block.
+                var large = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(large.Script, 200_000));
+                while ((Tip + 2) % BtcAttestRules.TakeRetryBlocks != 0) await Apply(Tip + 1);
+                BtcWithdrawals.LargeVaultUnitsForTests = 1_000;
+                KeptWideOn(large.Uid, 18_000, vaults);
+                await ValidThenApply(Tip + 1, Request(large.Uid, 10_000, 2));
+                Assert.Equal(large.Uid, Assert.Single(BtcAttestStore.FirstInTurns(1)).SmartContractUID);
                 var late = new List<string>();
                 var retrying = 0;
                 for (var b = 0; b < blocks; b++)
@@ -125,7 +133,6 @@ namespace VerifiedXCore.Tests
                     if (Row(own, victim.Uid).State != VaultWithdrawalState.Pinned)
                         late.Add($"block {Tip}: {Row(own, victim.Uid).State} ({Row(own, victim.Uid).WaitingReason}); start counted {BtcWithdrawals.StartWorkUsedForTests}, block {BtcWithdrawals.PinBudgetUsedForTests}");
                 }
-                Assert.True(retrying >= blocks - 1, $"the retry was under way in {retrying} of {blocks} blocks");
                 Assert.True(late.Count == 0, "the other vault's withdrawals were not fixed in their own blocks:\n" + string.Join("\n", late));
                 Assert.NotEmpty(BtcAttestStore.WithdrawalsHeldByPinBudget()); // the new requests' vaults were held and matched at the starts
                 // And the retry ends: a try on these vaults counts a vault's share (a tenth of the budget) and a little more, so a quarter of the
@@ -134,8 +141,32 @@ namespace VerifiedXCore.Tests
                 var more = 0;
                 while (BtcAttestStore.GetMeta()!.RetryPassAfter != null && more < rows / 2 + 2) { await Apply(Tip + 1); more++; }
                 Assert.True(BtcAttestStore.GetMeta()!.RetryPassAfter == null, $"the retry has not ended after {more} blocks with {rows} rows waiting");
+                Assert.True(retrying >= blocks - 1, $"the retry was under way in {retrying} of {blocks} blocks");
+
+                // Track each ordinary row left held by the pass. Use only non-periodic blocks so
+                // another full retry cannot mask a row which never gets its turn from the held list.
+                var held = BtcAttestStore.WithdrawalsHeldByPinBudget()
+                    .Where(r => r.SmartContractUID != large.Uid).Select(r => r.Ref).ToHashSet(StringComparer.Ordinal);
+                Assert.NotEmpty(held);
+                var pending = new HashSet<string>(held, StringComparer.Ordinal);
+                for (var i = 0; i < rows && pending.Count > 0; i++)
+                {
+                    await Apply(Next(retry: false));
+                    pending.IntersectWith(BtcAttestStore.WithdrawalsHeldByPinBudget().Select(r => r.Ref));
+                }
+                Assert.Empty(pending);
+                foreach (var reference in held)
+                {
+                    var row = BtcAttestStore.Withdrawal(reference)!;
+                    Assert.Equal(VaultWithdrawalState.Waiting, row.State);
+                    Assert.Null(BtcWithdrawals.HeldSince(row));
+                }
             }
-            finally { RestoreBudgetHeights(prior); }
+            finally
+            {
+                BtcWithdrawals.LargeVaultUnitsForTests = priorLarge;
+                RestoreBudgetHeights(prior);
+            }
         }
     }
 }
