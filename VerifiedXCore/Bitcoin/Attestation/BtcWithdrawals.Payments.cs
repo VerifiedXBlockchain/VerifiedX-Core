@@ -874,6 +874,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             before = sameRows;
                             open = rowsOfVault.FixedItCouldPay(spend.Outputs, savedSince);
                         }
+                        // Equality includes which payments the vault is awaiting, not just their sum.
                         else if (sameRows.Figure == (figureNow = ShortfallOf(vault, vfxHeight, db)))
                         {
                             before = sameRows;
@@ -1628,7 +1629,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var awaited = new Dictionary<string, long>(StringComparer.Ordinal);
             if (HeldRows(vault, vfxHeight, db) is { Count: > 0 } held)
             {
-                var payments = PaymentsSeenSince(vault, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
+                // A large-vault claim can use a separate set of changed payments. Reacquire
+                // the full window after a write, even when the retry pass kept its old copy.
+                var payments = KeptPaymentsCache.PackedSeenSince(vault, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
                 var own = OwnScriptsOf(vault, db);
                 foreach (var row in held.OrderBy(r => r.Ref, StringComparer.Ordinal))
                 {

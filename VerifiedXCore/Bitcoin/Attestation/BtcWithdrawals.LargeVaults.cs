@@ -187,7 +187,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var shortSats = ShortSatsOf(figure);
             if (shortSats == 0) return true;
             if (LargeRuleOffForTests == "shorter") return true;
-            return shortSats <= mark.ShortSats && figure.BackingSats >= mark.BackingSats;
+            return shortSats <= mark.ShortSats && figure.BackingSats >= mark.BackingSats && mark.AwaitedStamp == figure.AwaitedStamp;
         }
 
         /// <summary>
@@ -390,7 +390,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var was = row.MatchMark;
                     row.MatchMark = was is { Covered: true }
                         ? new MatchMark { Height = vfxHeight, ShortSats = was.ShortSats, BackingSats = was.BackingSats, KeyRows = was.KeyRows, KeyStamp = was.KeyStamp, GivenBackSats = was.GivenBackSats,
-                                          Since = was.Since, Covered = true, UptoHeight = was.UptoHeight, UptoId = was.UptoId, RecheckHeight = was.RecheckHeight, RecheckId = was.RecheckId, Pass = vfxHeight }
+                                          AwaitedStamp = was.AwaitedStamp, Since = was.Since, Covered = true, UptoHeight = was.UptoHeight, UptoId = was.UptoId, RecheckHeight = was.RecheckHeight, RecheckId = was.RecheckId, Pass = vfxHeight }
                         : new MatchMark { Height = vfxHeight, KeyRows = keys.Count, KeyStamp = keys.Stamp, GivenBackSats = ShareGivenBackSats(row), Since = HeldSince(row) ?? was?.Since ?? vfxHeight, Pass = vfxHeight };
                     row.TurnKey = TurnKeyOf(vfxHeight, row);
                     BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
@@ -415,7 +415,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var matched = MatchedKeys(mark);
                 if (partialKeys && matched.Count >= through.Count) break;
                 if (ready.Count > 0 && keyReads.Spent) break;
-                var outside = mark.Covered && (shortNow > 0 && (shortNow > mark.ShortSats || figure.BackingSats < mark.BackingSats) && LargeRuleOffForTests != "cover");
+                var outside = mark.Covered && (mark.AwaitedStamp != figure.AwaitedStamp
+                    || shortNow > 0 && (shortNow > mark.ShortSats || figure.BackingSats < mark.BackingSats) && LargeRuleOffForTests != "cover");
                 List<VaultPaymentRow>? paying = null;
                 if (matched != keys && !payingNewKeys.TryGetValue(matched, out paying))
                 {
@@ -501,6 +502,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var own = turnScripts ?? OwnScriptsOf(vault, db);
                     _settlingScripts = turnScripts == null ? null : (vault, db, own, BtcAttestStore.ScriptsVersion);
                     VaultShortfall? at = current ??= ShortfallOf(vault, vfxHeight, db);
+                    // An earlier settlement in this part may have changed which payments count
+                    // toward backing. The next part will restart this row from the first payment.
+                    if (mark.Covered && mark.AwaitedStamp != at.Value.AwaitedStamp) break;
                     // Only the part's payments after where this row stopped (rows ahead of the furthest behind have been matched to the earlier ones).
                     var views = KeptPaymentsCache.Reduced(set, row.DestinationScriptHex!, own);
                     // The outputs to its address the views are made of count too (one for every OutputsPerUnit), as a match outside a part counts them.
@@ -545,6 +549,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         (markShort, markBacking) = (shortSats + margin, Math.Max(0, backing - margin));
                     // The cover of every part so far: the strictest of them.
                     (mark.ShortSats, mark.BackingSats) = mark.Covered ? (Math.Min(mark.ShortSats, markShort), Math.Max(mark.BackingSats, markBacking)) : (markShort, markBacking);
+                    mark.AwaitedStamp = figureNow.AwaitedStamp;
                     (mark.Covered, mark.Height) = (true, vfxHeight);
                     if (!partialKeys && After((endHeight, endId ?? ""), cursor.Height, cursor.Id))
                     {

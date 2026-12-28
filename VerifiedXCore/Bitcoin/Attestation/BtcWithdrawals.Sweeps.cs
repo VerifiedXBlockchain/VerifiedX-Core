@@ -121,7 +121,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>How many times a vault's owner figure has been worked out in this process (a test counts the reads one block makes).</summary>
         internal static long OwnerFigureReads => System.Threading.Interlocked.Read(ref _ownerFigureReads);
 
-        internal readonly record struct VaultShortfall(decimal? Owner, long BackingSats);
+        internal readonly record struct VaultShortfall(decimal? Owner, long BackingSats, string? AwaitedStamp = null);
 
         /// <summary>The vault's <see cref="VaultShortfall"/> as it stands, for payments fixed or settled at <paramref name="vfxHeight"/>.</summary>
         /// <remarks>Read once per vault in a retry pass (<see cref="RetryReadsOnce"/>).</remarks>
@@ -139,7 +139,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return default;
             // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
             // So does what the vault's held withdrawals wait for count in both.
-            return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db) + HeldForBookingSats(scUID, vfxHeight, db));
+            var awaited = AwaitedPayments(scUID, vfxHeight, db);
+            // Equal totals can cover different payments. CountedAsLost needs to know which
+            // ones already contribute to the backing. Transaction IDs are hexadecimal.
+            var stamp = awaited.Count == 0 ? null : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(string.Join("\0", awaited.Keys.OrderBy(id => id, StringComparer.Ordinal)))));
+            return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db) + awaited.Values.Sum(), stamp);
         }
 
         /// <summary>The sats the vault holds less than it owes, as payments fixed or settled at <paramref name="vfxHeight"/> share it; 0 when none is shared.</summary>

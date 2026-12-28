@@ -470,7 +470,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, on a large vault's row (BtcWithdrawals.IsLargeVault): matched in its vault's turn to every
         /// kept payment and not paid. While the vault is no shorter than <see cref="MatchMark.ShortSats"/> with no less backing than
-        /// <see cref="MatchMark.BackingSats"/>, the same key rows and the same given back, only payments written after the mark's height
+        /// <see cref="MatchMark.BackingSats"/>, the same awaited payments, key rows and given back, only payments written after the mark's height
         /// are matched to it (none older can pay it then); otherwise it waits for its vault's next turn. Null elsewhere and below the height.
         /// </summary>
         public MatchMark? MatchMark { get; set; }
@@ -536,6 +536,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public int KeyRows { get; set; }
         /// <summary>The scripts matched so far, in creation order. A different set can have the same count.</summary>
         public string? KeyStamp { get; set; }
+        /// <summary>The payment IDs already included in the short vault's backing when matched.</summary>
+        public string? AwaitedStamp { get; set; }
         public long GivenBackSats { get; set; }
         /// <summary>Since when the row has waited: kept when the mark falls void, so the row keeps its place.</summary>
         public long Since { get; set; }
