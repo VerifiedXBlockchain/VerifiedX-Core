@@ -695,7 +695,7 @@ namespace VerifiedXCore.Tests
         {
             var rung0 = Ratified(0);
             Assert.True(CasterMembershipStore.TryAppend(rung0, out _));
-            StallAt(H, 700);
+            StallAt(H, 580);                                                                         // rung 3 is collected for a few seconds more
             var rung3 = Ratified(3);
             Assert.Equal(rung0.RecordSeq, rung3.RecordSeq);
             Assert.Equal(rung0.PrevRecordHash, rung3.PrevRecordHash);
@@ -811,6 +811,9 @@ namespace VerifiedXCore.Tests
 
             // A sibling of the rung: the same predecessor and the next block. Any rung's holder takes it, and the rung is gone from the record chain.
             var reset = Ordinary(rung0.RecordSeq, H + 1, rung0.PrevRecordHash, _committee.Take(3), CasterMembershipStore.BootstrapResetChangeType);
+            Assert.False(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds));     // it was ratified a moment ago
+            VreeElection.ClearCachesForTests();
+            VreeElection.NoteRatified(rung0.EpochHash, rung0.RecordHash, TimeUtil.GetTime() - VreeElection.BeginSeconds, rung0);
             Assert.True(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds));
             Assert.False(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds - 1)); // the election outranks it until then
             Assert.False(VreeElection.ResetMayReplace(rung0, reset, H + 1, VreeElection.ResetAfterElectionSeconds)); // started
