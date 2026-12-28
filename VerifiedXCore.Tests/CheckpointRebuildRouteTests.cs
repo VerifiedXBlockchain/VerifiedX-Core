@@ -559,14 +559,77 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AFailureAfterClearingTheStopCannotLeaveTheOldTipInMemory()
+        public async Task DelayedRecoveryDefersWhenAnotherOperationIsRunning()
+        {
+            await StartTheChain();
+            StateSnapshotService.InvalidateAbove(-1);
+            StateTreiStatusService.SetFailed("Waiting for clean blocks.");
+            var before = StateTreiStatusService.GetStatus()!;
+            using (var busy = SnapshotRestoreUtility.Recovery.TryBegin())
+            {
+                Assert.NotNull(busy);
+                await BlockValidatorService.RecoverAfterTransactionFailures(Tip, Globals.LastBlock.Hash);
+                Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+                Assert.Equal(before.LastFailureReason, StateTreiStatusService.GetStatus()!.LastFailureReason);
+            }
+            Assert.True(ForkRecoveryUtility.TryEnterRecovery());
+            try
+            {
+                await BlockValidatorService.RecoverAfterTransactionFailures(Tip, Globals.LastBlock.Hash);
+                Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                Assert.Equal(before.LastSyncTime, StateTreiStatusService.GetStatus()!.LastSyncTime);
+            }
+            finally { ForkRecoveryUtility.ExitRecovery(); }
+        }
+
+        [Fact]
+        public async Task DelayedRecoveryDropsAReplacedTipAfterDrainingValidation()
         {
             await StartTheChain();
             Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            var old = Globals.LastBlock;
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            await Take(Made(Signed(Casters[1], NewKey().Address, 0.5M, Tip + 1)));
+            Assert.Equal(old.Height, Tip);
+            Assert.NotEqual(old.Hash, Globals.LastBlock.Hash);
+            var wasResyncing = Globals.IsResyncing;
+            Assert.True(await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(TimeSpan.FromSeconds(10)));
+            Task? recovery = null;
+            try
+            {
+                recovery = BlockValidatorService.RecoverAfterTransactionFailures(old.Height, old.Hash);
+                Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                Assert.False(ForkRecoveryUtility.TryEnterRecovery());
+            }
+            finally
+            {
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                if (recovery != null) await recovery;
+            }
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            Assert.Equal(wasResyncing, Globals.IsResyncing);
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFailureAfterClearingTheStopCannotLeaveTheOldTipInMemory(bool olderSlot)
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            if (olderSlot)
+            {
+                await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+                await Take(Made(Signed(Casters[1], NewKey().Address, 0.5M, Tip + 1)));
+                Assert.Equal(Tip - 1, StateSnapshotService.PickVerifiedSlotForRestore(Tip)!.Height);
+            }
             var target = Tip;
             var targetHash = Globals.LastBlock.Hash;
             await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
-            StateSnapshotService.InvalidateAbove(-1);
             var statusWrites = 0;
             var failed = false;
             DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, collection) =>
@@ -579,7 +642,7 @@ namespace VerifiedXCore.Tests
                     throw new System.IO.IOException("Failed after the cleared status was written.");
                 }
             });
-            Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Equal(olderSlot, await BlockRollbackUtility.RollbackBlocksFast(1));
             Assert.True(failed);
             Assert.Equal(target, BlockchainData.GetLastBlock()!.Height);
             Assert.Equal(target, Tip);

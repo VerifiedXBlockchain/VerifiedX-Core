@@ -61,6 +61,57 @@ namespace VerifiedXCore.Services
         public const int RECOVERY_EXHAUSTED_LOG_INTERVAL_MINUTES = 5;
         private static DateTime _lastRecoveryExhaustedLogUtc = DateTime.MinValue;
 
+        internal static async Task RecoverAfterTransactionFailures(long expectedHeight, string? expectedHash)
+        {
+            // A scheduled retry may now belong to another tip. Take the same interlock
+            // as fork recovery before reading the tip or changing the resync flags.
+            if (!ForkRecoveryUtility.TryEnterRecovery()) return;
+            try
+            {
+                if (!await ForkRecoveryUtility.DrainValidationAsync()) return;
+                using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+                if (recovery == null) return; // another recovery is not a failed snapshot
+                var tip = Globals.LastBlock;
+                if (tip.Height != expectedHeight || !string.Equals(tip.Hash, expectedHash, StringComparison.Ordinal)) return;
+
+                var restoreTarget = tip.Height;
+                var restoreAlreadyTried = _lastTxFailRestoreHeight >= 0
+                    && Math.Abs(restoreTarget - _lastTxFailRestoreHeight) <= 20;
+
+                if (!restoreAlreadyTried)
+                {
+                    LogUtility.Log(
+                        $"[ValidateBlock] STATE-REBUILD: Attempting snapshot restore to height {restoreTarget}...",
+                        "BlockValidatorService");
+                    var restored = await recovery.RestoreAsync(restoreTarget, manageFlags: true);
+                    if (restored)
+                    {
+                        _lastTxFailRestoreHeight = restoreTarget;
+                        LogUtility.Log(
+                            $"[ValidateBlock] STATE-REBUILD-SUCCESS: Snapshot restore complete. " +
+                            $"Tip: height={Globals.LastBlock.Height}",
+                            "BlockValidatorService");
+                        return;
+                    }
+                }
+
+                // NO AUTOMATIC REBUILD: snapshot recovery is exhausted (no usable
+                // slot, or a restore already ran and TX failures persist — the
+                // snapshot likely carries the corruption). The multi-hour genesis
+                // replay is operator-only. Flag the state so this is visible.
+                _lastRecoveryExhaustedLogUtc = DateTime.UtcNow;
+                StateTreiStatusService.SetFailed(
+                    $"Repeated TX validation failures at height {Globals.LastBlock.Height}; snapshot recovery exhausted.");
+                ErrorLogUtility.LogError(
+                    $"[ValidateBlock] STATE-RECOVERY-EXHAUSTED: Repeated TX validation failures and no usable snapshot recovery. " +
+                    $"State may be corrupted. Restart this node with the 'rebuildstate' argument to run a full state rebuild.",
+                    "BlockValidatorService");
+                ConsoleWriterService.Output(
+                    $"[ValidateBlock] WARNING: State recovery exhausted — restart with 'rebuildstate' to run a full rebuild.");
+            }
+            finally { ForkRecoveryUtility.ExitRecovery(); }
+        }
+
         /// <summary>Tests only: forget when each validator last re-joined through a heartbeat.</summary>
         internal static void ResetHeartbeatRejoinsForTests() => _lastHeartbeatRejoin.Clear();
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastHeartbeatRejoin = new(StringComparer.Ordinal);
@@ -1902,7 +1953,7 @@ namespace VerifiedXCore.Services
                             // When the state trie is corrupted/wiped, EVERY block fails TX validation
                             // with "new account with no balance". Blocks at different heights interleave
                             // (6610256, 6610258, 6610259...) so we must count ALL failures, not per-height.
-                            // After TX_FAIL_RECOVERY_THRESHOLD consecutive failures, trigger full state rebuild.
+                            // Repeated failures schedule snapshot recovery for this tip.
                             // STATE-CORRUPTION-SIGNAL: replay-guard / in-block-duplicate rejections say
                             // nothing about the state trie and must not drive a rebuild.
                             if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch)
@@ -1926,54 +1977,17 @@ namespace VerifiedXCore.Services
                                     LogUtility.Log(
                                         $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
                                         $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
-                                        $"State trie appears corrupted. Triggering full state rebuild (ResetTreis).",
+                                        $"Scheduling snapshot recovery for the current tip.",
                                         "BlockValidatorService");
 
-                                    // Fire-and-forget state recovery: snapshot restore (seconds)
-                                    // first, full genesis rebuild only as fallback.
+                                    var tipAtFailure = Globals.LastBlock;
                                     _ = Task.Run(async () =>
                                     {
                                         try
                                         {
                                             await Task.Delay(100);
 
-                                            // If a snapshot restore already ran for TX failures near this
-                                            // height, the snapshot itself likely carries the corruption —
-                                            // skip straight to the full rebuild instead of looping.
-                                            var restoreTarget = Globals.LastBlock.Height;
-                                            var restoreAlreadyTried = _lastTxFailRestoreHeight >= 0
-                                                && Math.Abs(restoreTarget - _lastTxFailRestoreHeight) <= 20;
-
-                                            if (!restoreAlreadyTried)
-                                            {
-                                                LogUtility.Log(
-                                                    $"[ValidateBlock] STATE-REBUILD: Attempting snapshot restore to height {restoreTarget}...",
-                                                    "BlockValidatorService");
-                                                var restored = await SnapshotRestoreUtility.TryRestoreAsync(restoreTarget);
-                                                if (restored)
-                                                {
-                                                    _lastTxFailRestoreHeight = restoreTarget;
-                                                    LogUtility.Log(
-                                                        $"[ValidateBlock] STATE-REBUILD-SUCCESS: Snapshot restore complete. " +
-                                                        $"Tip: height={Globals.LastBlock.Height}",
-                                                        "BlockValidatorService");
-                                                    return;
-                                                }
-                                            }
-
-                                            // NO AUTOMATIC REBUILD: snapshot recovery is exhausted (no usable
-                                            // slot, or a restore already ran and TX failures persist — the
-                                            // snapshot likely carries the corruption). The multi-hour genesis
-                                            // replay is operator-only. Flag the state so this is visible.
-                                            _lastRecoveryExhaustedLogUtc = DateTime.UtcNow;
-                                            StateTreiStatusService.SetFailed(
-                                                $"Repeated TX validation failures at height {Globals.LastBlock.Height}; snapshot recovery exhausted.");
-                                            ErrorLogUtility.LogError(
-                                                $"[ValidateBlock] STATE-RECOVERY-EXHAUSTED: Repeated TX validation failures and no usable snapshot recovery. " +
-                                                $"State may be corrupted. Restart this node with the 'rebuildstate' argument to run a full state rebuild.",
-                                                "BlockValidatorService");
-                                            ConsoleWriterService.Output(
-                                                $"[ValidateBlock] WARNING: State recovery exhausted — restart with 'rebuildstate' to run a full rebuild.");
+                                            await RecoverAfterTransactionFailures(tipAtFailure.Height, tipAtFailure.Hash);
                                         }
                                         catch (Exception ex)
                                         {
