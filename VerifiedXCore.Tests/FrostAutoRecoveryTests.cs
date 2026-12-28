@@ -282,5 +282,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal(vault.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-a:1", _me)!.KeyPackage);
             Assert.Null(FrostValidatorKeyStore.GetKeyPackage("vault-never:2", _me));
         }
+
+        /// <summary>
+        /// A round asks every peer once more when one did not answer. A copy that could not be checked and came only on the first
+        /// asking is waited for all the same: the round does not count as one with nothing left to restore.
+        /// </summary>
+        [Fact]
+        public async Task A_share_that_waits_is_not_forgotten_when_the_peers_are_asked_once_more()
+        {
+            AddBlock(Register(_me));
+            var vault = TestVaultKey.Deal("vault-a:1", new[] { _me, "xPeerA", "xPeerB" });
+            var copy = new FrostKeyBackupService.BackupRecoveryItem { SmartContractUID = vault.Uid, EncryptedBlob = FrostKeyBackupService.EncryptKeyPackage(_me, vault.Uid, vault.Share(_me)).Item1! };
+            int callsA = 0, callsB = 0;
+            // The first round: A returns the copy and B does not answer; asked once more, both answer and return nothing.
+            FrostKeyBackupService.FetchFromPeerForTests = peer =>
+            {
+                Interlocked.Increment(ref _asked);
+                if (peer.ValidatorAddress == "xPeerB") return Task.FromResult(Interlocked.Increment(ref callsB) == 1 ? null : new List<FrostKeyBackupService.BackupRecoveryItem>());
+                return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(Interlocked.Increment(ref callsA) == 2 ? new() : new() { copy });
+            };
+
+            var recovery = StartRecovery();
+            for (var i = 0; i < 200 && Volatile.Read(ref _asked) < 4; i++) await Task.Delay(20);
+            vault.OnChain();
+            Assert.True(await Within(recovery, 10_000));
+            Assert.Equal(vault.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage(vault.Uid, _me)?.KeyPackage);
+        }
     }
 }

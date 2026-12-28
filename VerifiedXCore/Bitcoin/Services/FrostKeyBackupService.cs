@@ -1074,6 +1074,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 "FrostKeyBackupService.RecoverKeysFromPeersWithRetry");
             var second = await RecoverKeysFromPeers(validatorAddress, validators, onlyMissing);
             second.RestoredContracts.UnionWith(first.RestoredContracts);
+            second.Unconfirmed.UnionWith(first.Unconfirmed); // a peer that returned such a copy may leave it out the second time
             second.Unconfirmed.ExceptWith(second.RestoredContracts);
             foreach (var (peer, count) in first.FromPeer) second.FromPeer.TryAdd(peer, count);
             return second;

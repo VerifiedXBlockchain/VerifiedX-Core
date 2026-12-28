@@ -384,6 +384,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal(key.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage(key.Uid, _me)!.KeyPackage);
         }
 
+        /// <summary>What a recovery that asks its peers twice says is still to be checked joins both askings, less what was restored.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Both_askings_count_for_what_is_still_to_be_checked(bool restoredByTheSecond)
+        {
+            var key = NewKey();
+            var copy = CopyOf(key.Share(_me));
+            var asked = 0;
+            // One holder answers with the copy, the others not at all: every one is asked once more.
+            FrostKeyBackupService.FetchFromPeerForTests = peer =>
+            {
+                if (peer.ValidatorAddress != Others[0]) return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(null);
+                if (++asked == 1) return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(new() { copy });
+                if (restoredByTheSecond) key.OnChain();
+                return Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(restoredByTheSecond ? new() { copy } : new());
+            };
+            var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, Others.Select(a => new VBTCValidator { ValidatorAddress = a, IPAddress = AddressOf(a), IsActive = true }).ToList(), onlyMissing: true);
+            Assert.Equal(2, asked);
+            Assert.Equal(restoredByTheSecond ? new[] { key.Uid } : Array.Empty<string>(), result.RestoredContracts);
+            Assert.Equal(restoredByTheSecond ? Array.Empty<string>() : new[] { key.Uid }, result.Unconfirmed);
+        }
+
         /// <summary>
         /// The id of a key that is not on chain yet belongs to that key: a copy that names an older vault's group key, and holds this
         /// validator's real share of it, does not take the place its own share will need.
