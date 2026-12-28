@@ -120,6 +120,10 @@ namespace VerifiedXCore.Data
             // good (LedgerIntegrityRules.ContractUids), with the same look-up of each id, one indexed row an id.
             if (NamesAContractInAnotherSpelling(tx, facts) is { } inexact)
                 return inexact;
+            if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request)
+                foreach (var vault in request.Vaults)
+                    if (Bitcoin.Models.VBTCWithdrawalRequest.UniqueIdReuseError(tx.FromAddress, request.Id, vault, tx.Hash, _height) is { } reused)
+                        return reused;
             if (WithdrawalExceedsBalance(tx, facts))
                 return "its sender's vBTC balance does not cover the withdrawal";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is

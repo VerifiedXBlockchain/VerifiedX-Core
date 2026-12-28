@@ -28,6 +28,8 @@ namespace VerifiedXCore.Data
         public string? CreationInText { get; }
         /// <summary>The function and the contract the Data names (LedgerIntegrityRules.DispatchedCall).</summary>
         public (string? Function, string? ContractUID) Dispatched { get; }
+        /// <summary>The withdrawal key and its actual vaults, even before requests debit the ledger.</summary>
+        public (string Id, string[] Vaults)? WithdrawalKey { get; }
         /// <summary>The call that the vault burn and V1 retirement rules see in a payment.</summary>
         internal (string? Function, string? ContractUID) PaymentCall { get; }
         /// <summary>The function GetSCTXFunctionAndUID reads (the creation refusal's key).</summary>
@@ -98,6 +100,8 @@ namespace VerifiedXCore.Data
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
             CreationInText = Safe(() => LedgerIntegrityRules.CreationNamedInText(tx), null);
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));
+            if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST && !string.IsNullOrEmpty(tx.Data))
+                WithdrawalKey = Safe(() => ReadWithdrawalKey(tx, height), null);
             if (tx.TransactionType == TransactionType.TX && !string.IsNullOrEmpty(tx.Data))
             {
                 var call = Safe(() => SmartContractDeployBinding.ReadPayload(tx.Data, height), default);
@@ -144,6 +148,21 @@ namespace VerifiedXCore.Data
                 BridgeUnreadable = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx, height), null);
                 BridgeNamesLockNotDrawn = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx), null);
             }
+        }
+
+        private static (string Id, string[] Vaults)? ReadWithdrawalKey(Transaction tx, long height)
+        {
+            var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
+            var id = data["UniqueId"]?.ToObject<string?>() ?? tx.Hash;
+            if (data["Function"]?.ToObject<string>() != Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
+            {
+                var vault = data["ContractUID"]?.ToObject<string>();
+                return string.IsNullOrEmpty(vault) ? null : (id, new[] { vault });
+            }
+
+            var inputs = data["Inputs"]?.ToObject<List<Bitcoin.Models.VBTCV2MultiWithdrawalInput>>();
+            if (inputs == null || inputs.Count > Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs) return null;
+            return (id, inputs.Select(input => input.SCUID).ToArray());
         }
 
         private static T Safe<T>(Func<T> read, T otherwise)

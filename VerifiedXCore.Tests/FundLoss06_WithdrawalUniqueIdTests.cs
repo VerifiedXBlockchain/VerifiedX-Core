@@ -159,6 +159,39 @@ namespace VerifiedXCore.Tests
             Assert.Null(VBTCWithdrawalRequest.UniqueIdReuseError(_holder.Address, uniqueId, "other:1", "HNEW")); // another contract
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ProposalChecksTheMinedKeyAtTheRuleHeightForEachVault(bool multi)
+        {
+            var uniqueId = Guid.NewGuid().ToString("N");
+            var tx = Request(uniqueId, 0.0001M);
+            if (multi)
+            {
+                var data = JObject.Parse(tx.Data);
+                data["Function"] = VerifiedXCore.Bitcoin.Services.VBTCService.MultiWithdrawalFunction;
+                data.Remove("ContractUID");
+                data.Remove("Amount");
+                data["Inputs"] = JArray.FromObject(new[] { new { SCUID = "other:1", Amount = 0.0001M }, new { SCUID = _vault, Amount = 0.0001M } });
+                data["TotalAmount"] = 0.0002M;
+                tx.Data = data.ToString(Formatting.None);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, _holder.Key, _holder.Pub);
+            }
+            Globals.LastBlock = new Block { Height = Gate - 1 };
+            try
+            {
+                var check = new ProposalPrecheck(Gate);
+                Assert.Null(check.DeadReason(tx));
+                Assert.True(VBTCWithdrawalRequest.Save(MinedRow(uniqueId, "mined", 1.0M, Gate - 10, VBTCWithdrawalStatus.Completed)));
+                var reason = VBTCWithdrawalRequest.UniqueIdReuseError(_holder.Address, uniqueId, _vault, tx.Hash, Gate);
+                Assert.Contains("cannot be reused", reason);
+                Assert.Null(new ProposalPrecheck(Gate - 1).DeadReason(tx));
+                Assert.Equal(reason, check.DeadReason(tx));
+            }
+            finally { CandidateFacts.Forget(tx.Hash); }
+        }
+
         // ── Consensus ─────────────────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
