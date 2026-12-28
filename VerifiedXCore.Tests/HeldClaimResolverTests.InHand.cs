@@ -296,6 +296,24 @@ namespace VerifiedXCore.Tests
             Finished(a);
         }
 
+        /// <summary>The same for the round's own block, when the others' signatures over it are in hand before this caster's.</summary>
+        [Fact]
+        public async Task TheRoundsOwnBlock_IsFinishedOnTheSignaturesInHandWhenItWasSigned()
+        {
+            using var required = NothingHeardYet();
+            var (a, b) = (NextBlock(3, 1_000), NextBlock(4, 2_000));
+            Pushed(a, 1, 2);
+            Pushed(b, 3, 4);
+            PeersAnswer(new());
+            var others = Enumerable.Range(0, 8).Select(n => NextBlock(4, 9_000 + n)).ToList();
+            Globals.HttpClientFactory = new OnPush(_casters[2].Ip, () => others.ForEach(o => Pushed(o, 2)));
+
+            Assert.True(await ConsensusCertificateHelper.TryAttachCertificateAsync(a, a.Validator, maxPollRounds: 1));
+
+            Assert.Empty(ConsensusAttestationStore.GetForHeight(H, a.Hash).Where(x => x.CasterAddress == _casters[2].Address));
+            Assert.Equal(3, a.ConsensusCertificate!.Attestations.Count);
+        }
+
         /// <summary>The casters' routes, answering nothing; <c>then</c> happens when one is given a signature.</summary>
         private sealed class OnPush : HttpMessageHandler, IHttpClientFactory
         {

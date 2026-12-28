@@ -255,6 +255,7 @@ namespace VerifiedXCore.Services
                 if (await HeldClaimResolver.FinishInHandAsync(block.Height, block))
                     return false;
                 notTaken = await WhyNotSign(block);   // the tip can have moved while casters were asked
+                LacksOnlyThisCaster(block, null, out held);   // those in hand now still count when their casters push them out
             }
             if (notTaken != null)
             {
