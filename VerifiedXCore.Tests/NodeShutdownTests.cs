@@ -961,6 +961,32 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheMenuPrintsARefusalWithoutAnnouncingANewPhrase()
+        {
+            DbContext.DB_HD_Wallet.GetCollection(DbContext.RSRV_HD_WALLET)
+                .Insert(new BsonDocument { ["_id"] = 1, ["Nonce"] = 7 });
+            using var input = new StringReader("24");
+            using var output = new StringWriter();
+            var (priorIn, priorOut, stopped) = (Console.In, Console.Out, Globals.StopConsoleOutput);
+            using var closing = DbBackgroundWork.BeginClose();
+            try
+            {
+                Console.SetIn(input);
+                Console.SetOut(output);
+                await VerifiedXCore.Commands.BaseCommand.ProcessCommand("2hd");
+            }
+            finally
+            {
+                Console.SetIn(priorIn);
+                Console.SetOut(priorOut);
+                Globals.StopConsoleOutput = stopped;
+            }
+            Assert.Contains("The node is closing. No HD wallet was created.", output.ToString());
+            Assert.DoesNotContain("Process Completed", output.ToString());
+            Assert.DoesNotContain("Mnemonic:", output.ToString());
+        }
+
+        [Fact]
         public async Task AnAnswerAtTheCleanMarkCannotStartANewSave()
         {
             // An existing placeholder makes the test independent of phrase generation.
