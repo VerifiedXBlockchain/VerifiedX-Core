@@ -2000,9 +2000,6 @@ namespace VerifiedXCore.Data
 
                                         foreach (var (txScUID, txAmount) in txOutflows)
                                         {
-                                            if (overspendsBesideTaken)
-                                                break;
-
                                             // Sum amounts already approved for same sender + contract
                                             decimal pendingTotal = txAmount;
                                             if (approvedOutflows.TryGetValue(txScUID, out var approvedOnVault))
@@ -2022,7 +2019,13 @@ namespace VerifiedXCore.Data
                                                     decimal vbtcBalance = receivedPlusSent;
 
                                                     if (pendingTotal > vbtcBalance)
-                                                        overspendsBesideTaken = true;
+                                                    {
+                                                        // With no other transfer taken, this one cannot fit on its own.
+                                                        // Only the combined outflow is a reason to wait for another block.
+                                                        if (otherVbtcTxs.Count == 0) reject = true;
+                                                        else overspendsBesideTaken = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }

@@ -212,6 +212,24 @@ namespace VerifiedXCore.Tests
             Assert.Null(VBTCService.PaddedTransferRefusal(new Transaction { TransactionType = TransactionType.VBTC_V2_TRANSFER, Data = null }));
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATransferNoLongerCoveredOnItsOwnLeavesThePool(bool multi)
+        {
+            var vault = Vault(7);
+            SeedVault(vault, 2M);
+            SeedVault(Vault(8), 5M);
+            var data = multi
+                ? MultiData(new[] { (Vault(8), 1M), (vault, 3M) })
+                : JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Sender, ToAddress = Recipient, Amount = 3M });
+            var tx = Transfer(data, 1);
+            Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+
+            Assert.DoesNotContain(await TransactionData.ProcessTxPool(), t => t.Hash == tx.Hash);
+            Assert.False(TransactionData.GetPool().Exists(t => t.Hash == tx.Hash));
+        }
+
         /// <summary>
         /// Two transfers of 3 on one vault from a holder of 5, each covered alone: the block builder takes the first in its
         /// sender's order (the lower nonce) and the other waits (it is not deleted), whichever is older or came first.
