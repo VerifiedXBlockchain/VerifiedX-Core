@@ -59,10 +59,11 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private sealed class Answering : HttpMessageHandler
+        private sealed class Answering : HttpMessageHandler, IHttpClientFactory
         {
             private readonly Func<CancellationToken, Task<HttpResponseMessage>> _answer;
             public int Requests;
+            public HttpClient CreateClient(string name) => new HttpClient(this, disposeHandler: false);
             public Answering(Func<CancellationToken, Task<HttpResponseMessage>> answer) => _answer = answer;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
@@ -139,6 +140,33 @@ namespace VerifiedXCore.Tests
 
             Assert.Null(block);
             Assert.Equal(3, flood.Requests); // each attempt refused the answer unread, and the fetch gave up after its three
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task ForkRecovery_UsesTheBlockReplyLimit(int extraBytes)
+        {
+            var prior = (Globals.HttpClientFactory, Globals.Nodes, Globals.MaxBlockSizeBytes, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                Globals.Nodes = new();
+                Globals.MaxBlockSizeBytes = 1024;
+                var json = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+                var body = json.PadRight(NodeHttp.MaxBlockAnswerBytes + extraBytes);
+                Assert.Equal(NodeHttp.MaxBlockAnswerBytes + extraBytes, Encoding.UTF8.GetByteCount(body));
+                var reply = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+                Globals.HttpClientFactory = reply;
+                NodeHttp.PeerHandlerForTests = null;
+
+                var block = await ForkRecoveryUtility.FetchCommittedBlockAsync(Caster.PeerIP, Height);
+
+                Assert.Equal(1, reply.Requests);
+                if (extraBytes == 0) Assert.Equal(Height, block?.Height);
+                else Assert.Null(block);
+            }
+            finally { (Globals.HttpClientFactory, Globals.Nodes, Globals.MaxBlockSizeBytes, NodeHttp.PeerHandlerForTests) = prior; }
         }
 
         [Fact]

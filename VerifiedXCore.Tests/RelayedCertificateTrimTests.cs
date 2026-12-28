@@ -100,6 +100,43 @@ namespace VerifiedXCore.Tests
             TakesItTrimmed(text => ValidatorNode.ReceiveConfirmedBlock(text, "10.0.0.7"));
 
         [Fact]
+        public async Task DirectValidation_StoresOnlyTheNamedSignedEntries()
+        {
+            await StartTheChain();
+            var block = NextBlock(Committee.Take(3), null);
+            var sent = Named(block);
+            block.ConsensusCertificate!.Attestations.Add(new CasterAttestation { CasterAddress = Committee[3].Address, Signature = "" });
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            var stored = BlockchainData.GetBlockByHeight(block.Height)!;
+            Assert.Equal(block.Hash, stored.Hash);
+            Assert.Equal(sent, Named(stored));
+            Assert.Equal(sent, Named(Globals.LastBlock));
+            Assert.True(ConsensusCertificateVerifier.HasValidCertificate(stored));
+        }
+
+        [Fact]
+        public async Task DirectValidation_KeepsTheEntryThatCountedBeforeTheFirstEntryRule()
+        {
+            var prior = (Globals.CertificateCheckBoundHeight, Globals.SlashableMessageV2Height);
+            try
+            {
+                Globals.CertificateCheckBoundHeight = Globals.SlashableMessageV2Height = long.MaxValue;
+                await StartTheChain();
+                var block = NextBlock(Committee.Take(3), null);
+                var signed = block.ConsensusCertificate!.Attestations.First();
+                block.ConsensusCertificate.Attestations.Insert(0, new CasterAttestation
+                    { CasterAddress = signed.CasterAddress, Signature = block.ConsensusCertificate.Attestations.Last().Signature });
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(block));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                var stored = BlockchainData.GetBlockByHeight(block.Height)!;
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(stored));
+                Assert.Equal(signed.Signature, Assert.Single(stored.ConsensusCertificate!.Attestations.Where(a => a.CasterAddress == signed.CasterAddress)).Signature);
+            }
+            finally { (Globals.CertificateCheckBoundHeight, Globals.SlashableMessageV2Height) = prior; }
+        }
+
+        [Fact]
         public async Task AnHonestCertificate_IsTakenAsItWasSent()
         {
             await StartTheChain();

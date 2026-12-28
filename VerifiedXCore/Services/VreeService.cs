@@ -654,6 +654,7 @@ namespace VerifiedXCore.Services
             }
             var storedBefore = CasterMembershipStore.RecordsFrom(record.RecordSeq);
             var wasCaster = Globals.IsBlockCaster;
+            record.KeepSignedElectionFields();
             if (!CasterMembershipStore.AdoptCarried(record, out refusal))
                 return false;
             CasterMembershipService.ReconcileBlockCastersToRecord(record);
@@ -858,6 +859,14 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>In their original order, the entries that count at this block's height.</summary>
+        internal static List<CasterAttestation> CountedEntries(Block block, List<CasterAttestation> entries, int limit)
+        {
+            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, limit, counted);
+            return entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList();
+        }
+
         /// <summary>
         /// The certificate a probe of <paramref name="block"/> carries, or null when it has none to carry. A certificate of at
         /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
@@ -876,10 +885,8 @@ namespace VerifiedXCore.Services
             var entries = certificate.Attestations;
             if (entries.Count > MaxProbeAttestations)
             {
-                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-                ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, MaxProbeAttestations, counted);
-                if (counted.Count == 0) return null;
-                entries = entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(); // an entry that names nobody is none of the counted
+                entries = CountedEntries(block, entries, MaxProbeAttestations);
+                if (entries.Count == 0) return null;
             }
             if (ReferenceEquals(entries, certificate.Attestations) && Sendable(certificate)) return certificate;
 

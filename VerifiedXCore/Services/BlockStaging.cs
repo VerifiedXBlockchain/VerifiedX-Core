@@ -214,6 +214,22 @@ namespace VerifiedXCore.Services
         /// <summary>The longest signature an entry may carry (a signature and its public key are about 190 characters).</summary>
         public const int MaxAttestationSignatureChars = 512;
 
+        /// <summary>Direct validation judges the received list first. If trimming changes it,
+        /// keep the entries that counted, even when an older rule counted a later entry
+        /// for the same address or the committee's entries followed the storage limit.</summary>
+        internal static void TrimStoredCertificate(Block block)
+        {
+            var certificate = block.ConsensusCertificate;
+            if (certificate?.Attestations is not { Count: > 0 } original) return;
+            TrimCertificate(block);
+            if (ReferenceEquals(original, certificate.Attestations) || !ConsensusCertificateVerifier.Required(block)) return;
+
+            var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries);
+            if (counted.Count == 0) return;
+            certificate.Attestations = counted;
+            TrimCertificate(block);
+        }
+
         /// <summary>
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
         /// signature can be, one per address, at most <see cref="MaxCertificateEntries"/>. The certificate is not covered by the block's hash, so whoever passes a block

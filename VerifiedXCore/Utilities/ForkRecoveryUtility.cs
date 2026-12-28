@@ -959,21 +959,18 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlock/{height}";
-                var resp = await client.GetAsync(uri, cts.Token);
-                if (resp.IsSuccessStatusCode)
+                var body = await NodeHttp.GetForShortReplyAsync(uri, default, TimeSpan.FromSeconds(5), NodeHttp.MaxBlockAnswerBytes);
+                if (!string.IsNullOrEmpty(body) && body != "0")
                 {
-                    var body = await resp.Content.ReadAsStringAsync();
-                    if (!string.IsNullOrEmpty(body) && body != "0")
-                    {
-                        var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body, JsonSecurityHelper.PeerObjectSettings);
-                        if (b != null && b.Height == height) return b;
-                    }
+                    var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body, JsonSecurityHelper.PeerObjectSettings);
+                    if (b != null && b.Height == height) return b;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogUtility.Log($"[ForkRecovery] Could not read the block at {height} from the validator API ({ex.GetType().Name}). Trying peers.", "ForkRecovery");
+            }
 
             try
             {

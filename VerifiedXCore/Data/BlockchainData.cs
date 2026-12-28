@@ -858,8 +858,14 @@ namespace VerifiedXCore.Data
                 if (blockCheck != null)
                     throw new BlockNotStoredException(block.Height, $"the store already holds block {blockCheck.Hash} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
+                Services.BlockStaging.TrimStoredCertificate(block);
+
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
+                block.MembershipRecord?.KeepSignedElectionFields();
+                if (block.MembershipRun != null)
+                    foreach (var record in block.MembershipRun)
+                        record?.KeepSignedElectionFields();
                 Services.MembershipChain.WriteRow(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
 

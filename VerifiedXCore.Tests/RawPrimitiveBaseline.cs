@@ -268,7 +268,6 @@ namespace VerifiedXCore.Tests
             ["Utilities/BlockVrf.cs|hex"] = 3,
             ["Utilities/CutOffBodyQuieting.cs|loopback-check"] = 1,
             ["Utilities/ForkRecoveryUtility.cs|json-parse"] = 1,
-            ["Utilities/ForkRecoveryUtility.cs|peer-client"] = 1,
             ["Utilities/FrostFFICheckUtility.cs|json-parse"] = 8,
             ["Utilities/InputValidationHelper.cs|loopback-check"] = 1,
             ["Utilities/JsonSecurityHelper.cs|json-parse"] = 2,
