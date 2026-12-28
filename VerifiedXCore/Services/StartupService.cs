@@ -1890,8 +1890,7 @@ namespace VerifiedXCore.Services
             // BTC deposit balance) for an address the chain says is no longer owner.
             try
             {
-                var v2Contracts = VBTCContractV2.GetAllContracts();
-                if (v2Contracts != null && v2Contracts.Any())
+                if (VBTCContractV2.GetDb()?.Count() > 0)
                 {
                     var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
                     var rAccounts = ReserveAccount.GetReserveAccounts();
@@ -1931,9 +1930,9 @@ namespace VerifiedXCore.Services
                     }
                     catch { }
 
-                    foreach (var v2c in v2Contracts)
+                    foreach (var vaultUid in VBTCContractV2.ContractUids())
                     {
-                        var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(v2c.SmartContractUID);
+                        var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(vaultUid);
                         if (scStateTreiRec == null) continue;
 
                         var ownerLocal = scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress);
@@ -1946,12 +1945,17 @@ namespace VerifiedXCore.Services
                             holdsBalance = localAddrs.Any(a => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, a) > 0);
                         }
 
-                        if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(v2c.SmartContractUID))
+                        if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(vaultUid))
                         {
-                            SmartContractMain.SmartContractData.DeleteSmartContract(v2c.SmartContractUID);
-                            VBTCContractV2.DeleteContract(v2c.SmartContractUID);
+                            SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
+                            VBTCContractV2.DeleteContract(vaultUid);
                         }
-                        // Balance holders / in-flight recipients keep their rows untouched.
+                        else if (VBTCContractV2.GetContract(vaultUid) is { } record && !VBTCContractV2.IsBounded(record))
+                        {
+                            // Pending recipients can keep a record which the owner and ledger backfill will never visit.
+                            VBTCContractV2.KeepBounded(record, scStateTreiRec.OwnerAddress);
+                        }
+                        // Balance holders and pending recipients keep their rows.
                         // (No owner re-sync here: consumers OR the state trei for ownership,
                         // and rewriting OwnerAddress would break owner-keyed lookups for a
                         // wallet that minted, transferred away, and kept a balance.)

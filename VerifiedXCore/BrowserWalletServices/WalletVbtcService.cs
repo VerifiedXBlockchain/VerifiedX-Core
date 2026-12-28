@@ -61,7 +61,7 @@ namespace VerifiedXCore.BrowserWalletServices
                     var contract = VBTCContractV2.GetContract(scState.SmartContractUID);
                     if (contract != null)
                     {
-                        depositAddress = contract.DepositAddress ?? "";
+                        depositAddress = VBTCContractV2.RecordedText(contract.DepositAddress) ?? "";
                         totalBalance = contract.Balance + ledgerBalance;
                     }
                     if (kind.Attested)
@@ -125,7 +125,7 @@ namespace VerifiedXCore.BrowserWalletServices
                         // S3C §1/§5.4 disclosure: surface IsS3C (resolved via state trei so transferees
                         // holding no local record still see it) + the companion back-pointer for grouping.
                         isS3C = Bitcoin.Services.VBTCService.ResolveContractIsS3C(scState.SmartContractUID),
-                        linkedContractUID = contract?.LinkedContractUID
+                        linkedContractUID = VBTCContractV2.RecordedLinkedId(contract?.LinkedContractUID)
                     });
                 }
             }

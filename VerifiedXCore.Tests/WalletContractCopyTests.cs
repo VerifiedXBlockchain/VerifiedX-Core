@@ -816,6 +816,336 @@ namespace VerifiedXCore.Tests
             Assert.Empty(await NFTSearchUtility.Search("zebra"));
         }
 
+        private static async Task<JObject> ReadWalletJson(Microsoft.AspNetCore.Mvc.ControllerBase api, Func<Task> write)
+        {
+            using var output = new MemoryStream();
+            api.ControllerContext.HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            api.Response.Body = output;
+            await write();
+            return JObject.Parse(Encoding.UTF8.GetString(output.ToArray()));
+        }
+
+        private static Task<JObject> ReadAllBalances()
+        {
+            var api = new VerifiedXCore.Controllers.V2Controller();
+            return ReadWalletJson(api, () => api.GetBalances());
+        }
+
+        [Fact]
+        public async Task TheV1WalletList_CutsOldRecordsBeforeTheStartPass_AndContinuesById()
+        {
+            LocalOwner();
+            var db = TokenizedBitcoin.GetDb()!;
+            var ids = Enumerable.Range(0, 67).Select(_ => NewUid()).ToArray();
+            foreach (var uid in ids)
+                db.Insert(new TokenizedBitcoin
+                {
+                    SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture",
+                    TokenName = new string('N', 500), TokenDescription = new string('D', 500), Balance = 5M, IsPublished = true
+                });
+
+            var api = new VerifiedXCore.Bitcoin.Controllers.BTCV2Controller();
+            var complete = await ReadWalletJson(api, () => api.GetTokenizedBTCList());
+            Assert.Equal(ids, complete["TokenizedList"]!["Result"]!.Select(r => (string)r["SmartContractUID"]!));
+            Assert.False(api.Response.Headers.ContainsKey("X-Next"));
+            var answer = await ReadWalletJson(api, () => api.GetTokenizedBTCList(0));
+            var first = (JArray)answer["TokenizedList"]!["Result"]!;
+            Assert.Equal(64, first.Count);
+            Assert.Equal(ids.Take(64), first.Select(r => (string)r["SmartContractUID"]!));
+            Assert.All(first, r =>
+            {
+                Assert.Equal(128, ((string)r["TokenName"]!).Length);
+                Assert.Equal(128, ((string)r["TokenDescription"]!).Length);
+                Assert.Equal(5M, (decimal)r["Balance"]!);
+                Assert.True((bool)r["IsPublished"]!);
+            });
+            Assert.Equal(500, db.FindAll().First().TokenName.Length);
+            var after = long.Parse(api.Response.Headers["X-Next"].ToString());
+            var last = await ReadWalletJson(api, () => api.GetTokenizedBTCList(after));
+            Assert.Equal(ids.Skip(64), last["TokenizedList"]!["Result"]!.Select(r => (string)r["SmartContractUID"]!));
+            Assert.False(api.Response.Headers.ContainsKey("X-Next"));
+        }
+
+        [Fact]
+        public void TheWalletNftList_CutsDisplayTextsAndKeepsIdsInOrder()
+        {
+            LocalOwner();
+            var names = new string('N', 800);
+            var ids = Enumerable.Range(0, 67).Select(_ => NewUid()).ToArray();
+            foreach (var uid in ids)
+            {
+                State(uid, Plain(uid));
+                SmartContractMain.SmartContractData.GetSCs().Insert(new SmartContractMain
+                    { SmartContractUID = uid, Name = names, Description = names, MinterName = names, MinterAddress = Minter });
+            }
+            var api = new VerifiedXCore.Controllers.WalletController();
+            api.ControllerContext.HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            var response = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(api.GetNFTs(_owner, 0));
+            var first = JArray.FromObject(response.Value!);
+            Assert.Equal(64, first.Count);
+            Assert.Equal(ids.Take(64), first.Select(r => (string)r["scUID"]!));
+            Assert.All(first, r =>
+            {
+                Assert.Equal(128, ((string)r["name"]!).Length);
+                Assert.Equal(128, ((string)r["description"]!).Length);
+                Assert.Equal(128, ((string)r["minterName"]!).Length);
+            });
+            var after = long.Parse(api.Response.Headers["X-Next"].ToString());
+            api.Response.Headers.Clear();
+            var last = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(api.GetNFTs(_owner, after));
+            Assert.Equal(ids.Skip(64), JArray.FromObject(last.Value!).Select(r => (string)r["scUID"]!));
+            Assert.False(api.Response.Headers.ContainsKey("X-Next"));
+        }
+
+        [Fact]
+        public void WalletNftPagesResumeByIdWithoutReadingTheEarlierPages()
+        {
+            const long start = 4_500_000_000L;
+            var rows = Enumerable.Range(1, 194).Select(i => new SmartContractStateTrei
+            {
+                Id = start + i, SmartContractUID = "wallet" + i, ContractData = "c",
+                OwnerAddress = i == 64 ? _owner.ToUpperInvariant() : _owner,
+                LastModifiedHeight = 200 - i
+            }).ToList();
+            SmartContractStateTrei.GetSCST().InsertBulk(rows);
+            var expected = rows.Where(r => r.OwnerAddress == _owner).Select(r => r.Id).ToList();
+            var got = new List<long>();
+            var previous = ChangeOrder.RowReadForTests;
+            var reads = 0;
+            ChangeOrder.RowReadForTests = () => reads++;
+            try
+            {
+                long? after = 0;
+                for (var page = 0; page < 3; page++)
+                {
+                    var result = SmartContractStateTrei.GetSmartContractsOwnedByAddress(_owner, after!.Value, out after).ToList();
+                    Assert.Equal(64, result.Count);
+                    got.AddRange(result.Select(r => r.Id));
+                    Assert.Equal(got[^1], after);
+                }
+                reads = 0;
+                var last = SmartContractStateTrei.GetSmartContractsOwnedByAddress(_owner, after!.Value, out var next);
+                got.Add(Assert.Single(last).Id);
+                Assert.Null(next);
+                Assert.Equal(expected, got);
+                // The inclusive range can return the cursor and the final row, then the final row once more.
+                Assert.InRange(reads, 1, 3);
+            }
+            finally { ChangeOrder.RowReadForTests = previous; }
+        }
+
+        [Fact]
+        public async Task TheWalletBalanceList_LimitsTheTokenNameAndIncludesItsDecimals()
+        {
+            LocalOwner();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner, Balance = 1M, Nonce = 0 });
+            var uid = NewUid();
+            var body = VbtcTestContracts.TokenContractData(uid, Minter, 1_000, decimals: 3, tokenName: new string('T', 512));
+            State(uid, body);
+            SmartContractMain.SmartContractData.GetSCs().Insert(SmartContractMain.GenerateSmartContractInMemory(body));
+
+            var api = new VerifiedXCore.Controllers.V2Controller();
+            var answer = await ReadWalletJson(api, () => api.GetBalances());
+            var token = answer.SelectTokens("$..TokenAccounts[*]").Single(t => (string)t["SmartContractUID"]! == uid);
+            Assert.Equal(LedgerIntegrityRules.MaxTokenNameLength, ((string)token["TokenName"]!).Length);
+            Assert.Equal("FXT", (string)token["TokenTicker"]!);
+            Assert.Equal(3, (int)token["DecimalPlaces"]!);
+        }
+
+        [Fact]
+        public async Task TheWalletBalanceScans_ReadTheNextRecordAfterWaitingForTheFirst()
+        {
+            LocalOwner();
+            var tokens = TokenizedBitcoin.GetDb()!;
+            var vaults = VBTCContractV2.GetDb();
+            var a = NewUid();
+            var b = NewUid();
+            foreach (var uid in new[] { a, b })
+            {
+                tokens.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", Balance = 1M });
+                vaults.Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner, DepositAddress = "tb1qfixture", Balance = 1M });
+            }
+            var first = new List<decimal>();
+            await VerifiedXCore.Bitcoin.Bitcoin.CheckTokenizedAddresses(async record =>
+            {
+                first.Add(record.Balance);
+                if (record.SmartContractUID != a) return;
+                await Task.Yield();
+                var changed = tokens.FindOne(x => x.SmartContractUID == b);
+                changed.Balance = 2M;
+                tokens.Update(changed);
+            });
+            Assert.Equal(new[] { 1M, 2M }, first);
+
+            var second = new List<decimal>();
+            await VerifiedXCore.Bitcoin.Services.VBTCService.ScanVBTCV2Balances(async record =>
+            {
+                second.Add(record.Balance);
+                if (record.SmartContractUID == a)
+                {
+                    await Task.Yield();
+                    var changed = vaults.FindOne(x => x.SmartContractUID == b);
+                    changed.Balance = 3M;
+                    vaults.Update(changed);
+                }
+                return record.Balance;
+            });
+            Assert.Equal(new[] { 1M, 3M }, second);
+        }
+
+        [Fact]
+        public async Task TheWalletStart_BoundsTheRecordOfAPendingRecipient()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var owner = AnotherAddress();
+            State(uid, VbtcTestContracts.VaultContractData(uid, owner, "tb1qfixture"), owner);
+            var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+            state.NextOwner = _owner;
+            SmartContractStateTrei.GetSCST().UpdateSafe(state);
+            var vaults = VBTCContractV2.GetDb();
+            vaults.Insert(new VBTCContractV2
+            {
+                SmartContractUID = uid, OwnerAddress = owner, DepositAddress = "tb1qfixture", DKGProof = "legacy",
+                ValidatorAddressesSnapshot = new List<string> { "first", "first", "second" }
+            });
+
+            await StartupService.UpdateSCOwnership();
+
+            var row = Assert.Single(vaults.FindAll());
+            Assert.Equal(owner, row.OwnerAddress);
+            Assert.Null(row.DKGProof);
+            Assert.Equal(new[] { "first", "second" }, row.ValidatorAddressesSnapshot);
+        }
+
+        [Fact]
+        public void TheWalletMenu_ListsOnlyPublishedTokensStillWaitingForAnAddress()
+        {
+            var db = TokenizedBitcoin.GetDb()!;
+            var uid = NewUid();
+            db.Insert(new TokenizedBitcoin { SmartContractUID = uid, IsPublished = true, RBXAddress = _owner, TokenName = new string('n', 150) });
+            db.Insert(new TokenizedBitcoin { SmartContractUID = NewUid(), RBXAddress = _owner });
+            db.Insert(new TokenizedBitcoin { SmartContractUID = NewUid(), IsPublished = true, RBXAddress = _owner, DepositAddress = "has one" });
+            var row = Assert.Single(TokenizedBitcoin.PublishedWithoutAddress());
+            Assert.Equal(uid, row.SmartContractUID);
+            Assert.Equal(TokenizedBitcoin.MaxRecordedNameChars, row.TokenName.Length);
+        }
+
+        [Fact]
+        public void TheWalletScans_CloseTheirReadBetweenRows_AndStopAtTheOriginalEnd()
+        {
+            var db = TokenizedBitcoin.GetDb();
+            var vaults = VBTCContractV2.GetDb();
+            var ids = Enumerable.Range(0, 69).Select(_ => NewUid()).ToArray();
+            foreach (var uid in ids)
+            {
+                db.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "Not for the scan", Balance = 3M });
+                vaults.Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner, DKGProof = "not used" });
+            }
+
+            var seen = new List<string>();
+            foreach (var record in TokenizedBitcoin.Deposits(db))
+            {
+                Assert.Null(record.TokenName);
+                Assert.Equal(3M, record.Balance);
+                seen.Add(record.SmartContractUID);
+                if (seen.Count == 1)
+                    db.Insert(new TokenizedBitcoin { SmartContractUID = NewUid(), RBXAddress = _owner, DepositAddress = "later" });
+                Assert.True(db.Delete(record.Id));
+            }
+            Assert.Equal(ids, seen);
+            Assert.Equal("later", Assert.Single(db.FindAll()).DepositAddress);
+
+            seen.Clear();
+            foreach (var uid in VBTCContractV2.ContractUids())
+            {
+                seen.Add(uid);
+                if (seen.Count == 1) vaults.Insert(new VBTCContractV2 { SmartContractUID = NewUid(), OwnerAddress = _owner });
+                var row = vaults.FindOne(x => x.SmartContractUID == uid);
+                Assert.True(vaults.Delete(row.Id));
+            }
+            Assert.Equal(ids, seen);
+            Assert.Single(vaults.FindAll());
+        }
+
+        [Fact]
+        public void TheWalletScan_WritesOnlyTheBalanceOfTheSameDeposit()
+        {
+            var vaults = VBTCContractV2.GetDb();
+            var uid = NewUid();
+            var id = vaults.Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner, DepositAddress = "first" });
+            var scanned = vaults.FindById(id);
+            var now = vaults.FindById(id);
+            now.OwnerAddress = "other";
+            now.RequiredThreshold = 7;
+            vaults.Update(now);
+            scanned.Balance = 3M;
+            VBTCContractV2.SaveScannedBalance(scanned);
+            now = vaults.FindById(id);
+            Assert.Equal(3M, now.Balance);
+            Assert.Equal("other", now.OwnerAddress);
+            Assert.Equal(7, now.RequiredThreshold);
+            now.DepositAddress = "second";
+            vaults.Update(now);
+            scanned.Balance = 5M;
+            VBTCContractV2.SaveScannedBalance(scanned);
+            Assert.Equal(3M, vaults.FindById(id).Balance);
+        }
+
+        [Fact]
+        public async Task TheWalletBalanceList_ContinuesPastNonTokensAndDoesNotRepeatRealHoldings()
+        {
+            LocalOwner();
+            var ids = Enumerable.Range(0, 66).Select(_ => NewUid()).ToArray();
+            var holdings = ids.Select((uid, i) => new TokenAccount
+            {
+                SmartContractUID = uid, TokenName = new string('n', 240), TokenTicker = new string('t', 40),
+                Balance = i + 1, LockedBalance = 2M, DecimalPlaces = 3
+            }).ToList();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _owner, Balance = 1M, Nonce = 0, TokenAccounts = holdings });
+            var copies = SmartContractMain.SmartContractData.GetSCs();
+            for (var i = 0; i < 65; i++)
+                copies.Insert(new SmartContractMain { SmartContractUID = NewUid(), Name = "plain" });
+            var extra = NewUid();
+            foreach (var uid in new[] { ids[0], extra })
+            {
+                var body = VbtcTestContracts.TokenContractData(uid, Minter, 1_000, decimals: 3, tokenName: "Fixture Token");
+                State(uid, body);
+                copies.Insert(SmartContractMain.GenerateSmartContractInMemory(body));
+            }
+
+            var complete = (await ReadAllBalances()).SelectTokens("$..TokenAccounts[*]").ToList();
+            Assert.Equal(ids.Append(extra), complete.Select(t => (string)t["SmartContractUID"]!));
+            long after = 0;
+            var all = new List<JToken>();
+            for (var i = 0; i < 4; i++)
+            {
+                var api = new VerifiedXCore.Controllers.V2Controller();
+                var response = await ReadWalletJson(api, () => api.GetBalances(after));
+                var page = response.SelectTokens("$..TokenAccounts[*]").ToList();
+                if (i == 0)
+                {
+                    Assert.Equal(ids.Length, page.Count);
+                    // A holding added after the first answer must not shift the continuation over wallet copies.
+                    var account = StateData.GetSpecificAccountStateTrei(_owner)!;
+                    account.TokenAccounts.Insert(0, new TokenAccount { SmartContractUID = NewUid(), Balance = 4M });
+                    StateData.GetAccountStateTrei().UpdateSafe(account);
+                }
+                all.AddRange(page);
+                if (!api.Response.Headers.TryGetValue("X-Next", out var next)) break;
+                Assert.NotEqual(after, long.Parse(next.ToString()));
+                after = long.Parse(next.ToString());
+                Assert.True(i < 3);
+            }
+            Assert.Equal(ids.Append(extra), all.Select(t => (string)t["SmartContractUID"]!));
+            Assert.Equal(1M, (decimal)all[0]["Balance"]!);
+            Assert.Equal(2M, (decimal)all[0]["LockedBalance"]!);
+            Assert.Equal(3, (int)all[0]["DecimalPlaces"]!);
+            Assert.Equal(0M, (decimal)all[^1]["Balance"]!);
+            Assert.Equal(LedgerIntegrityRules.MaxTokenNameLength, ((string)all[0]["TokenName"]!).Length);
+            Assert.Equal(LedgerIntegrityRules.MaxTokenTickerLength, ((string)all[0]["TokenTicker"]!).Length);
+        }
+
         [Fact]
         public async Task TheBalancesRoute_StillShowsATokenOfACopyHeldHere()
         {
@@ -826,7 +1156,7 @@ namespace VerifiedXCore.Tests
             State(uid, body);
             SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body), null);
 
-            var answer = JObject.Parse(await new VerifiedXCore.Controllers.V2Controller().GetBalances());
+            var answer = await ReadAllBalances();
 
             var token = answer.SelectTokens("$..TokenAccounts[*]").Single(t => (string)t["SmartContractUID"]! == uid);
             Assert.Equal("Fixture Token", (string)token["TokenName"]!);
@@ -1859,7 +2189,7 @@ namespace VerifiedXCore.Tests
                 .Invoke(null, new object[] { SmartContractMain.SmartContractData.GetSmartContract(uid)! });
             Assert.True(KeepsNoTexts(Assert.Single(Copies())));
 
-            var answer = JObject.Parse(await new VerifiedXCore.Controllers.V2Controller().GetBalances());
+            var answer = await ReadAllBalances();
 
             var token = answer.SelectTokens("$..TokenAccounts[*]").Single(t => (string)t["SmartContractUID"]! == uid);
             Assert.Equal("Fixture Token", (string)token["TokenName"]!);

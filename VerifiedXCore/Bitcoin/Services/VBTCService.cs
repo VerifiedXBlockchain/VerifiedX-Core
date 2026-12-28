@@ -1005,7 +1005,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and update the local Balance field. Called on startup and periodically.
         /// Mirrors the v1 pattern where the owner scans their own deposit address.
         /// </summary>
-        public static async Task ScanVBTCV2Balances()
+        public static Task ScanVBTCV2Balances() => ScanVBTCV2Balances(ScanSingleContractBalance);
+
+        internal static async Task ScanVBTCV2Balances(Func<VBTCContractV2, Task<decimal>> scan)
         {
             try
             {
@@ -1022,15 +1024,13 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (!allAddresses.Any()) return;
 
-                foreach (var address in allAddresses)
+                var owners = allAddresses.ToHashSet(StringComparer.Ordinal);
+                var records = VBTCContractV2.GetDb();
+                foreach (var id in VerifiedXCore.Data.WalletRecordPage.ScanIds(records))
                 {
-                    var contracts = VBTCContractV2.GetContractsByOwner(address);
-                    if (contracts == null || !contracts.Any()) continue;
-
-                    foreach (var contract in contracts)
-                    {
-                        await ScanSingleContractBalance(contract);
-                    }
+                    var record = records.FindById(id);
+                    if (record != null && owners.Contains(record.OwnerAddress))
+                        await scan(record);
                 }
             }
             catch (Exception ex)

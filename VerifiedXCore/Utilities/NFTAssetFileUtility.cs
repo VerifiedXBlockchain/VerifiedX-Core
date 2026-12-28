@@ -207,14 +207,10 @@ namespace VerifiedXCore.Utilities
         {
             try
             {
-                var contracts = Bitcoin.Models.VBTCContractV2.GetAllContracts();
-                if (contracts == null)
-                    return;
-
-                foreach (var contract in contracts)
+                foreach (var uid in Bitcoin.Models.VBTCContractV2.ContractUids())
                 {
-                    if (!string.IsNullOrWhiteSpace(contract.SmartContractUID))
-                        await AssociateDefaultVBTCLogo(contract.SmartContractUID);
+                    if (!string.IsNullOrWhiteSpace(uid))
+                        await AssociateDefaultVBTCLogo(uid);
                 }
             }
             catch (Exception ex)
