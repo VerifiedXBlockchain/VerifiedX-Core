@@ -162,20 +162,17 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Every elector surveys and takes its turn of the loop, every twenty seconds of the stall from <paramref name="from"/> to <paramref name="to"/>, until
-        /// one of them has another rung ratified. It tells those <paramref name="told"/> lets it tell; what a node passes on in a survey gets to
+        /// one of them has another rung ratified, whether it has a place in it or not. It tells those <paramref name="told"/> lets it tell; what a node passes on in a survey gets to
         /// everyone. Those of <paramref name="silent"/> do nothing, and those of <see cref="_off"/> do not answer either. The record and when it was, null without one.
         /// </summary>
         private async Task<(CasterMembershipRecord Record, long At)?> NextElected(long from, long to, Func<int, bool>? told = null, params int[] silent)
         {
             var known = _own.Values.SelectMany(n => n.Records.Select(r => r.RecordHash).Concat(n.Seen["_ratifiedNoted"].Select(e => (string)e.Key))).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
-            using var nodes = new OwnNodes(this, host.CreateHandler(), silent.ToHashSet());
-            var (handler, factory, get) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet);
-            (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
-            try
+            (CasterMembershipRecord, long)? next = null;
+            await OverHttp(silent, async host =>
             {
                 TurnOf(9, second: 200);                                                              // all stand on one block: no turns
-                for (var stood = from; stood <= to; stood += 20)
+                for (var stood = from; stood <= to && next == null; stood += 20)
                 {
                     StoodFor(stood);
                     CasterMembershipRecord? elected = null;
@@ -186,13 +183,24 @@ namespace VerifiedXCore.Tests
                         await At(i, async () =>
                         {
                             await VreeService.TickAsync();
-                            elected = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => VreeElection.IsElectionRecord(r) && !known.Contains(r.RecordHash));
+                            elected = CasterMembershipStore.GetSince(-1).Concat(_announced.Select(a => JsonConvert.DeserializeObject<CasterMembershipRecord>(a.Json)!))
+                                .FirstOrDefault(r => VreeElection.IsElectionRecord(r) && !known.Contains(r.RecordHash));
                         });
                     await Deliver(host, told ?? (_ => true));
-                    if (elected != null) return (elected, stood);
+                    if (elected != null) next = (elected, stood);
                 }
-                return null;
-            }
+            });
+            return next;
+        }
+
+        /// <summary>Runs <paramref name="act"/> while the seats' nodes talk to each other over HTTP, all but those of <paramref name="silent"/>.</summary>
+        private async Task OverHttp(int[] silent, Func<Microsoft.AspNetCore.TestHost.TestServer, Task> act)
+        {
+            using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            using var nodes = new OwnNodes(this, host.CreateHandler(), silent.ToHashSet());
+            var (handler, factory, get) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet);
+            (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
+            try { await act(host); }
             finally { (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (handler, factory, get); }
         }
 
@@ -344,9 +352,11 @@ namespace VerifiedXCore.Tests
             if (later)
             {
                 Assert.Null(await NextElected(630, 630));
-                (record, at) = (await NextElected(1_230, 1_230, told: five.Contains))!.Value;
+                (record, at) = (await NextElected(1_290, 1_290, told: five.Contains))!.Value;
             }
-            var collector = _own.Single(n => !five.Contains(n.Key) && n.Value.Records.Any(r => r.RecordHash == record.RecordHash)).Key;
+            var collector = record.Rung > 0 ? Place(ranked, ranked.IndexOf(VreeElection.CollectorOf(ranked, record.Rung)!))
+                : _own.Single(n => !five.Contains(n.Key) && n.Value.Records.Any(r => r.RecordHash == record.RecordHash)).Key;
+            Assert.DoesNotContain(collector, five);
             Assert.Null(await NextElected(at + 20, at + 60, silent: collector));
             var others = Enumerable.Range(5, 15).Where(i => i != collector).ToList();
             var members = MembersOf(record).Select(s => _seats.IndexOf(s)).Where(i => i != collector).ToList();

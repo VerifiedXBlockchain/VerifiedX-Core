@@ -280,6 +280,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The one candidate that asks the electors for their signatures on later rung <paramref name="rung"/> of scheme 2, null for rung 0. A later rung can be any of
+        /// many records, by whom it replaces, and an elector signs one of them only: whoever asks first with a list of its own has that signature, and nobody else gets it.
+        /// So nobody but this one is answered (VreeService.SignRung). One that does not collect, or asks for a rung of no use, costs its own rung: the next has
+        /// another one a minute later. The candidates below the first five in turn, and for every third rung one of the first five, as those are often the ones that are down.
+        /// Where fewer than three are below them, all in turn from there: those few may be down as well, and would have two rungs of three.
+        /// </summary>
+        public static string? CollectorOf(IReadOnlyList<string> ranked, int rung)
+        {
+            if (rung <= 0 || ranked.Count == 0) return null;
+            var below = ranked.Count - RungSize;
+            if (below < 3) return ranked[(RungSize - 1 + rung % ranked.Count) % ranked.Count];
+            return rung % 3 == 0 ? ranked[(rung / 3 - 1) % RungSize] : ranked[RungSize + (rung - rung / 3 - 1) % below];
+        }
+
+        /// <summary>
         /// The candidates a probe found down at the tip: no answer, an answer at another height, or one silenced past the tip
         /// (it would sit seated and sign nothing, as a restarted node under its floor does). A member of a rung of this
         /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>); its word
@@ -880,6 +895,9 @@ namespace VerifiedXCore.Services
 
             /// <summary>Whether rung <paramref name="rung"/> of this election is under scheme 2.</summary>
             public bool ReplacesUnreachable(int rung) => VreeElection.ReplacesUnreachable(EffectiveFor(Math.Max(rung, 0)));
+
+            /// <summary>The one that collects rung <paramref name="rung"/> (<see cref="VreeElection.CollectorOf"/>), or null where the rung is one record only, the same for whoever asks.</summary>
+            public string? CollectorOf(int rung) => ReplacesUnreachable(rung) ? VreeElection.CollectorOf(Epoch.Ranked, rung) : null;
         }
 
         /// <summary>The rung open at a tip age. A rotation's rung 0 is open from the lapse; its later rungs start on the stall clock, one up.</summary>
@@ -1751,7 +1769,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// This node saw a valid ratified record for the election bound to this hash. Each record starts the hold once: replaying an old one must not
-        /// extend it for ever. Nor must one rung after another with the same members: one that seats nobody new starts no hold.
+        /// extend it for ever. Nor must one rung after another with the same members: one that seats nobody new starts no hold, and nor does one whose members
+        /// cannot begin (<see cref="CanBegin"/>). Those that never began could have themselves elected again with one new member at a time. Nor does one that was kept back
+        /// (<see cref="KeptBack"/>), or whoever collected some could show the next as each hold ends.
         /// </summary>
         public static void NoteRatified(string? epochHash, string? recordHash, long? nowUnix = null, CasterMembershipRecord? record = null)
         {
@@ -1764,9 +1784,30 @@ namespace VerifiedXCore.Services
             var members = record?.Casters?.Select(c => c.Address).ToList() ?? new List<string>();
             var seated = _ratifiedNoted.Values.Where(r => r.EpochHash == epochHash).SelectMany(r => r.Members).ToHashSet(StringComparer.Ordinal);
             if (!_ratifiedNoted.TryAdd(recordHash, new Rung(epochHash, now, record?.EffectiveFromHeight ?? -1, record?.Rung ?? 0, members))) return;
-            if (members.Count == 0 || !members.All(seated.Contains)) _ratifiedSeen[epochHash] = now;
+            if (members.Count == 0 || (!members.All(seated.Contains) && CanBegin(record!) && !KeptBack(record!))) _ratifiedSeen[epochHash] = now;
+            else _ratifiedSeen.TryAdd(epochHash, now - RatifiedHoldSeconds);                             // seen, and its hold is over (WithinRatifiedHold)
             if (ElectionNotStarted(record, Globals.LastBlock?.Height ?? -1)) _toPassOn[recordHash] = record!;
         }
+
+        /// <summary>A later rung is collected in the two minutes after it opens (VreeService.RungsToCollect), and signed from the minute before it.</summary>
+        private const int RungsOpen = 3;
+
+        /// <summary>Whether nobody collects this rung any more by this node's stall clock, so it was ratified before and is shown only now.</summary>
+        private static bool KeptBack(CasterMembershipRecord record) =>
+            record.Rung > 0 && record.Rung + RungsOpen <= ClockRungAt(StallSeconds(), record.ChangeType == ScheduledRotationChangeType);
+
+        /// <summary>
+        /// Whether a quorum of these members can make a block, for all this node knows: its own fresh probe did not find so many of them down, those that had their time without
+        /// beginning among them (<see cref="NeverBegan"/>). Without a fresh probe, yes.
+        /// </summary>
+        private static bool CanBegin(CasterMembershipRecord record)
+        {
+            var down = VreeService.FoundDown();
+            return record.Casters.Count(c => !down.Contains(c.Address)) >= ConsensusQuorum.Required(record.Casters.Count);
+        }
+
+        /// <summary>Whether this node saw this very record ratified, held here or not.</summary>
+        internal static bool SawRecord(CasterMembershipRecord record) => _ratifiedNoted.ContainsKey(ConsensusMessageFormatter.NormalizeHash(record.RecordHash));
 
         /// <summary>Whether this node saw a ratified rung of the election <paramref name="epochHash"/> for the block at <paramref name="height"/>, also one it does not hold (<see cref="RatifiedIn"/>): it does not seat this node, and another record has its place.</summary>
         internal static bool SawRatified(string epochHash, long height) =>
@@ -1794,6 +1835,14 @@ namespace VerifiedXCore.Services
             RatifiedIn(record.EpochHash) is { } held && held.EffectiveFromHeight == record.EffectiveFromHeight
                 && held.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal).SetEquals(record.Casters.Select(c => c.Address))
                 && (held.Rung == record.Rung || !_ratifiedNoted.Values.Any(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight && r.Number > held.Rung));
+
+        /// <summary>
+        /// Whether the rung of this election that was seen last has these very members and they have their time to begin still. The collector of a later rung goes by that when it
+        /// has no place in the rung: it holds an earlier one then, or none (<see cref="HoldsSameMembers"/>), and would have the same five ratified again.
+        /// </summary>
+        internal static bool SameMembersHaveTheirTime(CasterMembershipRecord record) =>
+            _ratifiedNoted.Values.Where(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight).MaxBy(r => r.Number) is { } last
+                && TimeUtil.GetTime() - last.At < CommitteeWordSeconds && last.Members.ToHashSet(StringComparer.Ordinal).SetEquals(record.Casters.Select(c => c.Address));
 
         /// <summary>The rungs of this election seen since the last call, each once; those of other elections are dropped.</summary>
         internal static List<CasterMembershipRecord> TakeToPassOn(string epochHash)

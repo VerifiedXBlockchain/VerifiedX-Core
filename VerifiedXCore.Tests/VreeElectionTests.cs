@@ -692,7 +692,7 @@ namespace VerifiedXCore.Tests
         {
             var rung0 = Ratified(0);
             Assert.True(CasterMembershipStore.TryAppend(rung0, out _));
-            StallAt(H, 700);
+            StallAt(H, 580);                                                                         // rung 3 is collected for a few seconds more
             var rung3 = Ratified(3);
             Assert.Equal(rung0.RecordSeq, rung3.RecordSeq);
             Assert.Equal(rung0.PrevRecordHash, rung3.PrevRecordHash);
