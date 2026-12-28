@@ -58,14 +58,14 @@ namespace VerifiedXCore.Services
             if (source == null || source.Epoch >= targetEpoch) return "no justified source below the target";
             var targetHeight = FinalityVote.HeightOf(targetEpoch);
             // The same test counting applies: a voter of the link, its bond held at the target.
-            if (!Finality.Countable(self, Finality.VotersFor(source.Epoch), targetHeight, null)) return "not a voter of this link";
-            var target = BlockchainData.GetBlockByHeight(targetHeight);
+            if (!Finality.Countable(self, Finality.VotersFor(source.Epoch, targetEpoch), targetHeight, null)) return "not a voter of this link";
+            var targetHash = BlockchainData.StoredBlockHashAt(targetHeight);
             var commitment = CheckpointCommitment.At(targetHeight)?.Commitment;
-            if (target == null || string.IsNullOrEmpty(commitment)) return "the checkpoint or its commitment is not held";
+            if (targetHash == null || string.IsNullOrEmpty(commitment)) return "the checkpoint or its commitment is not held";
             var vote = new FinalityVote
             {
                 ChainId = ConsensusMessageFormatter.ChainIdAt(targetHeight), SourceEpoch = source.Epoch, SourceHash = source.Hash.ToLowerInvariant(),
-                TargetEpoch = targetEpoch, TargetHash = target.Hash.ToLowerInvariant(), TargetCommitment = commitment, Voter = self,
+                TargetEpoch = targetEpoch, TargetHash = targetHash.ToLowerInvariant(), TargetCommitment = commitment, Voter = self,
             };
             var (signature, refusal) = FinalityVoteRecord.TrySign(vote, key, publicKey);
             if (signature == null) return $"not signed: {refusal}";

@@ -2055,6 +2055,14 @@ namespace VerifiedXCore.Data
                                 LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {namesLockNotDrawn}", "TransactionData.ProcessTxPool()");
                             }
 
+                            // Nor the cancellation of a withdrawal this validator signed a Bitcoin payment for that may still confirm: refunded
+                            // for it, the withdrawal would be paid as well. Another validator's block that carries it stays valid.
+                            if (!reject && VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
+                            {
+                                reject = true;
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {signedFor}", "TransactionData.ProcessTxPool()");
+                            }
+
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====
                             // For EXIT_TO_BTC transactions, check if:
                             // (a) BaseBurnTxHash already exists on-chain → stale, evict
@@ -2459,7 +2467,8 @@ namespace VerifiedXCore.Data
             var kept = DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
             // Draw among the approvals that survived the other passes. A refusal spends neither a withdrawal
             // nor its share of the text allowance. Settle gives the space back before the next refill.
-            return BlockWithdrawalCap.WithinPool(kept, (Globals.LastBlock?.Height ?? 0) + 1);
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            return BlockWriteLimit.WithinPool(BlockWithdrawalCap.WithinPool(kept, next), next);
         }
 
         /// <summary>

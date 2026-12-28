@@ -538,12 +538,16 @@ namespace VerifiedXCore.Utilities
 
 
             /// <param name="seed">What the rest lane's turns start from (<see cref="TakeInTurns"/>): the previous block's hash.</param>
-            /// <param name="assumeApproved">Only for the size preview. A proposal counts withdrawals in TransactionData.ClosingPasses.</param>
+            /// <param name="assumeApproved">Only for the size preview. A proposal counts withdrawals and writes in TransactionData.ClosingPasses.</param>
             public BlockCut(List<Transaction> mempoolTxs, string? seed = null, bool assumeApproved = false)
             {
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
-                if (assumeApproved) eligible = BlockWithdrawalCap.WithinPool(eligible, next);
+                if (assumeApproved)
+                {
+                    eligible = BlockWithdrawalCap.WithinPool(eligible, next);
+                    eligible = BlockWriteLimit.WithinPool(eligible, next);
+                }
                 // Every route into priority uses the same rule, including evidence and attestations.
                 // Select evidence once, preserving its per-offence, count and byte limits in either lane.
                 var priority = new List<Transaction>();

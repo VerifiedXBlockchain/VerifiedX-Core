@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
             SeatsStartAtTheGate();
             await ApplyThrough(621);
             Assert.True(Finality.Checkpoint(60)!.Final);
-            Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60));
+            Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60, 61));
 
             var votes = _seats.Take(3).Select(s => Vote(s, 60, 61)).ToArray();
             Assert.Null(Finality.Refusal(Carried(votes), 622));
@@ -57,7 +57,7 @@ namespace VerifiedXCore.Tests
         {
             // The usual layout: the set at the gate is the one taken at the change point below it, never a later one.
             await ApplyThrough(621);
-            Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60));
+            Assert.Equal(_seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60, 61));
             Assert.Equal(500, ValidatorSeats.SetForCheckpoint(600)!.ChangePointHeight);
         }
     }

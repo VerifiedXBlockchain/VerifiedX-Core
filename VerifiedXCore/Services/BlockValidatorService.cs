@@ -2351,6 +2351,19 @@ namespace VerifiedXCore.Services
 
                     }
 
+                    // A recovery (Globals.BlockWriteLimitHeight) ended in this block: what it moved since its own leaves the reserve's wallet and comes to the recovery address's.
+                    foreach (var (recoveredFrom, recoveredTo) in StateData.RecoveriesEndedIn(block.Height))
+                    {
+                        try
+                        {
+                            if (ReserveAccount.GetReserveAccountSingle(recoveredFrom) != null)
+                                await WalletContractWork.RunAsync(recoveredFrom, StartupService.UpdateSCOwnership);
+                            if (AccountData.GetSingleAccount(recoveredTo) != null || ReserveAccount.GetReserveAccountSingle(recoveredTo) != null)
+                                await WalletContractWork.RunAsync(recoveredTo, () => AccountData.RestoreSmartContractsForAddress(recoveredTo));
+                        }
+                        catch (Exception ex) { ErrorLogUtility.LogError($"The contracts recovered to {recoveredTo} were not added to this wallet: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
+                    }
+
                     // Auto-detect shielded notes for local wallets in real-time
                     try
                     {

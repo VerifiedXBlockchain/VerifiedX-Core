@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
                 SeatRows(400);
                 await ApplyThrough(621);
                 await Apply(622, VotesTx(Vote(_seats[0], 60, 61), Vote(_seats[1], 60, 61)));
-                Assert.Equal(4, Finality.VotersFor(60).Count);
+                Assert.Equal(4, Finality.VotersFor(60, 61).Count);
 
                 ValidatorSeats.OnBlockStart(10_500); // a change point, finality stalled since epoch 60
                 Assert.Equal(SeatState.Seat, ValidatorSeats.Row(_seats[0].Address)!.State);
@@ -62,8 +62,8 @@ namespace VerifiedXCore.Tests
                 var silent = ValidatorSeats.Row(_seats[2].Address)!;
                 Assert.Equal(SeatState.Suspended, silent.State);
                 Assert.True(silent.SuspendedForFinality);
-                Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
-                Assert.Equal(2, Finality.Need(Finality.VotersFor(60).Count));
+                Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60, 61).OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(2, Finality.Need(Finality.VotersFor(60, 61).Count));
             }
             finally { (Globals.FinalityEnforceHeight, Globals.SeatSuspendBlocks) = prior; }
         }
@@ -90,14 +90,14 @@ namespace VerifiedXCore.Tests
             {
                 // While finality is only recorded, the voters are the set as it was.
                 Globals.FinalityEnforceHeight = long.MaxValue;
-                Assert.Equal(4, Finality.VotersFor(60).Count);
+                Assert.Equal(4, Finality.VotersFor(60, 61).Count);
                 Globals.FinalityEnforceHeight = 600;
-                Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60).OrderBy(a => a, StringComparer.Ordinal));
+                Assert.Equal(new[] { _seats[0].Address, _seats[1].Address }.OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(60, 61).OrderBy(a => a, StringComparer.Ordinal));
                 // Judged by the height being judged, not the source's: a source from before the gate, an outage that began
                 // then, still recovers once blocks are judged past the gate; blocks judged before it keep the old set.
                 Globals.FinalityEnforceHeight = 700;
-                Assert.Equal(4, Finality.VotersFor(60, null, 699).Count);
-                Assert.Equal(2, Finality.VotersFor(60, null, 700).Count);
+                Assert.Equal(4, Finality.VotersFor(60, 61, null, 699).Count);
+                Assert.Equal(2, Finality.VotersFor(60, 61, null, 700).Count);
             }
             finally { Globals.FinalityEnforceHeight = prior; }
         }

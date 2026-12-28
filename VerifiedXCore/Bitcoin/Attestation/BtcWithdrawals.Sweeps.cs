@@ -138,7 +138,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return default;
             if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return default;
             // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
-            return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db));
+            // So does what the vault's held withdrawals wait for count in both.
+            return new VaultShortfall(owner, BtcVaultKeys.BackingSats(scUID, db) + HeldForBookingSats(scUID, vfxHeight, db));
         }
 
         /// <summary>The sats the vault holds less than it owes, as payments fixed or settled at <paramref name="vfxHeight"/> share it; 0 when none is shared.</summary>
@@ -179,7 +180,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // same figure without either, which are read from the vault's coins (its recent ones, and every free one of a vault with a
             // replaced key) and were read again after each withdrawal a block fixed.
             if (withYoungCoins && withSweepFees)
-                return BtcVaultKeys.BackingSats(state.SmartContractUID) / BtcAttestBalance.SatsPerBtc
+                return (BtcVaultKeys.BackingSats(state.SmartContractUID) + HeldForBookingSats(state.SmartContractUID, height, db)) / BtcAttestBalance.SatsPerBtc
                        + VBTCService.GetOwnerLedgerBalance(state, state.OwnerAddress, height, feesFromHeight: -1) + BtcAttestBalance.OwedBackBtc(scUID, db);
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)

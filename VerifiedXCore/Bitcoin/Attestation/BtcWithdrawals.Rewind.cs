@@ -81,16 +81,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcAttestStore.SaveWithdrawal(row, db);
                 // Its other coins are held for it again; the coins this rewind frees are held by SetHolders below.
                 foreach (var o in revived.SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).Where(o => !unspent.Contains(o)))
-                {
-                    var coin = BtcAttestStore.Coin(o, db)!;
-                    var next = Copy(coin);
-                    if (coin.Status == VaultCoinStatus.Pinned && coin.PinnedToRef != null && coin.PinnedToRef != row.Ref)
-                        next.AlsoPinnedTo = (coin.AlsoPinnedTo ?? new List<string>()).Where(r => r != row.Ref).Append(row.Ref).ToList();
-                    else { next.Status = VaultCoinStatus.Pinned; next.PinnedToRef = row.Ref; }
-                    BtcAttestStore.SaveCoin(next, coin, db);
-                }
+                    HoldAgain(BtcAttestStore.Coin(o, db)!, row.Ref, db);
                 ErrorLogUtility.LogError($"Bitcoin rewind to {bitcoinHeight}: the spend that voided the part of bridge exit {row.ExitBurnHash} on {row.SmartContractUID} is gone; its earlier transaction is its payment again.", "BtcWithdrawals.TakeBack()");
             }
+        }
+
+        /// <summary>A coin that was not spent is held for a row whose transactions count again, beside whoever holds it now.</summary>
+        private static void HoldAgain(VaultCoinRow coin, string reference, LiteDatabase? db)
+        {
+            var next = Copy(coin);
+            if (coin.Status == VaultCoinStatus.Pinned && coin.PinnedToRef != null && coin.PinnedToRef != reference)
+                next.AlsoPinnedTo = (coin.AlsoPinnedTo ?? new List<string>()).Where(r => r != reference).Append(reference).ToList();
+            else if (coin.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) { next.Status = VaultCoinStatus.Pinned; next.PinnedToRef = reference; }
+            else AddHolder(next, reference); // it is not there now (orphaned), or frozen: held for the row again once it is back
+            BtcAttestStore.SaveCoin(next, coin, db);
+        }
+
+        /// <summary>Adds a row to those recorded on a coin.</summary>
+        private static void AddHolder(VaultCoinRow coin, string reference)
+        {
+            if (RefsOn(coin).Contains(reference, StringComparer.Ordinal)) return;
+            if (coin.PinnedToRef == null) coin.PinnedToRef = reference;
+            else coin.AlsoPinnedTo = (coin.AlsoPinnedTo ?? new List<string>()).Append(reference).ToList();
         }
 
         private static void TakeBack(long bitcoinHeight, Transaction rewind, long vfxHeight, LiteDatabase? db)
@@ -101,19 +113,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // Completions that rested on an orphaned block.
             var completed = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
-            var settled = new Dictionary<string, VaultWithdrawalRow?>(StringComparer.Ordinal); // by reference, as first read: nothing is written until all are found; null: not a settled one
+            var held = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal); // withdrawals held for a payment's booking, whose payment is dropped
+            var settled = new Dictionary<string, VaultWithdrawalRow?>(StringComparer.Ordinal); // by reference, as first read: nothing is written until all are found; null: neither settled nor held
             foreach (var coin in touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight && c.PinnedToRef != null))
             {
                 foreach (var reference in RefsOn(coin)) // after a takeover the one that was paid need not be the first
                 {
                     if (!settled.TryGetValue(reference, out var row))
-                        settled[reference] = row = BtcAttestStore.Withdrawal(reference, db) is { State: VaultWithdrawalState.Settled } read ? read : null;
-                    if (row != null && row.SettledTxid == coin.SpentByTxid)
+                        settled[reference] = row = BtcAttestStore.Withdrawal(reference, db) is { State: VaultWithdrawalState.Settled or VaultWithdrawalState.Held } read ? read : null;
+                    if (row?.State == VaultWithdrawalState.Settled && row.SettledTxid == coin.SpentByTxid)
                         completed[row.Ref] = row;
+                    if (row?.State == VaultWithdrawalState.Held && row.HeldForTxid == coin.SpentByTxid)
+                        held[row.Ref] = row;
                 }
             }
             foreach (var row in completed.Values)
                 Unsettle(row, bitcoinHeight, rewind, db);
+            if (held.Count > 0)
+            {
+                var byOutpoint = touched.ToDictionary(c => c.Outpoint, StringComparer.Ordinal);
+                var unspent = touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight).Select(c => c.Outpoint).ToHashSet(StringComparer.Ordinal);
+                foreach (var row in held.Values)
+                    ReopenHeld(row, byOutpoint, unspent, bitcoinHeight, db);
+            }
 
             ReviveVoidedExitParts(touched, bitcoinHeight, db);
             DropPaymentsAbove(bitcoinHeight, db); // kept payments confirmed in the dropped blocks (payment attribution)
@@ -129,15 +151,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     next.SpentByTxid = null;
                     next.SpentInHeight = 0;
                 }
-                var held = SetHolders(next, db); // the withdrawals still to be paid by a transaction that spends it
+                var isHeld = SetHolders(next, db); // the withdrawals still to be paid by a transaction that spends it
                 if (coin.CreatedInHeight > bitcoinHeight)
                 {
                     next.Status = VaultCoinStatus.Orphaned;          // a transaction pinned on it stays pinned on it
                 }
                 else if (wasSpentAbove)
                 {
-                    next.Status = held ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
-                    if (!held && coin.PinnedToRef != null)
+                    next.Status = isHeld ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
+                    if (!isHeld && coin.PinnedToRef != null)
                         ErrorLogUtility.LogError($"Bitcoin rewind to {bitcoinHeight}: coin {coin.Outpoint} of vault {coin.SmartContractUID} was spent by {coin.SpentByTxid} in a block Bitcoin no longer contains, which had closed {string.Join(", ", RefsOn(coin))}. That stays closed; the coin is free again. A transaction once pinned for it can confirm now.",
                             "BtcWithdrawals.OnRewind()");
                 }

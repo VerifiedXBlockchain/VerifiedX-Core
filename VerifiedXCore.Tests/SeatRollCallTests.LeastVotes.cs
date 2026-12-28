@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
             const long old = 150;                                                                 // final while the first four were out
             var target = Finality.LastFinal()!.Epoch + 3;
             await RunTerm(withoutSecond, new List<Seat>(), Voting.Stopped, 63, Opens(target));
-            Assert.Equal(bad.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(old));
+            Assert.Equal(bad.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(old, old + 1));
             Globals.FinalityLeastVotesHeight = Opens(target) + (rule ? 0 : 1);
             await CarryVotesFrom(oldSource ? old : Finality.LastJustified()!.Epoch, target, bad, count: oldSource && !rule);
         }
@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             Assert.True(dishonest * 3 < now.Count);
 
             const long old = 100;
-            Assert.Equal(bad.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(old));
+            Assert.Equal(bad.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal), Finality.VotersFor(old, old + 1));
             var target = Finality.LastFinal()!.Epoch + 3;
             await RunTerm(now, new List<Seat>(), Voting.Stopped, 63, Opens(target));
             await CarryVotesFrom(old, target, bad, count: !rule, sameState);
@@ -166,7 +166,7 @@ namespace VerifiedXCore.Tests
                 DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection).Update(set);
             }
             ResetCaches();
-            var quorum = Finality.QuorumFor(60, 1_211);
+            var quorum = Finality.QuorumFor(60, 61, 1_211);
             Assert.Equal((voters, need), (quorum.Voters.Count, quorum.Need));
         }
 
@@ -207,7 +207,7 @@ namespace VerifiedXCore.Tests
             var blamed = false;
             await RunCommittee(Opens(75), _ => _seats.Skip(1).Take(5), (_, votes, tip) => votes.Where(v => !hides.Contains(v.Vote.Voter)).Select(v => (v, tip + 2)),
                 tip => blamed |= Finality.JudgeCensorship(tip) != null, s => hides.Contains(s.Address) ? 7 : 0);
-            Assert.Equal((5, 11), (Finality.VotersFor(Finality.LastJustified()!.Epoch).Count, ValidatorSeats.SetInForceAt(Globals.LastBlock.Height)!.Reference));
+            Assert.Equal((5, 11), (Finality.VotersFor(Finality.LastJustified()!.Epoch, FinalityVoteService.TargetEpochAt(Globals.LastBlock.Height)).Count, ValidatorSeats.SetInForceAt(Globals.LastBlock.Height)!.Reference));
             Assert.Equal(!rule, blamed);
             var (source, tip) = (Finality.LastJustified()!.Epoch, Globals.LastBlock.Height);
             var hidden = _seats.Skip(1).Take(3).Select(s => Vote(s, source, 73).Vote).ToList();

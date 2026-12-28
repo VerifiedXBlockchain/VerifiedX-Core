@@ -150,7 +150,8 @@ namespace VerifiedXCore.Services
 
                     case TransactionType.VBTC_V2_PAYMENT_BOOKED:
                     {
-                        // A booking debits its booked request's requester on the vault it names, as the request would.
+                        // A booking debits its booked request's requester on the vault it names, as the request would; one of a request
+                        // on the chain only when that was refunded.
                         if (Bitcoin.Attestation.BtcPaymentBooking.Active(judged)
                             && Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _) && booking != null
                             && Bitcoin.Attestation.BtcPaymentBooking.DebitOf(booking) is { } booked)

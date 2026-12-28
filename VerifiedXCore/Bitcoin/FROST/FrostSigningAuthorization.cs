@@ -781,10 +781,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// An exit's EXIT_TO_BTC waits for the same depth as a withdrawal request: a reorg that drops it after its Bitcoin
         /// is signed has the FAIL and re-exit pay the same burn again from another vault. An exit recorded before
-        /// ExitVfxHeight was kept has no height and is judged by the rest of the rules.
+        /// ExitVfxHeight was kept has no height and is judged by the rest of the rules. Nor is one signed while a refund of its
+        /// burn is held over a rewind.
         /// </summary>
         internal static string? ExitNotSettled(VBTCBridgeBtcExitState exit) =>
-            RequestNotSettled(exit.ExitTxHash, exit.ExitVfxHeight, Globals.LastBlock?.Height ?? -1, BlockHoldsRequest);
+            SignedRequestCarry.GivenBackRefusal(exit.BaseBurnTxHash) ?? RequestNotSettled(exit.ExitTxHash, exit.ExitVfxHeight, Globals.LastBlock?.Height ?? -1, BlockHoldsRequest);
 
         /// <summary>
         /// Bridge exit signings use a synthetic reference "btcexit_{burnHash[..16]}_{scUID[..8]}"

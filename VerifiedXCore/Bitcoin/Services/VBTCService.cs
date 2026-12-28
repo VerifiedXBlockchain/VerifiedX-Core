@@ -144,7 +144,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     CancellationPending = watched == null && VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID),
                     Attested = watched != null,
                     AttestedState = watched?.State.ToString(),
-                    BitcoinTxid = watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
+                    BitcoinTxid = watched?.State == Attestation.VaultWithdrawalState.Held ? null : watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
                 });
             }
             return (total, expired, requests);
@@ -3563,6 +3563,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(cancelTx);
                 if (result.Item1)
                 {
+                    // A validator does not take the cancellation of a withdrawal it signed a payment for: said here, not after it was sent.
+                    if (VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(cancelTx) is { } signedFor) return (false, signedFor);
                     await TransactionData.AddTxToWallet(cancelTx, true);
                     await AccountData.UpdateLocalBalance(requestorAddress, cancelTx.Fee + cancelTx.Amount);
                     await TransactionData.AddToPool(cancelTx);

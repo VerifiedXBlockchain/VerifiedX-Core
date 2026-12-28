@@ -752,24 +752,33 @@ namespace VerifiedXCore.Tests
             var running = 0;
             using var stop = new CancellationTokenSource();
             using var sampling = new ManualResetEventSlim(false);
-            var sampler = Task.Run(() =>
+            var sampler = Task.Factory.StartNew(() =>
             {
+                // Back-to-back full collections can leave the reader almost no time to advance.
+                // Give it a turn between collections, on a separate thread from the sampler.
                 while (!stop.IsCancellationRequested)
                 {
                     peak = Math.Max(peak, GC.GetTotalMemory(true));
                     if (Volatile.Read(ref running) == 1) Interlocked.Increment(ref samples);
                     sampling.Set();
+                    if (stop.Token.WaitHandle.WaitOne(2)) break;
                 }
-            });
-            Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
-            Volatile.Write(ref running, 1);
-            var result = await run();
-            Volatile.Write(ref running, 0);
-            stop.Cancel();
-            await sampler;
-            // Samples taken while it ran (each after a full collection): enough that a pass holding every copy is seen holding
-            // most of them.
-            Assert.True(samples >= 3, $"only {samples} samples while it ran");
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            T result;
+            try
+            {
+                Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
+                Volatile.Write(ref running, 1);
+                result = await run();
+            }
+            finally
+            {
+                Volatile.Write(ref running, 0);
+                stop.Cancel();
+                await sampler;
+            }
+            // Count only samples taken during the pass, each after a full collection.
+            Assert.True(samples >= 8, $"only {samples} samples while it ran");
             return (peak - baseline, result);
         }
 
@@ -1150,11 +1159,17 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address, out _)));
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVfxService.GetNFTs(owner.Address)));
                 // Its ownership transfer.
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally
             {
@@ -1642,12 +1657,18 @@ namespace VerifiedXCore.Tests
                 await AccountData.RestoreSmartContractsForAddress(owner.Address);
                 Assert.Equal(1_024, Assert.Single(Copies()).Name.Length);
 
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
 
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
         }

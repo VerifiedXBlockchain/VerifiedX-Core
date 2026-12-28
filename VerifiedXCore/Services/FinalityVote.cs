@@ -203,8 +203,8 @@ namespace VerifiedXCore.Services
 
         private static readonly ConcurrentDictionary<(string Voter, long Target), List<Received>> Votes = new();
 
-        /// <summary>Whether <paramref name="voter"/> is a voter of a link from the source epoch given, as counting reads it. Test seam.</summary>
-        internal static Func<string, long, bool> IsVoter = (voter, sourceEpoch) => Finality.IsVoterOf(voter, sourceEpoch);
+        /// <summary>Whether <paramref name="voter"/> is a voter of the link from the source epoch to the target epoch given, as counting reads it. Test seam.</summary>
+        internal static Func<string, long, long, bool> IsVoter = (voter, sourceEpoch, targetEpoch) => Finality.IsVoterOf(voter, sourceEpoch, targetEpoch);
 
         /// <summary>Takes a received vote, or says why not. "known" when it is already held.</summary>
         public static string? Receive(string? text, string? signature)
@@ -228,7 +228,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(signature) || signature.Length > BlockStaging.MaxAttestationSignatureChars) return "the signature is not the voter's";
             // After the look above: seats pass on votes the others hold already (SeatRollCallService.RelayOnceAsync), and this
             // reads the database.
-            if (!IsVoter(vote.Voter, vote.SourceEpoch)) return "the voter is not one of its link's voters";
+            if (!IsVoter(vote.Voter, vote.SourceEpoch, vote.TargetEpoch)) return "the voter is not one of its link's voters";
             // Verified before anything is kept: a refused vote leaves no entry behind.
             if (!SignatureService.VerifySignature(vote.Voter, vote.Text, signature)) return "the signature is not the voter's";
             var held = Votes.GetOrAdd(key, _ => new List<Received>());
