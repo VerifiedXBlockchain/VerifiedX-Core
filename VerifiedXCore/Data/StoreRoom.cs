@@ -28,7 +28,7 @@ namespace VerifiedXCore.Data
     /// What this node does with neither around it asks the store as it always did.
     /// This node's own handling: no block or transaction means anything else by it.
     /// </summary>
-    internal sealed class StoreRoom : ILiteEngine
+    internal sealed class StoreRoom : ILiteEngine, ILogWait
     {
         /// <summary>How many of a store's hundred rooms requests take. (Tests lower it.)</summary>
         internal static int MostOfRequests = 75;
@@ -422,6 +422,7 @@ namespace VerifiedXCore.Data
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
+        public void WaitForLog() => ((ILogWait)_store).WaitForLog();
         public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
         public void Dispose() => _store.Dispose();
     }

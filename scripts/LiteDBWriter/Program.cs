@@ -1,0 +1,190 @@
+using System.Security.Cryptography;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using static Mono.Cecil.Cil.OpCodes;
+
+// Bind the two types in LogWriter.cs to the shipped queue. Keep Core's existing lock, WAL
+// and buffer implementations, its page writer, and the exact Stream.FlushToDisk extension.
+const string original = "568896CEF8550BC34B2A815DF326A3B900DA4938EF314D899FC7C55DF1A07CDF";
+if (args.Length != 2) throw new ArgumentException("Supply the previous LiteDB.dll and a separate output file.");
+var input = File.ReadAllBytes(args[0]);
+if (Convert.ToHexString(SHA256.HashData(input)) != original)
+    throw new InvalidDataException("Expected the shipped LiteDB 5.0.15 with full-size buffers.");
+
+using var module = ModuleDefinition.ReadModule(new MemoryStream(input));
+using var source = ModuleDefinition.ReadModule(typeof(Program).Assembly.Location);
+var writer = Include("LiteDB.Engine.LogWriter");
+var wait = Include("LiteDB.Engine.ILogWait");
+var queue = module.GetType("LiteDB.Engine.DiskWriterQueue");
+var disk = module.GetType("LiteDB.Engine.DiskService");
+var engine = module.GetType("LiteDB.Engine.LiteEngine");
+var database = module.GetType("LiteDB.LiteDatabase");
+
+var drain = Method(queue, "ExecuteQueue");
+var dequeue = Call(drain, "TryDequeue");
+var flush = Call(drain, "FlushToDisk");
+var ensure = Call(Method(queue, "EnqueuePage"), "ENSURE");
+var page = drain.Body.Variables.Single(v => v.VariableType.Name == "PageBuffer");
+var log = new FieldDefinition("_writer", FieldAttributes.Private | FieldAttributes.InitOnly, writer);
+queue.Fields.Remove(Field(queue, "_task"));
+queue.Fields.Remove(Field(queue, "_running"));
+queue.Fields.Add(log);
+
+// Bind the existing page operations as callbacks. Only the writer dequeues.
+var il = Replace(drain);
+drain.Body.Variables.Add(page);
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, Field(queue, "_queue"));
+il.Emit(Ldloca, page);
+il.Emit(Callvirt, dequeue);
+il.Emit(Ldstr, "missing queued log page");
+il.Emit(OpCodes.Call, ensure);
+il.Emit(Ldarg_0);
+il.Emit(Ldloc, page);
+il.Emit(OpCodes.Call, Method(queue, "WritePageToStream"));
+il.Emit(Ret);
+var flushLog = AddVoid(queue, "FlushLog", MethodAttributes.Private);
+il = flushLog.Body.GetILProcessor();
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, Field(queue, "_stream"));
+il.Emit(OpCodes.Call, flush);
+il.Emit(Ret);
+
+var ctor = Method(queue, ".ctor");
+il = ctor.Body.GetILProcessor();
+il.Remove(ctor.Body.Instructions.Single(i => i.OpCode == Ret));
+il.Emit(Ldarg_0);
+var build = Method(writer, ".ctor");
+Bind(il, Method(queue, "get_Length"), build.Parameters[0].ParameterType);
+Bind(il, drain, build.Parameters[1].ParameterType);
+Bind(il, flushLog, build.Parameters[2].ParameterType);
+il.Emit(Newobj, build);
+il.Emit(Stfld, log);
+il.Emit(Ret);
+
+foreach (var name in new[] { "Run", "Wait", "Dispose" })
+{
+    il = Replace(Method(queue, name));
+    il.Emit(Ldarg_0);
+    il.Emit(Ldfld, log);
+    il.Emit(Callvirt, Method(writer, name));
+    il.Emit(Ret);
+}
+
+// Fail before the store increments its log length or makes a page readable.
+var check = AddVoid(queue, "ThrowIfFailed", MethodAttributes.Assembly);
+il = check.Body.GetILProcessor();
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, log);
+il.Emit(Callvirt, Method(writer, "ThrowIfFailed"));
+il.Emit(Ret);
+var write = Method(disk, "WriteAsync");
+il = write.Body.GetILProcessor();
+var first = write.Body.Instructions.First();
+il.InsertBefore(first, Instruction.Create(Ldarg_0));
+il.InsertBefore(first, Instruction.Create(OpCodes.Call, Method(disk, "get_Queue")));
+il.InsertBefore(first, Instruction.Create(Callvirt, check));
+
+engine.Interfaces.Add(new InterfaceImplementation(wait));
+var engineWait = AddVoid(engine, "WaitForLog", MethodAttributes.Public | MethodAttributes.Virtual |
+    MethodAttributes.NewSlot | MethodAttributes.Final);
+// A write inside an explicit transaction may have put no pages on the queue yet.
+// Use Commit's lookup without starting, committing or rolling back the caller's transaction.
+var commit = Method(engine, "Commit");
+var isNew = new VariableDefinition(module.TypeSystem.Boolean);
+engineWait.Body.Variables.Add(isNew);
+il = engineWait.Body.GetILProcessor();
+var committed = Instruction.Create(Ldarg_0);
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, Field(engine, "_monitor"));
+il.Emit(Ldc_I4_0);
+il.Emit(Ldc_I4_0);
+il.Emit(Ldloca, isNew);
+il.Emit(Callvirt, Call(commit, "GetTransaction"));
+il.Emit(Brfalse, committed);
+il.Emit(Ldc_I4_0);
+il.Emit(Ldstr, "Commit the current transaction before waiting for its log.");
+il.Emit(Newobj, commit.Body.Instructions.Select(i => i.Operand).OfType<MethodReference>()
+    .First(m => m.Name == ".ctor" && m.DeclaringType.Name == "LiteException"));
+il.Emit(Throw);
+il.Append(committed);
+il.Emit(Ldfld, Field(engine, "_disk"));
+il.Emit(Callvirt, Method(disk, "get_Queue"));
+il.Emit(Callvirt, Method(queue, "Wait"));
+il.Emit(Ret);
+
+// A wrapper must explicitly forward the wait. An unsupported engine cannot report success.
+var databaseWait = AddVoid(database, "WaitForLog", MethodAttributes.Public);
+il = databaseWait.Body.GetILProcessor();
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, Field(database, "_engine"));
+il.Emit(Castclass, wait);
+il.Emit(Callvirt, Method(wait, "WaitForLog"));
+il.Emit(Ret);
+
+if (module.AssemblyReferences.Any(a => a.Name == source.Assembly.Name.Name))
+    throw new InvalidDataException("The output must not depend on the build utility.");
+using var output = File.Open(args[1], FileMode.CreateNew, FileAccess.ReadWrite);
+module.Write(output, new WriterParameters { DeterministicMvid = true, Timestamp = 0 });
+
+static MethodDefinition Method(TypeDefinition owner, string name) => owner.Methods.Single(m => m.Name == name);
+static FieldDefinition Field(TypeDefinition owner, string name) => owner.Fields.Single(f => f.Name == name);
+static MethodReference Call(MethodDefinition method, string name) =>
+    method.Body.Instructions.Select(i => i.Operand).OfType<MethodReference>().First(m => m.Name == name);
+
+static ILProcessor Replace(MethodDefinition method)
+{
+    method.Body = new MethodBody(method) { InitLocals = true };
+    return method.Body.GetILProcessor();
+}
+
+MethodDefinition AddVoid(TypeDefinition type, string name, MethodAttributes visibility)
+{
+    var method = new MethodDefinition(name, visibility | MethodAttributes.HideBySig, module.TypeSystem.Void);
+    type.Methods.Add(method);
+    return method;
+}
+
+void Bind(ILProcessor body, MethodDefinition callback, TypeReference type)
+{
+    var make = new MethodReference(".ctor", module.TypeSystem.Void, type) { HasThis = true };
+    make.Parameters.Add(new ParameterDefinition(module.TypeSystem.Object));
+    make.Parameters.Add(new ParameterDefinition(module.TypeSystem.IntPtr));
+    body.Emit(Ldarg_0);
+    body.Emit(Ldftn, callback);
+    body.Emit(Newobj, make);
+}
+
+// LogWriter has only framework dependencies. Keep its compiled branches, locals and exception handlers.
+TypeDefinition Include(string name)
+{
+    var type = source.GetType(name);
+    type.CustomAttributes.Clear();
+    if (type.BaseType != null) type.BaseType = module.ImportReference(type.BaseType);
+    foreach (var field in type.Fields)
+    {
+        field.CustomAttributes.Clear();
+        field.FieldType = module.ImportReference(field.FieldType);
+    }
+    foreach (var method in type.Methods)
+    {
+        method.CustomAttributes.Clear();
+        method.ReturnType = module.ImportReference(method.ReturnType);
+        foreach (var parameter in method.Parameters)
+            parameter.ParameterType = module.ImportReference(parameter.ParameterType);
+        if (!method.HasBody) continue;
+        foreach (var local in method.Body.Variables)
+            local.VariableType = local.VariableType == type ? type : module.ImportReference(local.VariableType);
+        foreach (var handler in method.Body.ExceptionHandlers)
+            if (handler.CatchType != null) handler.CatchType = module.ImportReference(handler.CatchType);
+        foreach (var i in method.Body.Instructions)
+        {
+            if (i.Operand is MethodReference m && m.DeclaringType != type)
+                i.Operand = module.ImportReference(m);
+            if (i.Operand is TypeReference t && t != type) i.Operand = module.ImportReference(t);
+        }
+    }
+    source.Types.Remove(type);
+    module.Types.Add(type);
+    return type;
+}
