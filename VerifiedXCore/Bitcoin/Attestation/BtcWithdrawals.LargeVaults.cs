@@ -272,9 +272,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static bool HeldForVaultTurn(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
-            if (LargeRuleOffForTests == "hold" || !Matchable(row, vfxHeight) || !IsLargeVault(row.SmartContractUID, vfxHeight, db)) return false;
+            if (LargeRuleOffForTests == "hold" || !Matchable(row, vfxHeight)) return false;
+            if (!IsLargeVault(row.SmartContractUID, vfxHeight, db)) return WaitForAwaited(row.SmartContractUID, vfxHeight, db);
             // No mark, one written void or one half done: held, nothing of the vault read for it.
             if (row.MatchMark is not { Void: false, Pass: 0 }) { EnterTurns(row, db); return true; }
+            if (WaitForAwaited(row.SmartContractUID, vfxHeight, db)) return true;
             ChargeVaultRead(row.SmartContractUID, vfxHeight, db); // whether its mark stands reads the vault's figures: counted as a try's are
             VaultShortfall? figure = null;
             if (ChangedForMark(row, vfxHeight, db, ref figure, out var readKey, out var unitsRead) != null) return false;
@@ -363,6 +365,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>One part of the vault's pass, started with <paramref name="front"/> and the vault's oldest held rows when it has none.</summary>
         private static bool RunPart(string vault, VaultWithdrawalRow front, long vfxHeight, LiteDatabase? db)
         {
+            // Like the first whole payment, finish the first lookup even if it alone takes the part.
+            using var decision = new AwaitedScope();
+            var awaited = FullAwaited(vault, vfxHeight, db);
+            var awaitedCharge = awaited.Charge;
+            var awaitedUnits = awaited.Units;
             var figure = ShortfallOf(vault, vfxHeight, db);
             var pass = BtcAttestStore.PassRowsOf(vault, db);
             var most = PassRowsForTests ?? PassRows;
@@ -370,13 +377,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // the single hash pass which prefixes to keep, including in a newly opened pass.
             var candidates = pass.Count > 0 ? pass : BtcAttestStore.OldestHeldOf(vault, 2 * most,
                 r => r.Ref != front.Ref && Matchable(r, vfxHeight), db, 2 * most).Prepend(front).ToList();
-            var keyReads = new PartKeys(vault, candidates, vfxHeight, db);
+            var keyReads = new PartKeys(vault, candidates, vfxHeight, db, awaitedCharge);
             var keys = keyReads.All;
             if (front.MatchMark is not { Pass: > 0 } && MarkStands(front, figure, keys))
             {
                 LeaveTurns(front, db);
                 // A stale leader has used this turn's key read even though its mark still stands.
-                var countedKeys = keyReads.Units / PartUnitsPerCharge;
+                var countedKeys = keyReads.Units / PartUnitsPerCharge + awaitedCharge;
                 ChargePart(countedKeys, vfxHeight, db);
                 return countedKeys >= PartShareNow || (_pinBudget?.StartWork ?? 0) >= StartShareNow;
             }
@@ -429,9 +436,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         (mark.KeyRows, mark.KeyStamp) = keys;
                         (mark.RecheckHeight, mark.RecheckId) = (0, null);
                         BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
-                        var used = keyReads.Units / PartUnitsPerCharge;
+                        var used = keyReads.Units / PartUnitsPerCharge + awaitedCharge;
                         PartCountedForTests = used;
-                        TurnPartUnitsForTests = 0;
+                        TurnPartUnitsForTests = awaitedUnits;
                         ChargePart(used, vfxHeight, db);
                         RotatePass(vault, vfxHeight, db, figure, keys);
                         return true;
@@ -468,35 +475,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // report of the block keeps with an id before it (the change index orders this block's writes by id, not by when).
                 if (height >= vfxHeight && LargeRuleOffForTests != "partInBlock") break;
                 var size = payment == null ? 1 : PaymentUnits(payment);
-                if (units > 0 && (units + size > (TurnUnitsForTests ?? TurnUnits) || !keyReads.Fits(units + size))) { reachedEnd = false; break; }
+                if (units > 0 && (awaitedUnits + units + size > (TurnUnitsForTests ?? TurnUnits) || !keyReads.Fits(units + size))) { reachedEnd = false; break; }
                 units += size;
                 (endHeight, endId) = (height, id);
                 if (payment == null) continue;
                 packed.Add(KeptPaymentsCache.PackOne(payment, store));
                 placeOf[payment.Id] = (height, id);
             }
-            TurnPartUnitsForTests = units;
+            var paymentUnits = units;
+            TurnPartUnitsForTests = paymentUnits + awaitedUnits;
             foreach (var inPart in packed) packedAgain[inPart.Id] = inPart; // one packed payment for every row of the part, whichever way it comes to it
             units += keyReads.Units;
             var set = KeptPaymentsCache.KeptSet.Of(packed);
             var turnScripts = LargeTurnReadsAfreshForTests ? null : keyReads.Own;
-            long work = 0;
+            long work = 0, awaitedWork = awaited.Work;
             var finished = 0;
             VaultShortfall? current = figure;
             var earlier = new Dictionary<(int Count, long Height, string? Id), KeptPaymentsCache.KeptSet>();
             var outerScripts = _settlingScripts;
             long outputsViewed = 0;
-            long Counted() => units / PartUnitsPerCharge + work / PartWorkPerCharge + outputsViewed / OutputsPerUnit + (_partCharges ?? 0);
+            long Counted() => awaitedCharge + units / PartUnitsPerCharge + work / PartWorkPerCharge + outputsViewed / OutputsPerUnit + (_partCharges ?? 0);
             long counted;
             _partCharges = 0;
             try
             {
                 foreach (var row in ordered)
                 {
-                    if ((work >= (TurnWorkForTests ?? TurnWork) || Counted() >= PartShareNow || (_pinBudget?.StartWork ?? 0) + Counted() >= StartShareNow) && finished > 0) break;
+                    if ((work + awaitedWork >= (TurnWorkForTests ?? TurnWork) || Counted() >= PartShareNow || (_pinBudget?.StartWork ?? 0) + Counted() >= StartShareNow) && finished > 0) break;
                     var mark = row.MatchMark!;
                     if (row.State != VaultWithdrawalState.Waiting) continue;
                     if (!Matchable(row, vfxHeight)) { LeaveTurns(row, db); continue; }
+                    // A settlement changes the answer. Count the new walk before using any of it.
+                    if (current == null)
+                    {
+                        var left = Math.Min(PartShareNow, StartShareNow - (_pinBudget?.StartWork ?? 0)) - Counted();
+                        var complete = TryAwaited(vault, vfxHeight, db, out var after, Math.Max(0, left),
+                            Math.Max(0, (TurnUnitsForTests ?? TurnUnits) - awaitedUnits - paymentUnits),
+                            Math.Max(0, (TurnWorkForTests ?? TurnWork) - work - awaitedWork));
+                        awaitedCharge += after.Charge;
+                        awaitedWork += after.Work;
+                        awaitedUnits += after.Units;
+                        TurnPartUnitsForTests += after.Units;
+                        if (!complete) break;
+                    }
                     // The per-row test control must refresh the scripts used to select the views as well as the figure.
                     if (turnScripts == null) current = null;
                     var own = turnScripts ?? OwnScriptsOf(vault, db);
@@ -579,6 +600,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _partCharges = null;
             }
             ChargePart(counted, vfxHeight, db);
+            // Without any held bookings there is no range to reopen after settlement.
+            if (current == null && awaitedUnits == 0) current = ShortfallOf(vault, vfxHeight, db);
             RotatePass(vault, vfxHeight, db, current, keys);
             return true;
         }
@@ -595,8 +618,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (left.Count == 0)
             {
                 // The vault's next pass, led by its oldest held row that needs one (read past those whose marks stand, at most a pass's rows).
-                var figureAfter = current ?? ShortfallOf(vault, vfxHeight, db);
-                if (BtcAttestStore.OldestHeldOf(vault, 1, r => Matchable(r, vfxHeight) && !MarkStands(r, figureAfter, keys), db, 2 * (PassRowsForTests ?? PassRows)).FirstOrDefault() is { } next)
+                // With no current figure let the next turn check the leader before using its mark.
+                if (BtcAttestStore.OldestHeldOf(vault, 1, r => Matchable(r, vfxHeight) && (current == null || !MarkStands(r, current.Value, keys)), db, 2 * (PassRowsForTests ?? PassRows)).FirstOrDefault() is { } next)
                     EnterTurns(next, db);
             }
         }
@@ -643,12 +666,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool FitsMark(int count) => Fits(1 + Math.Max(0L, (long)_from - count)
                 + Math.Max(0, (MarkUnitsForTests ?? MarkUnits) + 1 - _payments));
 
-            public PartKeys(string vault, List<VaultWithdrawalRow> candidates, long height, LiteDatabase? db)
+            public PartKeys(string vault, List<VaultWithdrawalRow> candidates, long height, LiteDatabase? db, long awaitedCharge)
             {
                 _vault = vault;
                 _db = db;
                 _seenFrom = height - BtcAttestRules.RememberedPaymentBlocks;
-                _room = Math.Min(PartShareNow, StartShareNow - (_pinBudget?.StartWork ?? 0)) * PartUnitsPerCharge;
+                _room = (Math.Min(PartShareNow, StartShareNow - (_pinBudget?.StartWork ?? 0)) - awaitedCharge) * PartUnitsPerCharge;
                 var store = BtcAttestStore.StoreKey(db ?? BtcAttestStore.Db);
                 var version = MarkVersion(vault, db);
                 _rows = InCreationOrder(vault, db);

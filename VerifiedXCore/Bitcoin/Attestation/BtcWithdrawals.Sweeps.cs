@@ -136,6 +136,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static VaultShortfall ReadShortfall(string scUID, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.VaultShortfallSharedFromStartHeight && BtcAttestStore.Total(scUID, db).SweepFeeSats <= 0) return default;
+            using var decision = new AwaitedScope();
             if (OwnerFigure(scUID) is not { } owner || owner >= 0M) return default;
             // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
             // So does what the vault's held withdrawals wait for count in both.

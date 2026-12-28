@@ -34,7 +34,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
             public KeptPaymentsByDestination? PaymentsByDestination;
             /// <summary><see cref="AwaitedPayments"/>.</summary>
-            public Dictionary<string, long>? Awaited;
+            public AwaitedRead? Awaited;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
@@ -431,6 +431,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public LiteDatabase? Db; public long Height; public long Used; public long HeldRows;
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what closing rows matched first has counted this block (<see cref="CloseAllowance"/>).</summary>
             public CloseBudget Closes = new();
+            public readonly Dictionary<string, AwaitedRead> Awaited = new(StringComparer.Ordinal);
+            public readonly HashSet<(bool Close, bool Start)> AwaitedTurns = new();
             // Count the full read. One indivisible payment set may exceed even half a block.
             public long LargestNewRead;
             // All the work of a try, including coin selection and writes. A vault with no

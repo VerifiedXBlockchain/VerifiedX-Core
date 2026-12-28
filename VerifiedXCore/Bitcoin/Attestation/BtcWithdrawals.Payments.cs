@@ -1618,35 +1618,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return closed;
         }
 
-        /// <summary>
-        /// The kept payments that may be those the vault's held withdrawals wait for, one for each of them at most, with what each took
-        /// out of the vault. Paid already if they are, they are no shortfall of the vault's meanwhile.
-        /// </summary>
-        private static Dictionary<string, long> AwaitedPayments(string vault, long vfxHeight, LiteDatabase? db)
-        {
-            var reads = RetryReadsOf(vault, db);
-            if (reads?.Awaited is { } kept) return kept;
-            var awaited = new Dictionary<string, long>(StringComparer.Ordinal);
-            if (HeldRows(vault, vfxHeight, db) is { Count: > 0 } held)
-            {
-                // A large-vault claim can use a separate set of changed payments. Reacquire
-                // the full window after a write, even when the retry pass kept its old copy.
-                var payments = KeptPaymentsCache.PackedSeenSince(vault, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, vfxHeight, db);
-                var own = OwnScriptsOf(vault, db);
-                foreach (var row in held.OrderBy(r => r.Ref, StringComparer.Ordinal))
-                {
-                    if (string.IsNullOrEmpty(row.DestinationScriptHex)) continue;
-                    var candidates = KeptPaymentsCache.Reduced(payments, row.DestinationScriptHex, own)
-                        .Where(p => p.ClaimedByRef == null && !p.Dropped && !awaited.ContainsKey(p.Txid))
-                        .OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal);
-                    if (candidates.FirstOrDefault(p => CouldPay(row, p.Outputs) && PaidOutput(row, p.Outputs, p.InputSats, vfxHeight, db, own, atLeastItsOwn: false) != null) is { } its)
-                        awaited[its.Txid] = LeftTheVault(vault, its.InputSats, its.Outputs, db, own);
-                }
-            }
-            if (reads != null) reads.Awaited = awaited;
-            return awaited;
-        }
-
         /// <summary>What the vault's held withdrawals wait for, in sats (<see cref="AwaitedPayments"/>).</summary>
         private static long HeldForBookingSats(string scUID, long vfxHeight, LiteDatabase? db) => AwaitedPayments(scUID, vfxHeight, db).Values.Sum();
 
@@ -1664,8 +1635,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// withdrawal was fixed with, or the one it would have now if that is more. The payment has left the vault, and is no
         /// part of the shortfall.
         /// </summary>
-        internal static long ShareOfVouched(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db) =>
-            Math.Max(row.ShortfallShareSats, ShareLeftUnpaid(row, vfxHeight, db, CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db)));
+        internal static long ShareOfVouched(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db)
+        {
+            using var decision = new AwaitedScope();
+            var lost = CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db);
+            return Math.Max(row.ShortfallShareSats, ShareLeftUnpaid(row, vfxHeight, db, lost));
+        }
 
         /// <summary>
         /// Settles a withdrawal that is on this chain and not paid by the payment its key holders and its requester vouch for (a
