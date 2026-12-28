@@ -17,10 +17,12 @@ For a full comparison, run the following command with `ilspycmd` on the path. Th
 python3 scripts/LiteDBWriter/verify.py "$scratch/previous.dll"
 ```
 
-The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the four changed classes and the two new types. Any other changed file, including the project references, fails the check.
+The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the five changed classes and the two new types. Any other changed file, including the project references, fails the check.
 
 ## What the writer waits for
 
 `DiskWriterQueue` still owns the page queue, the stream and the page-writing method. `LogWriter.cs` supplies a single consumer for that queue. The writer takes a count of pages to flush before releasing the lock. Work that arrives while it drains does not move the completion point of an earlier wait. Waiting includes the flush even when the last page was already dequeued. The worker retires when idle under the same lock that starts it. A failure wakes the waiters and is reported again before a later write advances the log.
 
 `LiteDatabase.WaitForLog()` asks an engine implementing `ILogWait` to finish earlier commits. A wrapper must forward this call. The engine refuses it inside a transaction on the calling thread. Calling it neither commits an open transaction nor forces a checkpoint. LiteDB retains its own checkpoint settings, locking, page and log formats.
+
+A rollback can write to the same log to return pages allocated by an interrupted transaction. If that write fails, `TransactionService.Rollback` still discards the buffers and disposes its snapshots. Both explicit and automatic rollback release the transaction in a `finally` block. A failure after the transaction has already been released propagates without releasing it twice.

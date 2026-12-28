@@ -16,6 +16,7 @@ CHANGED = {
     "LiteDB.Engine/DiskService.cs",
     "LiteDB.Engine/DiskWriterQueue.cs",
     "LiteDB.Engine/LiteEngine.cs",
+    "LiteDB.Engine/TransactionService.cs",
 }
 ADDED = {"LiteDB.Engine/ILogWait.cs", "LiteDB.Engine/LogWriter.cs"}
 

@@ -109,6 +109,34 @@ foreach (var name in new[] { "BeginTrans", "AutoTransaction" })
     il.InsertBefore(start, Instruction.Create(Callvirt, ready));
 }
 
+// Returning newly allocated pages during rollback uses the same log. If that write
+// fails, still dispose the snapshots and release the transaction on this thread.
+var transaction = module.GetType("LiteDB.Engine.TransactionService");
+var undo = Method(transaction, "Rollback");
+var returnPages = Invocation(undo, "ReturnNewPages");
+var skip = returnPages.Previous.Previous;
+if (skip.Operand != returnPages.Next) throw new InvalidDataException("Unexpected new page branch.");
+var leave = Finally(undo, Invocation(undo, "ENSURE").Next, returnPages.Next, undo.Body.Instructions.Last());
+skip.Operand = leave; // the empty-page branch also leaves through the finally
+
+foreach (var name in new[] { "Rollback", "AutoTransaction" })
+{
+    var operation = Method(engine, name);
+    var rollback = Invocation(operation, "Rollback");
+    var release = Invocation(operation, "ReleaseTransaction");
+    var start = rollback.Previous;
+    if (name == "AutoTransaction")
+    {
+        // A checkpoint can fail after CommitAndReleaseTransaction already released the slot.
+        // Propagate that error without rolling back or releasing a second time.
+        il = operation.Body.GetILProcessor();
+        il.InsertBefore(start, Instruction.Create(Ldloc_0));
+        il.InsertBefore(start, Instruction.Create(Callvirt, Call(Method(engine, "Rollback"), "get_State")));
+        il.InsertBefore(start, Instruction.Create(Brtrue, release.Next)); // Active is zero
+    }
+    Finally(operation, start, rollback.Next, release.Next, insideCatch: name == "AutoTransaction");
+}
+
 engine.Interfaces.Add(new InterfaceImplementation(wait));
 var engineWait = AddVoid(engine, "WaitForLog", MethodAttributes.Public | MethodAttributes.Virtual |
     MethodAttributes.NewSlot | MethodAttributes.Final);
@@ -155,6 +183,25 @@ static MethodDefinition Method(TypeDefinition owner, string name) => owner.Metho
 static FieldDefinition Field(TypeDefinition owner, string name) => owner.Fields.Single(f => f.Name == name);
 static MethodReference Call(MethodDefinition method, string name) =>
     method.Body.Instructions.Select(i => i.Operand).OfType<MethodReference>().First(m => m.Name == name);
+
+static Instruction Invocation(MethodDefinition method, string name) =>
+    method.Body.Instructions.Single(i => i.Operand is MethodReference called && called.Name == name);
+
+// Keep the shipped cleanup instructions, moving them into a finally around the preceding operation.
+static Instruction Finally(MethodDefinition method, Instruction start, Instruction cleanup,
+    Instruction after, bool insideCatch = false)
+{
+    var il = method.Body.GetILProcessor();
+    var leave = Instruction.Create(Leave, after);
+    il.InsertBefore(cleanup, leave);
+    il.InsertBefore(after, Instruction.Create(Endfinally));
+    var handlers = method.Body.ExceptionHandlers;
+    handlers.Insert(insideCatch ? 0 : handlers.Count, new ExceptionHandler(ExceptionHandlerType.Finally)
+    {
+        TryStart = start, TryEnd = cleanup, HandlerStart = cleanup, HandlerEnd = after,
+    });
+    return leave;
+}
 
 static ILProcessor Replace(MethodDefinition method)
 {

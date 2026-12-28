@@ -124,6 +124,58 @@ namespace VerifiedXCore.Tests
             Assert.Throws<IOException>(db.Dispose);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AFlushFailureDuringAnotherInsertReleasesTheTransaction(bool wrapped)
+        {
+            using var log = new Log();
+            var db = Open(log, wrapped);
+            var rows = db.GetCollection("rows");
+            rows.Insert(new BsonDocument { ["_id"] = 1 });
+            db.WaitForLog();
+            log.Pause = true;
+            rows.Insert(new BsonDocument { ["_id"] = 2 });
+            Assert.True(log.Entered.Wait(TimeSpan.FromSeconds(10)));
+
+            IOException? failure = null;
+            System.Collections.Generic.IEnumerable<BsonDocument> WhileAllocating()
+            {
+                yield return new BsonDocument { ["_id"] = 3 };
+                // The new collection has its pages. Fail the preceding flush before committing them.
+                log.Fail = true;
+                log.Release.Set();
+                failure = Task.Run(() => Assert.Throws<IOException>(db.WaitForLog))
+                    .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            }
+            var error = Record.Exception(() => db.GetCollection("another").Insert(WhileAllocating()));
+            Assert.NotNull(failure);
+            Assert.Same(failure!.InnerException, Assert.IsType<IOException>(error).InnerException);
+            Assert.False(db.Rollback());
+            Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
+            Assert.Throws<IOException>(db.Dispose);
+        }
+
+        [Fact]
+        public void AFailedExplicitRollbackStillReleasesTheTransaction()
+        {
+            using var log = new Log();
+            var db = Open(log, wrapped: true);
+            log.Pause = true;
+            db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 });
+            Assert.True(log.Entered.Wait(TimeSpan.FromSeconds(10)));
+            Assert.True(db.BeginTrans());
+            db.GetCollection("another").Insert(new BsonDocument { ["_id"] = 2 });
+            log.Fail = true;
+            log.Release.Set();
+            var failure = Task.Run(() => Assert.Throws<IOException>(db.WaitForLog))
+                .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            Assert.Same(failure.InnerException, Assert.Throws<IOException>(() => db.Rollback()).InnerException);
+            Assert.False(db.Rollback());
+            Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
+            Assert.Throws<IOException>(db.Dispose);
+        }
+
         [Fact]
         public async Task AWaitForTheCurrentBatchDoesNotDependOnTheNextFlush()
         {
