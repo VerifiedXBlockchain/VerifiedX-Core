@@ -137,6 +137,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task DirectValidation_StoresTheSameQuorumInNodeFormForAnOlderBlock()
+        {
+            var prior = (Globals.CanonicalSignatureHeight, Globals.SlashableMessageV2Height);
+            try
+            {
+                Globals.CanonicalSignatureHeight = Globals.SlashableMessageV2Height = long.MaxValue;
+                await StartTheChain();
+                var block = NextBlock(Committee.Take(3), null);
+                var entries = block.ConsensusCertificate!.Attestations;
+                var original = entries.Select(a => a.Signature).ToList();
+                var addresses = Named(block);
+                // Earlier blocks can have whitespace in the Base64 field. Only the stored copy needs the short form.
+                entries[0].Signature = original[0].PadLeft(BlockStaging.MaxAttestationSignatureChars + 1);
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(block));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(block.Height)! })
+                {
+                    Assert.Equal(block.Hash, kept.Hash);
+                    Assert.Equal(addresses, Named(kept));
+                    Assert.Equal(original, kept.ConsensusCertificate!.Attestations.Select(a => a.Signature));
+                    Assert.True(ConsensusCertificateVerifier.HasValidCertificate(kept));
+                }
+            }
+            finally { (Globals.CanonicalSignatureHeight, Globals.SlashableMessageV2Height) = prior; }
+        }
+
+        [Fact]
         public async Task AnHonestCertificate_IsTakenAsItWasSent()
         {
             await StartTheChain();

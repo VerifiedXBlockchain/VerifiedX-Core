@@ -226,6 +226,14 @@ namespace VerifiedXCore.Services
 
             var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries);
             if (counted.Count == 0) return;
+            // A vote already verified at an earlier height may need the node's shorter
+            // spelling to fit on disk. Keep all other signatures exactly as received.
+            if (!SignatureSpelling.StrictAt(block.Height))
+            {
+                foreach (var entry in counted)
+                    if (entry.Signature.Length > MaxAttestationSignatureChars)
+                        entry.Signature = SignatureSpelling.NodeForm(entry.Signature);
+            }
             certificate.Attestations = counted;
             TrimCertificate(block);
         }
