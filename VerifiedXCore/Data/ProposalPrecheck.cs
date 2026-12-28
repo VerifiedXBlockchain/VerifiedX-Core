@@ -150,6 +150,7 @@ namespace VerifiedXCore.Data
                     _lockRefusals[uid] = reason = _signing.Refusal(uid) ?? BtcVaultKeys.BridgeLockKeyRefusal(uid, _height);
                 if (reason != null) return reason;
             }
+            if (CreditRefused(facts)) return "the vault has no room for another holder";
             if (ExceedsVaultBalance(tx, facts))
                 return "its sender's vBTC balance does not cover the debit";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
@@ -245,7 +246,7 @@ namespace VerifiedXCore.Data
         private readonly Dictionary<string, string?> _lockRefusals = new(StringComparer.Ordinal);
         private readonly IEnumerable<Transaction>? _pool;
         private Dictionary<string, HashSet<string>>? _asked;
-        private readonly Dictionary<string, Dictionary<string, VaultLedgerStore.ProposalBalance>?> _balances = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, VaultLedgerStore.ProposalLedger?> _balances = new(StringComparer.Ordinal);
 
         private Dictionary<string, HashSet<string>> AskedBalances()
         {
@@ -255,6 +256,12 @@ namespace VerifiedXCore.Data
             foreach (var tx in _pool)
             {
                 if (CandidateFacts.Known(tx) is not { } facts) continue;
+                foreach (var (uid, recipient) in facts.Credits)
+                {
+                    if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(recipient)) continue;
+                    if (!asked.TryGetValue(uid, out var recipients)) asked[uid] = recipients = new(StringComparer.Ordinal);
+                    recipients.Add(recipient);
+                }
                 foreach (var (key, _) in facts.Debits)
                 {
                     if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.Holder != tx.FromAddress) continue;
@@ -266,17 +273,52 @@ namespace VerifiedXCore.Data
             return asked;
         }
 
+        private readonly Dictionary<string, bool> _watched = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _holderCounts = new(StringComparer.Ordinal);
+
+        private bool Watched(string uid)
+        {
+            if (!_watched.TryGetValue(uid, out var watched)) _watched[uid] = watched = BtcAttestBalance.IsAttestedVault(uid);
+            return watched;
+        }
+
+        private bool CreditRefused(CandidateFacts facts)
+        {
+            foreach (var (uid, recipient) in facts.Credits)
+            {
+                if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(recipient)
+                    || !_references.TryGetValue(uid, out var reference) || reference.Fields is not { } vault || vault.Uid != uid
+                    || vault.Owner == recipient || !Watched(uid)) continue;
+                if (!vault.Moved)
+                {
+                    var ledger = EmbeddedLedger(uid, recipient);
+                    if (ledger != null && ledger.Holders >= BtcVaultLedger.HolderLimit
+                        && ledger.Balances.TryGetValue(recipient, out var holder) && !holder.Named) return true;
+                    continue;
+                }
+                // A moved ledger counts open claims at zero. Use its normal stored-row readers.
+                var header = new SmartContractStateTrei { SmartContractUID = uid, LedgerMoved = true, LedgerHolders = vault.Holders };
+                if (!_holderCounts.TryGetValue(uid, out var count))
+                    _holderCounts[uid] = count = VaultLedgerStore.HolderCount(header);
+                if (count >= BtcVaultLedger.HolderLimit && !VaultLedgerStore.Names(header, recipient)) return true;
+            }
+            return false;
+        }
+
+        private VaultLedgerStore.ProposalLedger? EmbeddedLedger(string uid, string holder)
+        {
+            if (_balances.TryGetValue(uid, out var ledger)) return ledger;
+            _balances[uid] = null; // a failed read or sum leaves this vault to the full check
+            _asked ??= AskedBalances();
+            if (!_asked.Remove(uid, out var holders)) holders = new(StringComparer.Ordinal);
+            holders.Add(holder);
+            return _balances[uid] = VaultLedgerStore.ProposalBalances(uid, _references[uid].Fields!.Owner, holders, Watched(uid));
+        }
+
         private decimal? EmbeddedBalance(string uid, string sender, bool shield)
         {
-            if (!_balances.TryGetValue(uid, out var balances))
-            {
-                _balances[uid] = null; // a failed read or sum leaves this vault to the full check
-                _asked ??= AskedBalances();
-                if (!_asked.Remove(uid, out var holders)) holders = new(StringComparer.Ordinal);
-                holders.Add(sender);
-                _balances[uid] = balances = VaultLedgerStore.ProposalBalances(uid, _references[uid].Fields!.Owner, holders);
-            }
-            if (balances == null || !balances.TryGetValue(sender, out var balance)) return null;
+            var ledger = EmbeddedLedger(uid, sender);
+            if (ledger == null || !ledger.Balances.TryGetValue(sender, out var balance)) return null;
             return shield ? balance.Received + balance.Sent : balance.Balance;
         }
 
@@ -294,7 +336,7 @@ namespace VerifiedXCore.Data
         // oldest contract as VerifyTX and keep only the fields the proposal can decide from.
         private sealed record TokenState(Models.SmartContracts.TokenDetails Details, HashSet<string>? Banned);
         private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, HashSet<string>> _purchaseKeys = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (HashSet<string> Used, int Purchases, int Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);
 
         private string? ContractRefusal(Transaction tx, CandidateFacts facts, AccountStateTrei? from)
         {
@@ -316,13 +358,18 @@ namespace VerifiedXCore.Data
                 {
                     if (finish && _height >= Globals.SaleListingKeyHeight && state.SaleKey != null && state.SaleKey != key)
                         return "the sale has a different purchase key";
-                    if (!_purchaseKeys.TryGetValue(uid, out var used))
+                    if (!_purchaseKeys.TryGetValue(uid, out var history))
                     {
                         var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
-                            .OrderBy(x => x.Id).Select(x => new { x.PurchaseKeys }).FirstOrDefault();
-                        _purchaseKeys[uid] = used = new HashSet<string>(row?.PurchaseKeys ?? new(), StringComparer.Ordinal);
+                            .OrderBy(x => x.Id).Select(x => new { x.PurchaseKeys, x.CancelledSaleBuyers }).FirstOrDefault();
+                        _purchaseKeys[uid] = history = (new HashSet<string>(row?.PurchaseKeys ?? new(), StringComparer.Ordinal),
+                            row?.PurchaseKeys?.Count ?? 0, row?.CancelledSaleBuyers?.Count ?? 0);
                     }
-                    if (used.Contains(key)) return "the purchase key was already used";
+                    if (history.Used.Contains(key)) return "the purchase key was already used";
+                    if (start && history.Purchases >= BtcVaultLedger.MaxPurchaseKeys && (_height >= Globals.NftPurchaseKeyCapHeight || Watched(uid)))
+                        return "the contract has no room for another purchase key";
+                    if (start && _height >= Globals.SaleBuyerCapHeight && history.Cancelled >= BtcVaultLedger.MaxCancelledSaleBuyers && Watched(uid))
+                        return "the vault has no room for another cancelled buyer";
                 }
                 return null;
             }

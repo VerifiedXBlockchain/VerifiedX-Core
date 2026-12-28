@@ -30,6 +30,7 @@ namespace VerifiedXCore.Data
         public (string? Function, string? ContractUID) Dispatched { get; }
         internal (string? Key, decimal? Payments) Sale { get; }
         internal string? LockId { get; }
+        internal (string? Uid, string? Recipient)[] Credits { get; } = Array.Empty<(string?, string?)>();
         internal (string? Vault, string? Hash)? Completion { get; }
         internal string? Topic { get; }
         internal decimal? MintAmount { get; }
@@ -154,6 +155,15 @@ namespace VerifiedXCore.Data
             var mostNamed = TransactionValidatorService.ContractsNamedLimit(tx.TransactionType);
             OverContractsNamed = NamedUids.Length > mostNamed
                 || NamedUids.Length > 0 && Safe(() => LedgerIntegrityRules.ReferencedContractUids(tx, anyValue: true).Count > mostNamed, false);
+            if (!OverContractsNamed && NamedUids.Length > 0 && (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER
+                || Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()" or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()")
+                && tx.TransactionType is not (TransactionType.VBTC_V2_BRIDGE_UNLOCK or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK))
+                Credits = Safe(() =>
+                {
+                    var credits = new List<(string? Uid, string? Recipient)>();
+                    Bitcoin.Attestation.BtcVaultLedger.CollectTransferCredits(tx, credits);
+                    return credits.Distinct().Take(Bitcoin.Services.VBTCService.MaxMultiTransferInputs + 1).ToArray();
+                }, Credits);
             NameClaim = TransactionData.ClaimOf(tx, forCache: true);
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
             ReserveCall = MempoolSizeUtility.ReserveCallOf(tx, forCache: true);

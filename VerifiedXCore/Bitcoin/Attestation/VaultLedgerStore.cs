@@ -135,29 +135,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal sealed class ProposalBalance
         {
             public decimal Balance, Received, Sent;
+            public bool Named;
         }
 
-        internal static Dictionary<string, ProposalBalance>? ProposalBalances(string uid, string owner, HashSet<string> holders)
+        internal sealed record ProposalLedger(Dictionary<string, ProposalBalance> Balances, int Holders);
+
+        internal static ProposalLedger? ProposalBalances(string uid, string owner, HashSet<string> holders, bool countHolders)
         {
             var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
                 .OrderBy(x => x.Id).Select(x => new { x.LedgerMoved, x.OwnerAddress, x.SCStateTreiTokenizationTXes }).FirstOrDefault();
             if (row == null || row.LedgerMoved == true || row.OwnerAddress != owner) return null;
             var balances = holders.ToDictionary(h => h, _ => new ProposalBalance(), StringComparer.Ordinal);
-            if (row.SCStateTreiTokenizationTXes == null) return balances;
+            if (row.SCStateTreiTokenizationTXes == null) return new(balances, 0);
+            var named = countHolders ? new HashSet<string>(StringComparer.Ordinal) : null;
             foreach (var payment in row.SCStateTreiTokenizationTXes)
             {
+                if (named != null && named.Count < BtcVaultLedger.HolderLimit)
+                {
+                    if (IsHolder(payment.FromAddress)) named.Add(payment.FromAddress!);
+                    if (IsHolder(payment.ToAddress)) named.Add(payment.ToAddress!);
+                }
                 if (payment.FromAddress != null && balances.TryGetValue(payment.FromAddress, out var from))
                 {
+                    from.Named = true;
                     from.Balance += payment.Amount;
                     from.Sent += payment.Amount;
                 }
                 if (payment.ToAddress != null && balances.TryGetValue(payment.ToAddress, out var to))
                 {
+                    to.Named = true;
                     if (payment.FromAddress != payment.ToAddress) to.Balance += payment.Amount;
                     to.Received += payment.Amount;
                 }
             }
-            return balances;
+            return new(balances, named?.Count ?? 0);
         }
 
         /// <summary>

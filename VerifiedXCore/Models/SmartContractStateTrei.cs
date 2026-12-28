@@ -108,7 +108,7 @@ namespace VerifiedXCore.Models
         internal static Action<string>? HeaderReadForTests;
 
         internal sealed record ProposalFields(string Uid, string Owner, string Minter, string? NextOwner, bool Locked,
-            bool IsToken, bool KeyRevealed, bool Moved, string? SaleKey);
+            bool IsToken, bool KeyRevealed, bool Moved, int? Holders, string? SaleKey);
 
         /// <summary>The same oldest row as verification uses, without contract code, ledger or lists.</summary>
         internal static ProposalFields? ProposalReference(string uid)
@@ -116,9 +116,9 @@ namespace VerifiedXCore.Models
             HeaderReadForTests?.Invoke(uid);
             var f = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
                 .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.MinterAddress, x.NextOwner, x.IsLocked,
-                    x.IsToken, x.KeyRevealed, x.LedgerMoved, x.SaleKey }).FirstOrDefault();
+                    x.IsToken, x.KeyRevealed, x.LedgerMoved, x.LedgerHolders, x.SaleKey }).FirstOrDefault();
             return f == null ? null : new(f.SmartContractUID, f.OwnerAddress, f.MinterAddress, f.NextOwner, f.IsLocked,
-                f.IsToken == true, f.KeyRevealed, f.LedgerMoved == true, f.SaleKey);
+                f.IsToken == true, f.KeyRevealed, f.LedgerMoved == true, f.LedgerHolders, f.SaleKey);
         }
 
         /// <summary>

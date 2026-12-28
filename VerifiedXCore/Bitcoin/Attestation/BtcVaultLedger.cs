@@ -43,7 +43,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests only: a smaller holder limit.</summary>
         internal static int? MaxHoldersOverride;
-        private static int HolderLimit => MaxHoldersOverride ?? MaxHolders;
+        internal static int HolderLimit => MaxHoldersOverride ?? MaxHolders;
 
         /// <summary>A watched vault's ledger is compacted once that removes at least this many rows.</summary>
         public const int CompactSavesRows = 4_000;
@@ -376,6 +376,55 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : null;
         }
 
+        // The contract names and recipients of an ordinary transfer or sale, shared by
+        // the proposal and the full check. Committee unlocks resolve their locks separately.
+        internal static void CollectTransferCredits(Transaction tx, List<(string? Uid, string? Recipient)> credits)
+        {
+            var function = LedgerIntegrityRules.DispatchedCall(tx.Data).Function;
+            // A sale's completion makes its sender (the buyer) the owner: another change of hands the owner's
+            // exemption let grow a full vault one former owner at a time (fourth review, round 8).
+            var saleComplete = function == "Sale_Complete()" || function == "M_Sale_Complete()";
+            if (string.IsNullOrEmpty(saleComplete ? tx.FromAddress : tx.ToAddress)) return;
+            var vbtcTransfer = tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || function == "TransferVBTCV2()" || function == "TransferVBTCMultiV2()";
+            var vaultTransfer = function == "Transfer()";
+            if (!vbtcTransfer && !vaultTransfer && !saleComplete) return;
+            var token = JToken.Parse(tx.Data);
+            var obj = token is JArray array ? array.FirstOrDefault() as JObject : token as JObject;
+            if (obj == null) return;
+            var named = obj["ContractUID"]?.Type == JTokenType.String ? (string)obj["ContractUID"]! : null;
+            if (saleComplete)
+            {
+                credits.Add((named, tx.FromAddress));
+                return;
+            }
+            if (vaultTransfer)
+            {
+                // A vault handed to a new owner: the owner is never refused a credit, so a chain of owners, each
+                // left on the ledger as a holder, grew it without bound (fourth review, round 7). On a full vault
+                // it goes only to an address the ledger names.
+                credits.Add((named, tx.ToAddress));
+                if (obj["ToAddress"]?.Type == JTokenType.String) credits.Add((named, (string)obj["ToAddress"]!));
+                return;
+            }
+            // Every vault the data names: which one apply credits depends on the function and the height, and a
+            // field apply ignores must not hide the one it credits (an empty "Inputs" on a single transfer did,
+            // fourth review, round 7).
+            if (named != null) credits.Add((named, tx.ToAddress));
+            // The inputs as validation and apply read them: the typed reader matches "scuid" too, and takes the
+            // last of two spellings, so an exact "SCUID" read let any holder past the limit (fifth review, round 16).
+            // Inputs apply cannot read credit nothing: they never cancel the check of the vault already named
+            // (an unreadable "Inputs" on a single transfer threw here and skipped it; round 17).
+            if (obj["Inputs"] is JArray inputs)
+            {
+                List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput>? read = null;
+                try { read = inputs.ToObject<List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput>>(); }
+                catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException) { }
+                foreach (var input in read ?? new())
+                    if (!string.IsNullOrEmpty(input?.SCUID))
+                        credits.Add((input.SCUID, tx.ToAddress));
+            }
+        }
+
         /// <summary>
         /// Why a transaction is refused for the holder limit of a watched vault it credits: a vBTC transfer (single or
         /// multi), or an unlock from the bridge (to the lock's owner, or a pool unlock to its destination on each vault
@@ -411,49 +460,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     default:
                     {
-                        var function = LedgerIntegrityRules.DispatchedCall(tx.Data).Function;
-                        // A sale's completion makes its sender (the buyer) the owner: another change of hands the owner's
-                        // exemption let grow a full vault one former owner at a time (fourth review, round 8).
-                        var saleComplete = function == "Sale_Complete()" || function == "M_Sale_Complete()";
-                        if (string.IsNullOrEmpty(saleComplete ? tx.FromAddress : tx.ToAddress)) return null;
-                        var vbtcTransfer = tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || function == "TransferVBTCV2()" || function == "TransferVBTCMultiV2()";
-                        var vaultTransfer = function == "Transfer()";
-                        if (!vbtcTransfer && !vaultTransfer && !saleComplete) return null;
-                        var token = JToken.Parse(tx.Data);
-                        var obj = token is JArray array ? array.FirstOrDefault() as JObject : token as JObject;
-                        if (obj == null) return null;
-                        var named = obj["ContractUID"]?.Type == JTokenType.String ? (string)obj["ContractUID"]! : null;
-                        if (saleComplete)
-                        {
-                            credits.Add((named, tx.FromAddress));
-                            break;
-                        }
-                        if (vaultTransfer)
-                        {
-                            // A vault handed to a new owner: the owner is never refused a credit, so a chain of owners, each
-                            // left on the ledger as a holder, grew it without bound (fourth review, round 7). On a full vault
-                            // it goes only to an address the ledger names.
-                            credits.Add((named, tx.ToAddress));
-                            if (obj["ToAddress"]?.Type == JTokenType.String) credits.Add((named, (string)obj["ToAddress"]!));
-                            break;
-                        }
-                        // Every vault the data names: which one apply credits depends on the function and the height, and a
-                        // field apply ignores must not hide the one it credits (an empty "Inputs" on a single transfer did,
-                        // fourth review, round 7).
-                        if (named != null) credits.Add((named, tx.ToAddress));
-                        // The inputs as validation and apply read them: the typed reader matches "scuid" too, and takes the
-                        // last of two spellings, so an exact "SCUID" read let any holder past the limit (fifth review, round 16).
-                        // Inputs apply cannot read credit nothing: they never cancel the check of the vault already named
-                        // (an unreadable "Inputs" on a single transfer threw here and skipped it; round 17).
-                        if (obj["Inputs"] is JArray inputs)
-                        {
-                            List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput>? read = null;
-                            try { read = inputs.ToObject<List<VerifiedXCore.Bitcoin.Models.VBTCV2MultiTransferInput>>(); }
-                            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or FormatException or InvalidCastException) { }
-                            foreach (var input in read ?? new())
-                                if (!string.IsNullOrEmpty(input?.SCUID))
-                                    credits.Add((input.SCUID, tx.ToAddress));
-                        }
+                        CollectTransferCredits(tx, credits);
                         break;
                     }
                 }
