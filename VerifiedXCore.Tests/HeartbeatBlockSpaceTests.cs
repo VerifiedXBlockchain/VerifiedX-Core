@@ -51,6 +51,26 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_REGISTER)]
+        public void TheProposalChecksTheValidatorBalanceBeforeTheFullCheck(TransactionType type)
+        {
+            foreach (var validator in new[] { Unfunded, Signers[0] })
+            {
+                var tx = Heartbeat(validator);
+                tx.TransactionType = type;
+                tx.Build();
+                try
+                {
+                    var reason = new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(tx);
+                    if (validator.Address == Unfunded.Address) Assert.Contains("validator balance", reason);
+                    else Assert.Null(reason);
+                }
+                finally { CandidateFacts.Forget(tx.Hash); }
+            }
+        }
+
         [Fact]
         public async Task AHeartbeat_IsInTheBlock_WhenThePoolHoldsOverAMegabyteOfEarlierDatedTransfers()
         {

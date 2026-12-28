@@ -101,6 +101,9 @@ namespace VerifiedXCore.Data
                 var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if ((from?.Balance ?? 0M) < tx.Amount + tx.Fee)
                     return "its sender's balance does not cover its amount and fee";
+                if (tx.TransactionType is TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER
+                    && (from?.Balance ?? 0M) < ValidatorService.ValidatorRequiredAmount())
+                    return "its sender no longer holds the validator balance";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
             }
@@ -135,13 +138,13 @@ namespace VerifiedXCore.Data
                 or TransactionType.FTKN_TX or TransactionType.TKNZ_TX or TransactionType.SC_TX or TransactionType.VBTC_V2_TRANSFER
             && !(tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function is "Register()" or "CallBack()" or "Recover()");
 
-        /// <summary>The most of a row's named contract ids the precheck asks; its others are left to its full check.</summary>
+        /// <summary>Ordinary rows stop here. A withdrawal checks all its inputs, up to its own limit.</summary>
         internal const int MostNamedIdsAsked = 8;
 
         /// <summary>
         /// Why the full check refuses <paramref name="tx"/> for a contract id it names in another spelling than the stored
         /// contract's (LedgerIntegrityRules.InexactReference, which the full check asks of each id but the one it creates), or
-        /// null: asked of at most <see cref="MostNamedIdsAsked"/> of the ids its facts keep, each id once a proposal.
+        /// null: each id within the applicable limit is looked up once per proposal.
         /// </summary>
         private string? NamesAContractInAnotherSpelling(Transaction tx, CandidateFacts facts)
         {
@@ -150,11 +153,13 @@ namespace VerifiedXCore.Data
             // so is one that names more contracts than its kind takes, which the full check refuses for that before any look-up.
             if (facts.NamedUids.Length == 0 || facts.OverContractsNamed || TransactionValidatorService.NamesAVaultForEachLock(tx.TransactionType)) return null;
             var created = facts.CreatedAt(tx, _height);
+            var limit = tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
+                ? Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs : MostNamedIdsAsked;
             var asked = 0;
             foreach (var uid in facts.NamedUids)
             {
                 if (uid == created) continue;
-                if (asked++ == MostNamedIdsAsked) return null;
+                if (asked++ == limit) return null;
                 if (!_references.TryGetValue(uid, out var reference))
                 {
                     var (stored, owner) = SmartContractStateTrei.ProposalReference(uid);
@@ -165,21 +170,23 @@ namespace VerifiedXCore.Data
             return null;
         }
 
-        // The spelling check already established the stored UID, ledger format and owner. A single
-        // non-owner debit on a moved ledger needs one holder row. An owner may also have a deposit.
+        // The spelling check already read the moved ledger owners. An owner can have a deposit
+        // as well, so leave that input to the full check and continue with the other vaults.
         private bool WithdrawalExceedsBalance(Transaction tx, CandidateFacts facts)
         {
-            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
-                || facts.NamedUids.Length != 1 || facts.Dispatched.Function != "VBTCWithdrawalRequest()"
-                || facts.Dispatched.ContractUID is not { } uid || !_references.TryGetValue(uid, out var reference)
-                || reference.Refusal != null || string.IsNullOrEmpty(reference.MovedOwner)
-                || reference.MovedOwner == tx.FromAddress || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
+            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || facts.OverContractsNamed
+                || facts.Dispatched.Function is not ("VBTCWithdrawalRequest()" or Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
+                || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
 
+            var inputs = 0;
             foreach (var (key, amount) in facts.Debits)
             {
-                if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.ContractUid != uid || key.Holder != tx.FromAddress) continue;
-                var id = VaultLedgerStore.EntryId(uid, tx.FromAddress);
-                return (VaultLedgerStore.Entries().FindById(id)?.Balance ?? 0M) < amount;
+                if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.Holder != tx.FromAddress) continue;
+                if (++inputs > Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs) return false;
+                if (!_references.TryGetValue(key.ContractUid, out var reference) || reference.Refusal != null
+                    || string.IsNullOrEmpty(reference.MovedOwner) || reference.MovedOwner == tx.FromAddress) continue;
+                var id = VaultLedgerStore.EntryId(key.ContractUid, tx.FromAddress);
+                if ((VaultLedgerStore.Entries().FindById(id)?.Balance ?? 0M) < amount) return true;
             }
             return false;
         }

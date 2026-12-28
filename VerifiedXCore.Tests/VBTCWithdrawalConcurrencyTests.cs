@@ -230,8 +230,44 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Theory]
+        [InlineData(0)]
+        [InlineData(9)]
+        [InlineData(-1)]
+        public async Task AWithdrawalChecksEachMovedLedgerOnceIncludingTheLastInput(int shortAt)
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests);
+            var inputs = Enumerable.Range(0, VBTCService.MaxMultiWithdrawalInputs).Select(i => ($"conc:held{i}", 0.0008M)).ToArray();
+            var tx = MultiRequest(inputs, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                for (var i = 0; i < inputs.Length; i++)
+                    SeedContract(inputs[i].Item1, ("+", Requestor, i == shortAt ? 0.0007M : 0.0008M));
+                Assert.Equal(inputs.Length, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.Equal(shortAt < 0, valid);
+                if (!valid) Assert.Contains("Insufficient vBTC balance for withdrawal input " + inputs[shortAt].Item1, reason);
+                CandidateFacts.Note(tx);
+                var reads = new List<string>();
+                SmartContractStateTrei.HeaderReadForTests = key => reads.Add(key);
+                var check = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                var refusal = check.DeadReason(tx);
+                Assert.Equal(refusal, check.DeadReason(tx));
+                Assert.Equal(inputs.Select(i => i.Item1).OrderBy(id => id), reads.OrderBy(id => id));
+                if (shortAt < 0) Assert.Null(refusal);
+                else Assert.Contains("vBTC balance", refusal);
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests) = prior;
+                CandidateFacts.Forget(tx.Hash);
+            }
+        }
+
         [Fact]
-        public void AHolderWithdrawal_LeavesAnEmbeddedLedgerAnOwnerAndSeveralVaultsToTheFullCheck()
+        public void AHolderWithdrawal_LeavesAnEmbeddedLedgerAndAnOwnerToTheFullCheck()
         {
             ConcurrencyOn();
             var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight);
@@ -245,13 +281,15 @@ namespace VerifiedXCore.Tests
                 SeedContract("conc:other", ("+", OtherHolder, 0.001M));
                 var height = Globals.LastBlock.Height + 1;
                 Assert.Null(new ProposalPrecheck(height).DeadReason(single));
-                Assert.Equal(2, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
                 Assert.Null(new ProposalPrecheck(height).DeadReason(multi));
+                Assert.Equal(2, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                Assert.Contains("vBTC balance", new ProposalPrecheck(height).DeadReason(multi));
 
                 var other = SmartContractStateTrei.GetSmartContractState("conc:other")!;
                 other.OwnerAddress = Requestor;
                 SmartContractStateTrei.GetSCST().UpdateSafe(other);
                 var owner = SingleRequest("conc:other", 0.0008M, 30);
+                Assert.Null(new ProposalPrecheck(height).DeadReason(multi));
                 try { Assert.Null(new ProposalPrecheck(height).DeadReason(owner)); }
                 finally { CandidateFacts.Forget(owner.Hash); }
             }
