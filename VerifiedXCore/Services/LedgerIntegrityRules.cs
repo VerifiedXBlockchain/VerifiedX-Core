@@ -2839,6 +2839,32 @@ namespace VerifiedXCore.Services
                 : null;
         }
 
+        /// <summary>
+        /// From Globals.BlockWriteLimitHeight, while a reserve's Recover() goes on (ReserveRecovery): nothing is sent from the reserve,
+        /// whatever its type, so what is not moved yet is out of reach of who holds its key; and no contract call names it as the one it
+        /// is for, or by handing it more all the time anybody could keep its recovery going, and it frozen, for good.
+        /// VFX and vBTC sent to it stay for another Recover(). Null when it passes.
+        /// </summary>
+        public static string? ReserveBeingRecovered(Transaction tx, long height)
+        {
+            if (tx == null || height < Globals.BlockWriteLimitHeight) return null;
+            if (ReserveRecovery.OpenOf(tx.FromAddress) != null)
+                return $"Reserve {tx.FromAddress} is being recovered: it sends nothing until all it holds has moved to its recovery address.";
+            if (!ContractCallTypes.Contains(tx.TransactionType)) return null;
+            foreach (var to in new[] { tx.ToAddress, CallRecipient(tx.Data) })
+                if (ReserveRecovery.OpenOf(to) != null)
+                    return $"Reserve {to} is being recovered: no contract is handed to it until all it holds has moved to its recovery address.";
+            return null;
+        }
+
+        /// <summary>The ToAddress a contract call names (an owner change of a token is dispatched by it, not by the transaction's own). Null when it names none.</summary>
+        private static string? CallRecipient(string? data)
+        {
+            if (string.IsNullOrEmpty(data)) return null;
+            var root = BlockWriteLimit.Read(data);
+            return ((root is JArray { Count: > 0 } calls ? calls[0] : root) as JObject)?["ToAddress"] is JValue { Value: string to } ? to : null;
+        }
+
         // ── Fund-loss audit item 10: a reserve cannot send or burn fungible tokens ───────────────────────────────
 
         /// <summary>

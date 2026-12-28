@@ -353,6 +353,8 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.MinterIndexName, SmartContractStateTrei.MinterIndexExpression); // for a wallet's restore
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
+            try { StateData.EnsureRecoveryIndexes(DB_Reserve, DB_SmartContractStateTrei); } // what a reserve holds, in the order a recovery moves it
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reserve recovery indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.
             DB_SmartContractStateTrei.GetCollection<VerifiedXCore.Bitcoin.Attestation.VaultClaims.ClaimRow>(VerifiedXCore.Bitcoin.Attestation.VaultClaims.CollectionName)
                 .EnsureIndexSafe(x => x.LastModifiedHeight, false);

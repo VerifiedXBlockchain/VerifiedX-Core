@@ -43,11 +43,21 @@ namespace VerifiedXCore.Models
         internal const string DueIndexExpression = "IIF($.ReserveTransactionStatus = 'Pending', $.ConfirmTimestamp, 9223372036854775807)";
         internal const string DueIndexName = "ReserveDue";
 
-        /// <summary>The pending rows whose unlock time is before <paramref name="before"/> (the order is the caller's).</summary>
-        public static List<ReserveTransactions> DueRows(LiteDB.ILiteCollection<ReserveTransactions> col, long before) =>
-            col.Find(DbQuery.LT(DueIndexExpression, before))
-                .Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending)
-                .ToList();
+        /// <summary>
+        /// The pending rows whose unlock time is before <paramref name="before"/> (the order is the caller's). Without those a recovery
+        /// takes back when it comes to them (StateData.TakesBack): they stay due for as long as it goes on, and were built whole after
+        /// every block of it, however many there are. What tells them apart is read of each, and nothing more.
+        /// </summary>
+        public static List<ReserveTransactions> DueRows(LiteDB.ILiteCollection<ReserveTransactions> col, long before)
+        {
+            var due = DbQuery.LT(DueIndexExpression, before);
+            var recovering = ReserveRecovery.AllOpen().ToDictionary(r => r.Reserve, StringComparer.Ordinal);
+            var rows = recovering.Count == 0 ? col.Find(due)
+                : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType }").ToEnumerable()
+                    .Where(row => !(recovering.TryGetValue(row["FromAddress"].AsString ?? "", out var recovery) && StateData.TakesBack(recovery, LiteDB.BsonMapper.Global.ToObject<ReserveTransactions>(row))))
+                    .Select(row => row["_id"]).ToList().Select(id => col.FindById(id)).Where(x => x != null);
+            return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+        }
 
         public static LiteDB.ILiteCollection<ReserveTransactions>? GetReserveTransactionsDb()
         {
@@ -174,6 +184,19 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Save Reserve Transactions
+        /// <summary>
+        /// Whether a row that waits was saved since this was last asked. A replay of blocks settles what has fallen due after each, and looks
+        /// for it only from here on: by the transactions of the blocks it missed the rows a recovery writes for the vaults it hands over
+        /// later (StateData.LockedForHandoverWhileYoung), in whatever block it comes to them.
+        /// </summary>
+        internal static bool PendingSaved()
+        {
+            var saved = Volatile.Read(ref _pendingSaved);
+            if (saved) Volatile.Write(ref _pendingSaved, false);
+            return saved;
+        }
+        private static bool _pendingSaved;
+
         /// <summary>Keeps the row unless one of its hash is kept already. False when it could not be written.</summary>
         public static bool SaveReserveTx(ReserveTransactions rTx)
         {
@@ -183,6 +206,7 @@ namespace VerifiedXCore.Models
                 var rec = db.FindOne(x => x.Hash == rTx.Hash);
                 if(rec == null)
                 {
+                    if (rTx.ReserveTransactionStatus == ReserveTransactionStatus.Pending) Volatile.Write(ref _pendingSaved, true);
                     return db.InsertSafe(rTx) != null;
                 }
                 return true;
