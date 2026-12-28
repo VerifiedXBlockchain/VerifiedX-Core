@@ -1150,11 +1150,17 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address, out _)));
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVfxService.GetNFTs(owner.Address)));
                 // Its ownership transfer.
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally
             {
@@ -1642,12 +1648,18 @@ namespace VerifiedXCore.Tests
                 await AccountData.RestoreSmartContractsForAddress(owner.Address);
                 Assert.Equal(1_024, Assert.Single(Copies()).Name.Length);
 
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
 
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
         }
