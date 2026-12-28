@@ -131,6 +131,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool PaysByDestination(long vfxHeight) => vfxHeight >= Globals.VreeActivationHeight;
         /// <summary>VFX blocks a payment nothing was open for stays claimable by a later request or exit part: seven days.</summary>
         public const int RememberedPaymentBlocks = 50_400;
+        /// <summary>
+        /// From Globals.SignedPaymentSettlesHeight, VFX blocks (about a day) a withdrawal whose coins a payment took that was signed on a
+        /// chain that was left waits for its own payment before it is refunded (<see cref="VaultWithdrawalState.Held"/>).
+        /// </summary>
+        public const int HeldForBookingBlocks = 7_200;
 
         /// <summary>The signer-set epoch a VFX height is in; -1 before recording starts.</summary>
         public static long EpochOf(long vfxHeight) =>

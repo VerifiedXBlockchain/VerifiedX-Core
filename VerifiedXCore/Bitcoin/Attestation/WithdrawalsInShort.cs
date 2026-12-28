@@ -31,7 +31,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static string TextOf(string[] fields) => "{ " + string.Join(", ", fields.Select(f => $"{f}: $.{f}")) + " }";
 
-        /// <summary>The vault's open exit parts: waiting, fixed on coins, or paid with a share still owed back (<see cref="BtcAttestStore.StillOwesAShare"/>). In no particular order.</summary>
+        /// <summary>The vault's open exit parts: waiting, fixed on coins, held for a booking (a request only), or paid with a share still owed back (<see cref="BtcAttestStore.StillOwesAShare"/>). In no particular order.</summary>
         public static List<VaultWithdrawalRow> OpenExitPartsOf(string scUID) => WithWhose(BtcAttestStore.Db, OpenOf(scUID).Where(r => r.IsBridgeExit).ToList());
 
         /// <summary>The vault's open withdrawal requests, as <see cref="OpenExitPartsOf"/>.</summary>
@@ -43,7 +43,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .OrderBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).Select(r => r.Ref).ToList();
 
         /// <summary>
-        /// The vault's withdrawals waiting or fixed on coins that <paramref name="listed"/> takes, the oldest request first, for a list of them:
+        /// The vault's withdrawals waiting, fixed on coins or held for a booking that <paramref name="listed"/> takes, the oldest request first, for a list of them:
         /// each with what its transactions say in short, and without them, also where its row had to be read whole for that.
         /// </summary>
         public static List<(VaultWithdrawalRow Row, FixedFigures Says)> ForAList(string scUID, Func<VaultWithdrawalRow, bool> listed)
@@ -52,6 +52,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Those waiting first: one that a block fixes on coins between the two reads is then in both, and not in neither.
             var waiting = BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Waiting).Where(listed).ToList();
             var rows = WithWhose(d, Read(d, InState(scUID, VaultWithdrawalState.Pinned), r => r.State == VaultWithdrawalState.Pinned && IsOf(r, scUID, d))).Where(listed).ToList();
+            waiting.AddRange(BtcAttestStore.WithdrawalsOf(scUID, VaultWithdrawalState.Held).Where(listed)); // last: one held between the reads is in both
             var kept = FixedFigures.KeptOf(rows.Select(r => r.Ref), d);
             var found = waiting.ExceptBy(rows.Select(r => r.Ref), r => r.Ref).Select(WithoutThem).ToList();
             foreach (var row in rows)
@@ -80,8 +81,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = BtcAttestStore.Db;
             var owing = scUID.Length > 200 ? new[] { DbQuery.GT(nameof(VaultWithdrawalRow.ShareReturnDueBitcoinHeight), 0L) }
                 : new[] { DbQuery.EQ(BtcAttestStore.OwedShareIndexExpression, scUID), DbQuery.EQ(BtcAttestStore.OwedShareIndexExpression, "|long") };
-            return Read(d, InState(scUID, VaultWithdrawalState.Waiting).Concat(InState(scUID, VaultWithdrawalState.Pinned)).Concat(owing),
-                r => (r.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned || BtcAttestStore.StillOwesAShare(r)) && IsOf(r, scUID, d));
+            return Read(d, InState(scUID, VaultWithdrawalState.Waiting).Concat(InState(scUID, VaultWithdrawalState.Pinned)).Concat(InState(scUID, VaultWithdrawalState.Held)).Concat(owing),
+                r => (r.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned or VaultWithdrawalState.Held || BtcAttestStore.StillOwesAShare(r)) && IsOf(r, scUID, d));
         }
 
         /// <summary>The rows these conditions find that <paramref name="wanted"/> takes, each once.</summary>

@@ -31,6 +31,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultDepositScriptRow>? Scripts;
             public long PaymentsFrom;
             public List<VaultPaymentRow>? Payments;
+            /// <summary><see cref="AwaitedPayments"/>.</summary>
+            public Dictionary<string, long>? Awaited;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>
