@@ -399,7 +399,7 @@ namespace VerifiedXCore.Utilities
         {
             private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3], _deadMs = new long[3];
             private long _totalBytes, _beforeTheParts, _aheadOfRecovers;
-            private long _aheadRows, _aheadChecks, _aheadMs;
+            private long _aheadRows, _aheadChecks, _aheadMs, _aheadOutsideSharedTime;
 
             // Leave at least as much as the work already charged ahead of recoveries. Use what
             // remains after preparation and the other lanes, even when sharing their spare capacity.
@@ -409,7 +409,7 @@ namespace VerifiedXCore.Utilities
                 long Left(long limit, long[] spent) => ownPart ? PartOf(limit, lane) - spent[(int)lane] : limit - spent.Sum();
                 return _aheadChecks >= Left(MaxCandidatesCheckedPerBlock, _checks)
                     || _aheadRows >= Left(MaxRowsLookedAtPerBlock, _rows)
-                    || _aheadMs >= Left(ProposalTimeMs, _ms);
+                    || _aheadMs >= Left(ProposalTimeMs, _ms) - _aheadOutsideSharedTime;
             }
 
             internal void TookAhead(long ms, bool checkedInFull)
@@ -417,6 +417,9 @@ namespace VerifiedXCore.Utilities
                 _aheadRows++;
                 if (checkedInFull) _aheadChecks++;
                 _aheadMs += Math.Max(0, ms);
+                // Recoveries still get as much actual time as the checks before them.
+                // Restore the excess here only, without taking time from unrelated turns.
+                _aheadOutsideSharedTime += Math.Max(0, ms - TurnTime);
             }
 
             public long Checks(Lane lane) => _checks[(int)lane];
@@ -492,8 +495,11 @@ namespace VerifiedXCore.Utilities
 
             /// <summary>A single check can run longer than a lane. Only one turn comes out of shared time.
             /// ProposalCheckTime charges the kind in full and PastTheChecksDeadline still counts every millisecond.</summary>
-            internal void TookCandidate(Lane lane, long ms) =>
-                Took(lane, Math.Min(ms, Math.Max(1, PartOf(ProposalTimeMs, lane) / 8)));
+            internal void TookCandidate(Lane lane, long ms) => Took(lane, Math.Min(ms, TurnTime));
+
+            // Eight equal checks still exhaust the proposal. One long check alone
+            // costs at most half of the smallest lane, even before sharing spare time.
+            private static long TurnTime => (ProposalTimeMs + 7) / 8;
 
             /// <summary>Time a lane spent on a precheck that led to no full check, or on removing a candidate found dead.</summary>
             public void TookWithoutACheck(Lane lane, long ms)
