@@ -260,6 +260,7 @@ namespace VerifiedXCore.Tests
             var final = commit ? 851L : 801L;
             using var pending = new ManualResetEventSlim();
             using var inspected = new ManualResetEventSlim();
+            BtcVaultKeys.KeyHolderIndex? afterWrite = null;
             Exception? error = null;
             var writer = new Thread(() =>
             {
@@ -279,6 +280,7 @@ namespace VerifiedXCore.Tests
                     }
                     finally { Assert.True(publish ? store.Commit() : store.Rollback()); }
                     Check(final);
+                    afterWrite = BtcVaultKeys.KeyHolderIndex.Of(store);
                 });
                 pending.Set(); // Let the reader report an early failure without waiting for the timeout.
             }) { IsBackground = true };
@@ -292,11 +294,11 @@ namespace VerifiedXCore.Tests
             finally
             {
                 inspected.Set();
-                Assert.True(writer.Join(TimeSpan.FromSeconds(15)));
+                writer.Join(); // The events and the store must outlive the writer.
             }
             Assert.Null(error);
             Check(final);
-            Assert.Same(BtcVaultKeys.KeyHolderIndex.Of(store), BtcVaultKeys.KeyHolderIndex.Of(store));
+            Assert.Same(afterWrite, BtcVaultKeys.KeyHolderIndex.Of(store));
         }
 
         /// <summary>A key read for a database the node replays into is that database's, not the live one's.</summary>
