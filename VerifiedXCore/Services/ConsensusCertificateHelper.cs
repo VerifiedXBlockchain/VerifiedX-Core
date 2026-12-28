@@ -38,8 +38,11 @@ namespace VerifiedXCore.Services
         /// Why this node does not sign <paramref name="block"/>, or null when it does. It signs a block it has committed,
         /// and a block on its tip that its validation takes; nothing else, as it cannot tell whether it would take it. A
         /// refusal is not remembered, so a block refused for a fault of this node's own is judged again at the next try.
+        /// With <paramref name="thisCopy"/> the copy itself is validated, whatever other copy with its hash passed before: a
+        /// block's hash does not cover its transactions' signatures, so one copy can be sound and another not. It must also be
+        /// one the others can read when this caster offers it, as a copy fetched for a round is (HeldClaimResolver.CanBeOffered).
         /// </summary>
-        internal static async Task<string?> WhyNotSign(Block block)
+        internal static async Task<string?> WhyNotSign(Block block, bool thisCopy = false)
         {
             if (MembershipChain.ActivationSigningRefusal(block) is { } reverts)
                 return reverts;
@@ -50,14 +53,54 @@ namespace VerifiedXCore.Services
                 return "it is not on this node's tip, so this node cannot judge it";
             if (string.IsNullOrEmpty(block.Hash))
                 return "it has no hash";
-            if (_takenAtTip.TryGetValue(block.Hash, out var at) && at == block.Height)
+            if (!thisCopy && _takenAtTip.TryGetValue(block.Hash, out var at) && at == block.Height)
                 return null;
+            if (thisCopy && !HeldClaimResolver.CanBeOffered(block))
+                return "the other casters could not read it when this one offers it";
             if (!await TakesAtTip(block))
                 return "this node's validation refuses it";
             _takenAtTip[block.Hash] = block.Height;
             foreach (var stale in _takenAtTip.Where(kv => kv.Value < block.Height - TakenAtTipKeptBlocks).Select(kv => kv.Key).ToList())
                 _takenAtTip.TryRemove(stale, out _);
             return null;
+        }
+
+        /// <summary>
+        /// Adds to <paramref name="counted"/> the attestations of <paramref name="block"/> in hand that count for its certificate:
+        /// those the caller holds, then those the casters pushed here. Each list on its own, as only a caster's first entry in
+        /// a list is looked at.
+        /// </summary>
+        private static void CountInHand(Block block, IReadOnlyList<CasterAttestation>? held, HashSet<string> attestors,
+            ConsensusCertificateVerifier.AttestationTarget target, int need, Dictionary<string, CasterAttestation> counted)
+        {
+            foreach (var list in new[] { held, ConsensusAttestationStore.GetForHeight(block.Height, block.Hash) })
+                ConsensusCertificateVerifier.Count(list, attestors, target, need, counted);
+        }
+
+        /// <summary>
+        /// Whether at least two other casters' attestations of <paramref name="block"/> are in hand (<see cref="CountInHand"/>)
+        /// and only this caster's is missing: counted as the block's own certificate counts them, by its attestors. Never on
+        /// one alone, however small the committee: a single caster would then choose the block the others sign.
+        /// <paramref name="counted"/> are those counted: whoever signs on them holds on to them, as a caster can push its own
+        /// out of the store again (it keeps a few blocks a caster).
+        /// </summary>
+        internal static bool LacksOnlyThisCaster(Block block, IReadOnlyList<CasterAttestation>? held, out IReadOnlyList<CasterAttestation> counted)
+        {
+            counted = Array.Empty<CasterAttestation>();
+            int others;
+            HashSet<string> attestors;
+            using (ConsensusCertificateVerifier.JudgingFromV2(block))
+            {
+                others = ConsensusCertificateVerifier.RequiredAttestationsFor(block) - 1;
+                attestors = new HashSet<string>(ConsensusCertificateVerifier.AttestorSetFor(block), StringComparer.Ordinal);
+            }
+            if (!attestors.Remove(Globals.ValidatorAddress ?? ""))
+                return false;
+            others = Math.Max(2, others);
+            var byCaster = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            CountInHand(block, held, attestors, ConsensusCertificateVerifier.TargetFor(block), others, byCaster);
+            counted = byCaster.Values.ToList();
+            return counted.Count >= others;
         }
 
         /// <summary>
@@ -126,9 +169,11 @@ namespace VerifiedXCore.Services
         /// Collect M-of-N attestations (eager polling) and set <see cref="Block.ConsensusCertificate"/> before P2P broadcast.
         /// Wave 4: returns true only when the attached certificate reached quorum (callers at
         /// enforced heights must HOLD the broadcast otherwise); runs during bootstrap too
-        /// (reduced seed quorum via RequiredAttestationsForHeight).
+        /// (reduced seed quorum via RequiredAttestationsForHeight). <paramref name="held"/>: attestations of the block the
+        /// caller already holds, counted before any caster is asked, as are those pushed here.
         /// </summary>
-        public static async Task<bool> TryAttachCertificateAsync(Block block, string? winnerAddress = null, int maxPollRounds = 15)
+        public static async Task<bool> TryAttachCertificateAsync(Block block, string? winnerAddress = null, int maxPollRounds = 15,
+            IReadOnlyList<CasterAttestation>? held = null)
         {
             if (block == null || !ConsensusCertificateRules.SupportsConsensusCertificate(block.Version))
                 return false;
@@ -200,7 +245,19 @@ namespace VerifiedXCore.Services
             // Only a block this node takes at its tip is signed. Signing claims the height, and the claim is released by an
             // operator only: a block signed and then refused held every caster to it, and no other block at that height
             // could be certified.
-            if (await WhyNotSign(block) is { } notTaken)
+            var notTaken = await WhyNotSign(block);
+
+            // While this block was fetched, agreed and checked, others may have signed another one that lacks only this
+            // caster's signature: that one is finished, as this one might never be (HeldClaimResolver.FinishInHandAsync). A
+            // caller that holds attestations of this block is finishing it already.
+            if (notTaken == null && held == null)
+            {
+                if (await HeldClaimResolver.FinishInHandAsync(block.Height, block))
+                    return false;
+                notTaken = await WhyNotSign(block);   // the tip can have moved while casters were asked
+                LacksOnlyThisCaster(block, null, out held);   // those in hand now still count when their casters push them out
+            }
+            if (notTaken != null)
             {
                 CasterLogUtility.Log($"ATTEST-JUDGE: not signing block {block.Hash?[..Math.Min(16, block.Hash?.Length ?? 0)]} at height {block.Height} — {notTaken}.", "CERT");
                 return false;
@@ -255,10 +312,9 @@ namespace VerifiedXCore.Services
             };
             var json = JsonConvert.SerializeObject(submit);
 
-            foreach (var peer in Globals.BlockCasters.ToList())
+            // To all at once: one that does not answer must not keep this signature from the others.
+            await Task.WhenAll(Globals.BlockCasters.ToList().Where(peer => !string.IsNullOrEmpty(peer.PeerIP)).Select(async peer =>
             {
-                if (string.IsNullOrEmpty(peer.PeerIP))
-                    continue;
                 try
                 {
                     using var client = Globals.HttpClientFactory.CreateClient();
@@ -268,7 +324,7 @@ namespace VerifiedXCore.Services
                     using var _ = await client.PostAsync(uri, content).WaitAsync(TimeSpan.FromSeconds(3));
                 }
                 catch { }
-            }
+            }));
 
             int needCount;
             HashSet<string> attestors;
@@ -285,6 +341,7 @@ namespace VerifiedXCore.Services
                 ConsensusCertificateVerifier.Count(new[] { own }, attestors, target, needCount, merged);
             else
                 merged[acc.Address] = own;
+            CountInHand(block, held, attestors, target, needCount, merged);
 
             for (var i = 0; i < maxPollRounds && merged.Count < needCount; i++)
             {
