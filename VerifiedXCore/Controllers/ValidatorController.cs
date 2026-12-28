@@ -1250,7 +1250,8 @@ namespace VerifiedXCore.Controllers
                 // 2. If this is a past block, look it up from the actual blockchain database
                 if (blockHeight < Globals.LastBlock.Height)
                 {
-                    var block = BlockchainData.GetBlockByHeight(blockHeight);
+                    // The two fields alone: anyone may ask, and peers ask for past heights often.
+                    var block = BlockchainData.GetBlocks().Query().Where(x => x.Height == blockHeight).Select(x => new { x.Hash, x.Validator }).Limit(1).ToList().FirstOrDefault();
                     if (block != null && !string.IsNullOrEmpty(block.Hash))
                     {
                         var result = new { Hash = block.Hash, Validator = block.Validator, Height = blockHeight, Committed = true };

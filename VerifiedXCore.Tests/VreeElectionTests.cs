@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly Func<long, Block?> _priorBlockAt = VreeElection.BlockAt;
+        private readonly Func<long, string?> _priorStoredHashAt = VreeElection.HashAt;
         private readonly Func<(string Address, PrivateKey? Key, string PublicKey)> _priorLocalKey = VreeService.LocalKey;
         private readonly Func<string, string, Task<string?>> _priorGet = VreeService.HttpGet;
         private readonly Func<string, string, string, Task<string?>> _priorPost = VreeService.HttpPost;
@@ -86,6 +87,7 @@ namespace VerifiedXCore.Tests
             VrfSeed.ActiveAt = _ => Validators();
             VreeElection.ElectorEligible = (a, _) => !_unaged.Contains(a);
             VreeElection.BlockAt = h => _blocks.TryGetValue(h, out var b) ? b : new Block { Height = h, Hash = VrfSeed.BlockHashAt(h), Timestamp = TimeUtil.GetTime() - 1000 };
+            VreeElection.HashAt = h => VreeElection.BlockAt(h)?.Hash;
             VreeService.LocalKey = () => _who.Value is { } m ? (m.Address, m.Key, m.Pub) : ("", null, "");
             VreeService.HttpGet = (_, _) => Task.FromResult<string?>(null);
             VreeService.HttpPost = (_, _, _) => Task.FromResult<string?>(null);
@@ -115,6 +117,7 @@ namespace VerifiedXCore.Tests
             VrfSeed.ActiveAt = _priorActiveAt;
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.BlockAt = _priorBlockAt;
+            VreeElection.HashAt = _priorStoredHashAt;
             VreeService.LocalKey = _priorLocalKey;
             VreeService.HttpGet = _priorGet;
             VreeService.HttpPost = _priorPost;

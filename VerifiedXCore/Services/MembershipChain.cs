@@ -167,8 +167,8 @@ namespace VerifiedXCore.Services
             if (parentHere && block.Height > 0)
             {
                 var tip = Globals.LastBlock;
-                var parent = tip != null && tip.Height == block.Height - 1 ? tip : BlockchainData.GetBlockByHeight(block.Height - 1);
-                if (parent?.Hash != block.PrevHash) return false;
+                var parentHash = tip != null && tip.Height == block.Height - 1 ? tip.Hash : BlockchainData.StoredBlockHashAt(block.Height - 1);
+                if (parentHash != block.PrevHash) return false;
             }
             var before = ChainBefore(block.Height);
             if (before == null || before.Count == 0) return true;
