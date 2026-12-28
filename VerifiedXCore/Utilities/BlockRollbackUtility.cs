@@ -355,7 +355,8 @@ namespace VerifiedXCore.Utilities
                                     UndoFirstWrite(from);
                                     from.Balance += (tx.Amount + tx.Fee);
                                     from.Nonce = Math.Max(0, from.Nonce - 1);
-                                    accStTrei.UpdateSafe(from);
+                                    if (!accStTrei.UpdateSafe(from))
+                                        throw new InvalidOperationException($"Could not restore the sender at height {block.Height}.");
                                 }
 
                                 // Also reverse local account balance
@@ -381,7 +382,8 @@ namespace VerifiedXCore.Utilities
                                     to.Balance -= tx.Amount;
                                     // Don't go below zero due to floating point
                                     if (to.Balance < 0) to.Balance = 0;
-                                    accStTrei.UpdateSafe(to);
+                                    if (!accStTrei.UpdateSafe(to))
+                                        throw new InvalidOperationException($"Could not restore the recipient at height {block.Height}.");
                                 }
 
                                 // Also reverse local account balance
@@ -413,9 +415,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // Step 4: Delete the blocks from the block store
-                var blockStore = Block.GetBlocks();
-                blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                DropBlocksAbove(targetHeight);
                 DbContext.DB_AccountStateTrei.Checkpoint();
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
@@ -457,6 +457,17 @@ namespace VerifiedXCore.Utilities
                     Globals.StopAllTimers = false;
                 }
             }
+        }
+
+        /// <summary>Both routes must leave the block store at the rollback target before reporting success.</summary>
+        internal static void DropBlocksAbove(long targetHeight)
+        {
+            var blocks = Block.GetBlocks();
+            // A failed DeleteManySafe returns zero, also a valid result when restoring at the current tip.
+            blocks.DeleteManySafe(x => x.Height > targetHeight);
+            if (blocks.Exists(LiteDB.Query.GT(nameof(Block.Height), targetHeight)))
+                throw new InvalidOperationException($"Blocks remain above the rollback target {targetHeight}.");
+            DbContext.DB.Checkpoint();
         }
 
         /// <summary>

@@ -196,9 +196,7 @@ namespace VerifiedXCore.Utilities
 
                 // 4) Fork case: drop blocks above the target. The re-download (caller) fetches the
                 //    canonical replacements. Crash case: target == tip, nothing to delete.
-                var blockStore = Block.GetBlocks();
-                blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                BlockRollbackUtility.DropBlocksAbove(targetHeight);
                 // Slots and deletion records above the target came from the removed blocks. Dropped now, while the state is
                 // still marked dirty, so no exit from here on leaves them behind a synced status.
                 StateSnapshotService.InvalidateAbove(targetHeight);

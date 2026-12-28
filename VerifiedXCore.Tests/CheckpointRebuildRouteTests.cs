@@ -422,6 +422,65 @@ namespace VerifiedXCore.Tests
             Assert.Empty(restored.TokenAccounts!);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABlockThatCannotBeRemovedDoesNotReportASuccessfulRollback(bool hasSlot)
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            if (hasSlot) await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var recipient = NewKey().Address;
+            await Take(Made(Signed(Casters[0], recipient, 0.25M, Tip + 1)));
+            var tip = Globals.LastBlock;
+            var attempts = 0;
+            DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, (method, collection) =>
+            {
+                if (method == "DeleteMany" && collection == DbContext.RSRV_BLOCKS)
+                {
+                    attempts++;
+                    throw new System.IO.IOException("Block store unavailable for deletion.");
+                }
+            });
+            try
+            {
+                var rolledBack = await BlockRollbackUtility.RollbackBlocksFast(1);
+                Assert.Equal(hasSlot ? 2 : 1, attempts);
+                Assert.False(rolledBack);
+                Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
+                Assert.Equal(tip.Height, Tip);
+                if (hasSlot) Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                else Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+            }
+            finally { SnapshotRestoreUtility.ClearStateDestroyed(); }
+        }
+
+        [Fact]
+        public async Task AnAccountThatCannotBeRestoredDoesNotLoseItsBlock()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            var tip = Globals.LastBlock;
+            var failed = false;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, collection) =>
+            {
+                if (method == "Update" && collection == DbContext.RSRV_ASTATE_TREI)
+                {
+                    failed = true;
+                    throw new System.IO.IOException("Account store unavailable for update.");
+                }
+            });
+            var rolledBack = await BlockRollbackUtility.RollbackBlocksFast(1);
+            Assert.True(failed);
+            Assert.False(rolledBack);
+            Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
+            Assert.Equal(tip.Height, Tip);
+            Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+        }
+
         private const string Spelt = "xSpeltOneWay", SpeltAgain = "xspeltoneway", SpeltThird = "XSPELTONEWAY";
 
         /// <summary>
