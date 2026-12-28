@@ -217,16 +217,16 @@ namespace VerifiedXCore.Services
         /// Closes the node (<see cref="CloseAsync"/>) and ends the process with <paramref name="code"/>. The first exit asked
         /// for is the one that happens, with its code and its <paramref name="restart"/>: one asked for meanwhile waits for it.
         /// <paramref name="restart"/> starts the next process, which waits for this one to end. It runs first, while nothing
-        /// is closed yet: when it throws the node goes on, and this returns.
+        /// is closed yet. If the restart throws, the node goes on and the caller gets false.
         /// </summary>
-        public static Task ExitAsync(int code, string why, Action? restart = null)
+        public static Task<bool> ExitAsync(int code, string why, Action? restart = null)
         {
             RequestGate.NotWaitedFor();        // a request that asks for the exit waits for it, not the exit for the request
             return LeaveAsync(code, why, restart, keepSeat: false);
         }
 
         /// <param name="keepSeat">A caster sends its peers no notice of its departure.</param>
-        private static async Task LeaveAsync(int code, string why, Action? restart, bool keepSeat)
+        private static async Task<bool> LeaveAsync(int code, string why, Action? restart, bool keepSeat)
         {
             while (true)
             {
@@ -238,7 +238,9 @@ namespace VerifiedXCore.Services
                     if (own) StartHardLimit(code);        // first, on a thread of its own: all else here needs the thread pool
                     exit = _exit ??= Task.Run(() => ExitOnceAsync(code, why, restart, keepSeat));
                 }
-                if (await exit || own) return;        // a restart that could not begin was no exit: another caller's own is next
+                var exited = await exit;
+                if (exited || own) return exited;
+                // A failed restart leaves the node running. Another caller can still request its own exit.
                 lock (Gate) if (ReferenceEquals(_exit, exit)) _exit = null;
             }
         }

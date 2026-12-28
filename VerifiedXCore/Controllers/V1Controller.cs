@@ -2250,17 +2250,17 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Sets restart variable and then stops all wallet functions and exits
         /// </summary>
-        /// <returns></returns>
+        /// <returns>An error if the restart could not be requested.</returns>
         [HttpGet("SetRestartAndExit")]
-        public async Task SetRestartAndExit()
+        public async Task<IActionResult> SetRestartAndExit()
         {
-            //use Id to get specific commands
             var delay = Task.Delay(2000);
-            LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
-            Globals.StopAllTimers = true;
+            LogUtility.Log("Restart requested.", "V1Controller.SetRestartAndExit()");
             await delay;
-            await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
+            // Shutdown stops the timers only after the restart request succeeds.
+            var exited = await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
                 () => NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString()));
+            return exited ? NoContent() : StatusCode(500, "The restart failed. The node is still running.");
         }
 
         [HttpGet("SendExitComplete")]

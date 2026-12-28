@@ -41,6 +41,7 @@ namespace VerifiedXCore.Tests
         private readonly (object?, object?) _priorNotice = (Registered.Value, Announced.Value);
         private bool _markAtTheEnd;
         private string _filesAtTheEnd = "";
+        private string _filesAtForcedExit = "";
 
         public NodeShutdownTests()
         {
@@ -73,6 +74,7 @@ namespace VerifiedXCore.Tests
             Globals.StopAllTimers = _priorTimers;
             base.Dispose();
             if (Directory.Exists(_filesAtTheEnd)) Directory.Delete(_filesAtTheEnd, true);
+            if (Directory.Exists(_filesAtForcedExit)) Directory.Delete(_filesAtForcedExit, true);
         }
 
         /// <summary>
@@ -761,6 +763,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AFailedApiRestartLeavesRunningTimersAlone()
+        {
+            Globals.StopAllTimers = false;
+            NodeShutdown.SetRestartVariable = _ => throw new IOException("Restart unavailable.");
+            var response = await new V1Controller().SetRestartAndExit();
+            Assert.False(Globals.StopAllTimers);
+            Assert.Equal(500, Assert.IsType<Microsoft.AspNetCore.Mvc.ObjectResult>(response).StatusCode);
+            Assert.False(NodeShutdown.Begun);
+            Assert.False(_ended.Task.IsCompleted);
+            await NodeShutdown.ExitAsync(5, "test");
+            Assert.Equal(5, await Ended());
+            Assert.True(_markAtTheEnd);
+        }
+
+        [Fact]
         public async Task ARestartWhoseNextProcessCannotBeStarted_LeavesTheNodeRunning()
         {
             await NodeShutdown.ExitAsync(0, "restart", () => throw new System.ComponentModel.Win32Exception(2));
@@ -841,7 +858,7 @@ namespace VerifiedXCore.Tests
         {
             NodeShutdown.Limit = NodeShutdown.LastWrite = TimeSpan.FromMilliseconds(500);
             var now = new TaskCompletionSource<int>();
-            NodeShutdown.EndProcessNow = code => { _filesAtTheEnd = CopyOfTheFiles(); now.TrySetResult(code); };
+            NodeShutdown.EndProcessNow = code => { _filesAtForcedExit = CopyOfTheFiles(); now.TrySetResult(code); };
             using var go = new ManualResetEventSlim();
             ThreadPool.GetMinThreads(out var least, out _);
             var blocked = 0;
@@ -864,6 +881,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, code);
             Assert.False(normalEnd);
             Assert.InRange(took, TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(8));
+            Assert.NotEqual(_filesAtTheEnd, _filesAtForcedExit);
+            Assert.False(MarkedClean(_filesAtForcedExit));
             Assert.False(MarkedClean(_filesAtTheEnd));
         }
 
@@ -888,9 +907,14 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task WhatStillUsesTheStoresAsTheNodeEnds_DoesNotFail_AndACommitBeforeTheMarkIsOnDisk()
         {
-            NodeShutdown.BeforeTheMarkForTests = () => Pay(9M);
             using var over = new CancellationTokenSource();
             var uses = 0;
+            var beforeLastWait = 0;
+            NodeShutdown.BeforeTheMarkForTests = () =>
+            {
+                beforeLastWait = Volatile.Read(ref uses);
+                Pay(9M);
+            };
             var user = Task.Factory.StartNew(() =>
             {
                 while (!over.IsCancellationRequested)
@@ -909,6 +933,74 @@ namespace VerifiedXCore.Tests
             await user;                                          // throws what it met
             Assert.True(_markAtTheEnd);
             Assert.Equal(9M, ReceivedIn(_filesAtTheEnd));
+            Assert.True(beforeLastWait > 3);
+            var persisted = FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_MEMPOOL, db =>
+                db.GetCollection("used_at_the_end").FindAll().Select(row => row["n"].AsInt32).OrderBy(n => n).ToArray());
+            Assert.Equal(Enumerable.Range(0, beforeLastWait), persisted.Take(beforeLastWait));
+        }
+
+        private sealed class PendingAnswer : StringReader
+        {
+            internal readonly ManualResetEventSlim Prompt = new();
+            internal readonly ManualResetEventSlim Answer = new();
+
+            internal PendingAnswer() : base("12") { }
+
+            public override string? ReadLine()
+            {
+                Prompt.Set();
+                if (!Answer.Wait(20_000)) throw new TimeoutException("Waiting for the word count.");
+                return base.ReadLine();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) { Prompt.Dispose(); Answer.Dispose(); }
+                base.Dispose(disposing);
+            }
+        }
+
+        [Fact]
+        public async Task AnAnswerAtTheCleanMarkCannotStartANewSave()
+        {
+            // An existing placeholder makes the test independent of phrase generation.
+            var rows = DbContext.DB_HD_Wallet.GetCollection(DbContext.RSRV_HD_WALLET);
+            rows.Insert(new BsonDocument { ["_id"] = 1, ["Nonce"] = 7 });
+            using var atMark = new ManualResetEventSlim();
+            using var finish = new ManualResetEventSlim();
+            using var input = new PendingAnswer();
+            var previous = Console.In;
+            var restore = BeforePage(DbContext.DB_Settings, () =>
+            {
+                atMark.Set();
+                if (!finish.Wait(20_000)) throw new TimeoutException("Waiting for the last settings page.");
+            });
+            Console.SetIn(input);
+            var command = Task.Run(VerifiedXCore.Commands.BaseCommandServices.CreateHDWallet);
+            try
+            {
+                Assert.True(input.Prompt.Wait(10_000));
+                var leaving = NodeShutdown.ExitAsync(0, "test");
+                Assert.True(atMark.Wait(10_000));
+                Assert.True(DbBackgroundWork.CloseRequested);
+                input.Answer.Set();
+                var response = await command;
+                finish.Set();
+                await leaving;
+                Assert.Equal(0, await Ended());
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(7, FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_HD_WALLET_NAME,
+                    db => db.GetCollection(DbContext.RSRV_HD_WALLET).FindAll().Single()["Nonce"].AsInt32));
+                Assert.Equal("The node is closing. No HD wallet was created.", response);
+            }
+            finally
+            {
+                input.Answer.Set();
+                finish.Set();
+                Console.SetIn(previous);
+                restore();
+                await command;
+            }
         }
 
         // ── The mark ────────────────────────────────────────────────────────────────────────────
