@@ -458,6 +458,57 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AGenesisRequestWithAnotherBoundaryReportsTheRecordConflict()
+        {
+            Assert.True(DbContext.DB_Config.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(_head.RecordSeq));
+            CasterMembershipStore.InvalidateCache();
+            Assert.Null(CasterMembershipStore.GetCurrent());
+            Globals.LastBlock = new Block { Height = 1_900, Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() };
+
+            var bootstrap = typeof(BootstrapCoordinationService);
+            var state = bootstrap.GetField("_state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var agreed = bootstrap.GetProperty(nameof(BootstrapCoordinationService.AgreedHeight))!;
+            var priorState = BootstrapCoordinationService.State;
+            var priorHeight = BootstrapCoordinationService.AgreedHeight;
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "genesis.log");
+
+            // Each request matches its own agreement. Neither boundary has passed the tip.
+            async Task<RecordSignature?> AtAgreement(long height)
+            {
+                agreed.SetValue(null, height);
+                var record = CasterMembershipStore.BuildGenesisRecord(height + CasterMembershipStore.GenesisBoundaryMargin);
+                return await SignAsIs(record);
+            }
+
+            var added = Globals.BootstrapCasterAddresses.Add(_a.Address);
+            try
+            {
+                state.SetValue(null, BootstrapCoordinationService.BootstrapState.Agreed);
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
+                Assert.NotNull(await AtAgreement(1_900));
+                Assert.Null(await AtAgreement(1_901));
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.Contains("refused genesis at seq 0 — already signed a different genesis record", message);
+                Assert.DoesNotContain("different caster set", message);
+                Assert.NotNull(await AtAgreement(1_900));
+            }
+            finally
+            {
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+                if (added) Globals.BootstrapCasterAddresses.Remove(_a.Address);
+                agreed.SetValue(null, priorHeight);
+                state.SetValue(null, priorState);
+            }
+        }
+
+        [Fact]
         public async Task MembershipRetriesRequireADurableMarkEvenIfTheRowAlreadyExists()
         {
             var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
