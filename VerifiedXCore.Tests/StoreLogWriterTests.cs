@@ -103,6 +103,90 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AFailedLogDoesNotLeaveTheNextWriterInAnAutomaticTransaction()
+        {
+            using var log = new Log();
+            var db = Open(log, wrapped: true);
+            var rows = db.GetCollection("rows");
+            rows.Insert(new BsonDocument { ["_id"] = 1 });
+            db.WaitForLog();
+            log.Fail = true;
+            rows.Insert(new BsonDocument { ["_id"] = 2 });
+            var failure = Assert.Throws<IOException>(db.WaitForLog);
+            var later = db.GetCollection("another");
+            var first = Record.Exception(() => later.Insert(new BsonDocument { ["_id"] = 3 }));
+            var second = Record.Exception(() => later.Insert(new BsonDocument { ["_id"] = 4 }));
+            Assert.Same(failure.InnerException, Assert.IsType<IOException>(first).InnerException);
+            Assert.Same(failure.InnerException, Assert.IsType<IOException>(second).InnerException);
+            Assert.False(db.Rollback());
+            Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
+            Assert.Throws<IOException>(() => db.BeginTrans());
+            Assert.Throws<IOException>(db.Dispose);
+        }
+
+        [Fact]
+        public async Task AWaitForTheCurrentBatchDoesNotDependOnTheNextFlush()
+        {
+            using var firstPage = new ManualResetEventSlim();
+            using var writeFirst = new ManualResetEventSlim();
+            using var secondFlush = new ManualResetEventSlim();
+            using var finish = new ManualResetEventSlim();
+            var pages = 1;
+            var writes = 0;
+            var flushes = 0;
+            void WriteOne()
+            {
+                if (Interlocked.Increment(ref writes) == 1)
+                {
+                    firstPage.Set();
+                    if (!writeFirst.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException("First page was not released.");
+                }
+                Interlocked.Decrement(ref pages);
+            }
+            void Flush()
+            {
+                if (Interlocked.Increment(ref flushes) == 2)
+                {
+                    secondFlush.Set();
+                    if (!finish.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException("Second flush was not released.");
+                }
+            }
+
+            // Stop before dequeue so the first batch still appears in the pending page count.
+            var type = typeof(LiteDatabase).Assembly.GetType("LiteDB.Engine.LogWriter", throwOnError: true)!;
+            var writer = Activator.CreateInstance(type, (Func<int>)(() => Volatile.Read(ref pages)), (Action)WriteOne, (Action)Flush)!;
+            Action Method(string name) => type.GetMethod(name)!.CreateDelegate<Action>(writer);
+            var run = Method("Run");
+            var wait = Method("Wait");
+            var dispose = Method("Dispose");
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiter = new Thread(() =>
+            {
+                try { wait(); done.SetResult(true); }
+                catch (Exception error) { done.SetException(error); }
+            }) { IsBackground = true };
+            try
+            {
+                run();
+                Assert.True(firstPage.Wait(TimeSpan.FromSeconds(5)));
+                waiter.Start();
+                Assert.True(SpinWait.SpinUntil(() => (waiter.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)));
+                Interlocked.Increment(ref pages);
+                run();
+                writeFirst.Set();
+                Assert.True(secondFlush.Wait(TimeSpan.FromSeconds(5)));
+                Assert.True(await done.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Equal(2, Volatile.Read(ref writes));
+            }
+            finally
+            {
+                writeFirst.Set();
+                finish.Set();
+                dispose();
+            }
+        }
+
+        [Fact]
         public void ACheckpointAndReopenPreserveTheLastCommitAndItsIndex()
         {
             var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".db");

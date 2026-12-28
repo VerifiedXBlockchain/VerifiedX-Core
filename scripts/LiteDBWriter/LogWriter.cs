@@ -63,7 +63,9 @@ internal sealed class LogWriter
     {
         lock (this)
         {
-            Run();
+            // A commit calls Run before returning. Its batch may already be draining with
+            // pages still in the queue. Do not turn this wait into a request for another batch.
+            if (_requested == _flushed) Run();
             var target = _requested;
             while (_flushed < target && _failure == null) Monitor.Wait(this);
             ThrowIfFailed();

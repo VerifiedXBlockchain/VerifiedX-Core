@@ -85,6 +85,30 @@ il.InsertBefore(first, Instruction.Create(Ldarg_0));
 il.InsertBefore(first, Instruction.Create(OpCodes.Call, Method(disk, "get_Queue")));
 il.InsertBefore(first, Instruction.Create(Callvirt, check));
 
+// Stop a write before it can start allocating pages or join a transaction on a failed log.
+// Rollback of a new collection can itself need the log to return newly allocated pages.
+// The lazy queue must stay unopened for an engine that has not written yet.
+var ready = AddVoid(disk, "CheckWriter", MethodAttributes.Assembly);
+il = ready.Body.GetILProcessor();
+var done = Instruction.Create(Ret);
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, Field(disk, "_queue"));
+il.Emit(Callvirt, Call(Method(disk, "Dispose"), "get_IsValueCreated"));
+il.Emit(Brfalse, done);
+il.Emit(Ldarg_0);
+il.Emit(OpCodes.Call, Method(disk, "get_Queue"));
+il.Emit(Callvirt, check);
+il.Append(done);
+foreach (var name in new[] { "BeginTrans", "AutoTransaction" })
+{
+    var operation = Method(engine, name);
+    il = operation.Body.GetILProcessor();
+    var start = operation.Body.Instructions.First();
+    il.InsertBefore(start, Instruction.Create(Ldarg_0));
+    il.InsertBefore(start, Instruction.Create(Ldfld, Field(engine, "_disk")));
+    il.InsertBefore(start, Instruction.Create(Callvirt, ready));
+}
+
 engine.Interfaces.Add(new InterfaceImplementation(wait));
 var engineWait = AddVoid(engine, "WaitForLog", MethodAttributes.Public | MethodAttributes.Virtual |
     MethodAttributes.NewSlot | MethodAttributes.Final);
