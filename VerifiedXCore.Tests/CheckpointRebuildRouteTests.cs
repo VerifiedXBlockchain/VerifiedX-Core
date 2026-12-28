@@ -107,7 +107,7 @@ namespace VerifiedXCore.Tests
         private void SeedMore()
         {
             foreach (var row in _more)
-                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = row.Key, Balance = row.Balance, Nonce = row.Nonce, RecoveryAccount = row.RecoveryAccount });
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = row.Key, Balance = row.Balance, LockedBalance = row.LockedBalance, Nonce = row.Nonce, RecoveryAccount = row.RecoveryAccount });
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = Owned, ContractData = VbtcTestContracts.VbtcV2ContractData, MinterAddress = _reserve.Address, OwnerAddress = _reserve.Address });
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
@@ -513,17 +513,24 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
             var entries = BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection)
                 .FindAll().Where(r => r["Tag"].AsString == "astate" && Spelt.Equals(r["Key"].AsString, StringComparison.OrdinalIgnoreCase));
-            if (repay) Assert.Equal(folded ? SpeltThird : SpeltAgain, Assert.Single(entries)["Key"].AsString);
+            if (repay)
+            {
+                var kept = Assert.Single(entries);
+                Assert.Equal(SpeltAgain, kept["Key"].AsString);
+                if (folded) Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("astate", SpeltThird)), kept["Place"].AsBinary);
+            }
             else Assert.Empty(entries);
             var live = CheckpointCommitment.At(110)!.Commitment;
             await RebuildAtStartup();
             Assert.Equal(live, CheckpointCommitment.At(110)!.Commitment);
         }
 
-        [Fact]
-        public async Task OlderFundedAccountsCanBeReversedAcrossAnUpgradeWithoutASlot()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OlderFundedAccountsCanBeReversedAcrossAnUpgradeWithoutASlot(bool locked)
         {
-            await StartTheChain(new AccountStateTrei { Key = Spelt, Balance = 2M });
+            await StartTheChain(new AccountStateTrei { Key = Spelt, Balance = locked ? 0M : 2M, LockedBalance = locked ? 2M : 0M });
             Globals.FinalityVoteHeight = long.MaxValue;
             StateSnapshotService.InvalidateAbove(-1);
             var target = Tip;
@@ -539,7 +546,8 @@ namespace VerifiedXCore.Tests
             }
             Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
             Assert.Equal(target, Tip);
-            Assert.Equal(2M, AccountStateTrei.GetAccountBalance(Spelt));
+            var restored = StateData.GetSpecificAccountStateTrei(Spelt)!;
+            Assert.Equal(locked ? (0M, 2M) : (2M, 0M), (restored.Balance, restored.LockedBalance));
             Assert.Equal(balance, AccountStateTrei.GetAccountBalance(sender));
         }
 
@@ -560,8 +568,14 @@ namespace VerifiedXCore.Tests
             var document = raw.FindById(account.Id);
             Assert.True(document.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
             Assert.True(raw.Update(document));
-            if (creditedAgain) await ApplyStored(PaymentWithRoot(Tip + 1, (SpeltAgain, 0.5M)));
-            Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(new[] { first }, target));
+            var removed = new List<VfxBlock> { first };
+            if (creditedAgain)
+            {
+                var later = PaymentWithRoot(Tip + 1, (SpeltAgain, 0.5M));
+                await ApplyStored(later);
+                removed.Insert(0, later);
+            }
+            Assert.NotNull(BlockRollbackUtility.WhyNotIncremental(removed, target));
             var reversed = 0;
             BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
             try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast((int)(Tip - target))); }

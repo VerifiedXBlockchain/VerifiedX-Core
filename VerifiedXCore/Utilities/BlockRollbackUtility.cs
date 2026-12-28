@@ -623,6 +623,10 @@ namespace VerifiedXCore.Utilities
                 if (!earlier.TryGetValue(row.Id, out var before))
                 {
                     if (row.FirstBlockWrite is { } first && first.Height <= height) return;
+                    // None of the reversible payments creates locked funds, a recovery address,
+                    // a contract or a token holding. Those also establish a prior row.
+                    if (row.LockedBalance != 0 || !string.IsNullOrEmpty(row.RecoveryAccount) ||
+                        !string.IsNullOrEmpty(row.CodeHash) || row.TokenAccounts is { Count: > 0 }) return;
                     before = (row.Balance, row.Nonce);
                 }
                 earlier[row.Id] = (before.Balance + reverse, before.Nonce - (sender ? 1 : 0));
