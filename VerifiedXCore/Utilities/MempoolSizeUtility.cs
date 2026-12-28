@@ -451,17 +451,26 @@ namespace VerifiedXCore.Utilities
             public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false)
             {
                 if (!FitsTheCut(_totalBytes, size)) return false;
-                // A large report and a re-key can fit together. Leave at least an eighth to split.
                 if (lane == Lane.Priority && beforeTheParts)
-                    return _beforeTheParts + size <= (PriorityLaneBytes - _totalBytes + _beforeTheParts) * 7 / 8;
+                {
+                    // Recompute the split before taking this row. Evidence and other work already
+                    // selected must still leave the recovery share of the smaller allocation.
+                    var before = _beforeTheParts + size;
+                    if (before > (PriorityLaneBytes - _totalBytes + _beforeTheParts) * 7 / 8) return false;
+                    var smaller = ownPart ? PartOf(PriorityLaneBytes - before, lane)
+                        : PriorityLaneBytes - _totalBytes - size + _aheadOfRecovers;
+                    return (!ownPart || _bytes[(int)lane] <= smaller) && _aheadOfRecovers <= AheadOfRecoversBytes(smaller);
+                }
                 var part = PartOf(PriorityLaneBytes - _beforeTheParts, lane);
                 if (ownPart && _bytes[(int)lane] + size > part) return false;
                 if (lane != Lane.Priority || !aheadOfRecovers) return true;
                 // In the shared pass, count only the room that has not gone to other work.
                 var available = ownPart ? part : PriorityLaneBytes - _totalBytes + _aheadOfRecovers;
-                var share = Math.Min(available * 3 / 4, Math.Max(available / 2, AheadOfRecoversLeastBytes));
-                return _aheadOfRecovers + size <= share;
+                return _aheadOfRecovers + size <= AheadOfRecoversBytes(available);
             }
+
+            private static long AheadOfRecoversBytes(long available) =>
+                Math.Min(available * 3 / 4, Math.Max(available / 2, AheadOfRecoversLeastBytes));
 
             /// <summary>Whether not even the smallest transaction fits (<see cref="HasRoom"/>): the lane need look no further.</summary>
             public bool IsFull(Lane lane, bool ownPart) => !HasRoom(lane, SmallestRowBytes, ownPart);
@@ -553,6 +562,8 @@ namespace VerifiedXCore.Utilities
                 var stalledOrder = quick.Where(x => x.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT)
                     .ToDictionary(x => x, x => StalledOrder(x, next), ReferenceEqualityComparer.Instance);
                 var laneOrder = quick.Where(InPriorityLane).OrderBy(x => PriorityLaneRank(x))
+                    // Set the size of the parts before spending one on votes or bookings of the same rank.
+                    .ThenByDescending(TakenBeforeTheParts)
                     .ThenByDescending(x => stalledOrder.TryGetValue(x, out var o) ? o.Fresh : 0)
                     .ThenBy(x => stalledOrder.TryGetValue(x, out var o) ? o.Hash : "", StringComparer.Ordinal)
                     .ThenBy(x => x.Timestamp).ToList();

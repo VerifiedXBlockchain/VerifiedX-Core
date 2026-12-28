@@ -222,6 +222,49 @@ namespace VerifiedXCore.Tests
         private static readonly Lazy<List<V>> FiveHundredTwelve = new(() => Enumerable.Range(0, 512).Select(_ => NewKey()).ToList());
         private static string Signed(V k, string over = "x") => VerifiedXCore.Services.SignatureService.CreateSignature(over, k.Key, k.Pub);
 
+        [Fact]
+        public void EarlierVotesAndALargeRekeyLeaveRoomForARecoveryBesideFullLanes()
+        {
+            VfxTx Row(string hash, TransactionType type, long when, int kib)
+            {
+                var tx = new VfxTx
+                {
+                    Hash = hash, FromAddress = type == TransactionType.RESERVE ? "xRBXowner" : BtcAttestRules.SystemAddress,
+                    ToAddress = "R", TransactionType = type, TransactionRating = TransactionRating.A, Timestamp = when,
+                    Data = type == TransactionType.RESERVE ? JsonConvert.SerializeObject(new { Function = "Recover()" }) : "",
+                    Signature = "",
+                };
+                tx.Signature = new string('s', kib * 1024 - (int)MempoolSizeUtility.CandidateBytes(tx));
+                Assert.Equal(kib * 1024L, MempoolSizeUtility.CandidateBytes(tx));
+                return tx;
+            }
+
+            var votes = Enumerable.Range(0, 6).Select(i => Row("votes" + i, TransactionType.FINALITY_VOTES, i, 30));
+            var rekey = Row("rekey", TransactionType.VBTC_V2_VAULT_REKEY, 10, 380);
+            var recover = Row("recover", TransactionType.RESERVE, 20, 1);
+            var first = WithFullLanes(votes.Append(rekey).Append(recover).ToArray());
+            Assert.Contains(rekey, first);
+            Assert.Contains(recover, first);
+            Assert.Contains(first, tx => tx.TransactionType == TransactionType.FINALITY_VOTES);
+            Assert.Contains(first, tx => tx.TransactionType == TransactionType.TX);
+            Assert.Contains(first, tx => tx.TransactionType == TransactionType.NFT_TX);
+        }
+
+        [Theory]
+        [InlineData(true, 380, 64)]
+        [InlineData(false, 290, 270)]
+        public void ANewSplitStillCoversThePriorityWorkAlreadyTaken(bool own, int tooLarge, int fits)
+        {
+            const MempoolSizeUtility.Lane lane = MempoolSizeUtility.Lane.Priority;
+            var budget = new MempoolSizeUtility.LaneBudget();
+            budget.Add(lane, 180 * 1024, aheadOfRecovers: true);
+            if (!own) budget.Add(MempoolSizeUtility.Lane.Payments, 512 * 1024);
+            Assert.False(budget.HasRoom(lane, tooLarge * 1024, own, beforeTheParts: true, aheadOfRecovers: true));
+            Assert.True(budget.HasRoom(lane, fits * 1024, own, beforeTheParts: true, aheadOfRecovers: true));
+            budget.Add(lane, fits * 1024, beforeTheParts: true, aheadOfRecovers: true);
+            Assert.True(budget.HasRoom(lane, 60 * 1024, own));
+        }
+
         /// <summary>Other lanes full to the corners, beside <paramref name="rows"/>: what the producer takes if every row is valid.</summary>
         private static List<VfxTx> WithFullLanes(params VfxTx[] rows)
         {
