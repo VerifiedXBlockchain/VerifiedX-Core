@@ -68,6 +68,17 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { NotWritten(height, Step.Done, ex); }
         }
 
+        /// <summary>
+        /// The privacy store is about to be rebuilt from every stored block. One that waits to be applied and carries private
+        /// transactions has them there afterwards, so it can no longer be applied as a whole. Throws when that cannot be written.
+        /// </summary>
+        internal static void PrivacyStoreTakesEveryBlock()
+        {
+            var tip = BlockchainData.GetLastBlock();
+            if (tip != null && Of(tip) == Tip.NotApplied && tip.Transactions.Any(t => Privacy.PrivateTransactionTypes.IsPrivateTransaction(t.TransactionType)))
+                Applying(tip);
+        }
+
         /// <summary>What the row says of <paramref name="tip"/>, the last block of the store.</summary>
         internal static Tip Of(Block tip)
         {

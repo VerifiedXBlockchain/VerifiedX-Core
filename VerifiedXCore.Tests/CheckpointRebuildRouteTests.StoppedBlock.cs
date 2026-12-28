@@ -3,6 +3,8 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -163,6 +165,29 @@ namespace VerifiedXCore.Tests
             BlockApplyRecord.BeforeStepForTests = null;
             Assert.Equal(before, Contents(Rows()));
             Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>
+        /// The one-time rebuild of the privacy store at a start reads every stored block. One that was not applied yet has its private
+        /// transactions there afterwards, and is not applied over them; one without any is finished as usual.
+        /// </summary>
+        [Theory]
+        [InlineData(TransactionType.TX, false)]
+        [InlineData(TransactionType.VFX_SHIELD, true)]
+        public async Task AnUnappliedBlockWhosePrivateTransactionsWereRebuilt_IsNotAppliedOverThem(TransactionType type, bool flagged)
+        {
+            await StartTheChain();
+            var block = Paying(Tip + 1, (NewKey().Address, 0.25M));
+            block.Transactions[0].TransactionType = type;
+            BlockchainData.GetBlocks().InsertSafe(block);
+            await Privacy.PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync(_ => { });
+            Assert.True(File.Exists(Path.Combine(Files, Privacy.PrivacyDbRebuildService.RebuiltMarkerFileName)));
+
+            await StartAgain(fromKept: false);
+
+            Assert.Equal(block.Height, Tip);
+            Assert.Equal(flagged, StateTreiStatusService.NeedsRepair());
+            Assert.Equal(flagged ? block.Height - 1 : block.Height, StateData.StateAppliedThrough);
         }
 
         /// <summary>A rollback, a restore and a rebuild leave a state as of the block they end at, and the record says so.</summary>
