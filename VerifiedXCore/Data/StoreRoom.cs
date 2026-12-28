@@ -28,7 +28,7 @@ namespace VerifiedXCore.Data
     /// What this node does with neither around it asks the store as it always did.
     /// This node's own handling: no block or transaction means anything else by it.
     /// </summary>
-    internal sealed class StoreRoom : ILiteEngine
+    internal sealed class StoreRoom : ILiteEngine, ILogWait
     {
         /// <summary>How many of a store's hundred rooms requests take. (Tests lower it.)</summary>
         internal static int MostOfRequests = 75;
@@ -377,6 +377,13 @@ namespace VerifiedXCore.Data
 
         private T Write<T>(Func<T> write)
         {
+            Services.NodeShutdown.BeginStoreWrite();
+            try { return WriteInRoom(write); }
+            finally { Services.NodeShutdown.EndStoreWrite(); }
+        }
+
+        private T WriteInRoom<T>(Func<T> write)
+        {
             if (Work.Live is not { } work) return Found(write());
             if (work.Caller is not { } caller) return AskForABlock(write);
             if (_transaction.Value != null) return write();
@@ -437,18 +444,26 @@ namespace VerifiedXCore.Data
 
         private bool End(Func<bool> transaction)
         {
+            Services.NodeShutdown.BeginStoreWrite();
             try { return transaction(); }
             finally
             {
-                if (_changed != null)
+                try
                 {
-                    if (_changed.Value == true) _revision!.EndWrite();
-                    _changed.Value = null;
+                    if (_changed != null)
+                    {
+                        if (_changed.Value == true) _revision!.EndWrite();
+                        _changed.Value = null;
+                    }
                 }
-                if (_transaction.Value is { } room)
+                finally
                 {
-                    _transaction.Value = null;
-                    room.Dispose();
+                    Services.NodeShutdown.EndStoreWrite();
+                    if (_transaction.Value is { } room)
+                    {
+                        _transaction.Value = null;
+                        room.Dispose();
+                    }
                 }
             }
         }
@@ -481,6 +496,7 @@ namespace VerifiedXCore.Data
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
+        public void WaitForLog() => ((ILogWait)_store).WaitForLog();
         public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
         public void Dispose()
         {

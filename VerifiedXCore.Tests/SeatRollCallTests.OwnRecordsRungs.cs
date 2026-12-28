@@ -292,7 +292,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The first five are off when the chain stops, and the next five are elected and never begin. The first five see that, go off once more, and are back when the time of those is
-        /// up. The five a later rung would seat now collect nothing, so the first five are elected: they had no turn yet.
+        /// up. The collectors of the later rungs that are open then collect nothing, so the first five are elected: they had no turn yet.
         /// </summary>
         [Fact]
         public async Task TheFirstFiveHaveATurn_WhenThoseOfALaterRungCollectNothing()
@@ -307,7 +307,8 @@ namespace VerifiedXCore.Tests
             _off.UnionWith(first);
             Assert.Null(await NextElected(elected.At + 500, elected.At + 500));
             _off.Clear();
-            var next = await NextElected(elected.At + 640, elected.At + 740, silent: new[] { 1, 2, 3, 4, 10 }.Select(rank => Place(ranked, rank)).ToArray());
+            var open = VreeElection.ClockRungAt(elected.At + 640, rotation: false);
+            var next = await NextElected(elected.At + 640, elected.At + 740, silent: Enumerable.Range(open - 1, 4).Select(rung => _seats.FindIndex(s => s.Address == VreeElection.CollectorOf(ranked, rung))).ToArray());
             Assert.True(next != null, "nobody was elected");
             Assert.Equal((0, true), (next!.Value.Record.Rung, Seated(next.Value.Record).SequenceEqual(ranked.Take(5).OrderBy(a => a))));
         }

@@ -71,6 +71,8 @@ namespace VerifiedXCore.Services
             try
             {
                 if (!await ForkRecoveryUtility.DrainValidationAsync()) return;
+                using var stateWork = NodeShutdown.BeginStateWork(); // an exit waits for the restore
+                if (stateWork == null) return; // a node on its way out has no failed snapshot either
                 using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
                 if (recovery == null) return; // another recovery is not a failed snapshot
                 var tip = Globals.LastBlock;

@@ -223,7 +223,9 @@ namespace VerifiedXCore.Bitcoin.Models
                 rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
                 rec.Timestamp = TimeUtil.GetTime();
                 if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
-                if (rec.Id == 0) c.Insert(rec); else c.Update(rec);
+                if (rec.Id == 0) c.Insert(rec);
+                else if (!c.Update(rec)) return false;
+                DbContext.DB_vBTC.WaitForLog();
                 return true;
             }
             catch (Exception ex)

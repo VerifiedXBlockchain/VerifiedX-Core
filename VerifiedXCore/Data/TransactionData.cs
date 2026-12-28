@@ -57,6 +57,7 @@ namespace VerifiedXCore.Data
         }
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
             if(txCheck== null)
@@ -345,6 +346,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction, oneWaitingPerSender: true))
             {
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
@@ -364,6 +366,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction))
                 return "this node's mempool did not take it";
             await AddTxToWallet(transaction, true);
@@ -378,6 +381,7 @@ namespace VerifiedXCore.Data
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>
         public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var TransactionPool = GetPool();
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the
@@ -1903,6 +1907,7 @@ namespace VerifiedXCore.Data
                     if (WasSubmitted(tx)) return (null, false);
                     if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
+                    using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(tx.Hash); // begun: a stop waits for what follows of it
                     return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
             }

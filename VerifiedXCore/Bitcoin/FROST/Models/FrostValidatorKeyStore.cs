@@ -183,7 +183,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// SECURITY: an existing record with a DIFFERENT group public key is never overwritten —
         /// that would discard the real vault key and lock the collateral forever. Only an
         /// idempotent re-save of the SAME group key (metadata refresh, backup restore) updates.
-        /// Returns false when the save was refused.
+        /// Returns true only after the committed share has reached disk.
         /// </summary>
         /// <summary>
         /// Taken around the look-up and the write: two ceremonies finishing at once for one contract could otherwise both
@@ -199,6 +199,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         private static bool SaveKeyPackageUnderGate(FrostValidatorKeyStore keyStore)
         {
+            using var work = DbBackgroundWork.Enter();
+            if (!work.Entered) return false;
             try
             {
                 var db = GetDb();
@@ -207,7 +209,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 if (existing == null)
                 {
                     var row = ForDisk(keyStore);
-                    db.InsertSafe(row);
+                    db.Insert(row);
                     keyStore.Id = row.Id;
                 }
                 else
@@ -219,8 +221,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return false;
                     }
                     keyStore.Id = existing.Id;
-                    db.UpdateSafe(ForDisk(keyStore));
+                    if (!db.Update(ForDisk(keyStore))) return false;
                 }
+                DbContext.DB_vBTC.WaitForLog();
 
                 LogUtility.Log($"[FROST KeyStore] Saved key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}", 
                     "FrostValidatorKeyStore.SaveKeyPackage");
@@ -327,6 +330,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
 
         private static bool UpdateSmartContractUIDUnderGate(long recordId, string newSmartContractUID, bool boundToTheVaultsKey)
         {
+            using var work = DbBackgroundWork.Enter();
+            if (!work.Entered) return false;
             try
             {
                 var db = GetDb();
@@ -345,7 +350,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     var oldUID = record.SmartContractUID;
                     record.SmartContractUID = newSmartContractUID;
                     opened.SmartContractUID = newSmartContractUID;
-                    db.UpdateSafe(record);
+                    if (!db.Update(record)) return false;
+                    DbContext.DB_vBTC.WaitForLog();
                     LogUtility.Log($"[FROST KeyStore] Updated SCUID from {oldUID} → {newSmartContractUID} for validator {record.ValidatorAddress}",
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 

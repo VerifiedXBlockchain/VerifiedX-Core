@@ -702,6 +702,7 @@ namespace VerifiedXCore.Services
             col.Upsert(candidate.RecordSeq, candidate);
             _cachedHead = candidate;
             VreeElection.NoteRatified(candidate);
+            VreeElection.NoteTaken(candidate, TipAgeSeconds());
             CasterLogUtility.Log($"MEMBERSHIP: {candidate.ChangeType} seq={candidate.RecordSeq} on the chain's record replaces {held.Count} record(s) no block carried, from seq {candidate.RecordSeq}.", "MEMBERSHIP");
             reason = "replaced records no block carries";
             return true;
@@ -1111,7 +1112,7 @@ namespace VerifiedXCore.Services
                         sibling = held;
 
                     // Rungs of one election are siblings. A rung seen here starts the signers' hold. It replaces a head that has
-                    // not started only if the head is the seed reset of the same stall (an election outranks it), or the rung
+                    // not started only if the head is the seed reset of the same stall and leaves it its place (MayTakeResetsPlace), or the rung
                     // names this node and the head does not: its members must all install it to reach their quorum, and one
                     // member's announce is how the others hear of it, and a member of both rungs takes the higher: nobody signs
                     // it until the lower has had its hold. A member also of a rotation that has not taken over yet takes the
@@ -1126,7 +1127,8 @@ namespace VerifiedXCore.Services
                         var namesThisNode = !string.IsNullOrEmpty(self) && candidate.Casters.Any(c => c.Address == self)
                             && (!sibling.Casters.Any(c => c.Address == self) || (VreeElection.IsElectionRecord(sibling) && candidate.Rung > sibling.Rung)
                                 || (sibling.ChangeType == VreeElection.ScheduledRotationChangeType && candidate.ChangeType == VreeElection.EmergencyElectionChangeType));
-                        if ((sibling.ChangeType == BootstrapResetChangeType || namesThisNode) && !EffectiveHeightHasPassed(sibling.EffectiveFromHeight, Globals.LastBlock?.Height ?? -1))
+                        var takesItsPlace = sibling.ChangeType == BootstrapResetChangeType ? VreeElection.MayTakeResetsPlace(candidate, sibling, TipAgeSeconds()) : namesThisNode;
+                        if (takesItsPlace && !EffectiveHeightHasPassed(sibling.EffectiveFromHeight, Globals.LastBlock?.Height ?? -1))
                         {
                             ReplaceSibling(candidate);
                             CasterLogUtility.Log($"MEMBERSHIP: election seq={candidate.RecordSeq} rung {candidate.Rung} replaces {sibling.ChangeType} of the same stall.", "MEMBERSHIP");
@@ -1140,7 +1142,7 @@ namespace VerifiedXCore.Services
                         && GetBySeq(candidate.RecordSeq - 1) is { } resetPrev && ValidateSuccessor(resetPrev, candidate, out _))
                     {
                         ReplaceSibling(candidate);
-                        VreeElection.NoteRatified(Globals.LastBlock?.Hash, candidate.RecordHash); // the seeds get the hold a rung gets, to produce
+                        VreeElection.NoteTaken(candidate, TipAgeSeconds());
                         CasterLogUtility.Log($"MEMBERSHIP: seed reset seq={candidate.RecordSeq} replaces {sibling.ChangeType} rung {sibling.Rung}, which never started.", "MEMBERSHIP");
                         reason = "replaced a rung that never started";
                         return true;
@@ -1186,6 +1188,7 @@ namespace VerifiedXCore.Services
                     TryArmFromGenesis(); // Wave 6: installing genesis arms cert enforcement (where it fails, the next look at the records does)
                 _cachedHead = candidate;
                 if (VreeElection.IsElectionRecord(candidate)) VreeElection.NoteRatified(candidate);
+                VreeElection.NoteTaken(candidate, TipAgeSeconds());
                 CasterLogUtility.Log(
                     $"MEMBERSHIP: appended record seq={candidate.RecordSeq} ({candidate.ChangeType} {candidate.ChangedAddress}) effective={candidate.EffectiveFromHeight} casters=[{string.Join(",", candidate.Casters.Select(c => c.Address))}]",
                     "MEMBERSHIP");
@@ -1364,60 +1367,68 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Atomically records that this node signed <paramref name="recordHash"/> (caster set
-        /// <paramref name="setHash"/>) at <paramref name="seq"/>. Returns false only when a DIFFERENT
-        /// caster set was already signed at that seq (equivocation refused). Re-signing the same
+        /// <paramref name="setHash"/>) at <paramref name="seq"/>. Returns false for a conflicting
+        /// record or if the signing record could not be persisted. Re-signing the same
         /// record, or the same set under another proposer's hash, is allowed — see
         /// <see cref="EvaluateSignedMarker"/> for the rationale and the legacy-marker migration.
         /// </summary>
         /// <param name="prevRecordHash">The predecessor the candidate extends, for a seed reset: from
         /// <see cref="Globals.MembershipUncarriedReplaceHeight"/> a mark on a record no block carried is released for a reset
         /// that extends the chain's record while the chain is stalled (<see cref="IsUncarriedMark"/>).</param>
-        public static bool TryMarkSigned(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null)
+        public static bool TryMarkSigned(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null) =>
+            SigningRefusal(seq, recordHash, setHash, effectiveFromHeight, prevRecordHash) == null;
+
+        internal static string? SigningRefusal(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null)
         {
-            lock (Mut)
+            const string notStored = "could not persist the signing record";
+            try
             {
-                var col = MarkerCollection();
-                if (col == null) return false;
-                var existing = col.FindById(seq);
-                switch (EvaluateSignedMarker(existing, recordHash, setHash))
+                lock (Mut)
                 {
-                    case SignedMarkDecision.Insert:
-                        col.Insert(seq, new SignedSeqMarker { Id = seq, RecordHash = recordHash, SetHash = setHash, SignedAt = NowUnix(), EffectiveFromHeight = effectiveFromHeight });
-                        return true;
-                    case SignedMarkDecision.Idempotent:
-                        return true;
-                    case SignedMarkDecision.SameSetRefresh:
-                        existing!.RecordHash = recordHash;
-                        existing.EffectiveFromHeight = Math.Max(existing.EffectiveFromHeight, effectiveFromHeight);
-                        col.Update(seq, existing);
-                        return true;
-                    case SignedMarkDecision.LegacyUpgrade:
-                        CasterLogUtility.Log(
-                            $"MEMBERSHIP: legacy signed-seq marker at seq {seq} ({existing!.RecordHash[..Math.Min(16, existing.RecordHash.Length)]}…) carries no set identity — upgraded to the current request's caster set (one-time migration).",
-                            "MEMBERSHIP");
-                        existing.RecordHash = recordHash;
-                        existing.SetHash = setHash;
-                        existing.EffectiveFromHeight = effectiveFromHeight;
-                        col.Update(seq, existing);
-                        return true;
-                    default:
-                        // A mark for a DIFFERENT set at this seq refuses us, until nothing can append the
-                        // candidate it marks (its effective height is behind the tip): then it is an aborted
-                        // proposal, not an equivocation risk, and is released for the new set.
-                        if (existing != null && (IsStaleAbortedMark(existing, seq) || IsUncarriedMark(seq, prevRecordHash)))
-                        {
+                    var col = MarkerCollection();
+                    if (col == null) return notStored;
+                    var existing = col.FindById(seq);
+                    switch (EvaluateSignedMarker(existing, recordHash, setHash))
+                    {
+                        case SignedMarkDecision.Insert:
+                            col.Insert(seq, new SignedSeqMarker { Id = seq, RecordHash = recordHash, SetHash = setHash, SignedAt = NowUnix(), EffectiveFromHeight = effectiveFromHeight });
+                            return SigningRecord.Durable() ? null : notStored;
+                        case SignedMarkDecision.Idempotent:
+                            return SigningRecord.Durable() ? null : notStored;
+                        case SignedMarkDecision.SameSetRefresh:
+                            existing!.RecordHash = recordHash;
+                            existing.EffectiveFromHeight = Math.Max(existing.EffectiveFromHeight, effectiveFromHeight);
+                            return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
+                        case SignedMarkDecision.LegacyUpgrade:
                             CasterLogUtility.Log(
-                                $"MEMBERSHIP: signed-seq marker at seq {seq} released — its rotation (effective {existing.EffectiveFromHeight}) never appended and is behind the tip; releasing for a new caster set.",
+                                $"MEMBERSHIP: legacy signed-seq marker at seq {seq} ({existing!.RecordHash[..Math.Min(16, existing.RecordHash.Length)]}…) carries no set identity — upgraded to the current request's caster set (one-time migration).",
                                 "MEMBERSHIP");
                             existing.RecordHash = recordHash;
                             existing.SetHash = setHash;
-                            existing.SignedAt = NowUnix();
                             existing.EffectiveFromHeight = effectiveFromHeight;
-                            col.Update(seq, existing);
-                            return true;
-                        }
-                        return false;
+                            return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
+                        default:
+                            // A mark for a DIFFERENT set at this seq refuses us, until nothing can append the
+                            // candidate it marks (its effective height is behind the tip): then it is an aborted
+                            // proposal, not an equivocation risk, and is released for the new set.
+                            if (existing != null && (IsStaleAbortedMark(existing, seq) || IsUncarriedMark(seq, prevRecordHash)))
+                            {
+                                CasterLogUtility.Log(
+                                    $"MEMBERSHIP: signed-seq marker at seq {seq} released — its rotation (effective {existing.EffectiveFromHeight}) never appended and is behind the tip; releasing for a new caster set.",
+                                    "MEMBERSHIP");
+                                existing.RecordHash = recordHash;
+                                existing.SetHash = setHash;
+                                existing.SignedAt = NowUnix();
+                                existing.EffectiveFromHeight = effectiveFromHeight;
+                                return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
+                            }
+                            return seq == 0 ? "already signed a different genesis record" : "already signed a different caster set";
+                    }
                 }
+            }
+            catch (Exception error) when (error is System.IO.IOException or LiteDB.LiteException)
+            {
+                return notStored;
             }
         }
 

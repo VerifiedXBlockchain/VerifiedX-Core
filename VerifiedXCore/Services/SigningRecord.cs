@@ -688,10 +688,8 @@ namespace VerifiedXCore.Services
         private static LiteDB.ILiteCollection<SilenceRow> Collection(LiteDB.LiteDatabase db) => db.GetCollection<SilenceRow>(COLLECTION_NAME);
 
         /// <summary>
-        /// Puts what was just written to the config database on disk before anything is signed over it. The vendored LiteDB
-        /// (5.0.15) commits a write to its log through a queue a background task drains: an insert has returned before its
-        /// pages are written, and a crash or power cut then loses it. A checkpoint waits for that queue, writes the log into
-        /// the data file and flushes it. False when it cannot: the caller then signs nothing.
+        /// Wait for the committed log pages to reach disk before releasing a signature. A failed
+        /// write or an open transaction prevents the signature from leaving the node.
         /// </summary>
         internal static bool Durable()
         {
@@ -700,7 +698,7 @@ namespace VerifiedXCore.Services
             {
                 var db = DbContext.DB_Config;
                 if (db == null) return false;
-                db.Checkpoint();
+                db.WaitForLog();
                 return true;
             }
             catch (Exception ex)
@@ -710,7 +708,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>Tests: what a flush returns (null: the real checkpoint).</summary>
+        /// <summary>Tests: what a flush returns (null: wait for the log).</summary>
         internal static Func<bool>? DurableForTests;
 
         /// <summary>Test seam: runs with the row just before it is written to the database; a throw stands for a write that fails.</summary>
