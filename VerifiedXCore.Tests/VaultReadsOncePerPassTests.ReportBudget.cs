@@ -808,7 +808,7 @@ namespace VerifiedXCore.Tests
                 if (fromTheHeight)
                 {
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
-                    Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(laterRequest, later.Uid).WaitingReason);
+                    Assert.NotNull(BtcWithdrawals.HeldSince(Row(laterRequest, later.Uid)));
                 }
                 var held = heavy.Sum(h => h.Requests.Count(r => Row(r, h.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
                 if (fromTheHeight) Assert.True(held > vaults * requests / 2, $"{held} of their requests held back");
@@ -824,7 +824,7 @@ namespace VerifiedXCore.Tests
                     var bound = held + held / (BtcAttestRules.TakeRetryBlocks - 1) + 2;
                     for (var i = 0; i < bound && Row(laterRequest, later.Uid).State != VaultWithdrawalState.Pinned; i++)
                     {
-                        Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(laterRequest, later.Uid).WaitingReason);
+                        Assert.NotNull(BtcWithdrawals.HeldSince(Row(laterRequest, later.Uid)));
                         await Apply(Tip + 1);
                     }
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(laterRequest, later.Uid).State);

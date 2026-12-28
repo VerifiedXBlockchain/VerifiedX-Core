@@ -104,6 +104,7 @@ namespace VerifiedXCore.Tests
                 }
                 var victim = await CreateVault(Tip + 1, keyHolders: Signers);
                 await MineAndReport(Pay(null, Enumerable.Range(0, 40).Select(_ => (victim.Script, 1_000_000L)).ToArray()));
+                await ValidThenApply(Tip + 1, TransferTo(victim.Uid, blocks * 0.001M, Signers[0]));
                 // Each vault's kept payment counts more than its share to read (9,000 outputs: 564 units).
                 for (var v = 0; v < vaults; v++) KeptWideOn(made[v].Uid, 9_000, v);
                 // Rows waiting for coins on the first half, a few a block (each is tried and matched), the retry's order going from vault to vault.
@@ -128,7 +129,7 @@ namespace VerifiedXCore.Tests
                 {
                     var own = RequestBy(Signers[0], victim.Uid, 100_000, 10);
                     var others = Enumerable.Range(0, newEach).Select(i => Request(made[vaults / 2 + (b * newEach + i) % (vaults / 2)].Uid, 10_000, 5));
-                    await Apply(Tip + 1, new[] { own }.Concat(others).ToArray());
+                    await ValidThenApply(Tip + 1, new[] { own }.Concat(others).ToArray());
                     if (BtcAttestStore.GetMeta()!.RetryPassAfter != null) retrying++;
                     if (Row(own, victim.Uid).State != VaultWithdrawalState.Pinned)
                         late.Add($"block {Tip}: {Row(own, victim.Uid).State} ({Row(own, victim.Uid).WaitingReason}); start counted {BtcWithdrawals.StartWorkUsedForTests}, block {BtcWithdrawals.PinBudgetUsedForTests}");
