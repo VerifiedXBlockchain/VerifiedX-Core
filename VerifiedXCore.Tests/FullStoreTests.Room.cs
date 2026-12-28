@@ -21,6 +21,7 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
 
@@ -543,12 +544,18 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(parent.Hash, BlockchainData.GetBlockByHeight(parent.Height)?.Hash);
                 Assert.True(await Judge(Relayed(NextBlock(null, null)), forTask: false));
                 var tip = Globals.LastBlock.Height;
+                Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
                 FullFor(DbContext.DB, 400);
-                Assert.True(await VerifiedXCore.Utilities.BlockRollbackUtility.RollbackBlocksFast(1));
-                RoomAgain();
-                Assert.Null(BlockchainData.GetBlockByHeight(tip));
-                Assert.Equal(parent.Height, Globals.LastBlock.Height);
-                Assert.Equal(parent.Hash, Globals.LastBlock.Hash);
+                try
+                {
+                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                    RoomAgain();
+                    Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                    Assert.Null(BlockchainData.GetBlockByHeight(tip));
+                    Assert.Equal(parent.Height, Globals.LastBlock.Height);
+                    Assert.Equal(parent.Hash, Globals.LastBlock.Hash);
+                }
+                finally { SnapshotRestoreUtility.ClearStateDestroyed(); }
             }
         }
 
