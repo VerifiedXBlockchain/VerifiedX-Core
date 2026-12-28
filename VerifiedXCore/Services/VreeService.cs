@@ -212,9 +212,9 @@ namespace VerifiedXCore.Services
         internal static IReadOnlyDictionary<string, (long Height, string Hash)>? LastTips(long maxAge) =>
             _survey is { Tips: { } tips } survey && TimeUtil.GetTime() - survey.At < maxAge ? tips : null;
 
-        /// <summary>The candidates this node's own probe found down at its tip (<see cref="Survey"/>); none without a fresh one.</summary>
-        internal static IReadOnlySet<string> FoundDown() =>
-            _survey is { Down: { } down } survey && survey.TipHash == Globals.LastBlock?.Hash && TimeUtil.GetTime() - survey.At < 2 * SurveySeconds ? down : new HashSet<string>();
+        /// <summary>The candidates this node's own probe found down at its tip (<see cref="Survey"/>); null without a fresh one.</summary>
+        internal static IReadOnlySet<string>? FoundDown() =>
+            _survey is { Down: { } down } survey && survey.TipHash == Globals.LastBlock?.Hash && TimeUtil.GetTime() - survey.At < 2 * SurveySeconds ? down : null;
 
         private static void StartSurveyIfDue(VreeElection.ElectionView view)
         {
@@ -410,6 +410,7 @@ namespace VerifiedXCore.Services
                 && (SignatureService.ClaimedSigner(asked) != collector || !SignatureService.VerifySignature(collector, AskMessage(view.TipHeight, record.RecordHash), asked!)))
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"rule 10: only {collector} collects rung {rung}, and it did not sign this request" };
 
+            var signedBefore = rung > 0 || CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung, record.EffectiveFromHeight) != null;
             var firstSignableTip = view.IsRotation ? (view.OpensAt > 0 ? view.OpensAt : view.LapseHeight) : view.TipHeight;
             if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight, record.EffectiveFromHeight, firstSignableTip))
                 return new VreeSignatureAnswer
@@ -429,6 +430,7 @@ namespace VerifiedXCore.Services
             if (!view.IsRotation || rung > 0) _lastSignedUnix = TimeUtil.GetTime();
             if (_mySignatures.Count > 64) _mySignatures.Clear();
             _mySignatures[$"{self}|{record.RecordHash}"] = signature;
+            if (!signedBefore && !VreeElection.SawRecord(record)) VreeElection.NoteFirstRungSigned(record);
             CasterLogUtility.Log($"VREE: signed rung {rung} of the {view.Epoch.ChangeType} at tip {view.TipHeight} (record {record.RecordHash[..16]}).", "VREE");
             return new VreeSignatureAnswer { SignerAddress = self, Signature = signature, RecordHash = record.RecordHash };
         }
@@ -569,7 +571,7 @@ namespace VerifiedXCore.Services
             if (head != null && string.Equals(head.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase))
                 return; // installed
             if (VreeElection.HoldsSameMembers(record)) return;                                                                      // they have a rung to begin under
-            if (!record.Casters.Any(c => c.Address == self) && VreeElection.SameMembersHaveTheirTime(record)) return;               // and so have these
+            if (VreeElection.SameMembersHaveTheirTime(record, record.Casters.Any(c => c.Address == self))) return;                   // and so have these
 
             if (_collected.Count > 16) _collected.Clear();
             var signatures = _collected.GetOrAdd(record.RecordHash, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));

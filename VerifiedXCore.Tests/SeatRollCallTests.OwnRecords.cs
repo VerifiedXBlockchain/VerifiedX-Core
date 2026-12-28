@@ -24,21 +24,32 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class SeatRollCallTests
     {
-        /// <summary>What one elector's node holds: its records, its last survey, and what it has seen ratified.</summary>
+        /// <summary>What one elector's node holds: its records, its last survey, what it has seen ratified, and when it took the seeds' reset and signed rung 0.</summary>
         private sealed class OwnNode
         {
             public List<CasterMembershipRecord> Records = new();
             public object? Survey;
+            public object? Reset;
+            public object? Signed;
+            public List<CasterMembershipStore.ElectionSignMark>? Marks;
             public Dictionary<string, List<DictionaryEntry>> Seen = new();
         }
 
         private readonly Dictionary<int, OwnNode> _own = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<(int Seat, string Json)> _announced = new();
         private long _stood;
+        /// <summary>How long the chain had stood when the node of a seat started again: its own clock counts from there.</summary>
+        private readonly Dictionary<int, long> _startedAgain = new();
         private int _sent;
         private readonly HashSet<int> _off = new();
         private Func<int, bool> _casts = _ => true;
 
+        private static readonly FieldInfo ResetHere = typeof(VreeElection).GetField("_resetTaken", BindingFlags.NonPublic | BindingFlags.Static)!;
+        private static readonly FieldInfo ReachedHere = typeof(VreeElection).GetField("_reached", BindingFlags.NonPublic | BindingFlags.Static)!;
+        private static readonly FieldInfo SignedHere = typeof(VreeElection).GetField("_firstRungSigned", BindingFlags.NonPublic | BindingFlags.Static)!;
+        /// <summary>Whether each node also has its own marks of what it signed. Else they share them, as they sign the same.</summary>
+        private bool _ownMarks;
+        private static LiteDB.ILiteCollection<CasterMembershipStore.ElectionSignMark> MarksHere() => DbContext.DB_Config!.GetCollection<CasterMembershipStore.ElectionSignMark>("rsrv_vree_signed");
         private static IDictionary SeenHere(string name) => (IDictionary)typeof(VreeElection).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
 
         /// <summary>This node saw the election at this time.</summary>
@@ -49,14 +60,20 @@ namespace VerifiedXCore.Tests
             rung.GetType().GetProperty("At")!.SetValue(rung, at);
         }
 
-        private static OwnNode Here() => new()
+        private OwnNode Here() => new()
         {
-            Records = CasterMembershipStore.GetSince(-1), Survey = VreeField("_survey").GetValue(null),
+            Records = CasterMembershipStore.GetSince(-1), Survey = VreeField("_survey").GetValue(null), Reset = ResetHere.GetValue(null), Signed = SignedHere.GetValue(null),
+            Marks = _ownMarks ? MarksHere().FindAll().ToList() : null,
             Seen = new[] { "_ratifiedSeen", "_ratifiedNoted", "_toPassOn" }.ToDictionary(n => n, n => SeenHere(n).Keys.Cast<object>().Select(k => new DictionaryEntry(k, SeenHere(n)[k])).ToList()),
         };
 
         private static void Become(OwnNode node)
         {
+            if (node.Marks != null)
+            {
+                MarksHere().DeleteAll();
+                foreach (var mark in node.Marks) MarksHere().Insert(mark.Id, mark);
+            }
             if (!CasterMembershipStore.GetSince(-1).Select(r => r.RecordHash).SequenceEqual(node.Records.Select(r => r.RecordHash)))
             {
                 var rows = DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership");
@@ -67,6 +84,8 @@ namespace VerifiedXCore.Tests
                 CasterMembershipStore.InvalidateCache();
             }
             VreeField("_survey").SetValue(null, node.Survey);
+            ResetHere.SetValue(null, node.Reset);
+            SignedHere.SetValue(null, node.Signed);
             foreach (var asked in new[] { "_electorViews", "_collected" }) ((IDictionary)VreeField(asked).GetValue(null)!).Clear();      // what another node was told
             foreach (var (name, entries) in node.Seen)
             {
@@ -82,6 +101,12 @@ namespace VerifiedXCore.Tests
             var s = _seats[seat];
             Become(_own[seat]);
             (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
+            var (added, reached) = (Globals.LastBlockAddedTimestamp, ReachedHere.GetValue(null));
+            if (_startedAgain.TryGetValue(seat, out var since))
+            {
+                ReachedHere.SetValue(null, null);
+                Globals.LastBlockAddedTimestamp = Globals.LastBlock.Timestamp + since;
+            }
             try
             {
                 await act();
@@ -91,6 +116,11 @@ namespace VerifiedXCore.Tests
             {
                 Become(other);
                 (VreeService.LocalKey, Globals.ValidatorAddress) = (key, address);
+                if (_startedAgain.ContainsKey(seat))
+                {
+                    ReachedHere.SetValue(null, reached);
+                    Globals.LastBlockAddedTimestamp = added;
+                }
             }
         }
 
@@ -155,6 +185,9 @@ namespace VerifiedXCore.Tests
                 seen["_ratifiedSeen"] = seen["_ratifiedSeen"].Select(e => new DictionaryEntry(e.Key, (long)e.Value! - later)).ToList();
                 foreach (var rung in seen["_ratifiedNoted"].Select(e => e.Value!)) rung.GetType().GetProperty("At")!.SetValue(rung, (long)rung.GetType().GetProperty("At")!.GetValue(rung)! - later);
             }
+            foreach (var taken in _own.Values.Select(n => n.Reset).Where(t => t != null).Distinct())
+                foreach (var at in new[] { "First", "Last" }.Select(name => taken!.GetType().GetProperty(name)!)) at.SetValue(taken, (long)at.GetValue(taken)! - later);
+            foreach (var signed in _own.Values.Select(n => n.Signed).Where(s => s != null).Distinct()) signed!.GetType().GetProperty("At")!.SetValue(signed, (long)signed.GetType().GetProperty("At")!.GetValue(signed)! - later);
             Globals.LastBlock.Timestamp = TimeUtil.GetTime() - seconds;
             Stands(seconds);
             _stood = seconds;
