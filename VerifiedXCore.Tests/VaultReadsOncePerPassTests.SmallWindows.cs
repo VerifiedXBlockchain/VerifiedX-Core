@@ -28,8 +28,7 @@ namespace VerifiedXCore.Tests
                 }
                 var empty = await CreateVault(Tip + 1, keyHolders: Signers);
                 var small = await CreateVault(Tip + 1, keyHolders: Signers);
-                var busy = await CreateVault(Tip + 1, keyHolders: Signers);
-                await MineAndReport(Pay(null, new[] { empty, small, busy }
+                await MineAndReport(Pay(null, new[] { empty, small }
                     .SelectMany(v => Enumerable.Repeat((v.Script, 1_000_000L), 40)).ToArray()));
                 while (Tip % BtcAttestRules.TakeRetryBlocks >= BtcAttestRules.TakeRetryBlocks - blocks - 2) await Apply(Tip + 1);
                 BudgetFrom(true, blockBudget: budget);
@@ -48,14 +47,14 @@ namespace VerifiedXCore.Tests
                 {
                     var a = Request(empty.Uid, 10_000, 2);
                     var b = Request(small.Uid, 10_000, 2);
-                    var same = Enumerable.Range(0, 6).Select(_ => Request(busy.Uid, 10_000, 5)).ToList();
                     counts.Reset();
-                    await ValidThenApply(Tip + 1, wide.Select(v => Request(v, 10_000, 10)).Concat(same).Append(a).Append(b).ToArray());
+                    await ValidThenApply(Tip + 1, wide.Select(v => Request(v, 10_000, 10)).Append(a).Append(b).ToArray());
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(first, empty.Uid).State);
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(second, small.Uid).State);
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(a, empty.Uid).State);
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(b, small.Uid).State);
-                    Assert.Contains(same, tx => BtcWithdrawals.HeldSince(Row(tx, busy.Uid)) != null);
+                    Assert.Contains(wide, v => BtcAttestStore.WithdrawalsOf(v, VaultWithdrawalState.Waiting)
+                        .Any(row => row.RequestVfxHeight == Tip && BtcWithdrawals.HeldSince(row) != null));
                     Assert.InRange(BtcWithdrawals.StartWorkUsedForTests, 1L, budget / 2L);
                     Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests, 1L, budget);
                     Assert.Contains(wide, v => BtcWithdrawals.VaultMatchUsedForTests(v) > budget / 10);
@@ -66,6 +65,37 @@ namespace VerifiedXCore.Tests
                     Assert.InRange(counts.Documents(BtcAttestStore.Payments), 0L, paidFor + 1);
                     Assert.True(paidFor * perRead <= BtcWithdrawals.PinBudgetUsedForTests);
                 }
+            }
+            finally
+            {
+                BtcWithdrawals.PinBudgetStartsUsedForTests = started;
+                RestoreBudgetHeights(prior);
+            }
+        }
+
+        [Fact]
+        public async Task SmallWindows_OneVaultCannotSpendAllTheRemainingRoomOnItsOwnCoins()
+        {
+            var prior = BudgetHeights();
+            var started = BtcWithdrawals.PinBudgetStartsUsedForTests;
+            try
+            {
+                await Start();
+                var busy = await CreateVault(Tip + 1, keyHolders: Signers);
+                var other = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, Enumerable.Repeat((busy.Script, 1_000_000L), 48)
+                    .Append((other.Script, 1_000_000L)).ToArray()));
+                KeptAtHeight(other.Uid, 1, Tip, "51", 501);
+                BudgetFrom(true);
+                // Enter the reserved part of a real 50,000-unit block with no prior work on either vault.
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget - BtcWithdrawals.StartShare / 4;
+                var same = Enumerable.Range(0, 40).Select(_ => Request(busy.Uid, 10_000, 5)).ToList();
+                var last = Request(other.Uid, 10_000, 2);
+                await ValidThenApply(Next(retry: false), same.Append(last).ToArray());
+                Assert.Contains(same, tx => Row(tx, busy.Uid).State == VaultWithdrawalState.Pinned);
+                Assert.Contains(same, tx => BtcWithdrawals.HeldSince(Row(tx, busy.Uid)) != null);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(last, other.Uid).State);
+                Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests, 1L, 50_000L);
             }
             finally
             {

@@ -707,8 +707,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var reserve = StartShareNow / 4;
             var left = PinRoom(budget);
-            if (budget.InRetry) left = Math.Min(left, StartShareNow - budget.StartWork);
-            if (left >= StartShareNow || reserve == 0) return false;
+            // A request on a vault with an older held row charges the start for its
+            // payment read even when the request itself arrived in this block.
+            var startLeft = StartShareNow - budget.StartWork;
+            if (budget.InRetry) left = Math.Min(left, startLeft);
+            if (reserve == 0 || (left >= StartShareNow && startLeft >= StartShareNow)) return false;
 
             // One vault cannot start more tries after spending a quarter of the reserve
             // in this pass, even when the matching itself was free.
@@ -719,7 +722,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Above LargeUnits the vault already has its own turn. A standing mark does
             // not read this whole window and must be checked under its existing rule.
             if (units > LargeUnits || units <= Math.Max(PinVaultCharge, reserve / 8)) return false;
-            return units + PinMatchCharge + PinVaultCharge + PinTryCharge > left - reserve;
+            if (!budget.InRetry && startLeft < left && IsHeldVault(vault)) left = startLeft;
+            return left < StartShareNow && units + PinMatchCharge + PinVaultCharge + PinTryCharge > left - reserve;
         }
 
         /// <summary>
