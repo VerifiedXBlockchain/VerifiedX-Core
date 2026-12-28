@@ -1150,6 +1150,33 @@ namespace VerifiedXCore.Tests
             Assert.All(payments, p => Assert.False(InPool(p))); // what its balance no longer covers is gone
         }
 
+        [Fact]
+        public async Task ATokenTransferNoLongerCoveredLeavesBeforeItsFullCheck()
+        {
+            try
+            {
+                await Start();
+                var token = TokenUid(77);
+                Token(token);
+                var holder = Holder(TokenUid(76), token);
+                var transfer = Transfer(holder, token, AKey().Address, Now - 5);
+                Assert.True(await PeerTakes(transfer));
+                var row = StateData.GetSpecificAccountStateTrei(holder.Address)!;
+                var account = row.TokenAccounts!.Single(t => t.SmartContractUID == token);
+                account.Balance = 1M;
+                StateData.GetAccountStateTrei().UpdateSafe(row);
+                Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(transfer));
+                account.Balance = 0.99M;
+                StateData.GetAccountStateTrei().UpdateSafe(row);
+
+                var checks = CountFullChecks(tx => tx.Hash == transfer.Hash);
+                Assert.DoesNotContain(await TransactionData.ProcessTxPool(), tx => tx.Hash == transfer.Hash);
+                Assert.False(InPool(transfer));
+                Assert.Equal(0, checks());
+            }
+            finally { RestoreLanes(); }
+        }
+
         /// <summary>
         /// The same for token transfers: two of 3 each from a holder of 5, each covered alone. One is proposed and the block is
         /// taken; the other's full check refuses it once the block stands.

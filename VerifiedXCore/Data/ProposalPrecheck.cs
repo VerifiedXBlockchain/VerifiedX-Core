@@ -104,6 +104,14 @@ namespace VerifiedXCore.Data
                 if (tx.TransactionType is TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER
                     && (from?.Balance ?? 0M) < ValidatorService.ValidatorRequiredAmount())
                     return "its sender no longer holds the validator balance";
+                // Use the same sender row and token spelling as the full TokenTransfer check.
+                // Other transactions taken in this proposal must not change this balance.
+                if (facts.Dispatched.Function == "TokenTransfer()")
+                    foreach (var (key, amount) in facts.Debits)
+                        if (key.Kind == SameBlockDebitGuard.LedgerKind.Token && key.Holder == tx.FromAddress
+                            && key.ContractUid == facts.Dispatched.ContractUID
+                            && (from?.TokenAccounts?.FirstOrDefault(t => t.SmartContractUID == key.ContractUid)?.Balance ?? 0M) < amount)
+                            return "its sender's token balance does not cover the transfer";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
             }
