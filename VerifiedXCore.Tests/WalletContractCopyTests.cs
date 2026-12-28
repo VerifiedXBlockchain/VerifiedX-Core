@@ -898,6 +898,43 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void WalletNftPagesResumeByIdWithoutReadingTheEarlierPages()
+        {
+            const long start = 4_500_000_000L;
+            var rows = Enumerable.Range(1, 194).Select(i => new SmartContractStateTrei
+            {
+                Id = start + i, SmartContractUID = "wallet" + i, ContractData = "c",
+                OwnerAddress = i == 64 ? _owner.ToUpperInvariant() : _owner,
+                LastModifiedHeight = 200 - i
+            }).ToList();
+            SmartContractStateTrei.GetSCST().InsertBulk(rows);
+            var expected = rows.Where(r => r.OwnerAddress == _owner).Select(r => r.Id).ToList();
+            var got = new List<long>();
+            var previous = ChangeOrder.RowReadForTests;
+            var reads = 0;
+            ChangeOrder.RowReadForTests = () => reads++;
+            try
+            {
+                long? after = 0;
+                for (var page = 0; page < 3; page++)
+                {
+                    var result = SmartContractStateTrei.GetSmartContractsOwnedByAddress(_owner, after!.Value, out after).ToList();
+                    Assert.Equal(64, result.Count);
+                    got.AddRange(result.Select(r => r.Id));
+                    Assert.Equal(got[^1], after);
+                }
+                reads = 0;
+                var last = SmartContractStateTrei.GetSmartContractsOwnedByAddress(_owner, after!.Value, out var next);
+                got.Add(Assert.Single(last).Id);
+                Assert.Null(next);
+                Assert.Equal(expected, got);
+                // The inclusive range can return the cursor and the final row, then the final row once more.
+                Assert.InRange(reads, 1, 3);
+            }
+            finally { ChangeOrder.RowReadForTests = previous; }
+        }
+
+        [Fact]
         public async Task TheWalletBalanceList_LimitsTheTokenNameAndIncludesItsDecimals()
         {
             LocalOwner();

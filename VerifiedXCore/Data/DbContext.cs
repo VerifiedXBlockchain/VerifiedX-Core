@@ -351,6 +351,7 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.MinterIndexName, SmartContractStateTrei.MinterIndexExpression); // for a wallet's restore
+                scTrei.EnsureIndex(SmartContractStateTrei.OwnerIdIndexName, SmartContractStateTrei.OwnerIdIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
             // The holder count's claims (Globals.VaultFiguresHeight): by height for the snapshot's diff copy and the rollback's check.

@@ -429,6 +429,7 @@ namespace VerifiedXCore.Tests
             string IndexOf(string collection, string expression) => (string)DbContext.DB_SmartContractStateTrei.GetCollection(collection).Query()
                 .Where(BsonExpression.Create(expression + " BETWEEN @0 AND @1", "a", "b")).OrderBy(BsonExpression.Create(expression)).GetPlan()["index"]["name"];
             Assert.Equal(SmartContractStateTrei.OwnerIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIndexExpression));
+            Assert.Equal(SmartContractStateTrei.OwnerIdIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIdIndexExpression));
             Assert.Equal(SmartContractStateTrei.LedgerIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.LedgerIndexExpression));
             Assert.Equal(VaultLedgerStore.HolderIndexName, IndexOf(VaultLedgerStore.CollectionName, VaultLedgerStore.HolderIndexExpression));
         }

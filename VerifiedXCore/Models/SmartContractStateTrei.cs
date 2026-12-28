@@ -146,6 +146,8 @@ namespace VerifiedXCore.Models
         /// </summary>
         internal const string OwnerIndexName = "OwnedByChange";
         internal static readonly string OwnerIndexExpression = ChangeOrder.IndexBy("$.OwnerAddress", "FORMAT($._id, 'D19')");
+        internal const string OwnerIdIndexName = "OwnedById";
+        internal static readonly string OwnerIdIndexExpression = ChangeOrder.IndexById("$.OwnerAddress", "FORMAT($._id, 'D19')");
         internal const string TokenOwnerIndexName = "TokenOwnedByChange";
         internal static readonly string TokenOwnerIndexExpression = ChangeOrder.IndexBy("$.TokenDetails.ContractOwner", "FORMAT($._id, 'D19')");
         internal const string MinterIndexName = "MintedByChange";
@@ -292,16 +294,18 @@ namespace VerifiedXCore.Models
         /// <summary>Read at most one page of the owner's contracts. The ordered index supplies only ids ahead of those reads.</summary>
         internal static IEnumerable<SmartContractStateTrei> GetSmartContractsOwnedByAddress(string address, long after, out long? next)
         {
-            // The owner index is in change order. Keep only this page's lowest ids, in the wallet's usual order.
-            var ids = new SortedSet<long>();
-            var more = false;
-            foreach (var id in OwnedIds(address))
+            // Resume in id order even when an earlier row has changed more recently.
+            var from = after > 0 ? ChangeOrder.Start(address) + ChangeOrder.Number(after) : "";
+            var ids = ChangeOrder.After(GetSCST, OwnerIdIndexExpression, address, from,
+                    q => q.Select(x => new { x.Id, x.OwnerAddress }), c => ChangeOrder.Start(c.OwnerAddress) + ChangeOrder.Number(c.Id))
+                .Where(c => c.Row.OwnerAddress == address && c.Row.Id > after)
+                .Select(c => c.Row.Id).Take(WalletRecordPage.Size + 1).ToList();
+            next = null;
+            if (ids.Count > WalletRecordPage.Size)
             {
-                if (id <= after || !ids.Add(id) || ids.Count <= WalletRecordPage.Size) continue;
-                ids.Remove(ids.Max);
-                more = true;
+                ids.RemoveAt(WalletRecordPage.Size);
+                next = ids[^1];
             }
-            next = more ? ids.Max : null;
             return OneByOne(ids).Where(contract => contract.OwnerAddress == address);
         }
 
