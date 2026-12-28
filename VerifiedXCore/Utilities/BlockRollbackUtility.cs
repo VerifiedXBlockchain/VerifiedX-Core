@@ -465,7 +465,7 @@ namespace VerifiedXCore.Utilities
             var blocks = Block.GetBlocks();
             // A failed DeleteManySafe returns zero, also a valid result when restoring at the current tip.
             blocks.DeleteManySafe(x => x.Height > targetHeight);
-            if (blocks.Exists(LiteDB.Query.GT(nameof(Block.Height), targetHeight)))
+            if (blocks.Exists(DbQuery.GT(nameof(Block.Height), targetHeight)))
                 throw new InvalidOperationException($"Blocks remain above the rollback target {targetHeight}.");
             DbContext.DB.Checkpoint();
         }
