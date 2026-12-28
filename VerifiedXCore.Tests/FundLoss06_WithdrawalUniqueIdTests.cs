@@ -192,6 +192,41 @@ namespace VerifiedXCore.Tests
             finally { CandidateFacts.Forget(tx.Hash); }
         }
 
+        [Fact]
+        public void AProposalChecksTheIndexOnce_AndAsksForAllVaultsOfEachRequestTogether()
+        {
+            Globals.LastBlock = new Block { Height = Gate - 1 };
+            const string used = "used-on-the-last-vault";
+            Assert.True(VBTCWithdrawalRequest.Save(MinedRow(used, "mined", 1M, Gate - 10, VBTCWithdrawalStatus.Completed)));
+            var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS);
+            DbContext.DB_VBTCWithdrawalRequests = db;
+            var check = new ProposalPrecheck(Gate);
+            var vaults = Enumerable.Range(1, VerifiedXCore.Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs - 1)
+                .Select(i => "other:" + i).Append(_vault).ToArray();
+            foreach (var id in new[] { "first", "second", used })
+            {
+                var tx = Request(id, 0.0001M);
+                tx.Data = JsonConvert.SerializeObject(new
+                {
+                    Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiWithdrawalFunction,
+                    Inputs = vaults.Select(uid => new { SCUID = uid, Amount = 0.0001M }),
+                    TotalAmount = vaults.Length * 0.0001M, UniqueId = id, BTCAddress = BtcDest, FeeRate = 10
+                });
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, _holder.Key, _holder.Pub);
+                try
+                {
+                    counted.Clear();
+                    var reason = check.DeadReason(tx);
+                    if (id == used) Assert.Contains("mined", reason);
+                    else Assert.Null(reason);
+                    // Two index ends on the first request and one lookup per request.
+                    Assert.Equal(id == "first" ? 3 : 1, counted.Plans.Count);
+                }
+                finally { CandidateFacts.Forget(tx.Hash); }
+            }
+        }
+
         // ── Consensus ─────────────────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
