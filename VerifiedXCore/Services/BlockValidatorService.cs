@@ -712,7 +712,9 @@ namespace VerifiedXCore.Services
                 // only what this block and later ones change.
                 var notices = Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning;
                 if (notices) SeatNotices.PrimeIfNeeded(block.Height - 1);
+                BlockApplyRecord.Applying(block);
                 var applied = await StateData.UpdateTreis(block);
+                if (applied) BlockApplyRecord.Applied(block);
                 // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
                 // and the join alarm, on a synced node. Display only, and told off the apply path: it never holds a block.
                 if (applied && Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning)
@@ -729,6 +731,30 @@ namespace VerifiedXCore.Services
                 // What the pool's checks kept from waiting transactions was read against the state before this block's.
                 Data.CacheTip.StateApplied();
             }
+        }
+
+        /// <summary>
+        /// What follows once a block is stored: it is applied to the state, and the reserve payments due at it are settled. Returns
+        /// whether it was applied in full; when it was not, the state is flagged. Also run at a start whose last run stopped before it
+        /// (<see cref="StartupService.FinishLastBlockAsync"/>).
+        /// </summary>
+        internal static async Task<bool> ApplyAndSettleAsync(Block block)
+        {
+            var stateApplied = await ApplyStateAsync(block);
+            if (!stateApplied)
+            {
+                // The block is in the chain's store and one or more of its transactions are not in the state: a hole that
+                // later shows as "new account with no balance" and stalls the node. The state is flagged, so that it is
+                // repaired rather than run on.
+                ErrorLogUtility.LogError(
+                    $"[ValidateBlock] STATE-APPLY-INCOMPLETE: Block {block.Height} committed but not all " +
+                    $"transactions applied to the state trie. Flagging state trie for rebuild.",
+                    "BlockValidatorService.ValidateBlock()");
+                StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
+            }
+            await ReserveService.Run();
+            BlockApplyRecord.Done(block);
+            return stateApplied;
         }
 
         /// <summary>
@@ -1033,6 +1059,7 @@ namespace VerifiedXCore.Services
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
                     stateDone = true;
+                    BlockApplyRecord.Done(block);
                     foreach (Transaction transaction in block.Transactions)
                     {
                         //Adds receiving TX to wallet
@@ -2042,23 +2069,7 @@ namespace VerifiedXCore.Services
                         UpdateMemBlocksHashes(block);
                         CleanupMempoolAfterBlock(block);//cleanup duplicate withdrawal requests from mempool
 
-                        var stateApplied = await ApplyStateAsync(block); //update treis
-                        if (!stateApplied)
-                        {
-                            // ROOT-CAUSE GUARD: The block was just committed to the chain DB, but one or
-                            // more of its transactions failed to apply to the state trie (the per-tx catch
-                            // in UpdateTreis swallowed an error). Block-add and state-update are not atomic
-                            // across the two LiteDB files, so this silently leaves a permanent hole that
-                            // later surfaces as "new account with no balance" and stalls the node.
-                            // Flag the state trie as dirty so it gets rebuilt (ResetTreis) instead of
-                            // running indefinitely on inconsistent state.
-                            ErrorLogUtility.LogError(
-                                $"[ValidateBlock] STATE-APPLY-INCOMPLETE: Block {block.Height} committed but not all " +
-                                $"transactions applied to the state trie. Flagging state trie for rebuild.",
-                                "BlockValidatorService.ValidateBlock()");
-                            StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
-                        }
-                        await ReserveService.Run(); //updates treis for reserve pending txs
+                        var stateApplied = await ApplyAndSettleAsync(block);
                         stateDone = true;
 
                         AdvanceProbation(block, stateApplied);
@@ -2415,6 +2426,7 @@ namespace VerifiedXCore.Services
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
                     stateDone = true;
+                    BlockApplyRecord.Done(block);
                     DbContext.Commit();
                     return result;
                 }

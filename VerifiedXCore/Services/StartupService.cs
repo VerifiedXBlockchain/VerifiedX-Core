@@ -631,6 +631,46 @@ namespace VerifiedXCore.Services
             StateData.SeedStateAppliedThroughAtStart();
         }
 
+        /// <summary>
+        /// Finishes the stored tip when the last run ended before its state was in (<see cref="BlockApplyRecord"/>), before anything is
+        /// read from that state, judged on it or stored above it: a block no write of which was made is applied, and the payments due
+        /// at it are settled, as when it was taken. A block cut off between its writes cannot be finished; the state is flagged for a
+        /// restore or a rebuild. A state already flagged, or being replaced, is left to that.
+        /// </summary>
+        internal static async Task FinishLastBlockAsync()
+        {
+            var tip = Globals.LastBlock;
+            if (tip == null || tip.Height < 0 || StateTreiStatusService.CannotBeRead() || StateTreiStatusService.IsBeingReplaced()
+                || StateTreiStatusService.HoldsStateAppliedThroughDown() || SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                switch (BlockApplyRecord.Of(tip))
+                {
+                    case BlockApplyRecord.Tip.Unknown:
+                        BlockApplyRecord.DoneThrough(tip.Height); // taken as applied, as before there was a record
+                        return;
+                    case BlockApplyRecord.Tip.NotApplied:
+                        ConsoleWriterService.Output($"[STARTUP] Block {tip.Height} was stored and not applied when this node stopped: applying it now.");
+                        await BlockValidatorService.ApplyAndSettleAsync(tip);
+                        return;
+                    case BlockApplyRecord.Tip.NotSettled:
+                        await ReserveService.Run();
+                        BlockApplyRecord.Done(tip);
+                        return;
+                    case BlockApplyRecord.Tip.CutOff:
+                        ConsoleWriterService.Output($"[STARTUP] ERROR: This node stopped while it was applying a block to its state (tip {tip.Height}). Some of its writes may be missing.");
+                        StateTreiStatusService.SetIncompleteApply($"The node stopped while it was applying a block to its state (tip {tip.Height}).");
+                        return;
+                }
+            }
+            catch (Exception ex)
+            {
+                StateTreiStatusService.SetIncompleteApply($"Block {tip.Height}, not finished when this node stopped, could not be finished at its start: {ex.Message}");
+            }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+        }
+
         internal static void SetLastBlockchainPoint() => VerifiedXCore.Utilities.SafeTask.Forget(SetLastBlockchainPointAsync(), "StartupService.SetLastBlockchainPoint");
 
         private static async Task SetLastBlockchainPointAsync()
@@ -1580,7 +1620,10 @@ namespace VerifiedXCore.Services
                                     // re-marks it synced after enough clean blocks so snapshot
                                     // protection resumes. Real corruption surfaces as TX failures
                                     // and is handled by the recovery paths.
-                                    ConsoleWriterService.Output(
+                                    if (StateTreiStatusService.NeedsRepair())
+                                        ConsoleWriterService.Output(
+                                            $"[STARTUP] ERROR: The state is missing writes and no usable snapshot exists. Clean blocks do not bring them back: restart this node with the 'rebuildstate' argument.");
+                                    else ConsoleWriterService.Output(
                                         $"[STARTUP] WARNING: State trie is flagged unverified and no usable snapshot exists. " +
                                         $"Continuing on existing state — snapshots will resume automatically after clean block validation. " +
                                         $"If this node shows persistent TX/balance errors, restart it with the 'rebuildstate' argument for a full rebuild.");

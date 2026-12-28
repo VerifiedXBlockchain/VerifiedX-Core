@@ -530,6 +530,7 @@ namespace VerifiedXCore
             await VFXLogging.ClearElmah();
             StartupService.SetBlockHeight(); //sets current block height
             StartupService.SetLastBlock(); //puts last known block into memory
+            await StartupService.FinishLastBlockAsync(); //its state and settlements, when the last run ended before them
             // Heal an empty consensus-read withdrawal store from chain data (fire-and-forget;
             // merge-only and idempotent, so it is safe alongside live block processing).
             _ = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MaybeAutoRebuildOnStartupAsync();

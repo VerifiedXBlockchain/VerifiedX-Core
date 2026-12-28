@@ -1,0 +1,192 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+using VfxBlock = VerifiedXCore.Models.Block;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A node whose process ended between the steps of its last block (stored, applied to the state, the payments due at it settled):
+    /// what the files held at that moment is what the next start opens. There is no snapshot to go back to.
+    /// </summary>
+    public partial class CheckpointRebuildRouteTests
+    {
+        private static string Files => GetPathUtility.GetDatabasePath();
+
+        /// <summary>Copies the node's files as they are now to <paramref name="to"/>.</summary>
+        private static void Copy(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (var file in Directory.GetFiles(from))
+            {
+                using var source = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var copy = File.Create(Path.Combine(to, Path.GetFileName(file)));
+                source.CopyTo(copy);
+            }
+        }
+
+        private static readonly string Kept = "stopped_at";
+        private static string KeptFiles => Path.Combine(Path.GetDirectoryName(Files.TrimEnd(Path.DirectorySeparatorChar))!, Kept);
+
+        private static void KeepFiles()
+        {
+            DbContext.CheckPoint().GetAwaiter().GetResult();
+            Copy(Files, KeptFiles);
+        }
+
+        /// <summary>The process ended with the files as they were kept (or as they are), and the node starts again.</summary>
+        private static async Task StartAgain(bool fromKept = true)
+        {
+            BlockApplyRecord.BeforeStepForTests = null;
+            StateData.ApplyStepForTests = null;
+            StateData.SettleRowForTests = null;
+            StateData.NoteStateAppliedThrough(-1);
+            if (!fromKept) KeepFiles();
+            DbContext.CloseDB();
+            Copy(KeptFiles, Files);
+            DbContext.Initialize();
+            Globals.LastBlock = new VfxBlock { Height = -1 };
+            Globals.MemBlocks.Clear();
+            StartupService.SetBlockHeight();
+            StartupService.SetLastBlock();
+            await StartupService.FinishLastBlockAsync();
+            CheckpointAccumulator.BuildAtStart();
+        }
+
+        /// <summary>A chain up to the block before <paramref name="last"/>, with no snapshot, and then that block, the files being kept at the moment asked for.</summary>
+        private async Task KeepFilesDuring(long last, Action<Action> when)
+        {
+            await StartTheChain();
+            await BlocksThrough(last - 1);
+            StateSnapshotService.InvalidateAbove(-1);
+            var kept = 0;
+            when(() => { if (kept++ == 0) KeepFiles(); });
+            await BlocksThrough(last);
+            Assert.True(kept > 0, "the step was not reached");
+        }
+
+        [Theory]
+        [InlineData(BlockApplyRecord.Step.Applying, DueAt)]     // stored, not applied; payments fall due at it
+        [InlineData(BlockApplyRecord.Step.Applying, SentAt)]    // stored, not applied; no payment is due
+        [InlineData(BlockApplyRecord.Step.Settling, DueAt)]     // applied, and its payments not settled
+        public async Task ABlockTheLastRunDidNotFinish_IsFinishedAtTheStart_AndTheStateIsThatOfANodeThatNeverStopped(object step, long last)
+        {
+            await KeepFilesDuring(last, keep => BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == last && s == (BlockApplyRecord.Step)step) keep(); });
+            var rows = Rows();
+            if (last == DueAt) AssertSettled(rows);
+            var later = await BlocksThrough(122);
+            var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
+
+            await StartAgain();
+
+            Assert.Equal(last, Tip);
+            AssertSame(rows, Rows());
+            Assert.Equal(last, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+            foreach (var block in later) await Take(block);
+            AssertSame(rowsLater, Rows());
+            Assert.Equal(commitmentsLater, Commitments(Tip));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABlockCutOffBetweenItsWrites_FlagsTheStateForARepair_AndIsNotAppliedAgain(bool settling)
+        {
+            await KeepFilesDuring(DueAt, keep =>
+            {
+                if (settling) StateData.SettleRowForTests = _ => keep();
+                else StateData.ApplyStepForTests = h => { if (h == DueAt) keep(); };
+            });
+            await StartAgain();
+            var rows = Rows();
+
+            Assert.True(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(DueAt - 1, StateData.StateAppliedThrough);
+            await StartAgain(fromKept: false);                    // and again: the state is left as it is until it is repaired
+            Assert.True(StateTreiStatusService.NeedsRepair());
+            AssertSame(rows, Rows());
+
+            await RebuildAtStartup();
+            AssertSettled(Rows());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+        }
+
+        /// <summary>Nothing is applied or settled a second time by a start that finds the last block done, or that finds no record of it.</summary>
+        [Theory]
+        [InlineData("done")]
+        [InlineData("no record")]
+        [InlineData("applied by a release without the record")]
+        public async Task AFinishedBlock_IsLeftAsItIs(string how)
+        {
+            await StartTheChain();
+            await BlocksThrough(DueAt);
+            if (how == "no record") DbContext.DB_AccountStateTrei.DropCollection(BlockApplyRecord.Collection);
+            else if (how != "done") BlockApplyRecord.DoneThrough(DueAt - 1);
+            var rows = Rows();
+
+            await StartAgain(fromKept: false);
+
+            AssertSame(rows, Rows());
+            Assert.Equal(DueAt, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+        }
+
+        [Fact]
+        public async Task AStateHoldingABlockTheStoreLost_IsFlaggedForARepair()
+        {
+            await StartTheChain();
+            await BlocksThrough(DueAt);
+            KeepBlocksThrough(DueAt - 1);
+            await StartAgain(fromKept: false);
+            Assert.Equal(DueAt - 1, Tip);
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        [Fact]
+        public async Task ABlockWhoseApplyCannotBeRecorded_IsNotApplied_AndTheStateIsFlagged()
+        {
+            await StartTheChain();
+            await BlocksThrough(SentAt);
+            var before = Contents(Rows());
+            var block = Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1));
+            BlockApplyRecord.BeforeStepForTests = (s, _) => { if (s == BlockApplyRecord.Step.Applying) throw new IOException("the state database takes no write"); };
+            await Take(block);
+            BlockApplyRecord.BeforeStepForTests = null;
+            Assert.Equal(before, Contents(Rows()));
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>A rollback, a restore and a rebuild leave a state as of the block they end at, and the record says so.</summary>
+        [Fact]
+        public async Task EveryRouteThatMovesTheState_LeavesItsLastBlockDone()
+        {
+            void IsDone(long at)
+            {
+                Assert.Equal(at, Tip);
+                Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+            }
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            IsDone(101);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, 102)));
+            await Take(Made(Signed(Casters[1], NewKey().Address, 0.25M, 103)));
+            IsDone(103);
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            IsDone(102);
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(101));
+            IsDone(101);
+            await RebuildAtStartup();
+            IsDone(101);
+        }
+    }
+}

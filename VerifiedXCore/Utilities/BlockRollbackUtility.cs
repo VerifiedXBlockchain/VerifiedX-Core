@@ -446,6 +446,7 @@ namespace VerifiedXCore.Utilities
                 RefreshInMemoryTip(targetHeight);
                 if (Globals.LastBlock.Height != targetHeight)
                     throw new InvalidOperationException($"Could not load the rollback target {targetHeight}.");
+                BlockApplyRecord.DoneThrough(targetHeight); // before the stop is lifted
                 if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false, preserveSyncTime: true);
 
                 // The blocks are gone and the tip moved: the evidence rows they recorded no longer need putting back.
@@ -1239,6 +1240,7 @@ namespace VerifiedXCore.Utilities
                 // If the node crashes before this point, the flag stays missing,
                 // and the next startup will detect the dirty state and re-run ResetTreis.
                 // ═══════════════════════════════════════════════════════════════
+                BlockApplyRecord.DoneThrough(previousHeight);
                 if (failCount == 0)
                 {
                     StateTreiStatusService.SetSynced(Globals.LastBlock.Height);

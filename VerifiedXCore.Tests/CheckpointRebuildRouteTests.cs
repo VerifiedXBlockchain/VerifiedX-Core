@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// 5 blocks, the set hash and its folds from 105, with a budget so small that folds stop inside heights.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class CheckpointRebuildRouteTests : MembershipChainTestBase
+    public partial class CheckpointRebuildRouteTests : MembershipChainTestBase
     {
         private const long FirstGate = 102, Fold = 105, SentAt = 107, DueAt = 112;
         private const long Hour = 3_600, Day = 24 * Hour;
@@ -48,6 +48,8 @@ namespace VerifiedXCore.Tests
         {
             SnapshotRestoreUtility.ClearStateDestroyed();
             StateData.ApplyStepForTests = null;
+            StateData.SettleRowForTests = null;
+            BlockApplyRecord.BeforeStepForTests = null;
             BlockRollbackUtility.StateWipedForTests = null;
             StateWriteContext.UnstampedWriteForTests = null;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
