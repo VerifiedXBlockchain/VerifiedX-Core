@@ -345,8 +345,9 @@ namespace VerifiedXCore.Data
 
         private T Write<T>(Func<T> write)
         {
+            Services.NodeShutdown.BeginStoreWrite();
             try { return WriteInRoom(write); }
-            finally { Services.NodeShutdown.StoreWritten(); }
+            finally { Services.NodeShutdown.EndStoreWrite(); }
         }
 
         private T WriteInRoom<T>(Func<T> write)
@@ -404,15 +405,16 @@ namespace VerifiedXCore.Data
 
         private bool End(Func<bool> transaction)
         {
+            Services.NodeShutdown.BeginStoreWrite();
             try { return transaction(); }
             finally
             {
+                Services.NodeShutdown.EndStoreWrite();
                 if (_transaction.Value is { } room)
                 {
                     _transaction.Value = null;
                     room.Dispose();
                 }
-                Services.NodeShutdown.StoreWritten();
             }
         }
 

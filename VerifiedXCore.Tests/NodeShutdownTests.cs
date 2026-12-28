@@ -1030,6 +1030,95 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // Pause a real store call after LiteDB queues the pages but before StoreRoom observes the return.
+        public class PausedCommit : DispatchProxy
+        {
+            private LiteDB.Engine.ILiteEngine _inner = null!;
+            private string _operation = null!;
+            private Action _committed = null!;
+
+            internal static StoreRoom On(LiteDatabase db, bool explicitTransaction, Action committed)
+            {
+                var engine = Create<LiteDB.Engine.ILiteEngine, PausedCommit>();
+                var pause = (PausedCommit)(object)engine;
+                pause._inner = (LiteDB.Engine.ILiteEngine)Get(Get(db, "_engine"), "_store");
+                pause._operation = explicitTransaction ? "Commit" : "Insert";
+                pause._committed = committed;
+                return new StoreRoom(engine);
+            }
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args)
+            {
+                var result = method!.Invoke(_inner, BindingFlags.DoNotWrapExceptions, null, args, null);
+                if (method.Name == _operation) _committed();
+                return result;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnUnreportedCommitDuringTheLastWaitPreventsACleanMark(bool explicitTransaction)
+        {
+            NodeShutdown.Limit = TimeSpan.FromSeconds(2);
+            using var closed = new ManualResetEventSlim();
+            using var prepared = new ManualResetEventSlim();
+            using var commit = new ManualResetEventSlim();
+            using var committed = new ManualResetEventSlim();
+            using var finish = new ManualResetEventSlim();
+            NodeShutdown.StoresClosedForTests = closed.Set;
+            Action? release = null;
+            Task? writing = null;
+            NodeShutdown.BeforeTheMarkForTests = () =>
+            {
+                var room = PausedCommit.On(DbContext.DB_Mempool, explicitTransaction, () =>
+                {
+                    committed.Set();
+                    if (!finish.Wait(20_000)) throw new TimeoutException("Waiting to report the commit.");
+                });
+                writing = Task.Factory.StartNew(() =>
+                {
+                    var row = new BsonDocument { ["_id"] = 42 };
+                    // Prepare before the last pass so only the commit itself can cause a repeat.
+                    if (explicitTransaction)
+                    {
+                        Assert.True(room.BeginTrans());
+                        Assert.Equal(1, room.Insert("late", new[] { row }, BsonAutoId.Int32));
+                    }
+                    prepared.Set();
+                    if (!commit.Wait(20_000)) throw new TimeoutException("Waiting for the last pass.");
+                    if (explicitTransaction) Assert.True(room.Commit());
+                    else Assert.Equal(1, room.Insert("late", new[] { row }, BsonAutoId.Int32));
+                }, TaskCreationOptions.LongRunning);
+                Assert.True(prepared.Wait(10_000));
+            };
+            NodeShutdown.AfterLogWaitsForTests = () =>
+            {
+                if (commit.IsSet) return;
+                release = HoldTheLogWriter(DbContext.DB_Mempool);
+                commit.Set();
+                Assert.True(committed.Wait(10_000));
+            };
+            try
+            {
+                await NodeShutdown.ExitAsync(0, "test");
+                Assert.Equal(0, await Ended());
+                Assert.True(committed.IsSet);
+                Assert.False(writing!.IsCompleted);
+                Assert.False(_markAtTheEnd);
+                Assert.Null(FromFiles(_filesAtTheEnd, DbContext.RSRV_DB_MEMPOOL,
+                    db => db.GetCollection("late").FindById(42)));
+            }
+            finally
+            {
+                commit.Set();
+                finish.Set();
+                release?.Invoke();
+                if (writing != null) await writing.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(closed.Wait(10_000));
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

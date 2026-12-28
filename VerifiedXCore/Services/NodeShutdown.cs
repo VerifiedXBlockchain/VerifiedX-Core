@@ -374,12 +374,24 @@ namespace VerifiedXCore.Services
         private static readonly object LastLogWait = new();
         private static bool _writtenDuringWait;
 
-        // A write that finishes while another store is being flushed needs another pass.
-        // Once the clean mark starts, a later caller cannot report completion ahead of it.
-        internal static void StoreWritten()
+        private static int _activeStoreWrites;
+
+        // A commit can already be in the log when its caller has not returned. Register
+        // before entering LiteDB, including calls already under way when shutdown begins.
+        internal static void BeginStoreWrite()
         {
-            if (!_begun) return;
-            lock (LastLogWait) _writtenDuringWait = true;
+            lock (LastLogWait) _activeStoreWrites++;
+        }
+
+        internal static void EndStoreWrite()
+        {
+            lock (LastLogWait)
+            {
+                _activeStoreWrites--;
+                if (!_begun) return;
+                _writtenDuringWait = true;
+                if (_activeStoreWrites == 0) Monitor.PulseAll(LastLogWait);
+            }
         }
 
         /// <summary>
@@ -413,7 +425,16 @@ namespace VerifiedXCore.Services
             // rejects a clean mark if active writers leave no quiet pass.
             while (Volatile.Read(ref _verdict) == 0)
             {
-                lock (LastLogWait) _writtenDuringWait = false;
+                lock (LastLogWait)
+                {
+                    if (_activeStoreWrites != 0)
+                    {
+                        // Recheck the shutdown deadline even if the last writer never returns.
+                        Monitor.Wait(LastLogWait, 100);
+                        continue;
+                    }
+                    _writtenDuringWait = false;
+                }
                 foreach (var store in stores)
                 {
                     try { store.Db.WaitForLog(); }
@@ -429,7 +450,7 @@ namespace VerifiedXCore.Services
 
                 lock (LastLogWait)
                 {
-                    if (_writtenDuringWait) continue;
+                    if (_activeStoreWrites != 0 || _writtenDuringWait) continue;
                     if (Interlocked.CompareExchange(ref _verdict, 1, 0) != 0) break;
                     if (Settings.StartRecorded) Settings.MarkCleanShutdown();
                     DbContext.DB_Settings.WaitForLog();
