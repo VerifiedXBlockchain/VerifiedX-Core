@@ -4883,7 +4883,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             {
                                 asItWas = false;
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
-                                if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
+                                if (VBTCContractV2.KeepBounded(unbounded.Id, scState.OwnerAddress))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again

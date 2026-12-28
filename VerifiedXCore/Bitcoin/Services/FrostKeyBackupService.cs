@@ -1459,7 +1459,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 generations[key.SmartContractUID] = Math.Max(key.Generation, generations.GetValueOrDefault(key.SmartContractUID));
             }
             foreach (var contract in DbContext.DB_vBTC.GetCollection<VBTCContractV2>(DbContext.RSRV_VBTC_V2_CONTRACTS).FindAll())
-                recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(contract.FrostGroupPublicKey));
+                recordedKeys.Add(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(VBTCContractV2.RecordedText(contract.FrostGroupPublicKey)));
             // Read after the recorded keys and before each id is looked up on chain: a rewind holds its re-keys before it takes
             // their keys off the chain, and one is let go only once its key is recorded, so a key that moves meanwhile is in one.
             var heldIds = new HashSet<string>(StringComparer.Ordinal);
