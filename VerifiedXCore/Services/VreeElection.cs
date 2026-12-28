@@ -307,6 +307,9 @@ namespace VerifiedXCore.Services
         /// <summary>A block from block storage. Test seam.</summary>
         internal static Func<long, Block?> BlockAt = BlockchainData.GetBlockByHeight;
 
+        /// <summary>A stored block's hash alone, where nothing else of the block is used. Test seam.</summary>
+        internal static Func<long, string?> HashAt = BlockchainData.StoredBlockHashAt;
+
         /// <summary>
         /// Whether an address is no elector of an epoch whose bond height is <paramref name="bondHeight"/> because it was
         /// slashed at or below that height (its bond row's slash height, which every node reads alike on any tip above it).
@@ -1576,8 +1579,8 @@ namespace VerifiedXCore.Services
 
         private static CarriedVerdict JudgeCarriedUncached(Block block, CasterMembershipRecord r, CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
         {
-            var parent = BlockAt(block.Height - 1);
-            if (parent == null || parent.Hash != block.PrevHash) return CarriedVerdict.CannotJudge;
+            var parentHash = HashAt(block.Height - 1);
+            if (parentHash == null || parentHash != block.PrevHash) return CarriedVerdict.CannotJudge;
             if (!string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
             // From the burn height a carried record, as any other, seats no address slashed below this block, and a signer so
             // slashed counts for nothing (ContentRefusal, ValidateBootstrapReset). The electorate and its ranking stay as the
@@ -1620,8 +1623,8 @@ namespace VerifiedXCore.Services
             if (!Active(r.EffectiveFromHeight)) return "elections are not active at its height";
             var carrier = BlockAt(r.EffectiveFromHeight);
             if (carrier == null) return $"this chain has no block at {r.EffectiveFromHeight}";
-            var parent = BlockAt(r.EffectiveFromHeight - 1);
-            if (parent == null || parent.Hash != carrier.PrevHash) return "this chain's block before it is not here";
+            var parentHash = HashAt(r.EffectiveFromHeight - 1);
+            if (parentHash == null || parentHash != carrier.PrevHash) return "this chain's block before it is not here";
             if (!string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return "prevRecordHash mismatch";
             ElectionEpoch? epoch;
             if (r.ChangeType == EmergencyElectionChangeType)

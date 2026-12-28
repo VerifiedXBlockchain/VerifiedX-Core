@@ -222,6 +222,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed record BlockSummary(string? Hash, string? PrevHash, List<Transaction> Transactions);
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, BlockSummary> _summaries = new();
+        private static volatile WeakReference? _summariesOf; // the open store they were read from
         [ThreadStatic] private static long _blocksReadOnThisThread;
         private static long _widestWindow = SCAN_WINDOW, _widestAskedAt, _highestAsked;
 
@@ -247,12 +248,20 @@ namespace VerifiedXCore.Bitcoin.Services
         /// The window's blocks, oldest first, as their validator transactions. Every scan read every block of the window
         /// whole (up to 1,000; tens of seconds when they are full, and full blocks cost a few VFX), and a scan ran for each
         /// new height asked (fifth review, round 33). A block's summary is kept and reused while the block above it names
-        /// its hash as its previous one; the top block, and any whose hash does not follow, is read from the store.
+        /// its hash as its previous one, and the top block's while the store gives the same hash at its height: two heights asked
+        /// in turn (a request at the tip while a block's transactions are applied) read the top block whole each time. Any
+        /// other is read from the store.
         /// </summary>
         private static List<BlockSummary?> WindowOf(long scanFrom, long currentHeight)
         {
+            var store = DbContext.DB;
+            if (!ReferenceEquals(_summariesOf?.Target, store)) // kept of another store than the one now open
+            {
+                _summaries.Clear();
+                _summariesOf = new WeakReference(store);
+            }
             var window = new List<BlockSummary?>();
-            string? expected = null;
+            var expected = BlockchainData.StoredBlockHashAt(currentHeight);
             for (long h = currentHeight; h >= scanFrom; h--)
             {
                 BlockSummary? summary;

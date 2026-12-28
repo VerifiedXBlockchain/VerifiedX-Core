@@ -836,14 +836,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Where this node contacts an elector: its address in the chain's registry, or, for a seat the registry has none for
-        /// (its heartbeats left out of recent blocks), the address this node's validator directory holds. Only whom this node
-        /// asks depends on it; the epoch, its ranking and every record stay chain-derived. Null when neither has one.
+        /// (its heartbeats left out of recent blocks), the address this node's validator directory holds, or the last one the seat
+        /// named on chain (BaseSignerSetPolicy.AddressToAskAt). Only whom this node
+        /// asks depends on it; the epoch, its ranking and every record stay chain-derived. Null when none has one.
         /// </summary>
         internal static string? ContactIp(VerifiedXCore.Bitcoin.Models.VBTCValidator elector)
         {
             var ip = elector?.IPAddress;
-            if (string.IsNullOrEmpty(ip) && elector != null && Globals.NetworkValidators.TryGetValue(elector.ValidatorAddress ?? "", out var known))
-                ip = known?.IPAddress;
+            if (string.IsNullOrEmpty(ip)) ip = VerifiedXCore.Bitcoin.Services.BaseSignerSetPolicy.AddressToAskAt(elector?.ValidatorAddress);
             return string.IsNullOrEmpty(ip) ? null : ip.Replace("::ffff:", "");
         }
 

@@ -48,11 +48,10 @@ namespace VerifiedXCore.Nodes
                             if (currentHeight < nextHeight)
                             {                                        
                                 await BlockValidatorService.ValidationDelay();
-                                var checkBlock = BlockchainData.GetBlockByHeight(currentHeight);
+                                var localHash = BlockchainData.StoredBlockHashAt(currentHeight);
 
-                                if (checkBlock != null)
+                                if (localHash != null)
                                 {
-                                    var localHash = checkBlock.Hash;
                                     var remoteHash = nextBlock.Hash;
 
                                     if (localHash != remoteHash)

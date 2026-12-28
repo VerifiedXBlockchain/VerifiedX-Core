@@ -129,6 +129,8 @@ namespace VerifiedXCore.Utilities
             var next = (Globals.LastBlock?.Height ?? 0) + 1;
             // Of vault withdrawals no more than the block may carry, before they take its space (Globals.CoinsInValueOrderHeight).
             eligible = VerifiedXCore.Services.BlockWithdrawalCap.WithinPool(eligible, next);
+            // And of all no more than a block may make the nodes write (Globals.BlockWriteLimitHeight).
+            eligible = VerifiedXCore.Services.BlockWriteLimit.WithinPool(eligible, next);
 
             // The priority lane first, from the same space: within a rating the pool is taken oldest first, and a sender
             // chooses its timestamp, so these could otherwise be kept out of blocks. One per sender (the Bitcoin

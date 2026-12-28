@@ -546,6 +546,11 @@ namespace VerifiedXCore.Services
             if (frozenError != null)
                 return (false, frozenError);
 
+            // Nor from a reserve while its recovery goes on from block to block, and no contract is handed to it.
+            var recoveringError = LedgerIntegrityRules.ReserveBeingRecovered(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+            if (recoveringError != null)
+                return (false, recoveringError);
+
             // Fund-loss audit item 10: a reserve cannot send or burn fungible tokens. FTKN_TX is whitelisted for
             // reserves and gets a Pending row, but the token apply moves the balance at once and neither CallBack()
             // nor Recover() restores token accounts - no 24h window, no recovery. Refused from the height.

@@ -188,6 +188,7 @@ namespace VerifiedXCore
             Globals.StoredReadOncePerBlockHeight = Globals.IsTestNet ? Globals.StoredReadOncePerBlockTestnetHeight : Globals.StoredReadOncePerBlockHeight;
             Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
             Globals.CoinsInValueOrderHeight = Globals.IsTestNet ? Globals.CoinsInValueOrderTestnetHeight : Globals.CoinsInValueOrderHeight;
+            Globals.BlockWriteLimitHeight = Globals.IsTestNet ? Globals.BlockWriteLimitTestnetHeight : Globals.BlockWriteLimitHeight;
             Globals.MarkedReportCountsOnHeight = Globals.IsTestNet ? Globals.MarkedReportCountsOnTestnetHeight : Globals.MarkedReportCountsOnHeight;
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
             Globals.SeatRollCallHeight = Globals.IsTestNet ? Globals.SeatRollCallTestnetHeight : Globals.SeatRollCallHeight;
@@ -371,6 +372,10 @@ namespace VerifiedXCore
                     Math.Min(Math.Min(Globals.EvidenceRecordHeight, Globals.CsReportV3RulesHeight), Globals.SaleListingKeyHeight));
                 Globals.VaultLedgerHeight = Math.Min(Globals.VaultLedgerHeight, Globals.EvidenceRecordHeight);
             }
+            // What a block writes is counted by rows, a holder's position one of them, so only once the ledgers have left their contracts;
+            // and a recovery goes on from block to block by the rules that move its parts, each of which it needs: on any network.
+            Globals.BlockWriteLimitHeight = Math.Max(Globals.BlockWriteLimitHeight, Math.Max(Globals.VaultLedgerHeight,
+                Math.Max(Globals.CsReportV3RulesHeight, Math.Max(Globals.RecoveryOverflowStaysHeight, Globals.ReserveRecoverReadsEveryRowHeight))));
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -619,6 +624,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetFinalityVotersRenewedHeight = 259_300;
         /// <summary>
+        /// Marigold's height for the limit on what a block makes the nodes write (Globals.BlockWriteLimitHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetBlockWriteLimitHeight = 259_300;
+        /// <summary>
         /// Marigold's height for the limits on reading a transaction's contract bodies (Globals.ContractReadLimitsHeight).
         /// Added with Marigold's tip about 111,500 on 11 December 2026, so a later block again: 120,000 leaves about a day
         /// (7,200 blocks a day) to upgrade every Marigold node first. Move it if the devnet is near it before the rollout.
@@ -863,6 +873,7 @@ namespace VerifiedXCore
             Globals.FinalityLeastVotesHeight = CustomTestNetFinalityLeastVotesHeight;
             Globals.SignedPaymentSettlesHeight = CustomTestNetSignedPaymentSettlesHeight;
             Globals.FinalityVotersRenewedHeight = CustomTestNetFinalityVotersRenewedHeight;
+            Globals.BlockWriteLimitHeight = CustomTestNetBlockWriteLimitHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
