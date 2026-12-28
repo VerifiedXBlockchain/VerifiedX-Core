@@ -146,9 +146,16 @@ namespace VerifiedXCore.Tests
             KeyHolderIndexOracle.AssertMatchesTheScan();
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xL", 601, 10_000));
 
-            // A rollback of the databases' open writes may take key rows back: the index is built again.
+            // Roll back an actual key change. Both the private answer and the fresh shared answer must match the rows.
             built = BtcVaultKeys.KeyHolderIndex.Of(db);
-            DbContext.Rollback("BtcVaultKeysHolderIndexTests");
+            Assert.True(db.BeginTrans());
+            try
+            {
+                Retire("6601", 700);
+                Assert.Equal(701, BtcVaultKeys.FirstBlockNotListing("xL", 601, 10_000));
+            }
+            finally { DbContext.Rollback("BtcVaultKeysHolderIndexTests"); }
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xL", 601, 10_000));
             Assert.NotSame(built, BtcVaultKeys.KeyHolderIndex.Of(db));
             KeyHolderIndexOracle.AssertMatchesTheScan();
 
@@ -328,7 +335,9 @@ namespace VerifiedXCore.Tests
 
                 BtcAttestStore.WipeAll();
                 CheckBothLookups(a, b);
+                var empty = BtcVaultKeys.KeyHolderIndex.Of(db);
                 Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                Assert.NotSame(empty, BtcVaultKeys.KeyHolderIndex.Of(db));
                 CheckBothLookups(a, b);
                 Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(a));
                 Assert.Null(BtcVaultKeys.DueKeyClaiming(b));
@@ -412,6 +421,89 @@ namespace VerifiedXCore.Tests
             Assert.NotSame(built, BtcVaultKeys.KeyHolderIndex.Of(store));
             Assert.Equal(851, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
             KeyHolderIndexOracle.AssertMatchesTheScan();
+        }
+
+        [Fact]
+        public void RefusedBlocksWithoutKeyWrites_KeepTheHolderAndDueAnswersWithoutReadingRows()
+        {
+            var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
+            var db = BtcAttestStore.Db;
+            var due = Key("1101", "vA", 10, 0, "xA");
+            due.RekeyDueSinceVfxHeight = 20;
+            Save(due);
+            var uid = BtcVaultKeys.NextKeyHex(due) + ":1";
+            var shared = BtcVaultKeys.KeyHolderIndex.Of(db);
+            counts.Reset();
+            for (var i = 0; i < 3; i++)
+            {
+                var version = BtcAttestStore.ScriptsVersion;
+                Assert.True(db.BeginTrans());
+                try { BtcAttestStore.SaveMeta(new AttestationMetaRow { TipHeight = 40 + i }); }
+                finally { DbContext.Rollback("BtcVaultKeysHolderIndexTests", "block refused before writing keys"); }
+                Assert.True(BtcAttestStore.ScriptsVersion > version);
+                Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+                Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(uid));
+            }
+            Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Same(shared, BtcVaultKeys.KeyHolderIndex.Of(db));
+
+            Assert.True(db.BeginTrans());
+            try { Retire("1101", 41); }
+            finally { DbContext.Rollback("BtcVaultKeysHolderIndexTests", "discard key retirement"); }
+            counts.Reset();
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+            Retire("1101", 41);
+            counts.Reset();
+            Assert.Equal(42, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+        }
+
+        [Fact]
+        public void AReaderThatStopsWaiting_BuildsPrivatelyAndLeavesTheSharedBuildInPlace()
+        {
+            var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
+            var db = BtcAttestStore.Db;
+            Save(Key("1101", "vA", 10, 20, "xA"));
+            using var opened = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var prior = StoreRoom.OpenForTests;
+            BtcVaultKeys.KeyHolderIndex? published = null;
+            Exception? error = null;
+            var builder = new Thread(() => error = Record.Exception(() =>
+            {
+                using var request = StoreRoom.ForARequest("builder");
+                published = BtcVaultKeys.KeyHolderIndex.Of(db);
+            })) { IsBackground = true };
+            BtcVaultKeys.KeyHolderIndex own;
+            counts.Reset();
+            try
+            {
+                StoreRoom.OpenForTests = name =>
+                {
+                    if (name != BtcAttestStore.Scripts || Thread.CurrentThread != builder) return;
+                    opened.Set();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)));
+                };
+                builder.Start();
+                Assert.True(opened.Wait(TimeSpan.FromSeconds(10)));
+                own = BtcVaultKeys.KeyHolderIndex.Of(db);
+                Assert.True(builder.IsAlive);
+                Assert.Equal(21, own.FirstGap("xA", 11, 100));
+            }
+            finally
+            {
+                release.Set();
+                if ((builder.ThreadState & ThreadState.Unstarted) == 0) builder.Join();
+                StoreRoom.OpenForTests = prior;
+            }
+            Assert.Null(error);
+            Assert.NotNull(published);
+            Assert.NotSame(own, published);
+            Assert.Same(published, BtcVaultKeys.KeyHolderIndex.Of(db));
+            Assert.Equal(own.FirstGap("xA", 11, 100), published!.FirstGap("xA", 11, 100));
+            Assert.Equal(2, counts.Queries(BtcAttestStore.Scripts));
         }
 
         [Fact]

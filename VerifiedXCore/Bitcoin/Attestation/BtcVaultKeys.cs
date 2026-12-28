@@ -643,7 +643,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
-        /// database and kept until they change (store writes and <see cref="BtcAttestStore.ScriptsVersion"/>), so <see cref="FirstBlockNotListing"/> does not read every key for every exited
+        /// database and kept until the store reports a key change, so <see cref="FirstBlockNotListing"/> does not read every key for every exited
         /// bond. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
@@ -761,10 +761,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return range.Open ? long.MaxValue : Math.Max(from, range.End);
             }
 
-            // ScriptsVersion covers replay stores, wipes, restores and rollbacks. The live store
-            // also reports direct inserts and in-place changes, including at the same height.
+            // The watched collection covers direct writes, wipes, restores and transactions that
+            // rolled back a key change. A rollback without a key write leaves that revision alone.
             // NextKeyHex also depends on the configured spelling change for successor keys.
-            private (long Scripts, long Writes, long ReplacedHeight) _version;
+            private (long Writes, long ReplacedHeight) _version;
             private Dictionary<string, string> _due = new(StringComparer.Ordinal);
 
             internal static string? DueVault(string hex, LiteDatabase db)
@@ -800,16 +800,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // An explicit transaction sees its own snapshot. Neither consume nor publish a shared answer there.
                 if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes
                     || writes.TransactionWrite.Value.HasValue || writes.Pending) return null;
-                var version = (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight);
+                var version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
                 var index = Volatile.Read(ref slot.Index);
                 if (index != null && index._version == version && !writes.Pending) return index;
                 // Only readers join a build. Store writes and explicit transactions never
                 // wait here. Do not hold the monitor while asking LiteDB for the rows.
                 lock (slot)
                 {
-                    while (slot.Building) Monitor.Wait(slot);
+                    // A slow builder keeps its slot. After ten seconds the caller uses its own
+                    // view without publishing it. A wake-up cannot extend the same wait.
+                    var deadline = Environment.TickCount64 + 10_000;
+                    while (slot.Building)
+                    {
+                        var remaining = deadline - Environment.TickCount64;
+                        if (remaining <= 0 || !Monitor.Wait(slot, (int)remaining)) return null;
+                    }
                     if (writes.Pending) return null;
-                    version = (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight);
+                    version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
                     index = slot.Index;
                     if (index != null && index._version == version && !writes.Pending) return index;
                     slot.Building = true;
@@ -817,7 +824,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 try
                 {
                     index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                    if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight))
+                    if (!writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight))
                         Volatile.Write(ref slot.Index, index);
                     return index;
                 }
@@ -831,7 +838,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Scripts, long Writes, long ReplacedHeight) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version)
             {
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
