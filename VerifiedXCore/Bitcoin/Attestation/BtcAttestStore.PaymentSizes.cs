@@ -15,8 +15,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const string PaymentSizes = "btc_vault_payment_sizes";
         internal const long SizeBucketBlocks = 1_000;
-        // Previous sums counted scripts but omitted the rest of the transaction. Rebuild them from whole rows.
-        private const string SizesBuiltMarker = "~builtWithTransactionBytes";
+        // Rebuild the exact heights together with the size buckets on upgrade.
+        private const string SizesBuiltMarker = "~builtWithPaymentHeights";
+        internal const string PaymentHeights = "btc_vault_payment_heights";
+
+        // A compound expression on the payment itself needs the document in LiteDB. Keep one
+        // local primary key per occupied height so even the first payment need never be loaded.
+        private static string HeightPrefix(LiteDatabase db, string uid)
+        {
+            var collation = db.Collation;
+            var key = collation.Culture.CompareInfo.GetSortKey(uid, collation.SortOptions).KeyData;
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key)) + "|";
+        }
+
+        private static string OrderedHeight(long height) =>
+            unchecked((ulong)(height - long.MinValue)).ToString("D20", System.Globalization.CultureInfo.InvariantCulture);
+
+        private static string HeightId(LiteDatabase db, string uid, long height) =>
+            HeightPrefix(db, uid) + OrderedHeight(height);
+
+        internal static BsonExpression PaymentHeightRange(LiteDatabase db, string uid, long from)
+        {
+            var prefix = HeightPrefix(db, uid);
+            return DbQuery.Between("_id", prefix + OrderedHeight(from), prefix + OrderedHeight(long.MaxValue));
+        }
+
+        public static bool HasPaymentsSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (string.IsNullOrEmpty(scUID)) return false;
+            EnsurePaymentSizes(d);
+            return d.GetCollection(PaymentHeights).Exists(PaymentHeightRange(d, scUID, seenFrom));
+        }
+
+        private static void ChangeHeight(LiteDatabase d, string id, int change)
+        {
+            var heights = d.GetCollection(PaymentHeights);
+            var count = (heights.FindById(id)?["Count"].AsInt64 ?? 0L) + change;
+            if (count < 0) throw new InvalidOperationException("Missing payment height during replacement.");
+            if (count == 0) heights.Delete(id);
+            else heights.Upsert(new BsonDocument { ["_id"] = id, ["Count"] = count });
+        }
 
         internal sealed class PaymentSizeRow
         {
@@ -53,6 +92,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!PaymentSizesBuilt(d) || string.IsNullOrEmpty(now.Vault)) return;
             if (was is { } before && !string.IsNullOrEmpty(before.Vault)) AddSize(d, before.Vault, before.SeenAt, -1, -before.Items);
             AddSize(d, now.Vault, now.SeenAt, 1, now.Items);
+            var previous = was is { } old && !string.IsNullOrEmpty(old.Vault) ? HeightId(d, old.Vault, old.SeenAt) : null;
+            var current = HeightId(d, now.Vault, now.SeenAt);
+            if (previous == current) return;
+            if (previous != null) ChangeHeight(d, previous, -1);
+            ChangeHeight(d, current, 1);
         }
 
         /// <summary>Builds the sums whole from the payments when their marker is missing; nothing when they are built.</summary>
@@ -63,14 +107,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var col = d.GetCollection<PaymentSizeRow>(PaymentSizes);
             System.Threading.Interlocked.Increment(ref _paymentSizesVersion);
             col.DeleteAll();
+            var heights = d.GetCollection(PaymentHeights);
+            heights.DeleteAll();
+            var counts = new Dictionary<string, long>(StringComparer.Ordinal);
             var sums = new Dictionary<string, PaymentSizeRow>(StringComparer.Ordinal);
             foreach (var (vault, seenAt, items) in EachPaymentSize(d))
             {
+                var height = HeightId(d, vault, seenAt);
+                counts[height] = counts.GetValueOrDefault(height) + 1;
                 var id = SizeId(d, vault, Math.Max(0, seenAt) / SizeBucketBlocks);
                 if (!sums.TryGetValue(id, out var row)) sums[id] = row = new PaymentSizeRow { Id = id };
                 row.Payments++;
                 row.Items += items;
             }
+            if (counts.Count > 0)
+                heights.Insert(counts.Select(pair => new BsonDocument { ["_id"] = pair.Key, ["Count"] = pair.Value }));
             if (sums.Count > 0) col.Insert(sums.Values);
             col.Insert(new PaymentSizeRow { Id = SizesBuiltMarker });
             PaymentSizesBuildsForTests++;

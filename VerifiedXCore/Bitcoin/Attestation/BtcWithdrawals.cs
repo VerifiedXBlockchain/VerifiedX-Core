@@ -824,7 +824,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool HasRememberedPayment(VaultWithdrawalRow row, long height, LiteDatabase? db) =>
             height >= Globals.WithdrawalMatchBudgetHeight && height >= Globals.CoinsInValueOrderHeight
             && height >= Globals.VaultPinBudgetHeight && Matchable(row, height)
-            && BtcAttestStore.HasPaymentsSeenSince(row.SmartContractUID, height - BtcAttestRules.RememberedPaymentBlocks, db);
+            && HasPaymentInWindow(row.SmartContractUID, height, db);
 
         // True when a remembered payment settles the row or the check must wait. No refund in either case.
         private static bool CheckPaymentBeforeRefund(VaultWithdrawalRow row, long height, LiteDatabase? db, bool cancel = false)

@@ -423,8 +423,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long StartWork;
             /// <summary>While the retry pass or the held rows' pass tries a row: all its work goes to <see cref="StartWork"/>, its matching with it.</summary>
             public bool InRetry;
-            /// <summary>Of the held vaults, whether each has kept payments to match (<see cref="HeldVaultsSpent"/>), once a block.</summary>
-            public Dictionary<string, bool>? HeldVaultHasPayments;
+            // A payment written later in the block can change even a negative answer.
+            public Dictionary<string, (long Version, long Restore, bool Any)>? PaymentWindows;
         }
 
         /// <summary>
@@ -596,11 +596,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_pinBudget is not { HeldVaults: not null } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
                 || string.IsNullOrEmpty(scUID) || budget.StartWork < StartShareNow || !IsHeldVault(scUID)) return false;
-            var has = budget.HeldVaultHasPayments ??= new Dictionary<string, bool>(StringComparer.Ordinal);
-            if (!has.TryGetValue(scUID, out var any))
-                has[scUID] = any = BtcAttestStore.HasPaymentsSeenSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks, db);
+            return HasPaymentInWindow(scUID, vfxHeight, db);
+        }
+
+        private static bool HasPaymentInWindow(string vault, long height, LiteDatabase? db)
+        {
+            bool Read() => BtcAttestStore.HasPaymentsSeenSince(vault, height - BtcAttestRules.RememberedPaymentBlocks, db);
+            if (_pinBudget is not { } budget || budget.Height != height || !ReferenceEquals(budget.Db, db)) return Read();
+            var windows = budget.PaymentWindows ??= new(StringComparer.Ordinal);
+            var (key, version) = KeptPaymentsCache.ChangedVersion(vault, db);
+            var restore = BtcAttestStore.AllKeysVersion;
+            if (windows.TryGetValue(key, out var saved) && saved.Version == version && saved.Restore == restore) return saved.Any;
+            var any = Read();
+            windows[key] = (version, restore, any);
             return any;
         }
+
         private static PinBudget? _pinBudget;
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the vaults (and the height their kept payments are read from) whose kept payments the
