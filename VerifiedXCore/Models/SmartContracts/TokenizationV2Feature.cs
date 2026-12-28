@@ -4,14 +4,6 @@ namespace VerifiedXCore.Models.SmartContracts
 {
     public class TokenizationV2Feature
     {
-        internal TokenizationV2Feature WithViewTexts(string? proof, List<string>? snapshot)
-        {
-            var copy = (TokenizationV2Feature)MemberwiseClone();
-            copy.DKGProof = proof!;
-            copy.ValidatorAddressesSnapshot = snapshot!;
-            return copy;
-        }
-
         #region Basic Info
         public string AssetName { get; set; }
         public string AssetTicker { get; set; }

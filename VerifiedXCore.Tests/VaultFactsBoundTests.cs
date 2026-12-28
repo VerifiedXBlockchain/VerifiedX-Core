@@ -12,7 +12,6 @@ using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.Services;
-using VerifiedXCore.Trillium;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -94,133 +93,123 @@ namespace VerifiedXCore.Tests
             Assert.Same(first, VBTCChainView.GetVault(uid)!.Feature);
         }
 
-        [Fact]
-        public void AChainViewReturnsAnOlderLongListExactlyFromItsCompactCopy()
+        /// <summary>How often the code of any contract is run while <paramref name="read"/> goes on.</summary>
+        private static int RunsOf(Action read)
         {
-            var listed = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants + 1)
-                .Select(i => Holders[i % Holders.Length]).ToList();
-            var uid = StoreVault(listed);
-            var first = VBTCChainView.GetVault(uid)!.Feature;
-            var again = VBTCChainView.GetVault(uid)!.Feature;
-            Assert.Equal(listed, first.ValidatorAddressesSnapshot);
-            Assert.Equal(listed, again.ValidatorAddressesSnapshot);
-            Assert.Equal(first.DKGProof, again.DKGProof);
-            Assert.NotSame(first, again);
+            var runs = 0;
+            var prior = SmartContractMain.DecompileForTests;
+            SmartContractMain.DecompileForTests = _ => System.Threading.Interlocked.Increment(ref runs);
+            try { read(); }
+            finally { SmartContractMain.DecompileForTests = prior; }
+            return runs;
         }
 
-        [Fact]
-        public void ABlockStillReadsTheWholeVaultWhenPackingTheCachedCopyFails()
+        private static FrostDkgAttestation.Proof CeremonyProof(string hash) => new()
         {
-            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
-            var pack = VBTCChainView.PackingForTests;
-            try
+            ProofType = FrostDkgAttestation.ProofType, ContractUID = "vault", GroupPublicKey = "key", TaprootAddress = Deposit, Owner = "owner", Threshold = 2,
+            Participants = Holders.ToList(), PublicKeyPackageHash = hash,
+            Attestations = Holders.Select(h => new FrostDkgAttestation.Attestation { ValidatorAddress = h, Signature = "c2lnbmVk." + h }).ToList(),
+            Round1Proofs = Holders.ToDictionary(h => h, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) }),
+        };
+
+        /// <summary>
+        /// A vault whose code repeats its holders and spaces out its proof is kept as its key ceremony writes them: each holder once, in the
+        /// order first named, and the proof as the text of what it parses to. It weighs what any vault of its size does, its readers
+        /// get the same answers, and its code is not run again for them.
+        /// </summary>
+        [Fact]
+        public void AVaultThatRepeatsItsHoldersAndSpacesItsProof_IsKeptAsItsCeremonyWritesIt()
+        {
+            var hash = new string('4', 64);
+            var proof = FrostDkgAttestation.Encode(CeremonyProof(hash));
+            var spaced = string.Concat(proof.Select(c => c + new string(' ', 100)));
+            var uid = StoreVault(Enumerable.Repeat(Holders, 2_000).SelectMany(h => h), proof: spaced);
+            var ordinary = StoreVault(Holders, proof: proof);
+
+            var feature = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(Holders, feature.ValidatorAddressesSnapshot);
+            Assert.Equal(proof, feature.DKGProof);
+            Assert.Equal(Deposit, feature.DepositAddress);
+            Assert.Equal(proof, VBTCChainView.GetVault(ordinary)!.Feature.DKGProof);
+            Assert.Equal(VBTCChainView.KeptForTests(ordinary), VBTCChainView.KeptForTests(uid));
+
+            Assert.Equal(0, RunsOf(() =>
             {
-                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
-                var proof = new string('p', 5_000);
-                var uid = StoreVault(Holders, proof: proof);
-                var state = SmartContractStateTrei.GetSmartContractState(uid)!;
-                var attempts = 0;
-                VBTCChainView.PackingForTests = () =>
-                {
-                    attempts++;
-                    throw new OutOfMemoryException("No space for the optional copy.");
-                };
-                using var block = ContractClock.ForBlock(Globals.LastBlock.Timestamp, Globals.LastBlock.Height);
-                for (var readNumber = 1; readNumber <= 2; readNumber++)
-                {
-                    var vault = VBTCChainView.FromState(state, out var failed, out var read);
-                    Assert.NotNull(vault);
-                    Assert.False(failed);
-                    Assert.True(read);
-                    Assert.Equal(proof, vault!.Feature.DKGProof);
-                    Assert.Equal(Holders, vault.Feature.ValidatorAddressesSnapshot);
-                    Assert.Equal(readNumber, attempts);
-                    Assert.Equal(0L, VBTCChainView.KeptViewBytesForTests());
-                }
-            }
-            finally
-            {
-                VBTCChainView.PackingForTests = pack;
-                VBTCChainView.ViewBytesPerGenerationForTests = prior;
-            }
+                Assert.Same(feature, VBTCChainView.GetVault(uid)!.Feature);
+                Assert.Equal(Holders, VerifiedXCore.Bitcoin.Attestation.BtcWithdrawalSigner.SignersOf(uid));
+            }));
+            Assert.Equal(hash, FrostMPCService.AttestedPackageHash(uid));
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void OnlyARequestUsesAReadPlaceWhileExpandingACachedVault(bool block)
+        /// <summary>What a proof parses to besides what its ceremony writes is left out of the kept text, and what its readers take from it stays.</summary>
+        [Fact]
+        public void TheKeptProof_HoldsWhatItsCeremonyWrites_HoweverMuchElseTheTextHolds()
         {
-            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
-            var unpack = VBTCChainView.UnpackingForTests;
-            try
-            {
-                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
-                var proof = new string('p', 5_000);
-                var uid = StoreVault(Holders, proof: proof);
-                using var clock = block ? ContractClock.ForBlock(Globals.LastBlock.Timestamp, Globals.LastBlock.Height) : null;
-                Assert.Equal(proof, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
-                var places = new List<int>();
-                VBTCChainView.UnpackingForTests = () => places.Add(ContractRequestReads.NowForTests.Reading);
-                var answer = ContractRequestReads.As("wallet", () => VBTCChainView.GetVault(uid));
-                Assert.Equal(proof, answer!.Feature.DKGProof);
-                Assert.Equal(Holders, answer.Feature.ValidatorAddressesSnapshot);
-                Assert.Equal(block ? 0 : 1, Assert.Single(places));
-                Assert.Equal(0, ContractRequestReads.NowForTests.Reading);
-            }
-            finally
-            {
-                VBTCChainView.UnpackingForTests = unpack;
-                VBTCChainView.ViewBytesPerGenerationForTests = prior;
-            }
+            var made = CeremonyProof(new string('4', 64));
+            foreach (var a in made.Attestations) a.Signature = a.Signature.Insert(8, new string(' ', 5_000));
+            made.Round1Proofs!["none"] = new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('5', 50_000), PossessionSignature = "" };
+            var json = JsonConvert.SerializeObject(made).TrimEnd('}') + "}},\"Other\":\"" + new string('o', 50_000) + "\"}";
+            var text = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json));
+            Assert.NotNull(FrostDkgAttestation.ParseProof(text));
+
+            var kept = FrostDkgAttestation.ProofToKeep(text)!;
+            Assert.Equal(FrostDkgAttestation.Encode(CeremonyProof(new string('4', 64))), kept);
+            Assert.True(kept.Length <= FrostDkgAttestation.MostProofChars(Holders.Length));
+
+            // A long text that parses to no proof is none to a reader either way; a short one stays as it is.
+            Assert.Equal("", FrostDkgAttestation.ProofToKeep(new string('p', 10_000)));
+            Assert.Null(FrostDkgAttestation.ParseProof(new string('p', 10_000)));
+            Assert.Equal("proof", FrostDkgAttestation.ProofToKeep("proof"));
+            Assert.Null(FrostDkgAttestation.ProofToKeep(null));
         }
 
+        /// <summary>More participants or attestations than a ceremony has are still too many in the kept text, so a check that counts them says the same.</summary>
         [Fact]
-        public void AChainViewIncludesTheProofInItsBudgetAndPreservesTheCompleteAnswer()
+        public void TheKeptProof_StillHasTooManyParticipantsAndAttestations_WhereTheTextHas()
         {
-            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
-            try
-            {
-                VBTCChainView.ViewBytesPerGenerationForTests = 8_192;
-                var text = new string('v', 5_000);
-                var uid = StoreVault(Holders, proof: text);
-                var first = VBTCChainView.GetVault(uid)!.Feature;
-                Assert.Equal(text, first.DKGProof);
-                Assert.InRange(VBTCChainView.KeptViewBytesForTests(), 1L, 8_192L);
-                Assert.NotSame(first, VBTCChainView.GetVault(uid)!.Feature);
-                Assert.Equal(text, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
-
-                var small = Enumerable.Range(0, 32).Select(_ => StoreVault(Holders)).ToList();
-                var oldest = VBTCChainView.GetVault(small[0])!.Feature;
-                foreach (var id in small)
-                {
-                    Assert.Equal(Holders, VBTCChainView.GetVault(id)!.Feature.ValidatorAddressesSnapshot);
-                    Assert.InRange(VBTCChainView.KeptViewBytesForTests(), 1L, 2L * 8_192);
-                }
-                var reread = VBTCChainView.GetVault(small[0])!.Feature;
-                Assert.NotSame(oldest, reread);
-                Assert.Equal(Holders, reread.ValidatorAddressesSnapshot);
-            }
-            finally { VBTCChainView.ViewBytesPerGenerationForTests = prior; }
+            var made = CeremonyProof("");
+            made.Participants = Enumerable.Range(0, 5_000).Select(i => "xParticipant" + i.ToString("D22")).ToList();
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = new string('s', 180) }).ToList();
+            var kept = FrostDkgAttestation.ProofToKeep(FrostDkgAttestation.Encode(made))!;
+            var read = FrostDkgAttestation.ParseProof(kept)!;
+            Assert.Equal(FrostDkgAttestation.MaxParticipants + 1, read.Participants.Count);
+            Assert.Equal(FrostDkgAttestation.MaxParticipants + 1, read.Attestations.Count);
+            Assert.Equal(made.Threshold, read.Threshold);
         }
 
+        /// <summary>The proof of the largest ceremony, each participant with its signature and its possession proof, is kept as it is, for good.</summary>
         [Fact]
-        public void AProofThatDoesNotFitEvenPacked_IsStillReadInFull()
+        public void TheLargestCeremonysProof_IsKeptAsItIs()
         {
-            var prior = VBTCChainView.ViewBytesPerGenerationForTests;
-            try
+            var made = CeremonyProof(new string('4', 64));
+            made.Participants = Enumerable.Range(0, FrostDkgAttestation.MaxParticipants).Select(i => "xParticipant" + i.ToString("D22")).ToList();
+            var signature = VerifiedXCore.Services.SignatureService.CreateSignature("message", _owner.Key, _owner.Pub);
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = signature }).ToList();
+            made.Round1Proofs = made.Participants.ToDictionary(p => p, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) });
+            var proof = FrostDkgAttestation.Encode(made);
+            Assert.Equal(proof, FrostDkgAttestation.ProofToKeep(proof));
+
+            var uid = StoreVault(made.Participants, proof: proof);
+            Assert.Equal(proof, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
+            Assert.True(VBTCChainView.KeptForTests(uid)!.Value.ForGood);
+        }
+
+        /// <summary>
+        /// A vault from before the ceremony rules can name more holders than any ceremony has. They are answered in full each time, and it is
+        /// kept among a few such, not for good.
+        /// </summary>
+        [Fact]
+        public void AVaultHeavierThanAnyCeremonyMakes_IsAnsweredInFull_AndNotKeptForGood()
+        {
+            var many = Enumerable.Range(0, 12_000).Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
+            var uid = StoreVault(many);
+            for (var pass = 0; pass < 2; pass++)
             {
-                VBTCChainView.ViewBytesPerGenerationForTests = 4_096;
-                var text = string.Concat(Enumerable.Range(0, 3_000).Select(i => i.ToString("X4")));
-                var uid = StoreVault(Holders, proof: text);
-                for (var pass = 0; pass < 2; pass++)
-                {
-                    var feature = VBTCChainView.GetVault(uid)!.Feature;
-                    Assert.Equal(text, feature.DKGProof);
-                    Assert.Equal(Holders, feature.ValidatorAddressesSnapshot);
-                    Assert.Equal(0L, VBTCChainView.KeptViewBytesForTests());
-                }
+                Assert.Equal(many, VBTCChainView.GetVault(uid)!.Feature.ValidatorAddressesSnapshot);
+                var kept = VBTCChainView.KeptForTests(uid)!.Value;
+                Assert.False(kept.ForGood);
+                Assert.True(kept.Bytes > VBTCChainView.MostEntryBytes);
             }
-            finally { VBTCChainView.ViewBytesPerGenerationForTests = prior; }
         }
 
         [Fact]

@@ -936,7 +936,6 @@ namespace VerifiedXCore.Tests
                 "LedgerIntegrityRules.cs",                                           // FactsOf, which parses it
                 "SCV1Controller.cs",                                                 // AddNFTDataFromNetwork, before its time to answer in runs
                 "SmartContractMain.cs", "SmartContractMain.cs",
-                "VBTCChainView.cs",                                                  // ForReader, expanding a packed vault for a request
                 "VBTCChainView.cs",                                                  // FromState, before the vault's lock
             }, FilesWith(@"ContractRequestReads\.Place\("));
         }

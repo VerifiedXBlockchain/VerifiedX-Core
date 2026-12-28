@@ -475,12 +475,48 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public static Proof? ParseProof(string? base64)
         {
-            try
-            {
-                if (string.IsNullOrEmpty(base64)) return null;
-                return JsonConvert.DeserializeObject<Proof>(Encoding.UTF8.GetString(Convert.FromBase64String(base64)));
-            }
+            try { return Read(base64); }
             catch { return null; }
+        }
+
+        private static Proof? Read(string? base64) =>
+            string.IsNullOrEmpty(base64) ? null : JsonConvert.DeserializeObject<Proof>(Encoding.UTF8.GetString(Convert.FromBase64String(base64)));
+
+        /// <summary>The most characters a proof of so many participants takes as a ceremony writes it (about 900 for each, less without the possession proofs).</summary>
+        internal static int MostProofChars(int participants) => 4_096 + 1_500 * Math.Min(participants, MaxParticipants);
+
+        /// <summary>
+        /// A vault's proof as a node keeps it in memory: the contract's own text when it is no longer than its ceremony writes, else the
+        /// text of what it parses to, without what no ceremony writes. Its readers parse it, and read the same from either. A longer text
+        /// that is no proof is none to any of them, and "" here. A lack of memory is passed on, never taken for the text's fault.
+        /// </summary>
+        internal static string? ProofToKeep(string? text)
+        {
+            if (text == null || text.Length <= MostProofChars(0)) return text;
+            Proof? proof;
+            try { proof = Read(text); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { proof = null; }
+            if (proof == null) return "";
+            if (text.Length <= MostProofChars(proof.Participants?.Count ?? 0)) return text;
+
+            // One more than the most is still too many to who counts them; a name or a value cut is still none that a ceremony has.
+            const int most = MaxParticipants + 1, name = 64, value = 256, signature = 512;
+            static string Cut(string? s, int length) => VerifiedXCore.Models.TokenAccount.Cut(s!, length);
+            return Encode(new Proof
+            {
+                ProofType = Cut(proof.ProofType, name), ContractUID = Cut(proof.ContractUID, value), GroupPublicKey = Cut(proof.GroupPublicKey, value),
+                TaprootAddress = Cut(proof.TaprootAddress, value), Owner = Cut(proof.Owner, value), Threshold = proof.Threshold,
+                Participants = proof.Participants?.Take(most).Select(p => Cut(p, name)).ToList()!,
+                // (Base64 skips white space, so a signature that verifies can be written with any amount of it.)
+                Attestations = proof.Attestations?.Take(most).Select(a => a == null ? a! : new Attestation
+                {
+                    ValidatorAddress = Cut(a.ValidatorAddress, name),
+                    Signature = a.Signature?.Length > signature ? Cut(string.Concat(a.Signature.Where(c => !char.IsWhiteSpace(c))), signature) : a.Signature!,
+                }).ToList()!,
+                PublicKeyPackageHash = Cut(proof.PublicKeyPackageHash, value),
+                Round1Proofs = proof.Round1Proofs?.Where(r => r.Key.Length <= name && r.Value is { ConstantTerm.Length: 66, PossessionSignature.Length: 128 })
+                    .Take(most).ToDictionary(r => r.Key, r => r.Value),
+            });
         }
 
         public static bool Verify(Attestation? a, string contractUid, string groupPublicKey, string taprootAddress, string owner, int threshold, IEnumerable<string> participants, string? rekeyOf = null, string? keyPackageHash = null) =>

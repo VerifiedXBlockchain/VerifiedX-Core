@@ -224,6 +224,31 @@ namespace VerifiedXCore.Tests
             Assert.True(ok, message);
         }
 
+        /// <summary>
+        /// A creation the chain takes with its holders repeated and its proof spaced out: the vault this node then keeps passes the same check,
+        /// with each holder once and the proof as its ceremony writes it.
+        /// </summary>
+        [Fact]
+        public async Task ACreationWithRepeatedHoldersAndASpacedProof_IsKeptInShort_AndStillPassesItsCheck()
+        {
+            var uid = NewUid();
+            var proof = Proof(uid, _public);
+            var spaced = string.Concat(proof.Select(c => c + new string(' ', 20)));
+            var names = _public.Select(v => v.Address).ToList();
+            var tx = Create(uid, _address, _groupKey, spaced, Enumerable.Repeat(names, 100).SelectMany(n => n));
+            var (ok, message) = await Verify(tx);
+            Assert.True(ok, message);
+
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = Newtonsoft.Json.Linq.JArray.Parse(tx.Data)[0]["Data"]!.ToString(), MinterAddress = _minter.Address, OwnerAddress = _minter.Address,
+            });
+            var kept = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(names, kept.ValidatorAddressesSnapshot);
+            Assert.Equal(proof, kept.DKGProof);
+            Assert.Null(FrostDkgAttestation.Validate(kept, uid, _minter.Address, () => VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(99)));
+        }
+
         [Fact]
         public async Task NEW26_Control_BeforeActivation_LegacyContractAccepted()
         {
