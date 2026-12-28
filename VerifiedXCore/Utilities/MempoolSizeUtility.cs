@@ -230,29 +230,27 @@ namespace VerifiedXCore.Utilities
         public const int MarkedRowsLookEvery = 8;
 
         /// <summary>
-        /// The least room the votes, burn attestations and exit controls have ahead of the Recover()s: the largest honest burn
-        /// attestation (512 seats, 131,711 bytes) and the largest finality votes (about 33 KB), with room to spare.
+        /// When the priority part is large enough, allow a full payment booking (about 172,400 bytes)
+        /// or a burn attestation with the largest finality votes. At least a quarter stays for recovery.
         /// </summary>
-        public const long AheadOfRecoversLeastBytes = 168 * 1024;
+        public const long AheadOfRecoversLeastBytes = 192 * 1024;
 
         /// <summary>
         /// Bitcoin reports and rewinds (a report, a rewind, a stalled report), and vault re-keys: signed by the validators, one a
         /// block (a re-key one a vault), up to BtcAttestRules.MaxReportTxBytes, and what the chain's view of Bitcoin, and a vault
         /// whose key holders leave, wait on; a re-key of 512 participants (about 390 KB) fits no lane's part. They are the priority lane's first and
-        /// take their room from the whole block, not from the lane's part; the parts divide what they leave. Nor do the lane's
-        /// parts of the checks and time hold them back. Every other attestation kind is taken within the lane's part, in its
+        /// take their room from the whole block, not from the lane's part; the parts divide what they leave. Their checks and time
+        /// count against the same share as the other rows ahead of recoveries. Every other attestation kind is taken within the lane's part, in its
         /// canonical form and at most its kind's size (BtcAttestTxValidator.MostDataChars).
         /// </summary>
         public static bool TakenBeforeTheParts(Transaction tx) => tx.TransactionType is TransactionType.VBTC_V2_BTC_REPORT
             or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT or TransactionType.VBTC_V2_VAULT_REKEY;
 
         /// <summary>
-        /// Votes, burn attestations, exit controls, heartbeats and registrations share the room
-        /// ahead of Recover()s in the priority lane. They can still use room the other lanes leave.
+        /// Count all priority work other than the recoveries themselves, including the first turn
+        /// of each bridge kind, the evidence at the front and reports taken before the byte split.
         /// </summary>
-        public static bool AheadOfRecovers(Transaction tx) => tx.TransactionType is TransactionType.FINALITY_VOTES
-            or TransactionType.VBTC_V2_BURN_ATTESTATION or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL
-            or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER;
+        public static bool AheadOfRecovers(Transaction tx) => tx.TransactionType != TransactionType.RESERVE && PriorityKind(tx);
 
         /// <summary>
         /// The groups a candidate of the rest lane takes its turns in: for the types that call a contract
@@ -401,6 +399,25 @@ namespace VerifiedXCore.Utilities
         {
             private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3], _deadMs = new long[3];
             private long _totalBytes, _beforeTheParts, _aheadOfRecovers;
+            private long _aheadRows, _aheadChecks, _aheadMs;
+
+            // Leave at least as much as the work already charged ahead of recoveries. Use what
+            // remains after preparation and the other lanes, even when sharing their spare capacity.
+            internal bool AheadShareSpent(bool ownPart)
+            {
+                const Lane lane = Lane.Priority;
+                long Left(long limit, long[] spent) => ownPart ? PartOf(limit, lane) - spent[(int)lane] : limit - spent.Sum();
+                return _aheadChecks >= Left(MaxCandidatesCheckedPerBlock, _checks)
+                    || _aheadRows >= Left(MaxRowsLookedAtPerBlock, _rows)
+                    || _aheadMs >= Left(ProposalTimeMs, _ms);
+            }
+
+            internal void TookAhead(long ms, bool checkedInFull)
+            {
+                _aheadRows++;
+                if (checkedInFull) _aheadChecks++;
+                _aheadMs += Math.Max(0, ms);
+            }
 
             public long Checks(Lane lane) => _checks[(int)lane];
             public long Ms(Lane lane) => _ms[(int)lane];
@@ -431,16 +448,20 @@ namespace VerifiedXCore.Utilities
             /// Whether <paramref name="size"/> more bytes fit the block and, in its own part, the lane's room: its part of what
             /// the transactions taken before the parts (<see cref="TakenBeforeTheParts"/>) leave of the block.
             /// </summary>
-            public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false) =>
-                FitsTheCut(_totalBytes, size) && (!ownPart || (lane == Lane.Priority && beforeTheParts)
-                    || (_bytes[(int)lane] + size <= PartOf(PriorityLaneBytes - _beforeTheParts, lane)
-                        && (lane != Lane.Priority || !aheadOfRecovers || _aheadOfRecovers + size <= AheadOfRecoversBytes(PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority)))));
-
-            /// <summary>
-            /// The room shared by the rows in <see cref="AheadOfRecovers"/> in the priority lane's part:
-            /// half of it, and never less than the largest honest burn attestation and the largest votes together (AheadOfRecoversLeastBytes).
-            /// </summary>
-            private static long AheadOfRecoversBytes(long part) => Math.Min(part, Math.Max(part / 2, AheadOfRecoversLeastBytes));
+            public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false)
+            {
+                if (!FitsTheCut(_totalBytes, size)) return false;
+                // A large report and a re-key can fit together. Leave at least an eighth to split.
+                if (lane == Lane.Priority && beforeTheParts)
+                    return _beforeTheParts + size <= (PriorityLaneBytes - _totalBytes + _beforeTheParts) * 7 / 8;
+                var part = PartOf(PriorityLaneBytes - _beforeTheParts, lane);
+                if (ownPart && _bytes[(int)lane] + size > part) return false;
+                if (lane != Lane.Priority || !aheadOfRecovers) return true;
+                // In the shared pass, count only the room that has not gone to other work.
+                var available = ownPart ? part : PriorityLaneBytes - _totalBytes + _aheadOfRecovers;
+                var share = Math.Min(available * 3 / 4, Math.Max(available / 2, AheadOfRecoversLeastBytes));
+                return _aheadOfRecovers + size <= share;
+            }
 
             /// <summary>Whether not even the smallest transaction fits (<see cref="HasRoom"/>): the lane need look no further.</summary>
             public bool IsFull(Lane lane, bool ownPart) => !HasRoom(lane, SmallestRowBytes, ownPart);
@@ -469,7 +490,7 @@ namespace VerifiedXCore.Utilities
             public void Add(Lane lane, long size, bool beforeTheParts = false, bool aheadOfRecovers = false)
             {
                 if (lane == Lane.Priority && beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
-                if (lane == Lane.Priority && aheadOfRecovers) _aheadOfRecovers += size;
+                if (lane == Lane.Priority && !beforeTheParts && aheadOfRecovers) _aheadOfRecovers += size;
                 _totalBytes += size;
             }
 
@@ -537,10 +558,9 @@ namespace VerifiedXCore.Utilities
                     .ThenBy(x => x.Timestamp).ToList();
                 // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block. Then one priority
                 // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
-                // and validator signatures); a sender's further ones are among the rest. After the first two ranks (reports and
-                // rewinds, re-keys and bookings, heartbeats and registrations), finality votes, burn attestations and exit
-                // controls (AheadOfRecovers), then the casters' bridge transactions and the Recover()s, which take turns by kind
-                // (one of each in turn). Within a kind, a vault's (bridge) or a reserve's (Recover()) rows take their places
+                // and validator signatures). After reports, votes, bookings, validator rows and burns,
+                // take one caster bridge row, one exit control and one recovery per turn. Within a kind,
+                // a vault's or reserve's rows take their places
                 // alternately by when this node first saw the vault's or reserve's first row, oldest first, and by the lowest
                 // SHA-256 of the previous block's hash and the vault or reserve: what is added once that hash is known cannot move
                 // an older one back in the first half of the places, and nobody chooses the second half.
@@ -548,20 +568,22 @@ namespace VerifiedXCore.Utilities
                 var thirdRank = laneOrder.Where(x => PriorityLaneRank(x) == 3).ToList();
                 var recovers = InPlaces(thirdRank.Where(RecoverRow), x => x.FromAddress ?? "", seed);
                 var exits = InPlaces(thirdRank.Where(x => !RecoverRow(x)), x => Data.CandidateFacts.Of(x).Groups[0], seed);
-                var byKind = new List<Transaction>(thirdRank.Count);
-                for (var i = 0; i < Math.Max(recovers.Count, exits.Count); i++)
+                var controls = InPlaces(quick.Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL),
+                    x => Data.CandidateFacts.Of(x).Groups[0], seed);
+                var byKind = new List<Transaction>(thirdRank.Count + controls.Count);
+                for (var i = 0; i < Math.Max(controls.Count, Math.Max(recovers.Count, exits.Count)); i++)
                 {
                     if (i < exits.Count) byKind.Add(exits[i]);
+                    if (i < controls.Count) byKind.Add(controls[i]);
                     if (i < recovers.Count) byKind.Add(recovers[i]);
                 }
-                // Votes and validator rows already have a rank. Only the unranked controls and burns need a place here.
-                var ahead = quick.Where(x => AheadOfRecovers(x) && !InPriorityLane(x)).OrderBy(x => x.Timestamp).ToList();
+                var ahead = quick.Where(x => !InPriorityLane(x) && x.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                    .OrderBy(x => x.Timestamp).ToList();
                 laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(ahead).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
                     if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) || placed.Add(tx.FromAddress ?? ""))
                         priority.Add(tx);
-                priority.AddRange(quick.Where(x => !InPriorityLane(x) && !AheadOfRecovers(x)).OrderBy(x => x.Timestamp));
                 var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
                 // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
                 // then by the sender's place (PlacesOf: alternately the sender whose first row this node saw earliest, and the

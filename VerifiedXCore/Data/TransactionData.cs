@@ -1581,6 +1581,8 @@ namespace VerifiedXCore.Data
                         if (!beforeTheParts)
                             continue;
                     }
+                    var ahead = lane == MempoolSizeUtility.Lane.Priority && MempoolSizeUtility.AheadOfRecovers(tx);
+                    if (ahead && budget.AheadShareSpent(ownPart)) continue;
                     // Keyed as the per-sender turns are (a private transaction has no sender of its own); the Bitcoin
                     // attestation's transactions share one sender name and are not counted.
                     var sender = SenderOf(tx);
@@ -1589,7 +1591,7 @@ namespace VerifiedXCore.Data
                     // Give a better-paid reader first use of shared room. The other two kinds can
                     // still use the rest of their own part while the cheaper readers wait with it.
                     var size = cut.SizeOf(tx);
-                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
+                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, ahead))
                     {
                         // Only the sender's first waiting reader can reserve that room. Give it one block
                         // to use the reservation, even when this node proposes more than once at that tip.
@@ -1641,6 +1643,7 @@ namespace VerifiedXCore.Data
                     {
                         var elapsed = ProposalMilliseconds() - started;
                         budget.TookWithoutACheck(lane, elapsed);
+                        if (ahead) budget.TookAhead(elapsed, checkedInFull: false);
                         time?.Took(tx, facts, elapsed);
                         continue;
                     }
@@ -1676,6 +1679,7 @@ namespace VerifiedXCore.Data
                     Recount();
                     var checkedMs = ProposalMilliseconds() - started;
                     budget.Took(lane, checkedMs);
+                    if (ahead) budget.TookAhead(checkedMs, checkedInFull: true);
                     time?.Took(tx, facts, checkedMs);
                 }
             }

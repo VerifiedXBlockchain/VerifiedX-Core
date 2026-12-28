@@ -117,6 +117,122 @@ namespace VerifiedXCore.Tests
             Data = function == null ? new string('d', dataChars) : JsonConvert.SerializeObject(new { Function = function, Pad = new string('d', dataChars) }),
         };
 
+        public static IEnumerable<object[]> PriorityKinds()
+        {
+            foreach (var kind in Enum.GetValues<TransactionType>().Distinct())
+            {
+                if (kind == TransactionType.RESERVE) continue;
+                if (MempoolSizeUtility.PriorityKind(new Transaction { TransactionType = kind }))
+                    yield return new object[] { kind };
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(PriorityKinds))]
+        public void EachPriorityKindLeavesChecksTimeAndRoomForRecoveryInBothPasses(TransactionType kind)
+        {
+            const MempoolSizeUtility.Lane lane = MempoolSizeUtility.Lane.Priority;
+            var row = new Transaction { TransactionType = kind };
+            var recovery = Tx("recovery", "xRBX1", 1, TransactionType.RESERVE, 10, "Recover()");
+            Assert.True(MempoolSizeUtility.AheadOfRecovers(row));
+            Assert.False(MempoolSizeUtility.AheadOfRecovers(recovery));
+            var before = MempoolSizeUtility.TakenBeforeTheParts(row);
+            foreach (var own in new[] { true, false })
+            {
+                long Available(long total) => own ? MempoolSizeUtility.PartOf(total, lane) : total;
+                var checks = new MempoolSizeUtility.LaneBudget();
+                for (var i = 0; i < Available(MempoolSizeUtility.MaxCandidatesCheckedPerBlock) / 2; i++)
+                {
+                    Assert.False(checks.AheadShareSpent(own));
+                    checks.LookedAt(lane);
+                    checks.Checked(lane);
+                    checks.TookAhead(0, checkedInFull: true);
+                }
+                Assert.True(checks.AheadShareSpent(own));
+                Assert.False(checks.Spent(lane, own));
+
+                foreach (var cost in new[] { 10, 20 }) // the same work at half speed
+                {
+                    var time = new MempoolSizeUtility.LaneBudget();
+                    time.TookBeforeTheLanes(MempoolSizeUtility.ProposalTimeMs / 2);
+                    var remaining = Available(MempoolSizeUtility.ProposalTimeMs) / 2;
+                    for (int i = 0; i < remaining && !time.AheadShareSpent(own); i++)
+                    {
+                        // Include both a precheck on its own and time spent in the full check.
+                        time.TookWithoutACheck(lane, cost);
+                        time.TookAhead(cost, checkedInFull: false);
+                        time.Took(lane, cost);
+                        time.TookAhead(cost, checkedInFull: true);
+                    }
+                    Assert.True(time.AheadShareSpent(own));
+                    Assert.False(time.Spent(lane, own));
+                }
+
+                var space = new MempoolSizeUtility.LaneBudget();
+                const int size = 4096;
+                Assert.True(space.HasRoom(lane, size, own, before, aheadOfRecovers: true));
+                while (space.HasRoom(lane, size, own, before, aheadOfRecovers: true))
+                    space.Add(lane, size, before, aheadOfRecovers: true);
+                Assert.True(space.HasRoom(lane, 8 * 1024, own));
+            }
+        }
+
+        [Fact]
+        public void ExitControlsAndBridgeWorkTakeOneTurnEachWithRecoveries()
+        {
+            var pool = new List<Transaction>();
+            for (var i = 0; i < 3; i++)
+            {
+                pool.Add(Tx("control" + i, BtcAttestRules.SystemAddress, i, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, 20));
+                pool.Add(Tx("bridge" + i, "caster" + i, i, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, 20));
+                pool.Add(Tx("recover" + i, "xRBX" + i, i, TransactionType.RESERVE, 20, "Recover()"));
+            }
+            var cut = new MempoolSizeUtility.BlockCut(pool, "tip");
+            var expected = new[] { TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.RESERVE };
+            Assert.Equal(Enumerable.Repeat(expected, 3).SelectMany(x => x), cut.Order(MempoolSizeUtility.Lane.Priority).Select(t => t.TransactionType));
+            Assert.Equal(pool.Count, cut.First().Count);
+        }
+
+        [Theory]
+        [InlineData(250)]
+        [InlineData(500)]
+        public async Task ARecoveryGetsItsTurnWhileValidatorChecksStillHaveWork(int checkMs)
+        {
+            await Start();
+            var prior = (Globals.ReserveRecoverRulesHeight, TransactionData.ProposalMilliseconds,
+                TransactionData.FullCheckingForTests, MempoolSizeUtility.BlockTimeForProposals);
+            try
+            {
+                Globals.ReserveRecoverRulesHeight = 1;
+                MempoolSizeUtility.BlockTimeForProposals = () => 12_000;
+                var recover = ReserveRecoverBlockRoomTests.RecoveryAndPayment().Recovery;
+                var validators = Signers.Select(Heartbeat).ToList();
+                foreach (var tx in validators.Append(recover))
+                {
+                    tx.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+                }
+                long clock = 0;
+                var checkedRows = new List<string>();
+                TransactionData.ProposalMilliseconds = () => clock;
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    checkedRows.Add(tx.Hash);
+                    clock += checkMs;
+                };
+                var chosen = await TransactionData.ProcessTxPool();
+                Assert.Contains(chosen, t => t.Hash == recover.Hash);
+                Assert.All(validators, v => Assert.Contains(chosen, t => t.Hash == v.Hash));
+                Assert.Equal(500 / checkMs, checkedRows.IndexOf(recover.Hash));
+            }
+            finally
+            {
+                (Globals.ReserveRecoverRulesHeight, TransactionData.ProposalMilliseconds,
+                    TransactionData.FullCheckingForTests, MempoolSizeUtility.BlockTimeForProposals) = prior;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         [Fact]
         public void TheLane_IsTakenFirst_InItsOrder_AndTheBlockStaysWithinWhatPeersTake()
         {
