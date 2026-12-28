@@ -2430,6 +2430,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     RequestBlockHeight = Globals.LastBlock?.Height ?? 0
                 };
 
+                // The vault's record as it is before the request has its row: a block that applies the request from then on writes the mined
+                // request to the record, and step 9 must not write over it.
+                var record = VBTCContractV2.GetContract(payload.SmartContractUID);
+
                 // 8. Save to database
                 var saved = VBTCWithdrawalRequest.Save(withdrawalRequest);
                 if (!saved)
@@ -2439,9 +2443,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 var requestHash = $"{payload.VFXAddress.Substring(0, 8)}_{payload.UniqueId.Substring(0, 8)}_{currentTime}";
 
-                // 9. Update contract withdrawal status to "Requested" with full details
-                VBTCContractV2.UpdateWithdrawalStatus(payload.SmartContractUID, VBTCWithdrawalStatus.Requested,
-                    btcDestination: payload.BTCAddress, amount: payload.Amount, requestHash: requestHash);
+                // 9. Update contract withdrawal status to "Requested" with full details, on the record as it was read in step 8
+                Services.VBTCService.BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
+                if (record != null)
+                    VBTCContractV2.UpdateWithdrawalStatus(record, VBTCWithdrawalStatus.Requested,
+                        btcDestination: payload.BTCAddress, amount: payload.Amount, requestHash: requestHash);
 
                 return JsonConvert.SerializeObject(new
                 {

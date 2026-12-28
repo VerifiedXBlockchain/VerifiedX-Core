@@ -315,10 +315,19 @@ namespace VerifiedXCore.Bitcoin.Models
         public static void UpdateWithdrawalStatus(string smartContractUID, VBTCWithdrawalStatus status, 
             string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
         {
+            if (GetContract(smartContractUID) is { } contract)
+                UpdateWithdrawalStatus(contract, status, btcDestination, amount, requestHash, requestBlock);
+        }
+
+        /// <summary>
+        /// The withdrawal fields of a record that still has the status and request it had when <paramref name="contract"/> was read: a request
+        /// or a step that was stored since stays.
+        /// </summary>
+        internal static void UpdateWithdrawalStatus(VBTCContractV2 contract, VBTCWithdrawalStatus status,
+            string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
+        {
             try
             {
-                var contract = GetContract(smartContractUID);
-                if (contract == null) return;
                 SaveWithdrawalStatus(contract, status, btcDestination, amount, requestHash, requestBlock);
             }
             catch (Exception ex)

@@ -174,6 +174,56 @@ namespace VerifiedXCore.Tests
             Assert.Null(VBTCContractV2.GetContract(Vault));
         }
 
+        /// <summary>
+        /// A withdrawal announced to this node by a raw caller: its vault record names the announced request, until the block with it is
+        /// applied. When that block comes while the announcement is still being recorded, the record keeps the mined request.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnAnnouncedWithdrawal_LeavesTheMinedRequestInTheRecord(bool minedMeanwhile)
+        {
+            const string destination = "bcrt1announced";
+            CreateLocalVault();
+            var state = new VerifiedXCore.Models.SmartContractStateTrei { SmartContractUID = Vault, ContractData = VbtcTestContracts.PlainNftContractData, MinterAddress = Minter.Address, OwnerAddress = Minter.Address, Nonce = 0 };
+            VaultLedgerStore.Append(state, new VerifiedXCore.Models.SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = Minter.Address, Amount = 1M });
+            VerifiedXCore.Models.SmartContractStateTrei.SaveSmartContract(state);
+            var (now, unique) = (VerifiedXCore.Utilities.TimeUtil.GetTime(), Guid.NewGuid().ToString("N"));
+            var payload = new VBTCWithdrawalRawPayload { VFXAddress = Minter.Address, BTCAddress = destination, SmartContractUID = Vault, Amount = 0.25M, FeeRate = 10, Timestamp = now, UniqueId = unique };
+            payload.VFXSignature = VerifiedXCore.Services.SignatureService.CreateSignature($"{payload.VFXAddress}{payload.BTCAddress}{payload.SmartContractUID}{payload.Amount}{payload.FeeRate}{payload.Timestamp}{payload.UniqueId}", Minter.Key, Minter.Pub);
+            var mined = new VerifiedXCore.Models.Transaction
+            {
+                Hash = "mined-request", FromAddress = Minter.Address, ToAddress = Minter.Address, Height = 300, Timestamp = now + 5, TransactionType = VerifiedXCore.Models.TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = Vault, payload.BTCAddress, payload.Amount, payload.FeeRate, UniqueId = unique }),
+            };
+            var applied = false;
+            Newtonsoft.Json.Linq.JObject answer;
+            if (minedMeanwhile)
+                VBTCService.BeforeRecordWriteForTests = _ =>
+                {
+                    Assert.True(string.IsNullOrEmpty(VBTCWithdrawalRequest.GetByUniqueId(Minter.Address, unique, Vault)!.TransactionHash)); // announced, not mined
+                    applied = true;
+                    VerifiedXCore.Data.StateData.ApplyWithdrawalRequest(mined);
+                };
+            try { answer = Newtonsoft.Json.Linq.JObject.Parse(await new VBTCController().RequestWithdrawalRaw(payload)); }
+            finally { VBTCService.BeforeRecordWriteForTests = null; }
+            Assert.True((bool)answer["Success"]!, answer.ToString());
+            Assert.Equal(minedMeanwhile, applied);
+            if (!minedMeanwhile)
+            {
+                var announced = VBTCContractV2.GetContract(Vault)!;
+                Assert.Equal((VBTCWithdrawalStatus.Requested, (string)answer["RequestHash"]!, 0.25M, destination),
+                    (announced.WithdrawalStatus, announced.ActiveWithdrawalRequestHash!, announced.ActiveWithdrawalAmount!.Value, announced.ActiveWithdrawalBTCDestination!));
+                VerifiedXCore.Data.StateData.ApplyWithdrawalRequest(mined);
+            }
+
+            var record = VBTCContractV2.GetContract(Vault)!;
+            Assert.Equal((VBTCWithdrawalStatus.Requested, "mined-request", 0.25M, destination, 10, now + 5),
+                (record.WithdrawalStatus, record.ActiveWithdrawalRequestHash!, record.ActiveWithdrawalAmount!.Value, record.ActiveWithdrawalBTCDestination!, record.ActiveWithdrawalFeeRate, record.ActiveWithdrawalRequestTime));
+            Assert.Equal((2M, "before", Deposit), (record.Balance, record.OwnerAddress, record.DepositAddress));
+            Assert.Equal("mined-request", VBTCWithdrawalRequest.GetByUniqueId(Minter.Address, unique, Vault)!.TransactionHash);
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
