@@ -92,31 +92,27 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the canonical order, as a wallet's record keeps it (VBTCContractV2.RecordedValidators) and the signers read it. The proof's readers
         /// parse it; an answer that shows one vault's proof gives the contract's own text (<see cref="ProofOnChain"/>).
         /// </summary>
-        private static TokenizationV2Feature? ForMemory(TokenizationV2Feature? feature)
+        private static void ForMemory(TokenizationV2Feature? feature)
         {
-            if (feature == null) return null;
+            if (feature == null) return;
+            ShorteningForTests?.Invoke();
             feature.AssetName = feature.AssetTicker = feature.ImageBase = feature.CeremonyId = "";
             feature.LinkedContractUID = null;
             if (feature.ValidatorAddressesSnapshot is { } named && named.Distinct(StringComparer.Ordinal).Count() != named.Count)
                 feature.ValidatorAddressesSnapshot = FROST.FrostDkgAttestation.Canonical(named);
             feature.DKGProof = FROST.FrostDkgAttestation.ProofToKeep(feature.DKGProof)!;
-            return feature;
         }
 
+        /// <summary>Tests only: runs as a vault's texts are about to be shortened.</summary>
+        internal static Action? ShorteningForTests;
+
         /// <summary>
-        /// The proof as the contract's code gives it, for an answer that shows one vault. Its code is run again only where the proof is kept in
-        /// short, which no proof is that is as a key ceremony writes it. When it cannot be read now: the proof as kept, which parses to the same.
+        /// The proof as the contract's code gives it, for an answer that shows one vault. Its code is run again, as <see cref="FromState(SmartContractStateTrei?)"/>
+        /// ran it, only where the proof is kept in short, which no proof is that is as a key ceremony writes it. Throws when it cannot be read now.
         /// </summary>
-        internal static string? ProofOnChain(Vault vault)
-        {
-            if (!vault.ProofInShort) return vault.Feature.DKGProof;
-            try
-            {
-                var features = SmartContractMain.ReadStored(vault.State)?.Features;
-                return (features?.FirstOrDefault(f => f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures as TokenizationV2Feature)?.DKGProof ?? vault.Feature.DKGProof;
-            }
-            catch (Exception ex) when (ex is not NodeStateFaultException) { return vault.Feature.DKGProof; }
-        }
+        internal static string? ProofOnChain(Vault vault) =>
+            !vault.ProofInShort ? vault.Feature.DKGProof
+            : (FromState(vault.State, out _, out _, asWritten: true) ?? throw new InvalidOperationException("The vault's key ceremony proof cannot be read now. Ask again.")).Feature.DKGProof;
 
         /// <summary>
         /// Whether the vault on chain under a UID is the one this node's wallet made under it: same owner, and the group key
@@ -146,8 +142,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// As <see cref="FromState(SmartContractStateTrei?, out bool)"/>. <paramref name="read"/>: whether the code was read or fails each time, so that
         /// null says it is no vault's. Code that fails each time is both, until it is asked again.
+        /// <paramref name="asWritten"/>: with the texts as the code gives them (<see cref="ProofOnChain"/>), which are not kept.
         /// </summary>
-        internal static Vault? FromState(SmartContractStateTrei? state, out bool failed, out bool read)
+        internal static Vault? FromState(SmartContractStateTrei? state, out bool failed, out bool read, bool asWritten = false)
         {
             failed = read = false;
             if (state == null || string.IsNullOrEmpty(state.SmartContractUID) || string.IsNullOrEmpty(state.ContractData))
@@ -164,20 +161,21 @@ namespace VerifiedXCore.Bitcoin.Services
             var forItself = VerifiedXCore.Trillium.ContractReadScope.ForItself;
             using var asMade = AsMade(made);
             var key = (state.SmartContractUID, VBTCService.ReadIsRunLimited);
-            if (!Kept(key, digest, out var entry))
+            bool Have(out Entry kept) => Kept(key, digest, out kept) && !(asWritten && kept.ProofInShort);
+            if (!Have(out var entry))
             {
                 // For a request: a few are read at a time. Waited for before the contract's lock, which a block can wait for.
                 using var place = VerifiedXCore.Trillium.ContractRequestReads.Place(forItself);
                 if (key.ReadIsRunLimited)
                 {
-                    if (!Kept(key, digest, out entry) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
+                    if (!Have(out entry) && !ReadCode(state, key, digest, failureKey, forItself, asWritten, out entry, out failed)) return null;
                 }
                 else
                 {
                     var reading = _readingWithoutLimits.GetOrAdd(state.SmartContractUID, _ => new object());
                     lock (forABlock ? reading : _ownReadWithoutLimits)
                     lock (reading)
-                        if (!Kept(key, digest, out entry) && !ReadCode(state, key, digest, failureKey, forItself, out entry, out failed)) return null;
+                        if (!Have(out entry) && !ReadCode(state, key, digest, failureKey, forItself, asWritten, out entry, out failed)) return null;
                 }
             }
 
@@ -199,7 +197,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Globals.ContractRunLimitsHeight: its code runs without limits, and code put in its place could take more than any node has.
         /// <paramref name="failed"/>: the answer is a failure, which a later read may not have.
         /// </summary>
-        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, out Entry entry, out bool failed)
+        private static bool ReadCode(SmartContractStateTrei state, (string Uid, bool RunLimited) key, string digest, string failureKey, bool forItself, bool asWritten, out Entry entry, out bool failed)
         {
             entry = new Entry(digest, null, "", "");
             failed = true;
@@ -223,10 +221,15 @@ namespace VerifiedXCore.Bitcoin.Services
                         : sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
                     var proof = feature?.DKGProof;
-                    entry = new Entry(digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars),
+                    var kept = !asWritten;
+                    // What the code says is known here. No memory to shorten it is no reason to answer that it was not read, which a block
+                    // would take for no vault: it is answered as it is, and not kept.
+                    try { if (kept) ForMemory(feature); }
+                    catch (OutOfMemoryException) { kept = false; }
+                    entry = new Entry(digest, feature, TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars),
                         ProofInShort: feature?.DKGProof != proof);
                     VBTCService.DecompileSucceeded(failureKey);
-                    if (fault == null) Keep(key, entry); // (else this node could not read the text, which might say otherwise)
+                    if (fault == null && kept) Keep(key, entry); // (else this node could not read the text, which might say otherwise)
                     failed = false;
                     return true;
                 }

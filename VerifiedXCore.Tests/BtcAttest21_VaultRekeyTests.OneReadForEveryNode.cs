@@ -633,6 +633,38 @@ function getProperties(p : string) : any
             finally { SmartContractMain.DecompileForTests = null; }
         }
 
+        /// <summary>
+        /// A node with no memory left to shorten what it read of a vault still knows what its code says: the creation's apply watches the
+        /// vault, as every other node's does, and a later read keeps it. After a start it is read as the same vault.
+        /// </summary>
+        [Fact]
+        public async Task AnApplyWithNoMemoryToShortenAVault_StillWatchesIt()
+        {
+            using var heights = new ReadHeights();
+            ReadHeights.All(long.MaxValue);
+            await Start();
+            var create = CreationOf(PastARunsLimits, out var uid, out _, repeatNames: true);
+            var tried = 0;
+            try
+            {
+                VBTCChainView.ShorteningForTests = () => { tried++; throw new OutOfMemoryException(); };
+                await Apply(Tip + 1, create);
+            }
+            finally { VBTCChainView.ShorteningForTests = null; }
+            Assert.True(tried > 0);
+            var watched = BtcAttestStore.ScriptRowForVault(uid);
+            Assert.NotNull(watched);
+            Assert.False(VBTCChainView.AnswerKept(uid));
+
+            Assert.True(VBTCChainView.GetVault(uid)!.Feature.IsS3C);
+            Assert.True(VBTCChainView.AnswerKept(uid));
+            var holders = VBTCChainView.GetVault(uid)!.Feature.ValidatorAddressesSnapshot;
+            Assert.Equal(holders.Distinct(StringComparer.Ordinal), holders);
+            Restart();
+            Assert.Equal(holders, VBTCChainView.GetVault(uid)!.Feature.ValidatorAddressesSnapshot);
+            Assert.Equal(watched!.DepositAddress, BtcAttestStore.ScriptRowForVault(uid)!.DepositAddress);
+        }
+
         /// <summary>Forgets what the texts of contract bodies say, as a start does.</summary>
         private static void ForgetTexts()
         {
