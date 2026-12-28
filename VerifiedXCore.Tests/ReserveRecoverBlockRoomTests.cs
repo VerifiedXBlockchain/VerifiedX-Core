@@ -2193,6 +2193,27 @@ namespace VerifiedXCore.Tests
             Assert.Contains(first, t => t.Hash == recover.Hash);
         }
 
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_REGISTER)]
+        public void ValidatorRows_ShareTheLimitAheadOfRecoveries(TransactionType type)
+        {
+            const long size = 4096;
+            const MempoolSizeUtility.Lane priority = MempoolSizeUtility.Lane.Priority;
+            var part = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, priority);
+            var share = Math.Max(part / 2, MempoolSizeUtility.AheadOfRecoversLeastBytes);
+            var rows = Enumerable.Range(0, (int)(share / size)).Select(i => new Transaction
+            {
+                TransactionType = i == 0 ? TransactionType.FINALITY_VOTES : type, FromAddress = "R" + i
+            }).ToList();
+            var budget = new MempoolSizeUtility.LaneBudget();
+            budget.Holds(rows, _ => priority, _ => size);
+            var ahead = MempoolSizeUtility.AheadOfRecovers(rows[^1]);
+            Assert.False(budget.HasRoom(priority, size, ownPart: true, aheadOfRecovers: ahead));
+            Assert.True(budget.HasRoom(priority, 8 * 1024, ownPart: true)); // A recovery still fits.
+            Assert.True(budget.HasRoom(priority, size, ownPart: false, aheadOfRecovers: ahead));
+        }
+
         /// <summary>A row its full check refuses leaves the pool, and its facts with it.</summary>
         [Fact]
         public async Task ARowThatLeavesThePool_LeavesItsFactsToo()

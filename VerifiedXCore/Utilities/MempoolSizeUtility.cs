@@ -247,12 +247,12 @@ namespace VerifiedXCore.Utilities
             or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT or TransactionType.VBTC_V2_VAULT_REKEY;
 
         /// <summary>
-        /// Finality votes, burn attestations and exit controls: in the priority lane ahead of the casters' bridge transactions and
-        /// the Recover()s, within a part of their own, half of the lane's (<see cref="LaneBudget.HasRoom"/>). Each is in its
-        /// canonical form and within its kind's size (BtcAttestTxValidator.FormRefusal).
+        /// Votes, burn attestations, exit controls, heartbeats and registrations share the room
+        /// ahead of Recover()s in the priority lane. They can still use room the other lanes leave.
         /// </summary>
         public static bool AheadOfRecovers(Transaction tx) => tx.TransactionType is TransactionType.FINALITY_VOTES
-            or TransactionType.VBTC_V2_BURN_ATTESTATION or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL;
+            or TransactionType.VBTC_V2_BURN_ATTESTATION or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL
+            or TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER;
 
         /// <summary>
         /// The groups a candidate of the rest lane takes its turns in: for the types that call a contract
@@ -437,7 +437,7 @@ namespace VerifiedXCore.Utilities
                         && (lane != Lane.Priority || !aheadOfRecovers || _aheadOfRecovers + size <= AheadOfRecoversBytes(PartOf(PriorityLaneBytes - _beforeTheParts, Lane.Priority)))));
 
             /// <summary>
-            /// The room finality votes, burn attestations and exit controls take ahead of the Recover()s in the priority lane's part:
+            /// The room shared by the rows in <see cref="AheadOfRecovers"/> in the priority lane's part:
             /// half of it, and never less than the largest honest burn attestation and the largest votes together (AheadOfRecoversLeastBytes).
             /// </summary>
             private static long AheadOfRecoversBytes(long part) => Math.Min(part, Math.Max(part / 2, AheadOfRecoversLeastBytes));
@@ -520,25 +520,7 @@ namespace VerifiedXCore.Utilities
                 var rest = eligible.Where(x => x.TransactionType != TransactionType.VALIDATOR_EVIDENCE).ToList();
                 foreach (var tx in TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _))
                     (Data.CandidateFacts.Of(tx).ProposalReadsCode ? rest : priority).Add(tx);
-                // An attestation can name a vault as part of its own format. A name alone does not mean
-                // there is code to read. Check once per distinct name and only for this proposal.
-                var stored = new Dictionary<string, bool>(StringComparer.Ordinal);
-                bool Quick(Transaction tx)
-                {
-                    if (!PriorityKind(tx)) return false;
-                    var facts = Data.CandidateFacts.Of(tx);
-                    if (!facts.ProposalReadsCode) return true;
-                    if (facts.MayReadCode || facts.StoredBody is not { } uid
-                        || !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return false;
-                    if (!stored.TryGetValue(uid, out var hasCode))
-                    {
-                        try { hasCode = SmartContractStateTrei.HasStoredBody(uid); }
-                        catch (Exception) { hasCode = true; } // no priority on an uncertain read
-                        stored[uid] = hasCode;
-                    }
-                    return !hasCode;
-                }
-                var quick = rest.Where(Quick).ToList();
+                var quick = rest.Where(tx => PriorityKind(tx) && !Data.CandidateFacts.Of(tx).ProposalReadsCode).ToList();
                 var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
                 foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
                 {
@@ -572,7 +554,7 @@ namespace VerifiedXCore.Utilities
                     if (i < exits.Count) byKind.Add(exits[i]);
                     if (i < recovers.Count) byKind.Add(recovers[i]);
                 }
-                // Finality votes already have rank one. Only the unranked controls and burns need a place here.
+                // Votes and validator rows already have a rank. Only the unranked controls and burns need a place here.
                 var ahead = quick.Where(x => AheadOfRecovers(x) && !InPriorityLane(x)).OrderBy(x => x.Timestamp).ToList();
                 laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(ahead).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var placed = new HashSet<string>(StringComparer.Ordinal);

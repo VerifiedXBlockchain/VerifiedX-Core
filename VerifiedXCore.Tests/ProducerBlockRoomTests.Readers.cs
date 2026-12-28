@@ -358,9 +358,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A vault creation of <paramref name="holders"/> key holders: about 200 KB at 440, read as a contract.</summary>
-        private Transaction AVaultCreation(int holders, decimal times = 1M)
+        private Transaction AVaultCreation(int holders, decimal times = 1M, Key? sender = null, long nonce = 0)
         {
-            var by = Funded();
+            var by = sender ?? Funded();
             var uid = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.NewContractUid(by.Address);
             var rng = new Random();
             string R(int n) { var b = new byte[n]; rng.NextBytes(b); return Convert.ToBase64String(b); }
@@ -377,7 +377,7 @@ namespace VerifiedXCore.Tests
             }, name: "vBTC");
             return SignAtFee(new Transaction
             {
-                FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
+                FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = nonce, TransactionType = TransactionType.VBTC_V2_CONTRACT_CREATE,
                 Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = body, MD5List = "NA" } }),
             }, by, times, Now - 20);
         }
@@ -504,6 +504,56 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(chosen, t => t.Hash == small.Hash);
                 Assert.Contains(chosen, t => t.Hash == large.Hash);
                 Assert.Equal(new[] { large.Hash, small.Hash }, checkedReaders);
+            }
+            finally
+            {
+                TransactionData.FirstReadersSearchForTests = priorSearch;
+                Globals.VbtcVaultTxSizeHeight = priorSize;
+                RestoreLanes();
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AReaderReservesRoomOnlyAtTheFrontOfItsSenderAndForOneBlock(bool earlierWaiting)
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            var priorSearch = TransactionData.FirstReadersSearchForTests;
+            try
+            {
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var sender = Funded();
+                if (earlierWaiting)
+                {
+                    var early = Pay(sender, 0, Now - 30);
+                    Assert.True(await PeerTakes(early));
+                    TransactionData.FullCheckRefusalForTests = t => t.Hash == early.Hash ? "still waiting" : null;
+                }
+                var large = AVaultCreation(440, 10M, sender, earlierWaiting ? 1 : 0);
+                var small = AMintAt(1M);
+                var (ok, why) = await TransactionValidatorService.VerifyTX(large);
+                Assert.True(ok, why);
+                Pooled(large);
+                MempoolEvictionUtility.NoteInserted(large);
+                Assert.True(await PeerTakes(small));
+                Assert.Equal(large.Hash, TransactionData.BestPaidReadsFirst(new() { small, large })[0].Hash);
+                Crowd(110, 1_100); // Only the smaller reader fits the part. Payments take the shared room.
+
+                // Spend the first-place search time, so the ordinary price order decides.
+                long clock = 0;
+                TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
+                TransactionData.FirstReadersSearchForTests = () => System.Threading.Interlocked.Add(ref clock,
+                    MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 4);
+                var first = await Proposed();
+                Assert.DoesNotContain(first, t => t.Hash == large.Hash);
+                Assert.Equal(earlierWaiting, first.Any(t => t.Hash == small.Hash));
+                if (earlierWaiting) return;
+                await NextTip();
+                var second = await Proposed();
+                Assert.DoesNotContain(second, t => t.Hash == large.Hash);
+                Assert.Contains(second, t => t.Hash == small.Hash);
             }
             finally
             {

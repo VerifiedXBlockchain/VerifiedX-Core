@@ -42,7 +42,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(TransactionType.VBTC_V2_VAULT_REKEY)]
         [InlineData(TransactionType.VBTC_V2_PAYMENT_BOOKED)]
-        public async Task AVaultNamedByAnAttestation_TakesAReaderTurnOnlyWhenTheStoredBodyExists(TransactionType kind)
+        public async Task AVaultNamedByAnAttestation_StaysInPriorityAsItsStoredBodyChanges(TransactionType kind)
         {
             await Start();
             var uid = NewContractUid();
@@ -75,7 +75,7 @@ namespace VerifiedXCore.Tests
             InLane(MempoolSizeUtility.Lane.Priority);
             state.ContractData = code;
             SmartContractStateTrei.UpdateSmartContract(state);
-            InLane(MempoolSizeUtility.Lane.Rest);
+            InLane(MempoolSizeUtility.Lane.Priority);
             state.ContractData = "";
             SmartContractStateTrei.UpdateSmartContract(state);
             InLane(MempoolSizeUtility.Lane.Priority);
@@ -84,7 +84,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task EveryPriorityKindNamingAStoredBody_TakesAReaderTurn(bool countingStoredBodies)
+        public async Task OnlyPublicPriorityKindsNamingAStoredBody_TakeAReaderTurn(bool countingStoredBodies)
         {
             await Start();
             var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight);
@@ -98,11 +98,25 @@ namespace VerifiedXCore.Tests
                     SmartContractUID = uid, MinterAddress = Producer.Address, OwnerAddress = Producer.Address,
                     ContractData = VbtcTestContracts.BuildContractData(uid, Producer.Address, null, name: "Plain")
                 });
+                // Name the expected kinds independently of the producer's classification.
+                var keepPriority = new[]
+                {
+                    TransactionType.VBTC_V2_BTC_REPORT, TransactionType.VBTC_V2_BTC_REORG,
+                    TransactionType.VBTC_V2_BTC_STALLED_REPORT, TransactionType.VBTC_V2_VAULT_REKEY,
+                    TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.VBTC_V2_BURN_ATTESTATION,
+                    TransactionType.FINALITY_VOTES, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL,
+                    TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
+                    TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+                    TransactionType.VBTC_V2_BRIDGE_BURN_REFUND
+                };
+                var publicKinds = new[]
+                {
+                    TransactionType.RESERVE, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
+                    TransactionType.VBTC_V2_VALIDATOR_REGISTER, TransactionType.VALIDATOR_EVIDENCE
+                };
                 var checkedKinds = new List<TransactionType>();
                 foreach (var kind in Enum.GetValues<TransactionType>().Distinct())
                 {
-                    // Evidence goes through its own four-place selection. Its fixture supplies a readable pair.
-                    if (kind == TransactionType.VALIDATOR_EVIDENCE) continue;
                     var data = new JObject();
                     if (kind == TransactionType.RESERVE) data["Function"] = "Recover()";
                     Transaction Row() => new Transaction
@@ -111,19 +125,24 @@ namespace VerifiedXCore.Tests
                         TransactionRating = TransactionRating.A, Data = data.ToString(Newtonsoft.Json.Formatting.None)
                     };
                     var plain = Row();
-                    if (!MempoolSizeUtility.InPriorityLane(plain) && !Bitcoin.Attestation.BtcAttestTx.IsAttestationType(kind)) continue;
+                    if (!MempoolSizeUtility.PriorityKind(plain)) continue;
                     checkedKinds.Add(kind);
+                    // The evidence test supplies the signed pair required by its four-place cut.
+                    if (kind == TransactionType.VALIDATOR_EVIDENCE) continue;
+                    void Check(Transaction tx, bool reader)
+                    {
+                        var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { tx }, Globals.LastBlock.Hash);
+                        var lane = reader ? MempoolSizeUtility.Lane.Rest : MempoolSizeUtility.Lane.Priority;
+                        Assert.True(cut.LaneOf(tx) == lane, kind.ToString());
+                        Assert.Same(tx, Assert.Single(cut.Order(lane)));
+                        Assert.Equal(1, MempoolSizeUtility.Lanes.Sum(l => cut.Order(l).Count));
+                        if (reader) Assert.True(Assert.Single(TransactionData.RestTurns(cut.Order(lane))).ByPrice);
+                    }
+                    Check(plain, false);
                     data["ContractUID"] = uid;
-                    var named = Row();
-                    var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { named, plain }, Globals.LastBlock.Hash);
-                    Assert.Same(plain, Assert.Single(cut.Order(MempoolSizeUtility.Lane.Priority)));
-                    var turn = Assert.Single(TransactionData.RestTurns(cut.Order(MempoolSizeUtility.Lane.Rest)));
-                    Assert.Same(named, turn.Tx);
-                    Assert.True(turn.ByPrice, kind.ToString());
+                    Check(Row(), publicKinds.Contains(kind));
                 }
-                Assert.Contains(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, checkedKinds);
-                Assert.Contains(TransactionType.RESERVE, checkedKinds);
-                Assert.Contains(TransactionType.VBTC_V2_BURN_ATTESTATION, checkedKinds);
+                Assert.Equal(keepPriority.Concat(publicKinds).OrderBy(k => k), checkedKinds.OrderBy(k => k));
             }
             finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight) = prior; }
         }

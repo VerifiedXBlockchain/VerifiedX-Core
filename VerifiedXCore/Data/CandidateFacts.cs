@@ -34,7 +34,7 @@ namespace VerifiedXCore.Data
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
         public bool MayReadCode { get; }
-        /// <summary>A priority candidate naming a stored body takes a reader's turn even before the block counts that read.</summary>
+        /// <summary>A public priority candidate naming a stored body takes a reader's turn even before the block counts that read.</summary>
         public bool ProposalReadsCode { get; }
         /// <summary>Whether the credit check can read a watched vault's ledger even without a code read.</summary>
         public bool MayReadVaultLedger => Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
@@ -83,6 +83,8 @@ namespace VerifiedXCore.Data
         public string? BridgeNamesLockNotDrawn { get; }
         /// <summary>The tip at which a proposal last found it waiting: it is then offered behind its lane's others.</summary>
         public string? WaitedAt { get; set; }
+        /// <summary>The one tip at which this waiting reader may defer cheaper readers to the shared room.</summary>
+        public string? HeldReadersAt { get; set; }
 
         private (string Tip, string Reason)? _dead;
 
@@ -126,9 +128,13 @@ namespace VerifiedXCore.Data
             NameClaim = TransactionData.ClaimOf(tx, forCache: true);
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
             ReserveCall = MempoolSizeUtility.ReserveCallOf(tx, forCache: true);
-            // Use the call just read. Asking the cache for this reserve here could build its facts again.
-            ProposalReadsCode = MayReadCode || StoredBody != null && (tx.TransactionType == TransactionType.RESERVE
-                ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx));
+            // Attestations and the casters' bridge rows name their vault as part of the protocol.
+            // Keep their place in the proposal. MayReadCode still describes the block's own checks.
+            // Read ReserveCall directly here to avoid consulting the cache while building these facts.
+            ProposalReadsCode = !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                && !MempoolSizeUtility.IsCasterBridgeTransaction(tx)
+                && (MayReadCode || StoredBody != null && (tx.TransactionType == TransactionType.RESERVE
+                    ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx)));
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
                 && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
@@ -179,7 +185,7 @@ namespace VerifiedXCore.Data
             // own, not kept, and the waiting row's stay as they are.
             if (!facts.ReadFrom(tx))
                 return new CandidateFacts(tx, height);
-            var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt };
+            var again = new CandidateFacts(tx, height) { WaitedAt = facts.WaitedAt, HeldReadersAt = facts.HeldReadersAt };
             ByHash[tx.Hash] = again;
             return again;
         }
@@ -199,6 +205,7 @@ namespace VerifiedXCore.Data
                 {
                     if (SameRules(held.ReadAt, height)) break; // taken over meanwhile, or read again
                     ahead.WaitedAt = held.WaitedAt;
+                    ahead.HeldReadersAt = held.HeldReadersAt;
                     if (ByHash.TryUpdate(hash, ahead, held)) break;
                 }
                 else if (ByHash.TryAdd(hash, ahead)) break;
@@ -335,7 +342,7 @@ namespace VerifiedXCore.Data
             var started = clock();
             var read = 0;
             foreach (var tx in missing
-                .OrderBy(t => MempoolSizeUtility.AheadOfRecovers(t) || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? 0 : 1)
+                .OrderBy(t => VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? 0 : 1)
                 .ThenBy(MempoolSizeUtility.ArrivalKey))
             {
                 if (read > 0 && clock() - started >= mostMs) { left.Add(tx.Hash); continue; }

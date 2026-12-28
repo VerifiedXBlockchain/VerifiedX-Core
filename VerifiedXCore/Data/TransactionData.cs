@@ -1471,6 +1471,7 @@ namespace VerifiedXCore.Data
             // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
             // goes to the next, until one is taken or a quarter of the lane's time is used; one the closing passes leave out
             // after it took the place is marked too.
+            var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // lowest nonce waiting when the rest lane starts
             List<Transaction>? firstReaders = null;
             var firstPlaceDone = false;
             List<Transaction> FirstReaders()
@@ -1478,8 +1479,8 @@ namespace VerifiedXCore.Data
                 var started = ProposalMilliseconds();
                 FirstReadersSearchForTests?.Invoke();
                 var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
-                var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // each sender's lowest nonce still waiting
-                foreach (var tx in MempoolSizeUtility.Lanes.SelectMany(cut.Order))
+                // Include earlier rows still waiting outside the cut, even if their facts are not ready yet.
+                foreach (var tx in memPoolTxList)
                     if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!lowest.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
                         lowest[sender] = tx.Nonce;
                 var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { ProposalReadsCode: true, WaitedAt: null } facts
@@ -1590,7 +1591,14 @@ namespace VerifiedXCore.Data
                     var size = cut.SizeOf(tx);
                     if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, MempoolSizeUtility.AheadOfRecovers(tx)))
                     {
-                        if (byPrice && ownPart && budget.HasRoom(lane, size, ownPart: false)) holdReaders = true;
+                        // Only the sender's first waiting reader can reserve that room. Give it one block
+                        // to use the reservation, even when this node proposes more than once at that tip.
+                        if (byPrice && ownPart && sender != null && tx.Nonce <= lowest.GetValueOrDefault(sender, tx.Nonce)
+                            && budget.HasRoom(lane, size, ownPart: false))
+                        {
+                            var tip = CandidateFacts.TipNow();
+                            holdReaders = (CandidateFacts.Of(tx).HeldReadersAt ??= tip) == tip;
+                        }
                         continue;
                     }
                     var started = ProposalMilliseconds();

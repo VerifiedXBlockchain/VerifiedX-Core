@@ -153,7 +153,17 @@ namespace VerifiedXCore.Tests
             {
                 Globals.StoredBodyReadCountHeight = Globals.VbtcV1RetirementHeight = countingStoredBodies ? 1 : long.MaxValue;
                 var pair = Pair(_members[1], Text(Tip, 1, 1_000), Text(Tip, 2, 1_001));
-                pair["ContractUID"] = Guid.NewGuid().ToString("N") + ":1";
+                var plain = Sent(Signers[0], pair);
+                plain.TransactionRating = TransactionRating.A;
+                var normal = new MempoolSizeUtility.BlockCut(new List<Transaction> { plain }, Globals.LastBlock.Hash);
+                Assert.Same(plain, Assert.Single(normal.Order(MempoolSizeUtility.Lane.Priority)));
+                var uid = Guid.NewGuid().ToString("N") + ":1";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, MinterAddress = Signers[0].Address, OwnerAddress = Signers[0].Address,
+                    ContractData = VbtcTestContracts.BuildContractData(uid, Signers[0].Address, null, name: "Plain")
+                });
+                pair["ContractUID"] = uid;
                 var named = Sent(Signers[0], pair);
                 named.TransactionRating = TransactionRating.A;
                 Assert.NotNull(SlashingEvidence.PendingOf(named));
