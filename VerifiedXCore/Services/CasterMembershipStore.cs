@@ -1322,14 +1322,13 @@ namespace VerifiedXCore.Services
                 {
                     case SignedMarkDecision.Insert:
                         col.Insert(seq, new SignedSeqMarker { Id = seq, RecordHash = recordHash, SetHash = setHash, SignedAt = NowUnix(), EffectiveFromHeight = effectiveFromHeight });
-                        return true;
+                        return SigningRecord.Durable();
                     case SignedMarkDecision.Idempotent:
-                        return true;
+                        return SigningRecord.Durable();
                     case SignedMarkDecision.SameSetRefresh:
                         existing!.RecordHash = recordHash;
                         existing.EffectiveFromHeight = Math.Max(existing.EffectiveFromHeight, effectiveFromHeight);
-                        col.Update(seq, existing);
-                        return true;
+                        return col.Update(seq, existing) && SigningRecord.Durable();
                     case SignedMarkDecision.LegacyUpgrade:
                         CasterLogUtility.Log(
                             $"MEMBERSHIP: legacy signed-seq marker at seq {seq} ({existing!.RecordHash[..Math.Min(16, existing.RecordHash.Length)]}…) carries no set identity — upgraded to the current request's caster set (one-time migration).",
@@ -1337,8 +1336,7 @@ namespace VerifiedXCore.Services
                         existing.RecordHash = recordHash;
                         existing.SetHash = setHash;
                         existing.EffectiveFromHeight = effectiveFromHeight;
-                        col.Update(seq, existing);
-                        return true;
+                        return col.Update(seq, existing) && SigningRecord.Durable();
                     default:
                         // A mark for a DIFFERENT set at this seq refuses us, until nothing can append the
                         // candidate it marks (its effective height is behind the tip): then it is an aborted
@@ -1352,8 +1350,7 @@ namespace VerifiedXCore.Services
                             existing.SetHash = setHash;
                             existing.SignedAt = NowUnix();
                             existing.EffectiveFromHeight = effectiveFromHeight;
-                            col.Update(seq, existing);
-                            return true;
+                            return col.Update(seq, existing) && SigningRecord.Durable();
                         }
                         return false;
                 }

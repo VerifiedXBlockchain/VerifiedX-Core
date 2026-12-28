@@ -399,5 +399,28 @@ namespace VerifiedXCore.Tests
         {
             public System.Net.Http.HttpClient CreateClient(string name) => new();
         }
+
+        [Fact]
+        public async Task MembershipWaitsForItsMarkBeforeSigning()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            Assert.NotNull(await NodeShutdownTests.WaitForCommit(DbContext.DB_Config, () => Sign(next)));
+            Assert.NotNull(await Sign(next));
+        }
+
+        [Fact]
+        public async Task MembershipRetriesRequireADurableMarkEvenIfTheRowAlreadyExists()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            Assert.NotNull(await Sign(next));
+            var previous = SigningRecord.DurableForTests;
+            try
+            {
+                SigningRecord.DurableForTests = () => false;
+                Assert.Null(await Sign(next));
+            }
+            finally { SigningRecord.DurableForTests = previous; }
+            Assert.NotNull(await Sign(next));
+        }
     }
 }
