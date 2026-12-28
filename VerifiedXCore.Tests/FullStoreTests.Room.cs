@@ -537,12 +537,18 @@ namespace VerifiedXCore.Tests
             }
             else
             {
+                // Start applies the state and sets the tip in memory. Rollback reloads that block from the store.
+                var parent = Globals.LastBlock;
+                BlockchainData.GetBlocks().InsertSafe(parent);
+                Assert.Equal(parent.Hash, BlockchainData.GetBlockByHeight(parent.Height)?.Hash);
                 Assert.True(await Judge(Relayed(NextBlock(null, null)), forTask: false));
                 var tip = Globals.LastBlock.Height;
                 FullFor(DbContext.DB, 400);
                 Assert.True(await VerifiedXCore.Utilities.BlockRollbackUtility.RollbackBlocksFast(1));
                 RoomAgain();
                 Assert.Null(BlockchainData.GetBlockByHeight(tip));
+                Assert.Equal(parent.Height, Globals.LastBlock.Height);
+                Assert.Equal(parent.Hash, Globals.LastBlock.Hash);
             }
         }
 
