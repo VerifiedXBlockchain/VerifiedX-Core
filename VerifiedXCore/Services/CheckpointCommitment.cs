@@ -128,8 +128,11 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static readonly Dictionary<string, string[]> PathFields = new(StringComparer.Ordinal)
         {
-            ["astate"] = new[] { "StateRoot" },
+            ["astate"] = new[] { "StateRoot", nameof(AccountStateTrei.CreatedInBlock) },
         };
+
+        // Undo metadata is local in every format, including those that still commit StateRoot.
+        private static readonly string[] AccountUndoFields = { nameof(AccountStateTrei.CreatedInBlock) };
 
         /// <summary>
         /// The commitment of checkpoint <paramref name="checkpoint"/> from this node's state now: <paramref name="previous"/> and
@@ -156,7 +159,8 @@ namespace VerifiedXCore.Services
                 // nodes that applied the same blocks: they are keyed by their address and UID, and the number is left out.
                 var natural = NaturalKeys.TryGetValue(tag, out var field) ? field : null;
                 var defaults = checkpoint >= Globals.CommitmentDefaultFieldsHeight ? DefaultFields(tag, db) : null;
-                var omit = checkpoint >= Globals.CommitmentFormatV3Height && PathFields.TryGetValue(tag, out var fields) ? fields : null;
+                var omit = checkpoint >= Globals.CommitmentFormatV3Height && PathFields.TryGetValue(tag, out var fields)
+                    ? fields : tag == "astate" ? AccountUndoFields : null;
                 // From the same format, the finality votes some rule can still read (Finality.LiveVoteFloor), through the index on
                 // their target epoch: every vote ever carried made each checkpoint slower without bound.
                 var source = checkpoint >= Globals.CommitmentFormatV3Height && tag == "fnvotes"

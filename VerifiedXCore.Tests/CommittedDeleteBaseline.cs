@@ -45,7 +45,7 @@ namespace VerifiedXCore.Tests
             ["Services/StateTreiStatusService.cs"] = 1,
             ["Services/TransactionValidatorService.cs"] = 1,
             ["Services/ValidatorService.cs"] = 6,
-            ["Utilities/BlockRollbackUtility.cs"] = 29,
+            ["Utilities/BlockRollbackUtility.cs"] = 30,
             ["Utilities/SnapshotRestoreUtility.cs"] = 3,
         };
     }

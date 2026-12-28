@@ -23,6 +23,11 @@ namespace VerifiedXCore.Models
         /// </summary>
         public long LastModifiedHeight { get; set; }
 
+        /// <summary>Local undo information. Later writes must preserve the height of the first insertion.
+        /// A row without a recorded creation height cannot be identified as new by its balance alone.</summary>
+        [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+        public long? CreatedInBlock { get; set; }
+
         public static decimal GetAccountBalance(string address)
         {
             var balance = 0.00M;

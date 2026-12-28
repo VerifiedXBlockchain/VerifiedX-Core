@@ -742,6 +742,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiFrom = new AccountStateTrei
                                 {
+                                    CreatedInBlock = block.Height,
                                     Key = tx.FromAddress,
                                     Nonce = tx.Nonce + 1, //increase Nonce for next use
                                     Balance = 0, //subtract from the address
@@ -817,6 +818,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiTo = new AccountStateTrei
                                 {
+                                    CreatedInBlock = block.Height,
                                     Key = tx.ToAddress,
                                     Nonce = 0,
                                     Balance = 0.0M,

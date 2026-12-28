@@ -387,6 +387,88 @@ namespace VerifiedXCore.Tests
             Assert.Equal(commitmentsLater, Commitments(Tip));
         }
 
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        public async Task FastRollbackRestoresThePriorRecipientBeforeAPaymentInAnotherCase(bool existed, int depth)
+        {
+            await StartTheChain(existed ? new[] { new AccountStateTrei { Key = Spelt } } : Array.Empty<AccountStateTrei>());
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var target = Tip;
+            var original = StateData.GetSpecificAccountStateTrei(Spelt);
+            Assert.Equal(existed, original != null);
+            var removed = new List<VfxBlock>();
+            for (var i = 0; i < depth; i++)
+            {
+                var block = Paying(Tip + 1, (Spelt, 0.25M), (SpeltAgain, 0.125M));
+                removed.Add(block);
+                await ApplyStored(block);
+            }
+            Assert.Equal(0.375M * depth, StateData.GetSpecificAccountStateTrei(Spelt)!.Balance);
+            Assert.Null(BlockRollbackUtility.WhyNotIncremental(removed, target));
+            var reversed = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(depth)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(depth * 2, reversed);
+            Assert.Equal(target, Tip);
+            var restored = StateData.GetSpecificAccountStateTrei(SpeltAgain);
+            if (original == null) Assert.Null(restored);
+            else
+            {
+                Assert.NotNull(restored);
+                Assert.Equal((original.Id, original.Key, original.Balance), (restored!.Id, restored.Key, restored.Balance));
+            }
+
+            _nonces.Clear();
+            await ApplyStored(Paying(Tip + 1, (SpeltAgain, 0.5M)));
+            static (string Key, decimal Balance, long Nonce) Recipient()
+            {
+                var account = StateData.GetSpecificAccountStateTrei(SpeltAgain)!;
+                return (account.Key, account.Balance, account.Nonce);
+            }
+            var live = Recipient();
+            Assert.Equal((existed ? Spelt : SpeltAgain, 0.5M, 0L), live);
+            var commitment = CheckpointAccumulator.FromScratch(Tip);
+            await RebuildAtStartup();
+            Assert.Equal(live, Recipient());
+            Assert.Equal(commitment, CheckpointAccumulator.FromScratch(Tip));
+        }
+
+        [Fact]
+        public async Task AccountCreationHeightIsLocalInEveryCommitmentFormat()
+        {
+            await StartTheChain();
+            await ApplyStored(Paying(Tip + 1, (Spelt, 0.25M)));
+            var row = StateData.GetSpecificAccountStateTrei(Spelt)!;
+            Assert.Equal(Tip, row.CreatedInBlock);
+            Assert.DoesNotContain(nameof(AccountStateTrei.CreatedInBlock), JsonConvert.SerializeObject(row));
+            var heights = new[] { 102L, 103L, 104L, 105L };
+            var withMarker = heights.Select(h => CheckpointCommitment.Compute(h, "")).ToList();
+            var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            var document = raw.FindById(row.Id);
+            Assert.True(document.Remove(nameof(AccountStateTrei.CreatedInBlock)));
+            Assert.True(raw.Update(document));
+            Assert.Equal(withMarker, heights.Select(h => CheckpointCommitment.Compute(h, "")).ToList());
+        }
+
+        [Fact]
+        public async Task FastRollbackOfALaterCreditKeepsTheRowCreatedInAnEarlierBlock()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await ApplyStored(Paying(Tip + 1, (Spelt, 0.25M)));
+            var first = StateData.GetSpecificAccountStateTrei(Spelt)!;
+            await ApplyStored(Paying(Tip + 1, (SpeltAgain, 0.5M)));
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            var kept = StateData.GetSpecificAccountStateTrei(SpeltAgain)!;
+            Assert.Equal((first.Id, first.Key, first.Balance), (kept.Id, kept.Key, kept.Balance));
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.Null(StateData.GetSpecificAccountStateTrei(Spelt));
+        }
+
         /// <summary>
         /// A rollback can leave an empty account in one store only. A later payment finds that row by
         /// address. Both the first build and a later update must commit to the same state as a clean replay.

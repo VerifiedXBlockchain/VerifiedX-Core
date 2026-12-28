@@ -325,6 +325,9 @@ namespace VerifiedXCore.Utilities
 
                 foreach (var block in blocksToRemove) // Already ordered newest first
                 {
+                    // The same account may occur on either side of several transfers. Remove it once,
+                    // after the last reversal in the block that first inserted it.
+                    var created = new Dictionary<long, string>();
                     // Process transactions in reverse order for correctness
                     var txList = block.Transactions.ToList();
                     txList.Reverse();
@@ -342,6 +345,7 @@ namespace VerifiedXCore.Utilities
                                 var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                                 if (from != null)
                                 {
+                                    if (from.CreatedInBlock == block.Height) created[from.Id] = from.Key;
                                     from.Balance += (tx.Amount + tx.Fee);
                                     from.Nonce = Math.Max(0, from.Nonce - 1);
                                     accStTrei.UpdateSafe(from);
@@ -366,6 +370,7 @@ namespace VerifiedXCore.Utilities
                                 var to = StateData.GetSpecificAccountStateTrei(tx.ToAddress);
                                 if (to != null)
                                 {
+                                    if (to.CreatedInBlock == block.Height) created[to.Id] = to.Key;
                                     to.Balance -= tx.Amount;
                                     // Don't go below zero due to floating point
                                     if (to.Balance < 0) to.Balance = 0;
@@ -390,6 +395,15 @@ namespace VerifiedXCore.Utilities
                                 "BlockRollback");
                             return await FallBackAfterUndo();
                         }
+                    }
+
+                    // InvalidateAbove drops every snapshot that could contain a row created here.
+                    // The remaining slots all predate its creation.
+                    foreach (var (id, key) in created)
+                    {
+                        if (!accStTrei.DeleteSafe(id))
+                            throw new InvalidOperationException($"Could not undo account insertion at height {block.Height}.");
+                        CheckpointAccumulator.NoteRemoved("astate", key);
                     }
                 }
 
