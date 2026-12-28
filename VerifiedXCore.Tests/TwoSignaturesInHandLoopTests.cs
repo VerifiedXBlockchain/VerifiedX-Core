@@ -116,6 +116,19 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 1, 2, 3);
         }
 
+        /// <summary>The sound copies carry a text outside the hash that is longer when it is written again than any caster reads.</summary>
+        [Fact]
+        public async Task ASoundCopyThatGrowsWhenItIsPassedOn_TheHeightPasses()
+        {
+            var setup = await Blocks();
+            var copy = JsonConvert.DeserializeObject<VfxBlock>(_sound)!;
+            copy.StateRoot = "@@long@@";
+            var sound = JsonConvert.SerializeObject(copy).Replace("@@long@@", "x" + new string('\u0085', 32_700) + "x");
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, caster => caster < 2 ? sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
+            AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+        }
+
         /// <summary>All five answer; one helped two others to agree on the block, then the other two on the next, and shows no signature.</summary>
         [Fact]
         public async Task ACasterThatAgreesWithEverybodyAndShowsNoSignature_TheHeightPasses()

@@ -78,9 +78,12 @@ namespace VerifiedXCore.Services
         /// Whether at least two other casters' attestations of <paramref name="block"/> are in hand (<see cref="CountInHand"/>)
         /// and only this caster's is missing: counted as the block's own certificate counts them, by its attestors. Never on
         /// one alone, however small the committee: a single caster would then choose the block the others sign.
+        /// <paramref name="counted"/> are those counted: whoever signs on them holds on to them, as a caster can push its own
+        /// out of the store again (it keeps a few blocks a caster).
         /// </summary>
-        internal static bool LacksOnlyThisCaster(Block block, IReadOnlyList<CasterAttestation>? held = null)
+        internal static bool LacksOnlyThisCaster(Block block, IReadOnlyList<CasterAttestation>? held, out IReadOnlyList<CasterAttestation> counted)
         {
+            counted = Array.Empty<CasterAttestation>();
             int others;
             HashSet<string> attestors;
             using (ConsensusCertificateVerifier.JudgingFromV2(block))
@@ -91,8 +94,9 @@ namespace VerifiedXCore.Services
             if (!attestors.Remove(Globals.ValidatorAddress ?? ""))
                 return false;
             others = Math.Max(2, others);
-            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-            CountInHand(block, held, attestors, ConsensusCertificateVerifier.TargetFor(block), others, counted);
+            var byCaster = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            CountInHand(block, held, attestors, ConsensusCertificateVerifier.TargetFor(block), others, byCaster);
+            counted = byCaster.Values.ToList();
             return counted.Count >= others;
         }
 
@@ -238,17 +242,22 @@ namespace VerifiedXCore.Services
             // Only a block this node takes at its tip is signed. Signing claims the height, and the claim is released by an
             // operator only: a block signed and then refused held every caster to it, and no other block at that height
             // could be certified.
-            if (await WhyNotSign(block) is { } notTaken)
-            {
-                CasterLogUtility.Log($"ATTEST-JUDGE: not signing block {block.Hash?[..Math.Min(16, block.Hash?.Length ?? 0)]} at height {block.Height} — {notTaken}.", "CERT");
-                return false;
-            }
+            var notTaken = await WhyNotSign(block);
 
             // While this block was fetched, agreed and checked, others may have signed another one that lacks only this
             // caster's signature: that one is finished, as this one might never be (HeldClaimResolver.FinishInHandAsync). A
             // caller that holds attestations of this block is finishing it already.
-            if (held == null && await HeldClaimResolver.FinishInHandAsync(block.Height, block))
+            if (notTaken == null && held == null)
+            {
+                if (await HeldClaimResolver.FinishInHandAsync(block.Height, block))
+                    return false;
+                notTaken = await WhyNotSign(block);   // the tip can have moved while casters were asked
+            }
+            if (notTaken != null)
+            {
+                CasterLogUtility.Log($"ATTEST-JUDGE: not signing block {block.Hash?[..Math.Min(16, block.Hash?.Length ?? 0)]} at height {block.Height} — {notTaken}.", "CERT");
                 return false;
+            }
 
             // From the V2 height the guard signs and keeps the bytes it signed (AttestationGuard.SignFor); it logs a refusal.
             var stored = default(AttestationGuard.SignedAttestation);

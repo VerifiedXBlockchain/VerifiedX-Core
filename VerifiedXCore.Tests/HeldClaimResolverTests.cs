@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
         private readonly IHttpClientFactory _priorFactory = Globals.HttpClientFactory;
         private readonly bool _priorIsCaster = Globals.IsBlockCaster;
         private readonly string? _priorCustomPath = Globals.CustomPath;
-        private readonly Func<Peers, long, Task<Answer?>> _priorAsk = HeldClaimResolver.AskPeer;
+        private readonly Func<Peers, long, TimeSpan, Task<Answer?>> _priorAsk = HeldClaimResolver.AskPeer;
         private readonly Func<Block, Task> _priorCommit = HeldClaimResolver.Commit;
         private readonly Func<Block, Task<bool>> _priorTakes = ConsensusCertificateHelper.TakesAtTip;
         private readonly string _tempRoot;
@@ -79,7 +79,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _tip;
             Globals.HttpClientFactory = new CasterRoutes(_storedByIp);
             ConsensusCertificateHelper.TakesAtTip = _ => Task.FromResult(true);
-            HeldClaimResolver.Commit = b => { _committed.Add(b); Globals.LastBlock = b; return Task.CompletedTask; };   // a committed block is the tip
+            HeldClaimResolver.Commit = b => { _committed.Add(b); return Task.CompletedTask; };
         }
 
         public void Dispose()
@@ -122,7 +122,7 @@ namespace VerifiedXCore.Tests
 
         private void PeersAnswer(Dictionary<int, Answer?> byCaster)
         {
-            HeldClaimResolver.AskPeer = (peer, height) =>
+            HeldClaimResolver.AskPeer = (peer, height, _) =>
             {
                 var i = _casters.FindIndex(c => c.Address == peer.ValidatorAddress);
                 return Task.FromResult(byCaster.TryGetValue(i, out var a) ? a : new Answer { Height = height });
@@ -321,7 +321,6 @@ namespace VerifiedXCore.Tests
             Assert.Equal(a.Hash, AttestationGuard.SignedAt(H));
 
             _committed.Clear();
-            Globals.LastBlock = _tip;
             AttestationGuard.ResetForTests();
             PeersAnswer(new() { [1] = Holding(1, a) });                                  // one holds A, four are free
             await HeldClaimResolver.ResolveAsync(H);
