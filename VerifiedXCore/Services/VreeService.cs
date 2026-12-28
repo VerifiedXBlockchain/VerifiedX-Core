@@ -44,8 +44,8 @@ namespace VerifiedXCore.Services
 
     /// <summary>
     /// The validator-ratified emergency election: the network side of <see cref="VreeElection"/>. Each validator decides for
-    /// itself whether to sign the rung its own chain gives (<see cref="AnswerSignature"/>); a rung's members collect those
-    /// signatures, install the record and announce it. Each caster probes the validators with its certified tip and stands
+    /// itself whether to sign the rung its own chain gives (<see cref="AnswerSignature"/>); the first rung's members, and for a
+    /// later one the one it names (VreeElection.CollectorOf), collect those signatures and announce the record. Each caster probes the validators with its certified tip and stands
     /// down when too few acknowledge it (<see cref="StandDownReason"/>). Nothing here decides who is elected or what a
     /// block means.
     /// </summary>
@@ -212,6 +212,10 @@ namespace VerifiedXCore.Services
         internal static IReadOnlyDictionary<string, (long Height, string Hash)>? LastTips(long maxAge) =>
             _survey is { Tips: { } tips } survey && TimeUtil.GetTime() - survey.At < maxAge ? tips : null;
 
+        /// <summary>The candidates this node's own probe found down at its tip (<see cref="Survey"/>); null without a fresh one.</summary>
+        internal static IReadOnlySet<string>? FoundDown() =>
+            _survey is { Down: { } down } survey && survey.TipHash == Globals.LastBlock?.Hash && TimeUtil.GetTime() - survey.At < 2 * SurveySeconds ? down : null;
+
         private static void StartSurveyIfDue(VreeElection.ElectionView view)
         {
             if (SurveyCounts(_survey, view, SurveySeconds)) return;
@@ -377,9 +381,13 @@ namespace VerifiedXCore.Services
             };
         }
 
+        /// <summary>What the collector of a later rung signs to ask for signatures on it: the record it proposes, which gives the election, the rung and the replaced members.</summary>
+        internal static string AskMessage(long tipHeight, string recordHash) => $"VFX-VREE-ASK-V1|{(Globals.IsTestNet ? "testnet" : "mainnet")}|{tipHeight}|{recordHash}";
+
         /// <summary>This validator's signature on rung <paramref name="rung"/> of the election in view, passing over
         /// <paramref name="replaced"/> (scheme 2), or why not.</summary>
-        internal static VreeSignatureAnswer SignRung(VreeElection.ElectionView view, int rung, IReadOnlyList<string>? replaced = null)
+        /// <param name="asked">The rung's collector's signature on this request (<see cref="AskMessage"/>): a later rung is signed for nobody else (VreeElection.CollectorOf).</param>
+        internal static VreeSignatureAnswer SignRung(VreeElection.ElectionView view, int rung, IReadOnlyList<string>? replaced = null, string? asked = null)
         {
             var (self, key, publicKey) = LocalKey();
             if (string.IsNullOrEmpty(self) || key == null)
@@ -397,7 +405,12 @@ namespace VerifiedXCore.Services
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"the rung {seatsSlashed}" };
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
+            // Last, as it is the one check that costs something.
+            if (view.CollectorOf(rung) is { } collector
+                && (SignatureService.ClaimedSigner(asked) != collector || !SignatureService.VerifySignature(collector, AskMessage(view.TipHeight, record.RecordHash), asked!)))
+                return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"rule 10: only {collector} collects rung {rung}, and it did not sign this request" };
 
+            var signedBefore = rung > 0 || CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung, record.EffectiveFromHeight) != null;
             var firstSignableTip = view.IsRotation ? (view.OpensAt > 0 ? view.OpensAt : view.LapseHeight) : view.TipHeight;
             if (!CasterMembershipStore.TryMarkElectionSigned(view.Epoch.EpochHash, rung, record.RecordHash, view.TipHeight, record.EffectiveFromHeight, firstSignableTip))
                 return new VreeSignatureAnswer
@@ -417,20 +430,25 @@ namespace VerifiedXCore.Services
             if (!view.IsRotation || rung > 0) _lastSignedUnix = TimeUtil.GetTime();
             if (_mySignatures.Count > 64) _mySignatures.Clear();
             _mySignatures[$"{self}|{record.RecordHash}"] = signature;
+            if (!signedBefore && !VreeElection.SawRecord(record)) VreeElection.NoteFirstRungSigned(record);
             CasterLogUtility.Log($"VREE: signed rung {rung} of the {view.Epoch.ChangeType} at tip {view.TipHeight} (record {record.RecordHash[..16]}).", "VREE");
             return new VreeSignatureAnswer { SignerAddress = self, Signature = signature, RecordHash = record.RecordHash };
         }
 
-        /// <summary>GetElectionSignature: a read like GetBlockHash. The signature is over a record anyone can compute, so giving it away costs nothing.</summary>
+        /// <summary>
+        /// GetElectionSignature: a read like GetBlockHash. Rung 0 is one record, which anyone can compute, so giving its signature away costs nothing. A later one is
+        /// signed for its collector only (<see cref="SignRung"/>); what this node found down it tells anyone.
+        /// </summary>
         /// <param name="replaced">The members the collector's rung passes over (scheme 2), comma-separated; each is checked against this node's own probe.</param>
-        public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null)
+        /// <param name="asked">The collector's signature on this request (<see cref="AskMessage"/>).</param>
+        public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null, string? asked = null)
         {
             var view = CurrentView();
             if (view == null || view.TipHeight != height)
                 return new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
             StartSurveyIfDue(view);
             var list = string.IsNullOrEmpty(replaced) ? new List<string>() : replaced.Split(',').Take(view.Epoch.Ranked.Count + 1).ToList();
-            var answer = SignRung(view, rung, list);
+            var answer = SignRung(view, rung, list, asked);
             if (view.ReplacesUnreachable(rung) && LocalKey().Address is { Length: > 0 } self)
                 answer.Down = FactsFor(view, self).Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
             return answer;
@@ -462,9 +480,9 @@ namespace VerifiedXCore.Services
             {
                 if (rung < 0 || view.RungClosed(rung) != null) continue;
                 // Scheme 2: a later rung passes over members found down, agreed on before anyone signs (CollectLaterRungAsync).
-                if (view.ReplacesUnreachable(rung) && rung > 0)
+                if (view.CollectorOf(rung) is { } collector)
                 {
-                    if (MayCollectLaterRung(view, rung, self)) await CollectLaterRungAsync(view, rung, self);
+                    if (collector == self) await CollectLaterRungAsync(view, rung, self);
                     continue;
                 }
                 var members = view.ReplacesUnreachable(rung) ? VreeElection.Composition(view.Epoch.Ranked, null) : VreeElection.RungMembers(view.Epoch.Ranked, rung);
@@ -487,33 +505,21 @@ namespace VerifiedXCore.Services
             var rungs = new List<int> { view.ClockRung, view.ClockRung - 1 };
             if (!rungs.Contains(0) && !view.IsRotation && view.ReplacesUnreachable(0) && facts.SurveyFresh
                 && (!VreeElection.Composition(view.Epoch.Ranked, null).Any(facts.Down.Contains)
-                    || (view.SecondsOpen(view.ClockRung) >= (VreeElection.RungSize - 1) * CollectorStaggerSeconds && VreeElection.FirstRungIsDue(view.Epoch.EpochHash, view.TipHeight + 1))))
+                    || (view.SecondsOpen(view.ClockRung) >= FirstRungWaitsSeconds && VreeElection.FirstRungIsDue(view.Epoch.EpochHash, view.TipHeight + 1))))
                 rungs.Add(0);
             return rungs.Where(r => r >= 0).Distinct().ToList();
         }
 
-        /// <summary>A later rung's members collect it in turn, this far apart: the first at once, the next if it has not by then.</summary>
-        internal const long CollectorStaggerSeconds = 10;
-
-        /// <summary>
-        /// Whether this node could be due to collect a later rung now: it ranks where some list of replacements could seat it,
-        /// and the rung has been open long enough for the earliest place it could hold (<see cref="CollectorStaggerSeconds"/>).
-        /// </summary>
-        private static bool MayCollectLaterRung(VreeElection.ElectionView view, int rung, string self)
-        {
-            var index = view.Epoch.Ranked.IndexOf(self);
-            if (index < 0 || index >= (long)VreeElection.RungSize * (rung + 1)) return false;
-            var earliestPlace = Math.Max(0L, index - (long)VreeElection.RungSize * rung);
-            return view.SecondsOpen(rung) >= earliestPlace * CollectorStaggerSeconds;
-        }
+        /// <summary>How long a later rung has been open before rung 0 is collected late beside it: its collector goes first.</summary>
+        internal const long FirstRungWaitsSeconds = 40;
 
         private sealed record ElectorViews(long At, List<HashSet<string>> Views);
         private static readonly ConcurrentDictionary<string, ElectorViews> _electorViews = new(StringComparer.Ordinal);
 
         /// <summary>
         /// What each elector found down at this tip, its own answer to a request without replacements (refused at rule 9, which
-        /// costs it nothing), this node's own included. Kept for a survey period, so a member waiting its turn to collect does
-        /// not ask every elector again each tick.
+        /// costs it nothing), this node's own included. Kept for a survey period, so the collector does not ask every elector
+        /// again each tick.
         /// </summary>
         private static async Task<List<HashSet<string>>> ElectorViewsAsync(VreeElection.ElectionView view, int rung, string self)
         {
@@ -542,21 +548,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// A later rung of scheme 2. An elector signs one record a rung, so collectors proposing different replacements could
-        /// split the signatures and seat nobody. Before anyone is asked to commit, the electors are asked what they found down
+        /// A later rung of scheme 2, by its one collector (<see cref="VreeElection.CollectorOf"/>), whether it seats that one or not. An elector signs one record a
+        /// rung, so before anyone is asked to commit, the electors are asked what they found down
         /// (<see cref="ElectorViewsAsync"/>), and the replacements proposed are a list enough of the same electors found down
-        /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>): every collector with the same answers proposes
-        /// the same record, so collectors do not compete. The rung's members collect it in turn, the first at once and each
-        /// next one <see cref="CollectorStaggerSeconds"/> later, so a member that answers but does not collect holds nothing
-        /// up. Each elector still signs only what its own probe found down.
+        /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>). Each elector still signs only what its own probe found down.
         /// </summary>
         internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
         {
             var views = await ElectorViewsAsync(view, rung, self);
             var replaced = VreeElection.AgreedReplacements(view.Epoch.Ranked, rung, views, view.Epoch.RatifyNeeded);
             if (replaced.Count == 0) return;
-            var place = VreeElection.Composition(view.Epoch.Ranked, replaced).IndexOf(self);
-            if (place < 0 || view.SecondsOpen(rung) < place * CollectorStaggerSeconds) return;
             await CollectRungAsync(view, rung, self, replaced);
         }
 
@@ -570,17 +571,22 @@ namespace VerifiedXCore.Services
             if (head != null && string.Equals(head.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase))
                 return; // installed
             if (VreeElection.HoldsSameMembers(record)) return;                                                                      // they have a rung to begin under
+            if (VreeElection.SameMembersHaveTheirTime(record, record.Casters.Any(c => c.Address == self))) return;                   // and so have these
 
             if (_collected.Count > 16) _collected.Clear();
             var signatures = _collected.GetOrAdd(record.RecordHash, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-            var mine = SignRung(view, rung, replaced);
+            var (_, key, publicKey) = LocalKey();
+            var asked = view.CollectorOf(rung) == self && key != null ? SignatureService.CreateSignature(AskMessage(view.TipHeight, record.RecordHash), key, publicKey) : null;
+            var mine = SignRung(view, rung, replaced, asked);
             if (!string.IsNullOrEmpty(mine.Signature) && !string.IsNullOrEmpty(mine.SignerAddress))
                 signatures[mine.SignerAddress] = mine.Signature;
 
             var payload = CasterMembershipStore.CanonicalPayload(record);
             var missing = view.Epoch.Electors.Where(e => e.Key != self && counted.Contains(e.Key) && !signatures.ContainsKey(e.Key) && ContactIp(e.Value) != null).ToList();
-            var path = $"GetElectionSignature/{view.TipHeight}/{rung}"
-                + (record.Replaced.Count > 0 ? $"?replaced={Uri.EscapeDataString(string.Join(",", record.Replaced))}" : "");
+            var query = new List<string>();
+            if (record.Replaced.Count > 0) query.Add($"replaced={Uri.EscapeDataString(string.Join(",", record.Replaced))}");
+            if (asked != null) query.Add($"asked={Uri.EscapeDataString(asked)}");
+            var path = $"GetElectionSignature/{view.TipHeight}/{rung}" + (query.Count > 0 ? "?" + string.Join("&", query) : "");
             await Task.WhenAll(missing.Select(async elector =>
             {
                 var body = await HttpGet(ContactIp(elector.Value)!, path);
@@ -606,10 +612,11 @@ namespace VerifiedXCore.Services
         {
             var head = CasterMembershipStore.GetCurrent();
             string reason;
-            var installed = head != null && record.RecordSeq == head.RecordSeq
+            // One that collected a rung without a place in it takes it as any other elector would, and tells everyone all the same.
+            var installed = head != null && record.RecordSeq == head.RecordSeq && record.Casters.Any(c => c.Address == Globals.ValidatorAddress)
                 ? CasterMembershipStore.ReplaceHeadWithOwnRung(record, out reason)
                 : CasterMembershipStore.TryAppend(record, out reason);
-            if (!installed)
+            if (!installed && !VreeElection.SawRecord(record))
             {
                 CasterLogUtility.Log($"VREE: rung {record.Rung} ratified but not installed — {reason}.", "VREE");
                 return;
@@ -617,7 +624,7 @@ namespace VerifiedXCore.Services
             var line = $"VREE: rung {record.Rung} RATIFIED by {record.Signatures.Count} of {view.Epoch.Electors.Count} electors ({record.ChangeType} seq {record.RecordSeq}, effective {record.EffectiveFromHeight}): casters [{string.Join(",", record.Casters.Select(c => c.Address))}].";
             CasterLogUtility.Log(line, "VREE");
             ConsoleWriterService.OutputValCaster($"[VREE] {line}");
-            CasterMembershipService.ReconcileBlockCastersToRecord(record);
+            if (installed) CasterMembershipService.ReconcileBlockCastersToRecord(record);
 
             // The old committee is what the validators pull records from, and it is dead: this goes to all of them.
             await AnnounceAsync(record, view, everyone: true);
