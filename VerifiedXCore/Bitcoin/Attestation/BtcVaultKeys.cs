@@ -781,6 +781,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private sealed class Slot
             {
                 public KeyHolderIndex? Index;
+                public bool Building;
                 public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
             }
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
@@ -803,10 +804,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var version = (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight);
                 var index = Volatile.Read(ref slot.Index);
                 if (index != null && index._version == version && !writes.Pending) return index;
-                index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight))
-                    Volatile.Write(ref slot.Index, index);
-                return index;
+                // Only readers join a build. Store writes and explicit transactions never
+                // wait here. Do not hold the monitor while asking LiteDB for the rows.
+                lock (slot)
+                {
+                    while (slot.Building) Monitor.Wait(slot);
+                    if (writes.Pending) return null;
+                    version = (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight);
+                    index = slot.Index;
+                    if (index != null && index._version == version && !writes.Pending) return index;
+                    slot.Building = true;
+                }
+                try
+                {
+                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                    if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight))
+                        Volatile.Write(ref slot.Index, index);
+                    return index;
+                }
+                finally
+                {
+                    lock (slot)
+                    {
+                        slot.Building = false;
+                        Monitor.PulseAll(slot);
+                    }
+                }
             }
 
             private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Scripts, long Writes, long ReplacedHeight) version)

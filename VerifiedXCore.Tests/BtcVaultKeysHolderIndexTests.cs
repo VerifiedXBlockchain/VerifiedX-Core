@@ -413,6 +413,107 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void SimultaneousRequestsShareOneReadAfterAKeyWrite()
+        {
+            var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
+            Save(Key("1101", "vA", 10, 20, "xA"));
+            Assert.Equal(21, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            var due = Key("2201", "vB", 20, 0, "xA");
+            due.RekeyDueSinceVfxHeight = 30;
+            Save(due);
+            var uid = BtcVaultKeys.NextKeyHex(due) + ":1";
+            counts.Reset();
+            using var opened = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            using var entered = new CountdownEvent(4);
+            var prior = StoreRoom.OpenForTests;
+            var errors = new Exception?[4];
+            var readers = Enumerable.Range(0, errors.Length).Select(i => new Thread(() =>
+            {
+                errors[i] = Record.Exception(() =>
+                {
+                    using var request = StoreRoom.ForARequest($"reader-{i}");
+                    entered.Signal();
+                    if (i % 2 == 0) Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+                    else Assert.Equal("vB", BtcVaultKeys.DueKeyClaiming(uid));
+                });
+            }) { IsBackground = true }).ToArray();
+            try
+            {
+                StoreRoom.OpenForTests = name =>
+                {
+                    if (name != BtcAttestStore.Scripts) return;
+                    opened.Set();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)));
+                };
+                foreach (var reader in readers) reader.Start();
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+                Assert.True(opened.Wait(TimeSpan.FromSeconds(10)));
+                Assert.True(SpinWait.SpinUntil(() => readers.All(t => !t.IsAlive ||
+                    (t.ThreadState & ThreadState.WaitSleepJoin) != 0), TimeSpan.FromSeconds(10)));
+            }
+            finally
+            {
+                release.Set();
+                foreach (var reader in readers)
+                    if ((reader.ThreadState & ThreadState.Unstarted) == 0) reader.Join();
+                StoreRoom.OpenForTests = prior;
+            }
+            Assert.All(errors, e => Assert.Null(e));
+            Assert.Equal(1, counts.Queries(BtcAttestStore.Scripts));
+            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
+            CheckBothLookups(uid);
+        }
+
+        [Fact]
+        public void ASharedReaderDoesNotBlockAWriterOrPublishOverItsCommit()
+        {
+            Save(Key("1101", "vA", 10, 20, "xA"));
+            var db = BtcAttestStore.Db;
+            using var opened = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var prior = StoreRoom.OpenForTests;
+            Exception? error = null;
+            var reader = new Thread(() =>
+            {
+                error = Record.Exception(() =>
+                {
+                    using var request = StoreRoom.ForARequest("holder");
+                    BtcVaultKeys.KeyHolderIndex.Of(db);
+                });
+            }) { IsBackground = true };
+            try
+            {
+                StoreRoom.OpenForTests = name =>
+                {
+                    if (name != BtcAttestStore.Scripts) return;
+                    opened.Set();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)));
+                };
+                reader.Start();
+                Assert.True(opened.Wait(TimeSpan.FromSeconds(10)));
+                Assert.True(db.BeginTrans());
+                var commit = false;
+                try
+                {
+                    Retire("1101", 50);
+                    Assert.Equal(51, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+                    commit = true;
+                }
+                finally { Assert.True(commit ? db.Commit() : db.Rollback()); }
+            }
+            finally
+            {
+                release.Set();
+                reader.Join();
+                StoreRoom.OpenForTests = prior;
+            }
+            Assert.Null(error);
+            Assert.Equal(51, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+        }
+
+        [Fact]
         public void AReadTransactionUsesPrivateDueRowsUntilRollback()
         {
             var key = Key("7701", "vG", 700, 0, "xM");
