@@ -24,6 +24,8 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>The vault's key and holders. Its display texts are empty here (<see cref="ForMemory"/>): read them from the contract's code.</summary>
             public TokenizationV2Feature Feature { get; init; } = null!;
             /// <summary>For display, at most <see cref="MaxDisplayChars"/> characters, as the description.</summary>
+            /// <summary>Whether the feature holds the proof in short, not the contract's own text (<see cref="ProofOnChain"/>).</summary>
+            internal bool ProofInShort { get; init; }
             public string Name { get; init; } = "";
             public string Description { get; init; } = "";
             public string SmartContractUID => State.SmartContractUID;
@@ -37,7 +39,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private static readonly ConcurrentDictionary<(string Uid, bool RunLimited), Entry> _cache = new();
         private static readonly TwoGenerationCache<(string Uid, bool RunLimited), Entry> _heavy = new(1_024, VBTCService.VaultFactsBytesPerGeneration, e => e.Bytes);
 
-        private sealed record Entry(string Digest, TokenizationV2Feature? Feature, string Name, string Description)
+        private sealed record Entry(string Digest, TokenizationV2Feature? Feature, string Name, string Description, bool ProofInShort = false)
         {
             /// <summary>About what the entry's texts take in memory.</summary>
             public long Bytes { get; } = VBTCService.VaultFactsBytes(Feature?.DepositAddress, Feature?.ValidatorAddressesSnapshot)
@@ -86,17 +88,34 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The feature without the texts no reader of this view uses (asset name and ticker, image, ceremony id, linked
         /// contract), each holder named once and the proof no longer than its key ceremony writes it: an entry is kept in memory for every
-        /// vault on chain, and code can answer with any number of repeats and any amount of padding. Its readers take the holders as a set,
-        /// or in the order they are first named, and parse the proof.
+        /// vault on chain, and code can answer with any number of repeats and any amount of padding. A list that repeats a name is kept in
+        /// the canonical order, as a wallet's record keeps it (VBTCContractV2.RecordedValidators) and the signers read it. The proof's readers
+        /// parse it; an answer that shows one vault's proof gives the contract's own text (<see cref="ProofOnChain"/>).
         /// </summary>
         private static TokenizationV2Feature? ForMemory(TokenizationV2Feature? feature)
         {
             if (feature == null) return null;
             feature.AssetName = feature.AssetTicker = feature.ImageBase = feature.CeremonyId = "";
             feature.LinkedContractUID = null;
-            feature.ValidatorAddressesSnapshot = feature.ValidatorAddressesSnapshot?.Distinct(StringComparer.Ordinal).ToList()!;
+            if (feature.ValidatorAddressesSnapshot is { } named && named.Distinct(StringComparer.Ordinal).Count() != named.Count)
+                feature.ValidatorAddressesSnapshot = FROST.FrostDkgAttestation.Canonical(named);
             feature.DKGProof = FROST.FrostDkgAttestation.ProofToKeep(feature.DKGProof)!;
             return feature;
+        }
+
+        /// <summary>
+        /// The proof as the contract's code gives it, for an answer that shows one vault. Its code is run again only where the proof is kept in
+        /// short, which no proof is that is as a key ceremony writes it. When it cannot be read now: the proof as kept, which parses to the same.
+        /// </summary>
+        internal static string? ProofOnChain(Vault vault)
+        {
+            if (!vault.ProofInShort) return vault.Feature.DKGProof;
+            try
+            {
+                var features = SmartContractMain.ReadStored(vault.State)?.Features;
+                return (features?.FirstOrDefault(f => f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures as TokenizationV2Feature)?.DKGProof ?? vault.Feature.DKGProof;
+            }
+            catch (Exception ex) when (ex is not NodeStateFaultException) { return vault.Feature.DKGProof; }
         }
 
         /// <summary>
@@ -163,7 +182,7 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             read = true;
-            return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, Name = entry.Name, Description = entry.Description };
+            return entry.Feature == null ? null : new Vault { State = state, Feature = entry.Feature, ProofInShort = entry.ProofInShort, Name = entry.Name, Description = entry.Description };
         }
 
         /// <summary>The limits a watched vault's code is run with: those of the block it was made in (<paramref name="made"/>: VBTCService.WatchedSince).</summary>
@@ -203,7 +222,9 @@ namespace VerifiedXCore.Bitcoin.Services
                     var raw = plain && !VerifiedXCore.Services.LedgerIntegrityRules.VaultCodeIsPlain(sc) ? null
                         : sc?.Features?.FirstOrDefault(f => f != null && f.FeatureName == FeatureName.TokenizationV2)?.FeatureFeatures;
                     var feature = raw as TokenizationV2Feature ?? (raw == null ? null : JsonConvert.DeserializeObject<TokenizationV2Feature>(raw.ToString() ?? ""));
-                    entry = new Entry(digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars));
+                    var proof = feature?.DKGProof;
+                    entry = new Entry(digest, ForMemory(feature), TokenAccount.Cut(sc?.Name ?? "", MaxDisplayChars), TokenAccount.Cut(sc?.Description ?? "", MaxDisplayChars),
+                        ProofInShort: feature?.DKGProof != proof);
                     VBTCService.DecompileSucceeded(failureKey);
                     if (fault == null) Keep(key, entry); // (else this node could not read the text, which might say otherwise)
                     failed = false;

@@ -114,7 +114,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault whose code repeats its holders and spaces out its proof is kept as its key ceremony writes them: each holder once, in the
-        /// order first named, and the proof as the text of what it parses to. It weighs what any vault of its size does, its readers
+        /// canonical order, and the proof as the text of what it parses to. It weighs what any vault of its size does, its readers
         /// get the same answers, and its code is not run again for them.
         /// </summary>
         [Fact]

@@ -1992,6 +1992,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault whose code repeats its validators and pads its proof is shown alike by a node with a record of it and by one without: the
+        /// details and the deposit address with the contract's own proof, and its validators in the order the record keeps them.
+        /// </summary>
+        [Fact]
+        public async Task APaddedVault_IsShownAlikeWithAndWithoutARecordOfIt()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, PaddedVault(uid, 12, 8));
+            var controller = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            var read = SmartContractMain.GenerateSmartContractInMemory(PaddedVault(uid, 12, 8));
+            var onChain = (TokenizationV2Feature)read.Features!.Single(f => f.FeatureName == FeatureName.TokenizationV2).FeatureFeatures;
+            var canonical = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders);
+
+            async Task Shown(bool record)
+            {
+                Assert.Equal(record, VBTCContractV2.GetContract(uid) != null);
+                var details = JObject.Parse(await controller.GetContractDetails(uid));
+                Assert.True((bool)details["Success"]!, details.ToString());
+                Assert.Equal(onChain.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+                var deposit = JObject.Parse(await controller.GetMPCDepositAddress(uid));
+                Assert.True((bool)deposit["Success"]!, deposit.ToString());
+                Assert.Equal(onChain.DKGProof, (string)deposit["DKGProof"]!);
+                var listed = Assert.Single((JArray)JObject.Parse(await controller.GetContractList())["Contracts"]!);
+                Assert.Equal(canonical, listed["ValidatorAddressesSnapshot"]!.ToObject<List<string>>());
+            }
+
+            await Shown(record: false);
+            await VBTCContractV2.SaveSmartContract(read, null, _owner);
+            await Shown(record: true);
+            Assert.Equal(canonical, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
+        }
+
+        /// <summary>
         /// A vault whose code gives addresses, a key and validator names far longer than any a vault has: its record keeps none of
         /// them, so no text of the code makes the record large, and the backfill finds it as the chain's vault says.
         /// </summary>

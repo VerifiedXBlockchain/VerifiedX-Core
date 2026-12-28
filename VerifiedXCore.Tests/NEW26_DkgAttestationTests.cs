@@ -244,9 +244,21 @@ namespace VerifiedXCore.Tests
                 SmartContractUID = uid, ContractData = Newtonsoft.Json.Linq.JArray.Parse(tx.Data)[0]["Data"]!.ToString(), MinterAddress = _minter.Address, OwnerAddress = _minter.Address,
             });
             var kept = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid)!.Feature;
-            Assert.Equal(names, kept.ValidatorAddressesSnapshot);
+            Assert.Equal(FrostDkgAttestation.Canonical(names), kept.ValidatorAddressesSnapshot);
             Assert.Equal(proof, kept.DKGProof);
             Assert.Null(FrostDkgAttestation.Validate(kept, uid, _minter.Address, () => VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(99)));
+        }
+
+        /// <summary>A creation that names a participant with a long text is refused with the start of the name, not all of it.</summary>
+        [Fact]
+        public async Task ACreationRefusedForAParticipant_SaysTheStartOfALongName()
+        {
+            var uid = NewUid();
+            var stranger = (_public[0].Key, _public[0].Pub, Address: new string('p', 20_000));
+            var named = _public.Append(stranger).ToList();
+            var (ok, message) = await Verify(CreateFor(uid, named, Proof(uid, named)));
+            Assert.False(ok);
+            Assert.Contains($"key ceremony participant {new string('p', 64)} is not an eligible validator.", message);
         }
 
         [Fact]
