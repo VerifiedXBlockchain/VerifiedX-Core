@@ -383,6 +383,34 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AReadTransactionUsesPrivateDueRowsUntilRollback()
+        {
+            var key = Key("7701", "vG", 700, 0, "xM");
+            key.RekeyDueSinceVfxHeight = 750;
+            Save(key);
+            var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
+            var db = BtcAttestStore.Db;
+            var uid = BtcVaultKeys.NextKeyHex(key) + ":1";
+            Assert.Equal("vG", BtcVaultKeys.DueKeyClaiming(uid));
+            var shared = BtcVaultKeys.KeyHolderIndex.Of(db);
+            Assert.True(db.BeginTrans());
+            try
+            {
+                var expected = DueByScan(uid);
+                Assert.Equal("vG", expected);
+                counts.Reset();
+                Assert.Equal(expected, BtcVaultKeys.DueKeyClaiming(uid));
+                Assert.Equal(expected, BtcVaultKeys.DueKeyClaiming(uid));
+                Assert.Equal(2, counts.Queries(BtcAttestStore.Scripts));
+            }
+            finally { Assert.True(db.Rollback()); }
+            counts.Reset();
+            Assert.Same(shared, BtcVaultKeys.KeyHolderIndex.Of(db));
+            Assert.Equal("vG", BtcVaultKeys.DueKeyClaiming(uid));
+            Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
+        }
+
+        [Fact]
         public void AReadTransactionDoesNotReuseOrPublishTheSharedHolderIndex()
         {
             var db = BtcAttestStore.Db;
