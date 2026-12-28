@@ -241,6 +241,25 @@ namespace VerifiedXCore.Tests
             KeyHolderIndexOracle.AssertMatchesTheScan();
         }
 
+        [Fact]
+        public void AReadTransactionDoesNotReuseOrPublishTheSharedHolderIndex()
+        {
+            var db = BtcAttestStore.Db;
+            Save(Key("7701", "vG", 700, 800, "xM"));
+            var shared = BtcVaultKeys.KeyHolderIndex.Of(db);
+            Assert.True(db.BeginTrans());
+            try
+            {
+                var own = BtcVaultKeys.KeyHolderIndex.Of(db);
+                Assert.NotSame(shared, own);
+                Assert.NotSame(own, BtcVaultKeys.KeyHolderIndex.Of(db));
+                Assert.Equal(KeyHolderIndexOracle.Scan("xM", 701, 900, db),
+                    BtcVaultKeys.FirstBlockNotListing("xM", 701, 900, db));
+            }
+            finally { Assert.True(db.Rollback()); }
+            Assert.Same(shared, BtcVaultKeys.KeyHolderIndex.Of(db));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

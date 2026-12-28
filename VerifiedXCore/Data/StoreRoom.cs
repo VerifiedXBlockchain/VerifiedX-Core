@@ -164,6 +164,8 @@ namespace VerifiedXCore.Data
             public CollectionRevision(string name) => _name = name;
             public bool Watches(string name) => string.Equals(_name, name, StringComparison.OrdinalIgnoreCase);
             public long Version => Interlocked.Read(ref _version);
+            // Null outside an explicit transaction. A transaction can hold an older view even before its first write.
+            internal ThreadLocal<bool?> TransactionWrite { get; } = new();
             public bool Pending => Volatile.Read(ref _pending) != 0;
             public void Changed() => Interlocked.Increment(ref _version);
             public void BeginWrite() => Interlocked.Increment(ref _pending);
@@ -182,7 +184,7 @@ namespace VerifiedXCore.Data
         {
             _store = store;
             _revision = revision;
-            if (revision != null) _changed = new ThreadLocal<bool?>();
+            _changed = revision?.TransactionWrite;
         }
 
         /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>

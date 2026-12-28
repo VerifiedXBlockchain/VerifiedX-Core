@@ -696,7 +696,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // The version is read before the rows: a write after this read moves it on, and the next use builds again.
                 // A caller can supply an independent database without the node's store wrapper.
                 // Its direct writes cannot invalidate an index, so never share one on that handle.
-                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes)
+                // An explicit transaction sees its own snapshot. Neither consume nor publish a shared answer there.
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes || writes.TransactionWrite.Value.HasValue)
                     return Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
                 var version = (BtcAttestStore.ScriptsVersion, writes.Version);
                 var index = Volatile.Read(ref slot.Index);
