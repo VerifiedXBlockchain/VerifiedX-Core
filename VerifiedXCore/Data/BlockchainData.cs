@@ -852,11 +852,11 @@ namespace VerifiedXCore.Data
             try
             {
                 var blocks = GetBlocks();
-                var blockCheck = blocks.Find(Query.All(Query.Descending)).Take(100).Where(x => x.Height == block.Height).FirstOrDefault();
                 // Validation takes only the block after the tip, so a block stored at this height means the store is ahead
                 // of the tip. Returning as though this block had been stored let its caller apply its state again.
-                if (blockCheck != null)
-                    throw new BlockNotStoredException(block.Height, $"the store already holds block {blockCheck.Hash} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
+                // Whether there is one is asked of the index: no stored block is read, and one without a hash counts too.
+                if (blocks.Exists(DbQuery.EQ("Height", block.Height)))
+                    throw new BlockNotStoredException(block.Height, $"the store already holds block {StoredBlockHashAt(block.Height)} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
