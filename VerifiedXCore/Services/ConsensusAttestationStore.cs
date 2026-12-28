@@ -121,6 +121,16 @@ namespace VerifiedXCore.Services
                     : Array.Empty<CasterAttestation>();
         }
 
+        /// <summary>The casters heard at the height by the block each signed (one that signed several is under each).</summary>
+        public static IReadOnlyDictionary<string, List<string>> SignersByBlock(long height)
+        {
+            lock (Mut)
+                return Store.TryGetValue(height, out var inner)
+                    ? inner.SelectMany(kv => kv.Value.Select(x => (x.Hash, Caster: kv.Key))).GroupBy(x => x.Hash, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.Select(x => x.Caster).ToList(), StringComparer.Ordinal)
+                    : new Dictionary<string, List<string>>();
+        }
+
         /// <summary>
         /// The kept attestations at the height, each caster's newest first; with <paramref name="blockHash"/>, only those
         /// over that block (a collector counts one entry per caster, so it asks for the block it collects for).
