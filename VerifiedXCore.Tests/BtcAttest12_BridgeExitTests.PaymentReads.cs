@@ -14,6 +14,69 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest12_BridgeExitTests
     {
         [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task AnAdmittedExitFinishesMatchingWhenItsMarkUsesTheLastVaultUnit(int left)
+        {
+            var prior = CancelRuleHeights();
+            var large = BtcWithdrawals.LargeVaultUnitsForTests;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var locked = await Lock(vault.Uid, 0.001M);
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VreeActivationHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1, 1);
+                var paid = await PayThePart((vault.Uid, vault.Script, locked));
+                var payment = BtcAttestStore.Payment(paid, vault.Uid)!;
+                Assert.Null(payment.ClaimedByRef);
+                BtcWithdrawals.LargeVaultUnitsForTests = 1;
+                var burn = NewBurn();
+                await Mine(ExitWithBurner(burn, (locked, vault.Uid, 0.001M)));
+                var part = Part(burn, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Waiting, part.State);
+                var keys = BtcWithdrawals.KeyRowsOf(vault.Uid);
+                Assert.Equal(1, keys.Count);
+                // Retry a marked part with a payment visible since its last turn.
+                var height = Tip + 1;
+                VerifiedXCore.Data.StateWriteContext.SetHeight(height);
+                try
+                {
+                    part.TurnKey = null;
+                    part.MatchMark = new MatchMark { Height = part.RequestVfxHeight, Since = part.RequestVfxHeight,
+                        ShortSats = long.MaxValue, KeyRows = keys.Count, KeyStamp = keys.Stamp };
+                    BtcAttestStore.SaveWithdrawal(part, null, reasonOnly: true);
+                    BtcAttestStore.SavePayment(payment); // the payment was updated after the mark
+                    // Set only the prior work for this vault. The block as a whole has plenty of room.
+                    const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+                    typeof(BtcWithdrawals).GetMethod("OpenPinBudget", flags)!.Invoke(null, new object?[] { height, null });
+                    var used = (long)BtcWithdrawals.VaultMatchShare - left;
+                    typeof(BtcWithdrawals).GetMethod("ChargeMatch", flags)!.Invoke(null, new object[] { vault.Uid, used });
+                    var matches = BtcWithdrawals.ClaimsMatchedForTests;
+                    typeof(BtcWithdrawals).GetMethod("TryPinExitCounted", flags)!.Invoke(null, new object?[] { part, height, null, null });
+
+                    var after = Part(burn, vault.Uid);
+                    Assert.True(BtcWithdrawals.PinBudgetUsedForTests < BtcWithdrawals.PinCoinReadBudget);
+                    Assert.Equal(matches + (left == 0 ? 0 : 1), BtcWithdrawals.ClaimsMatchedForTests);
+                    Assert.Equal(left == 0 ? VaultWithdrawalState.Waiting : VaultWithdrawalState.Settled, after.State);
+                    if (left == 0) Assert.Empty(after.Pins);
+                    else Assert.Equal(paid, Assert.Single(after.Pins).Txid);
+                    Assert.Equal(left == 0 ? null : paid, after.SettledTxid);
+                    Assert.Equal(left == 0 ? null : part.Ref, BtcAttestStore.Payment(paid, vault.Uid)!.ClaimedByRef);
+                    if (left == 0) Assert.Equal(used, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
+                    else Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault.Uid) >= used + 1 + BtcWithdrawals.PinMatchCharge);
+                }
+                finally { VerifiedXCore.Data.StateWriteContext.Clear(); }
+            }
+            finally
+            {
+                BtcWithdrawals.LargeVaultUnitsForTests = large;
+                RestoreCancelRuleHeights(prior);
+            }
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task SeveralExitsWaitingOnAVault_ReadItsKeptPaymentsOnceAPass_InThePeriodicAndTheReportRetry(bool fromTheHeight)

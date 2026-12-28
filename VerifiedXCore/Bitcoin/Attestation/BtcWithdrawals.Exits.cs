@@ -344,6 +344,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A part paid already, by a transaction the chain had not seen an exit for (payment attribution), is settled by it;
             // the exit is then paying, and its other parts are fixed each as it can be.
             // From Globals.WithdrawalMatchBudgetHeight, with the block's budget spent, its parts are not even matched: held back.
+            // Checking a standing mark can use the last unit for its vault. As in TryPin,
+            // keep the admission decision from before that read. A held part still defers the exit.
+            var triedInFull = MatchBudgeted(vfxHeight, db) && !parts.Any(p => MatchSpent(p.SmartContractUID, vfxHeight, db));
             if (parts.Any(p => MatchHeldBack(p, vfxHeight, db)))
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
@@ -352,7 +355,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From the height an exit whose matching the budget had room for is tried in full, though its matching spent the rest:
             // every one of its parts is matched (and counted) before any is fixed, so none is fixed on coins while a payment Bitcoin
             // already shows pays it.
-            var triedInFull = MatchBudgeted(vfxHeight, db) && !parts.Any(p => MatchSpent(p.SmartContractUID, vfxHeight, db));
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure, evenIfSpent: triedInFull); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
