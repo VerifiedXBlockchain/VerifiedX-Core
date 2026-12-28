@@ -121,10 +121,8 @@ namespace VerifiedXCore.Tests
             VBTCValidatorRegistry.InvalidateCache();
         }
 
-        private FrostValidatorKeyStore Share(string contract) => new()
-        {
-            SmartContractUID = contract, ValidatorAddress = _me, KeyPackage = "kp-" + contract, PubkeyPackage = "pkp-" + contract, GroupPublicKey = "g-" + contract,
-        };
+        private readonly Dictionary<string, TestVaultKey> _keys = new();
+        private FrostValidatorKeyStore Share(string contract) => TestVaultKey.ShareOnChain(_keys, contract, _me);
 
         private FrostKeyBackupService.BackupRecoveryItem BackupOf(string contract)
         {
@@ -206,7 +204,7 @@ namespace VerifiedXCore.Tests
 
             Assert.True(await Within(StartRecovery(), 10_000));
 
-            Assert.Equal("kp-vault-b:2", FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-b:2").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me)!.KeyPackage);
             var held = FrostValidatorKeyStore.GetKeyPackage("vault-a:1", _me)!;
             Assert.Equal("kp-held-here", held.KeyPackage);
             Assert.Equal(12345, held.CreatedTimestamp);
@@ -255,9 +253,34 @@ namespace VerifiedXCore.Tests
 
             Assert.True(await Within(StartRecovery(), 15_000));
 
-            Assert.Equal("kp-vault-b:2", FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-b:2").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-b:2", _me)!.KeyPackage);
             // Rounds 1-5 ask A twice, round 6 (B answers) once, then 8 more rounds without news twice each: 5*2 + 1 + 8*2.
             Assert.Equal(5 * 2 + 1 + FrostServer.AutoRecoveryRoundsWithoutNews * 2, Volatile.Read(ref roundsA));
+        }
+
+        /// <summary>
+        /// A backup whose vault is not on chain yet is not restored, and is asked for again while every peer answers: a round
+        /// after the vault is made restores it. One that never can be checked does not keep the node asking for ever.
+        /// </summary>
+        [Fact]
+        public async Task A_share_whose_vault_comes_on_chain_later_is_restored_by_a_later_round()
+        {
+            AddBlock(Register(_me));
+            var vault = TestVaultKey.Deal("vault-a:1", new[] { _me, "xPeerA", "xPeerB" });
+            var never = TestVaultKey.Deal("vault-never:2", new[] { _me, "xPeerA", "xPeerB" });
+            var copies = new[] { vault, never }.Select(k => (k.Uid, Blob: FrostKeyBackupService.EncryptKeyPackage(_me, k.Uid, k.Share(_me)).Item1!))
+                .Select(c => new FrostKeyBackupService.BackupRecoveryItem { SmartContractUID = c.Uid, EncryptedBlob = c.Blob }).ToList();
+            PeersHold(copies);
+
+            var recovery = StartRecovery();
+            for (var i = 0; i < 200 && Volatile.Read(ref _asked) < 4; i++) await Task.Delay(20);
+            Assert.False(recovery.IsCompleted);
+            Assert.Null(FrostValidatorKeyStore.GetKeyPackage("vault-a:1", _me));
+
+            vault.OnChain();
+            Assert.True(await Within(recovery, 10_000));
+            Assert.Equal(vault.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-a:1", _me)!.KeyPackage);
+            Assert.Null(FrostValidatorKeyStore.GetKeyPackage("vault-never:2", _me));
         }
     }
 }

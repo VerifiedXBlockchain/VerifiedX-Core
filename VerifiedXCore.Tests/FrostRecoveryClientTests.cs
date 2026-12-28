@@ -45,10 +45,10 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
+        private readonly Dictionary<string, TestVaultKey> _keys = new();
         private FrostKeyBackupService.BackupRecoveryItem Honest(string uid)
         {
-            var (blob, hash) = FrostKeyBackupService.EncryptKeyPackage(_address, uid,
-                new FrostValidatorKeyStore { KeyPackage = "{}", PubkeyPackage = "{}", GroupPublicKey = "02" + new string('d', 64), ParticipantOrderJson = "[]" });
+            var (blob, hash) = FrostKeyBackupService.EncryptKeyPackage(_address, uid, TestVaultKey.ShareOnChain(_keys, uid, _address));
             return new() { SmartContractUID = uid, EncryptedBlob = blob!, PlaintextHash = hash!, Version = 1 };
         }
 

@@ -2072,9 +2072,13 @@ namespace VerifiedXCore.Controllers
                     recoveredKeyPackages = recoveredCount,
                     peersAsked = recovery.PeersAsked,
                     peersUnanswered = recovery.PeersFailed,
-                    message = recoveredCount > 0
+                    unconfirmedKeyPackages = recovery.Unconfirmed.Count,
+                    message = (recoveredCount > 0
                         ? $"Successfully recovered {recoveredCount} FROST key package(s) from peers"
-                        : "No FROST key backups found on any peer"
+                        : "No FROST key backup was recovered from any peer")
+                        + (recovery.Unconfirmed.Count > 0
+                            ? $". {recovery.Unconfirmed.Count} could not be checked and were not restored: their vault is not on chain, or too few of the key's other holders answered. The peers keep them; run this again later."
+                            : "")
                 }));
             }
             catch (Exception ex)

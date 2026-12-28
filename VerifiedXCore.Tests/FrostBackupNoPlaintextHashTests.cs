@@ -104,11 +104,9 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private FrostValidatorKeyStore Share(string contract) => new()
-        {
-            SmartContractUID = contract, ValidatorAddress = _me, KeyPackage = "secret-share-of-" + contract, PubkeyPackage = "pkp-" + contract,
-            GroupPublicKey = "02" + new string('c', 64), ParticipantOrderJson = "[\"xPeerA\",\"xPeerB\"]", // the peers are the key's other holders
-        };
+        private readonly Dictionary<string, TestVaultKey> _keys = new();
+        /// <summary>The peers are the key's other holders.</summary>
+        private FrostValidatorKeyStore Share(string contract) => TestVaultKey.ShareOnChain(_keys, contract, _me);
 
         /// <summary>The SHA-256 of the backed-up package as builds before this one sent it.</summary>
         private static string PlaintextHashOf(FrostValidatorKeyStore share) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -190,8 +188,8 @@ namespace VerifiedXCore.Tests
             var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, TwoPeers());
 
             Assert.Equal(2, result.Restored);
-            Assert.Equal("secret-share-of-vault-nohash:2", FrostValidatorKeyStore.GetKeyPackage("vault-nohash:2", _me)!.KeyPackage);
-            Assert.Equal("secret-share-of-vault-nohash:3", FrostValidatorKeyStore.GetKeyPackage("vault-nohash:3", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-nohash:2").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-nohash:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-nohash:3").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-nohash:3", _me)!.KeyPackage);
         }
 
         [Fact]
@@ -262,7 +260,7 @@ namespace VerifiedXCore.Tests
             FrostKeyBackupService.FetchFromPeerForTests = _ => Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(read.Items);
             var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, TwoPeers());
             Assert.Equal(1, result.Restored);
-            Assert.Equal("secret-share-of-vault-nohash:4", FrostValidatorKeyStore.GetKeyPackage("vault-nohash:4", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-nohash:4").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-nohash:4", _me)!.KeyPackage);
         }
 
         [Fact]
@@ -298,7 +296,7 @@ namespace VerifiedXCore.Tests
             FrostKeyBackupService.FetchFromPeerForTests = _ => Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(read.Items);
             var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, TwoPeers());
             Assert.Equal(2, result.Restored);
-            Assert.Equal("secret-share-of-vault-nogroupkey:2", FrostValidatorKeyStore.GetKeyPackage("vault-nogroupkey:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-nogroupkey:2").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-nogroupkey:2", _me)!.KeyPackage);
         }
     }
 }
