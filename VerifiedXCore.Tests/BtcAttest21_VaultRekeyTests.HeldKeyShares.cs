@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
@@ -488,23 +490,48 @@ namespace VerifiedXCore.Tests
         public void EveryPathThatRemovesStoredBlocks_HoldsWhatTheyCarryFirst()
         {
             var source = Path.Combine(SourceRoot(), "VerifiedXCore");
-            var removing = new List<string>();
+            var directDeletes = new List<string>();
+            var callers = new List<string>();
             foreach (var path in Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories))
             {
                 var file = Path.GetRelativePath(source, path).Replace('\\', '/');
                 if (file.StartsWith("bin/") || file.StartsWith("obj/")) continue;
                 var code = File.ReadAllText(path);
+                var root = new Lazy<CompilationUnitSyntax>(() => CSharpSyntaxTree.ParseText(code).GetCompilationUnitRoot());
                 foreach (System.Text.RegularExpressions.Match store in System.Text.RegularExpressions.Regex.Matches(code, @"\b(\w+) = (Block|BlockchainData)\.GetBlocks\(\);"))
                 {
                     var removal = System.Text.RegularExpressions.Regex.Match(code[store.Index..], $@"\b{store.Groups[1].Value}\??\.Delete\w*\([^;]*Height > (\w+)");
                     if (!removal.Success) continue;
-                    removing.Add(file);
-                    if (file == "Utilities/BlockRollbackUtility.cs") continue;
-                    var before = code[..(store.Index + removal.Index)];
-                    Assert.True(before.LastIndexOf($"SignedRequestCarry.HoldAbove({removal.Groups[1].Value}", StringComparison.Ordinal) >= 0, $"{file} removes blocks above {removal.Groups[1].Value} without holding what they carry");
+                    var delete = root.Value.FindToken(store.Index + removal.Index);
+                    var owner = delete.Parent!.Ancestors().OfType<MethodDeclarationSyntax>().First();
+                    directDeletes.Add($"{file}/{owner.Identifier.ValueText}");
+                }
+
+                if (!code.Contains("DropBlocksAbove")) continue;
+                foreach (var call in root.Value.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                {
+                    var name = call.Expression.GetLastToken().ValueText;
+                    if (name != "DropBlocksAbove") continue;
+                    var method = call.Ancestors().OfType<MethodDeclarationSyntax>().First();
+                    var caller = $"{file}/{method.Identifier.ValueText}";
+                    callers.Add(caller);
+                    var height = Assert.Single(call.ArgumentList.Arguments).Expression.ToString();
+                    var before = method.DescendantNodes().OfType<InvocationExpressionSyntax>().Where(i => i.Span.End <= call.SpanStart);
+                    if (caller == "Utilities/BlockRollbackUtility.cs/RollbackBlocksFast")
+                        Assert.Contains(before, i => i.ToString() == $"WhyNotIncremental(blocksToRemove, {height})");
+                    else
+                        Assert.Contains(before, i => i.ToString().EndsWith($"SignedRequestCarry.HoldAbove({height})", StringComparison.Ordinal));
                 }
             }
-            Assert.Equal(new[] { "Program.cs", "Utilities/BlockRollbackUtility.cs", "Utilities/SnapshotRestoreUtility.cs" }, removing.Distinct().OrderBy(f => f, StringComparer.Ordinal));
+
+            // All three routes share the delete. Count each call, including a second one in the same file.
+            Assert.Equal(new[] { "Utilities/BlockRollbackUtility.cs/DropBlocksAbove" }, directDeletes);
+            Assert.Equal(new[]
+            {
+                "Program.cs/RevertAndRebuild",
+                "Utilities/BlockRollbackUtility.cs/RollbackBlocksFast",
+                "Utilities/SnapshotRestoreUtility.cs/RestoreCoreAsync"
+            }, callers.OrderBy(f => f, StringComparer.Ordinal));
         }
 
         private static string SourceRoot([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") => Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;
