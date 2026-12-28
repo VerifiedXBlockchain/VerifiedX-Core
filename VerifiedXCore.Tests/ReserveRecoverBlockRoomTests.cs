@@ -1513,10 +1513,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Token transfers that fail their full check for a reason the precheck does not know, older than an ordinary payment and
-        /// more than the block's 25 full checks: transfers of a token whose key is revealed (their Data an object, as the
-        /// wallet builds it), or with Data the transfer cannot read (an array). They use the rest lane's checks and what the
-        /// other lanes left; the payment is checked in its own lane's part and proposed, and the transfers not reached wait.
+        /// The payment is always checked and proposed. The transfers of a token whose
+        /// key was revealed leave before any full checks. An unreadable transfer still
+        /// needs its full check, so the rows beyond the limit must wait.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -1548,7 +1547,8 @@ namespace VerifiedXCore.Tests
                     return TokenCall(sender, token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i, asArray: unreadable);
                 }).ToList();
                 var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
-                Assert.All(group, tx => Assert.Null(precheck.DeadReason(tx))); // a reason the precheck does not know
+                if (unreadable) Assert.All(group, tx => Assert.Null(precheck.DeadReason(tx)));
+                else Assert.All(group, tx => Assert.Equal("the token key is revealed", precheck.DeadReason(tx)));
                 var refusal = (await TransactionValidatorService.VerifyTX(group[0])).Item2;
                 Assert.Contains(unreadable ? "could not be parsed" : "Key has been revealed", refusal, StringComparison.OrdinalIgnoreCase);
                 foreach (var tx in group) Pooled(tx);
@@ -1561,12 +1561,12 @@ namespace VerifiedXCore.Tests
 
                 Assert.Contains(chosen, x => x.Hash == payment.Hash);
                 Assert.Contains(payment.Hash, checkedInFull);
-                Assert.Equal(24, group.Count(t => checkedInFull.Contains(t.Hash)));
-                Assert.Equal(6, group.Count(InPool));
+                Assert.Equal(unreadable ? 24 : 0, group.Count(t => checkedInFull.Contains(t.Hash)));
+                Assert.Equal(unreadable ? 6 : 0, group.Count(InPool));
                 Assert.All(group, t =>
                 {
                     Assert.DoesNotContain(chosen, x => x.Hash == t.Hash);
-                    Assert.Equal(!checkedInFull.Contains(t.Hash), InPool(t));
+                    Assert.Equal(unreadable && !checkedInFull.Contains(t.Hash), InPool(t));
                 });
             }
             finally
@@ -1584,9 +1584,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Each lane has its own part of the proposal's time: a Recover() whose full check takes all of it ends the priority lane,
-        /// not the proposal. The payments are still checked in their own part, and take their part of the room; with time left
-        /// once each lane had its part, they take the rest of the room too.
+        /// A recovery taking the proposal's ordinary check time leaves the payments
+        /// their part and the room that the other lanes did not use. All thirty fit
+        /// before the absolute deadline, more than fit in the payment part alone.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -1617,7 +1617,8 @@ namespace VerifiedXCore.Tests
 
                 var hashes = chosen.Select(x => x.Hash).ToHashSet();
                 Assert.Contains(owners.Hash, hashes);
-                Assert.Equal(slow ? inTheirPart : payments.Count, payments.Count(p => hashes.Contains(p.Hash)));
+                Assert.Equal(slow ? MempoolSizeUtility.ProposalTimeMs : 0L, clock);
+                Assert.All(payments, payment => Assert.Contains(payment.Hash, hashes));
             }
             finally
             {
