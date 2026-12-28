@@ -1290,7 +1290,7 @@ namespace VerifiedXCore.Data
             var removalsDeadline = proposalStarted + MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs;
             var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
             budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
-            var precheck = new ProposalPrecheck(proposedHeight);
+            var precheck = new ProposalPrecheck(proposedHeight, memPoolTxList);
             var receipts = new VerifiedXCore.Bitcoin.Services.ProposalReceipts(MempoolSizeUtility.ProposalTimeMs / 8);
             // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
             // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).
@@ -1336,6 +1336,10 @@ namespace VerifiedXCore.Data
                     lastDeadReason = dead; // logged as it is removed (RemoveDead)
                     return ProposalPrecheck.Verdict.Dead;
                 }
+                // The committed locks alone leave no room. Retain this row for a later block just as the full check does.
+                if (judgeDeath && tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && facts.BridgeData is { Sats: > 0 } pending
+                    && VerifiedXCore.Bitcoin.Services.BridgeLockCeiling.Refusal(pending.Sats, proposedHeight) != null)
+                    return ProposalPrecheck.Verdict.Waits;
                 if (SameBlockDebitGuard.TouchesEntryARecoverLeaves(tx, leaving, proposedHeight, facts.Debits, facts.TokenCredit, creditRead: true))
                     return ProposalPrecheck.Verdict.Waits; // a Recover() taken names the token entry it debits or credits
                 if (contractReads.Leaves(tx))
@@ -1678,7 +1682,7 @@ namespace VerifiedXCore.Data
                     }
                     Recount();
                     var checkedMs = ProposalMilliseconds() - started;
-                    budget.Took(lane, checkedMs);
+                    budget.TookCandidate(lane, checkedMs);
                     if (ahead) budget.TookAhead(checkedMs, checkedInFull: true);
                     time?.Took(tx, facts, checkedMs);
                 }

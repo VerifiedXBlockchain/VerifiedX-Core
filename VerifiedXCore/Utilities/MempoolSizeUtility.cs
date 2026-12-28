@@ -490,10 +490,15 @@ namespace VerifiedXCore.Utilities
                 foreach (var lane in Lanes) Took(lane, Math.Min(PartOf(Math.Max(0, ms), lane), PartOf(ProposalTimeMs, lane) / 2));
             }
 
+            /// <summary>A single check can run longer than a lane. Only one turn comes out of shared time.
+            /// ProposalCheckTime charges the kind in full and PastTheChecksDeadline still counts every millisecond.</summary>
+            internal void TookCandidate(Lane lane, long ms) =>
+                Took(lane, Math.Min(ms, Math.Max(1, PartOf(ProposalTimeMs, lane) / 8)));
+
             /// <summary>Time a lane spent on a precheck that led to no full check, or on removing a candidate found dead.</summary>
             public void TookWithoutACheck(Lane lane, long ms)
             {
-                Took(lane, ms);
+                TookCandidate(lane, ms);
                 _deadMs[(int)lane] += Math.Max(0, ms);
             }
             public void Add(Lane lane, long size, bool beforeTheParts = false, bool aheadOfRecovers = false)

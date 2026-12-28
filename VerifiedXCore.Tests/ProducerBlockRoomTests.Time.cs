@@ -12,6 +12,56 @@ namespace VerifiedXCore.Tests
 {
     public partial class ProducerBlockRoomTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneLongCheck_LeavesTheOtherKindsAndTheRemainingPaymentsTheirTurns(bool atDeadline)
+        {
+            var prior = MempoolSizeUtility.BlockTimeForProposals;
+            try
+            {
+                await Start();
+                MempoolSizeUtility.BlockTimeForProposals = () => 12_000;
+                MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 16;
+                var payments = await Payments(9); // eight fit their own part, the last uses shared time
+                var first = AMintAt(10M);
+                var another = AMintAt(1M);
+                var reserve = AReserveRowWithNoData(Now - 20);
+                var token = TokenUid(37);
+                Token(token);
+                var transfer = Transfer(Holder(token), token, AKey().Address, Now - 5);
+                foreach (var row in new[] { first, another, reserve, transfer })
+                    Assert.True(await PeerTakes(row));
+
+                var deadline = MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.RemovalMsPerBlock - MempoolSizeUtility.ClosingPassesMs;
+                var elapsed = 0L;
+                var checkedRows = new List<string>();
+                TransactionData.ProposalMilliseconds = () => elapsed;
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    checkedRows.Add(tx.Hash);
+                    if (tx.Hash == first.Hash)
+                        elapsed += atDeadline ? deadline : MempoolSizeUtility.ProposalTimeMs + 1;
+                };
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+                Assert.Equal(first.Hash, checkedRows[8]);
+                if (atDeadline)
+                {
+                    Assert.Equal(9, checkedRows.Count);
+                    return;
+                }
+                Assert.All(payments, p => Assert.Contains(p.Hash, chosen));
+                foreach (var row in new[] { first, reserve, transfer, another }) Assert.Contains(row.Hash, chosen);
+                Assert.True(checkedRows.IndexOf(reserve.Hash) < checkedRows.IndexOf(another.Hash));
+                Assert.True(checkedRows.IndexOf(transfer.Hash) < checkedRows.IndexOf(another.Hash));
+            }
+            finally
+            {
+                MempoolSizeUtility.BlockTimeForProposals = prior;
+                RestoreLanes();
+            }
+        }
+
         // A larger reader has first use of shared room. When the other lanes leave too
         // little for it, a smaller reader can still use the space in the same proposal.
         [Theory]
