@@ -414,12 +414,28 @@ namespace VerifiedXCore.Tests
             var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
             Assert.NotNull(await Sign(next));
             var previous = SigningRecord.DurableForTests;
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "repeat.log");
             try
             {
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
                 SigningRecord.DurableForTests = () => false;
                 Assert.Null(await Sign(next));
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.DoesNotContain("double-sign", message);
+                Assert.Contains("could not persist the signing record", message);
             }
-            finally { SigningRecord.DurableForTests = previous; }
+            finally
+            {
+                SigningRecord.DurableForTests = previous;
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+            }
             Assert.NotNull(await Sign(next));
         }
     }

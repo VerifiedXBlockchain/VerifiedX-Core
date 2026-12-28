@@ -206,9 +206,9 @@ namespace VerifiedXCore.Services
 
                 var genesis = CasterMembershipStore.BuildGenesisRecord(AgreedHeight + CasterMembershipStore.GenesisBoundaryMargin);
 
-                if (!CasterMembershipStore.TryMarkSigned(0, genesis.RecordHash, genesis.RecordHash /* genesis identity stays the full hash */, genesis.EffectiveFromHeight))
+                if (CasterMembershipStore.SigningRefusal(0, genesis.RecordHash, genesis.RecordHash /* genesis identity stays the full hash */, genesis.EffectiveFromHeight) is { } signingRefusal)
                 {
-                    CasterLogUtility.Log("MEMBERSHIP: refusing genesis — already signed a DIFFERENT record at seq 0.", "MEMBERSHIP");
+                    CasterLogUtility.Log($"MEMBERSHIP: refused genesis at seq 0 — {signingRefusal}.", "MEMBERSHIP");
                     return;
                 }
 

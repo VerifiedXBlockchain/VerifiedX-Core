@@ -1311,24 +1311,28 @@ namespace VerifiedXCore.Services
         /// <param name="prevRecordHash">The predecessor the candidate extends, for a seed reset: from
         /// <see cref="Globals.MembershipUncarriedReplaceHeight"/> a mark on a record no block carried is released for a reset
         /// that extends the chain's record while the chain is stalled (<see cref="IsUncarriedMark"/>).</param>
-        public static bool TryMarkSigned(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null)
+        public static bool TryMarkSigned(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null) =>
+            SigningRefusal(seq, recordHash, setHash, effectiveFromHeight, prevRecordHash) == null;
+
+        internal static string? SigningRefusal(long seq, string recordHash, string setHash, long effectiveFromHeight, string? prevRecordHash = null)
         {
+            const string notStored = "could not persist the signing record";
             lock (Mut)
             {
                 var col = MarkerCollection();
-                if (col == null) return false;
+                if (col == null) return notStored;
                 var existing = col.FindById(seq);
                 switch (EvaluateSignedMarker(existing, recordHash, setHash))
                 {
                     case SignedMarkDecision.Insert:
                         col.Insert(seq, new SignedSeqMarker { Id = seq, RecordHash = recordHash, SetHash = setHash, SignedAt = NowUnix(), EffectiveFromHeight = effectiveFromHeight });
-                        return SigningRecord.Durable();
+                        return SigningRecord.Durable() ? null : notStored;
                     case SignedMarkDecision.Idempotent:
-                        return SigningRecord.Durable();
+                        return SigningRecord.Durable() ? null : notStored;
                     case SignedMarkDecision.SameSetRefresh:
                         existing!.RecordHash = recordHash;
                         existing.EffectiveFromHeight = Math.Max(existing.EffectiveFromHeight, effectiveFromHeight);
-                        return col.Update(seq, existing) && SigningRecord.Durable();
+                        return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
                     case SignedMarkDecision.LegacyUpgrade:
                         CasterLogUtility.Log(
                             $"MEMBERSHIP: legacy signed-seq marker at seq {seq} ({existing!.RecordHash[..Math.Min(16, existing.RecordHash.Length)]}…) carries no set identity — upgraded to the current request's caster set (one-time migration).",
@@ -1336,7 +1340,7 @@ namespace VerifiedXCore.Services
                         existing.RecordHash = recordHash;
                         existing.SetHash = setHash;
                         existing.EffectiveFromHeight = effectiveFromHeight;
-                        return col.Update(seq, existing) && SigningRecord.Durable();
+                        return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
                     default:
                         // A mark for a DIFFERENT set at this seq refuses us, until nothing can append the
                         // candidate it marks (its effective height is behind the tip): then it is an aborted
@@ -1350,9 +1354,9 @@ namespace VerifiedXCore.Services
                             existing.SetHash = setHash;
                             existing.SignedAt = NowUnix();
                             existing.EffectiveFromHeight = effectiveFromHeight;
-                            return col.Update(seq, existing) && SigningRecord.Durable();
+                            return col.Update(seq, existing) && SigningRecord.Durable() ? null : notStored;
                         }
-                        return false;
+                        return "already signed a different caster set";
                 }
             }
         }
