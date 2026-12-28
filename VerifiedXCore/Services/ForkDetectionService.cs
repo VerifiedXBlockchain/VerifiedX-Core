@@ -483,7 +483,7 @@ namespace VerifiedXCore.Services
         private static string Short(string? hash) => string.IsNullOrEmpty(hash) ? "" : hash[..Math.Min(12, hash.Length)];
 
         private static string? LocalHashAt(long h)
-            => h == Globals.LastBlock.Height ? Globals.LastBlock.Hash : BlockchainData.GetBlockByHeight(h)?.Hash;
+            => h == Globals.LastBlock.Height ? Globals.LastBlock.Hash : BlockchainData.StoredBlockHashAt(h);
 
         /// <summary>
         /// The peers whose vote counts as a caster's. In the record era only committee members do: at the mainnet fork

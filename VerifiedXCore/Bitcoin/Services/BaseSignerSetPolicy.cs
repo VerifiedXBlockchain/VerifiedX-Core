@@ -74,11 +74,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static Plan? ForEpoch(long epochHeight, IEnumerable<string> contractValidators)
         {
-            var block = BlockchainData.GetBlockByHeight(epochHeight);
-            if (block == null || string.IsNullOrEmpty(block.Hash)) return null;
+            var blockHash = BlockchainData.StoredBlockHashAt(epochHeight);
+            if (string.IsNullOrEmpty(blockHash)) return null;
             var registered = VBTCValidatorRegistry.FundedOnly(VBTCValidatorRegistry.GetActiveValidatorsAt(epochHeight).Where(v => !v.IsS3C))
                 .Select(v => BaseAddressOf(v.FrostPublicKey));
-            var kept = VBTCValidatorRegistry.FundedOnly(SeenAt(epochHeight, block.Hash)).Select(v => BaseAddressOf(v.FrostPublicKey));
+            var kept = VBTCValidatorRegistry.FundedOnly(SeenAt(epochHeight, blockHash)).Select(v => BaseAddressOf(v.FrostPublicKey));
             // Ranked by what the boundary block gives as a seed: from the VRF height its mix, which its producer cannot choose.
             var seed = VerifiedXCore.Utilities.VrfSeed.SeedMaterialAt(epochHeight);
             return seed == null ? null : Compute(epochHeight, seed, registered, kept, contractValidators);
@@ -921,7 +921,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (tip < 0) return new RemovalLiveness(new HashSet<string>(), casters);
             // One scan per tip block (a tip with no committed block to key on is scanned each time); the balance is read
             // each time, as committed state holds it now.
-            var hash = BlockchainData.GetBlockByHeight(tip)?.Hash ?? "";
+            var hash = BlockchainData.StoredBlockHashAt(tip) ?? "";
             List<Models.VBTCValidator> seen;
             if (hash.Length > 0 && _seenForRemoval is { } known && known.Height == tip && known.Hash == hash) seen = known.Seen;
             else
@@ -989,7 +989,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // Memoized by the tip's hash: the validator API, the veto pass and the sync read it every request and every minute,
             // and once a bond is slashed each read walks every bond and the contact window. A new tip or a rollback changes the
             // key; so does the burn height.
-            var key = BlockchainData.GetBlockByHeight(tip)?.Hash is { Length: > 0 } hash
+            var key = BlockchainData.StoredBlockHashAt(tip) is { Length: > 0 } hash
                 ? $"{tip}|{hash}|{Globals.LastBlock?.Height}|{Globals.LastBlock?.Hash}|{Globals.SlashBurnHeight}" : null;
             if (key != null && _ejections is { } known && known.Key == key) return known.Ejected;
             System.Threading.Interlocked.Increment(ref _ejectionScans[0]);
@@ -1059,7 +1059,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static string SlashedBaseAddressOf(string address, long slashedAt)
         {
-            var hash = BlockchainData.GetBlockByHeight(slashedAt)?.Hash;
+            var hash = BlockchainData.StoredBlockHashAt(slashedAt);
             if (string.IsNullOrEmpty(hash)) return "";
             if (VerifiedXCore.Services.ValidatorSeats.Row(address) is { } row) FindOwnKeys(new[] { row });
             if (_ownKeys.TryGetValue(address, out var own)) return BaseAddressOf(own).ToLowerInvariant();
@@ -1132,7 +1132,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private static bool CertifiedAbove(long height, long tip)
         {
             if (_certifiedAbove.TryGetValue(height, out var found) && found.Height <= tip
-                && BlockchainData.GetBlockByHeight(found.Height)?.Hash is { } hash && hash == found.Hash)
+                && BlockchainData.StoredBlockHashAt(found.Height) is { } hash && hash == found.Hash)
                 return true;
             for (var h = height + 1; h <= Math.Min(tip, height + CertifiedSearchBlocks); h++)
             {

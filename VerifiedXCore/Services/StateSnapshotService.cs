@@ -220,8 +220,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                var anchor = BlockchainData.GetBlockByHeight(slot.Height);
-                return anchor != null && anchor.Hash == slot.BlockHash;
+                return BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
             }
             catch (Exception ex)
             {
@@ -428,7 +427,7 @@ namespace VerifiedXCore.Services
                 var anchorHash = blockHash;
                 if (anchorHash == null)
                 {
-                    try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
                 PruneTombstones();
@@ -564,7 +563,7 @@ namespace VerifiedXCore.Services
                 var anchorHash = blockHash;
                 if (anchorHash == null)
                 {
-                    try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
 
@@ -778,7 +777,7 @@ namespace VerifiedXCore.Services
             var anchorHash = blockHash;
             if (anchorHash == null)
             {
-                try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
             }
             MarkSlot(slot, RebuildOverlapped(height, rebuild.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
             PruneTombstones();
