@@ -653,8 +653,10 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
         /// One refused in the pass uses its sender's allowance up for all that was read for it, also what no rule counts for a block: here
         /// whether the contract it names is a vault.
         /// </summary>
-        [Fact]
-        public async Task OneRefusedInThePass_IsChargedForReadsNoRuleCounts()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneRefusedInThePass_IsChargedForReadsNoRuleCounts(bool hasBalance)
         {
             await Start();
             Globals.PathAuditRulesHeight = 1;
@@ -662,6 +664,13 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             var uid = NewUid();
             var body = Padded(Plain(uid, owner), 400_000);
             Stored(uid, body, owner);
+            if (hasBalance)
+            {
+                // Let the full check reach the same plain contract and read its code.
+                var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+                state.SCStateTreiTokenizationTXes = new() { new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = stranger.Address, Amount = 0.0003M } };
+                SmartContractStateTrei.UpdateSmartContract(state);
+            }
             long once;
             using (var budget = ContractReadBudget.Begin())
             {
@@ -676,8 +685,18 @@ function NftMain(q : string) : string {{ if q == ""getroyaltydata"" {{ return ""
             }, stranger);
             refused.TransactionRating = TransactionRating.A;
             TransactionData.GetPool().InsertSafe(refused);                                                          // as when it was a vault to the node that took it
+            var reason = new ProposalPrecheck(Tip + 1).DeadReason(refused);
             var reads = CountReads();
             Assert.Empty(await Chosen());
+            Assert.False(Pooled(refused));
+            if (!hasBalance)
+            {
+                Assert.Equal("its sender's vBTC balance does not cover the debit", reason);
+                Assert.Equal(0, reads.Values.Sum());
+                Assert.Equal(0, ContractAdmissionReads.UnitsOf(stranger.Address));
+                return;
+            }
+            Assert.Null(reason);
             Assert.Equal(2, reads.Values.Sum());
             Assert.True(ContractAdmissionReads.UnitsOf(stranger.Address) >= 2 * once, $"{ContractAdmissionReads.UnitsOf(stranger.Address)}, one read {once}");
         }
