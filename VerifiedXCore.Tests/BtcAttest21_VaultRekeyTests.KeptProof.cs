@@ -41,12 +41,12 @@ namespace VerifiedXCore.Tests
         /// <summary>The text of a proof with white space, which Base64 skips: longer than any ceremony writes it.</summary>
         private static string Spaced(FrostDkgAttestation.Proof proof) => FrostDkgAttestation.Encode(proof) + new string(' ', FrostDkgAttestation.MostProofChars(proof.Participants.Count));
 
-        private VfxTx CreationWith(FrostDkgAttestation.Proof proof, string text) => SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_CONTRACT_CREATE, new[]
+        private VfxTx CreationWith(FrostDkgAttestation.Proof proof, string text, bool isS3C = false) => SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_CONTRACT_CREATE, new[]
         {
             new
             {
                 Function = "Mint()", ContractUID = proof.ContractUID, MD5List = "NA",
-                Data = VbtcTestContracts.VaultContractData(proof.ContractUID, Minter.Address, proof.TaprootAddress, proof.GroupPublicKey, snapshot: proof.Participants, dkgProof: text),
+                Data = VbtcTestContracts.VaultContractData(proof.ContractUID, Minter.Address, proof.TaprootAddress, proof.GroupPublicKey, isS3C, proof.Participants, dkgProof: text),
             },
         });
 
@@ -102,7 +102,6 @@ namespace VerifiedXCore.Tests
             try
             {
                 await Start();
-                await BondsAndHoldsStart();
                 var vaults = Enumerable.Range(0, 30).Select(_ => CeremonyOf(Signers)).ToList();
                 foreach (var proof in vaults)
                     proof.Round1Proofs = Enumerable.Range(0, FrostDkgAttestation.MaxParticipants + 1).ToDictionary(i => $"xNotAParticipantOfIt{i:D44}", _ => Possession('\u0001'));
@@ -139,14 +138,10 @@ namespace VerifiedXCore.Tests
             made.Round1Proofs = made.Participants.ToDictionary(p => p, p => FrostDkgAttestation.SignPossession(
                 $"{{\"coefficients\":[\"{Convert.ToHexString(secrets[p].ToBytes())}\"]}}", made.ContractUID, Minter.Address, made.GroupPublicKey)!);
 
-            await Apply(Tip + 1, CreationWith(made, Spaced(made)));
+            await Apply(Tip + 1, CreationWith(made, Spaced(made), isS3C));
             var kept = VBTCChainView.GetVault(made.ContractUID)!.Feature;
             Assert.Equal(FrostDkgAttestation.Encode(made), kept.DKGProof);
-            kept = new TokenizationV2Feature
-            {
-                DKGProof = kept.DKGProof, DepositAddress = kept.DepositAddress, FrostGroupPublicKey = kept.FrostGroupPublicKey,
-                ValidatorAddressesSnapshot = kept.ValidatorAddressesSnapshot, IsS3C = isS3C,
-            };
+            Assert.Equal(isS3C, kept.IsS3C);
             Assert.Null(FrostDkgAttestation.Validate(kept, made.ContractUID, Minter.Address, () => Active(holders, isS3C), requireKeyPackageHash: true, requireKeyPossession: true));
         }
 
