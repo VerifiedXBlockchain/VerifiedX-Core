@@ -133,6 +133,9 @@ namespace VerifiedXCore.Data
             if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request
                 && _requestKeys.ReuseError(tx.FromAddress, request.Id, request.Vaults, tx.Hash, _height) is { } reused)
                 return reused;
+            if (facts.WithdrawalKey is { } pending && _height < Globals.VbtcWithdrawalConcurrencyHeight
+                && EarlyWithdrawalBlocked(tx, facts, pending.Vaults))
+                return "a withdrawal is already in progress or its requester is still in cooldown";
             if (facts.Completion is { Vault: { Length: > 0 } vault, Hash: { Length: > 0 } hash })
             {
                 // A missing row still goes through verification, which also reports the store gap.
@@ -150,7 +153,7 @@ namespace VerifiedXCore.Data
                     _lockRefusals[uid] = reason = _signing.Refusal(uid) ?? BtcVaultKeys.BridgeLockKeyRefusal(uid, _height);
                 if (reason != null) return reason;
             }
-            if (CreditRefused(facts)) return "the vault has no room for another holder";
+            if (CreditRefused(tx, facts)) return "the vault has no room for another holder";
             if (ExceedsVaultBalance(tx, facts))
                 return "its sender's vBTC balance does not cover the debit";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
@@ -242,6 +245,25 @@ namespace VerifiedXCore.Data
             return false;
         }
 
+        private readonly Dictionary<string, bool> _inProgress = new(StringComparer.Ordinal);
+
+        private bool EarlyWithdrawalBlocked(Transaction tx, CandidateFacts facts, string[] vaults)
+        {
+            // Earlier blocks can read a local-only request or use a different gate for
+            // a multi-input request. Leave both cases to verification.
+            var gate = Bitcoin.Services.VBTCService.WithdrawalGateHeight(_height);
+            if (gate < Globals.V2WithdrawalExpiryFixHeight || (facts.Dispatched.Function != "VBTCWithdrawalRequest()"
+                && (facts.Dispatched.Function != Bitcoin.Services.VBTCService.MultiWithdrawalFunction || gate != _height))) return false;
+            foreach (var requested in vaults)
+            {
+                if (string.IsNullOrEmpty(requested)) continue;
+                if (!_inProgress.TryGetValue(requested, out var active))
+                    _inProgress[requested] = active = Bitcoin.Models.VBTCWithdrawalRequest.HasActiveContractRequest(requested, gate, includeLocalOnlyRows: false);
+                if (active || Bitcoin.Models.VBTCWithdrawalRequest.IsRequestorInRepeatCooldown(tx.FromAddress, requested, gate)) return true;
+            }
+            return false;
+        }
+
         private BtcVaultKeys.CannotSignAt? _signing;
         private readonly Dictionary<string, string?> _lockRefusals = new(StringComparer.Ordinal);
         private readonly IEnumerable<Transaction>? _pool;
@@ -282,7 +304,7 @@ namespace VerifiedXCore.Data
             return watched;
         }
 
-        private bool CreditRefused(CandidateFacts facts)
+        private bool CreditRefused(Transaction tx, CandidateFacts facts)
         {
             foreach (var (uid, recipient) in facts.Credits)
             {
@@ -291,7 +313,7 @@ namespace VerifiedXCore.Data
                     || vault.Owner == recipient || !Watched(uid)) continue;
                 if (!vault.Moved)
                 {
-                    var ledger = EmbeddedLedger(uid, recipient);
+                    var ledger = EmbeddedLedger(uid, recipient, tx.FromAddress);
                     if (ledger != null && ledger.Holders >= BtcVaultLedger.HolderLimit
                         && ledger.Balances.TryGetValue(recipient, out var holder) && !holder.Named) return true;
                     continue;
@@ -305,13 +327,14 @@ namespace VerifiedXCore.Data
             return false;
         }
 
-        private VaultLedgerStore.ProposalLedger? EmbeddedLedger(string uid, string holder)
+        private VaultLedgerStore.ProposalLedger? EmbeddedLedger(string uid, string holder, string? sender = null)
         {
             if (_balances.TryGetValue(uid, out var ledger)) return ledger;
             _balances[uid] = null; // a failed read or sum leaves this vault to the full check
             _asked ??= AskedBalances();
             if (!_asked.Remove(uid, out var holders)) holders = new(StringComparer.Ordinal);
             holders.Add(holder);
+            if (!string.IsNullOrEmpty(sender)) holders.Add(sender);
             return _balances[uid] = VaultLedgerStore.ProposalBalances(uid, _references[uid].Fields!.Owner, holders, Watched(uid));
         }
 

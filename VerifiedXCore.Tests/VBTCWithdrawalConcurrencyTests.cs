@@ -337,7 +337,9 @@ namespace VerifiedXCore.Tests
             SeedContract("conc:shared", ("+", Requestor, 0.001M), ("+", OtherHolder, 0.001M));
             SeedOpenRequest("conc:shared", OtherHolder, "otherholderhash");
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(SingleRequest("conc:shared", 0.0008M, 30));
+            var request = SingleRequest("conc:shared", 0.0008M, 30);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(request);
+            Assert.Null(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(request));
 
             Assert.True(ok, message);
         }
@@ -350,7 +352,9 @@ namespace VerifiedXCore.Tests
             SeedContract("conc:legacyshared", ("+", Requestor, 0.001M), ("+", OtherHolder, 0.001M));
             SeedOpenRequest("conc:legacyshared", OtherHolder, "legacyotherhash");
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(SingleRequest("conc:legacyshared", 0.0008M, 30));
+            var request = SingleRequest("conc:legacyshared", 0.0008M, 30);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(request);
+            Assert.NotNull(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(request));
 
             Assert.False(ok);
             Assert.Contains("A withdrawal is already in progress", message);
@@ -396,6 +400,7 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = new Block { Height = block - 1 };
                 var (inMempool, whyMempool) = await TransactionValidatorService.VerifyTX(request);
                 var (live, whyLive) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, block);
+                Assert.Equal(live, new ProposalPrecheck(block).DeadReason(request) == null);
                 Assert.True(live == fromTheGate, whyLive);
                 Assert.True(inMempool == live, $"mempool {inMempool} ({whyMempool}), block {live} ({whyLive})");
                 if (!live) Assert.Contains("repeat-request cooldown", whyLive);
