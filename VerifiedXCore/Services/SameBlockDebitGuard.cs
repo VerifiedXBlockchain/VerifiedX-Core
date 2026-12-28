@@ -497,9 +497,10 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What judging a transaction reads from its Data, read once: its debits, whether it is a reserve's Recover() or
         /// Register(), a pool unlock's shares, whether it is a vBTC transfer. Each is read as <see cref="Register"/> reads
-        /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain.
+        /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain, and for most kinds longer
+        /// (<see cref="FactsWhileItWaits"/>). <c>Reads</c> is false when what it moves could not be read.
         /// </summary>
-        internal sealed record DataFacts(List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
+        internal sealed record DataFacts(bool Reads, List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
             List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares, bool IsVbtcTransfer, List<DebitKey> Leaving)
         {
             internal static DataFacts Of(Transaction tx, long? height)
@@ -508,7 +509,8 @@ namespace VerifiedXCore.Services
                 var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     ? new List<(string, string, decimal)>()
                     : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
-                return new DataFacts(JudgedDebits(tx, height), IsReserveRecover(tx, height), SameBlockDebitGuard.IsReserveRegister(tx, height), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
+                var reads = ReadDebits(tx, height, ReadsAsJudged(height), out var debits);
+                return new DataFacts(reads, debits, IsReserveRecover(tx, height), SameBlockDebitGuard.IsReserveRegister(tx, height), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
             }
         }
 
@@ -518,6 +520,27 @@ namespace VerifiedXCore.Services
         /// for every later transaction of its sender. Node-local.
         /// </summary>
         internal static readonly Data.PerTipCache<DataFacts> WaitingFacts = new();
+
+        /// <summary>
+        /// The facts of waiting transactions that rest on their Data and on the <see cref="ReadingRules"/> alone, not on the state:
+        /// each one's Data is read once for as long as it waits. Read again for each tip, the first transaction of a sender after
+        /// every block cost what all its waiting ones carry. Bounded; one it has no room for is read once for each tip. Node-local.
+        /// </summary>
+        private static readonly Utilities.TwoGenerationCache<(string Hash, ReadingRules Rules), DataFacts> FactsWhileItWaits =
+            new(Globals.MaxMempoolEntries, 16L * 1024 * 1024, static facts => 256 + facts.Debits.Sum(d => 64L + 2L * (d.Key.ContractUid.Length + d.Key.Holder.Length)));
+
+        /// <summary>Every rule with a height that <see cref="ReadDebits"/> reads Data by outside a block: one more is named here too, or what waits across its height is judged as before it.</summary>
+        private readonly record struct ReadingRules(bool Strict, bool DatesAsText, bool RequestsDebit, bool PoolIsJudged, bool SalesAsApplied)
+        {
+            internal static ReadingRules At(long height) => new(ConsensusData.IsStrict(height), height >= Globals.DataDatesAsTextHeight,
+                Bitcoin.Models.VBTCWithdrawalRequest.EscrowAppliesTo(height), height >= Globals.PrivateTxSupplyRulesHeight, height >= Globals.SalePaymentsReadAsAppliedHeight);
+        }
+
+        /// <summary>A booking's debit depends on whether its request was refunded; every other kind's is in its Data.</summary>
+        private static bool RestsOnItsDataAlone(TransactionType type) => DebitsReadData(type) && type != TransactionType.VBTC_V2_PAYMENT_BOOKED;
+
+        /// <summary>Tests only: how often <see cref="FactsOf"/> read a waiting transaction whole.</summary>
+        internal static long WaitingReadsForTests;
 
         private static (bool Ok, string Reason) Register(Transaction tx, State state, DataFacts? facts)
         {
@@ -1046,8 +1069,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has
-        /// left the pool. Of a reserve's calls only a Recover() and a Register() are judged by their Data.
+        /// What judging a waiting transaction passed without its Data reads of it, its Data read once while it waits
+        /// (<see cref="FactsWhileItWaits"/>) or once for each tip; null when it has left the pool. Of a reserve's calls only a
+        /// Recover() and a Register() are judged by their Data.
         /// </summary>
         private static DataFacts? FactsOf(Transaction listed, State state, Func<Transaction, Transaction?> whole)
         {
@@ -1057,9 +1081,18 @@ namespace VerifiedXCore.Services
                 return DataFacts.Of(listed, state.BlockHeight);
             if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                 return known;
-            if (whole(listed) is not { } wholeRow)
-                return null;
-            var facts = DataFacts.Of(wholeRow, state.BlockHeight);
+            var key = (listed.Hash ?? "", ReadingRules.At(state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)));
+            var keeps = key.Item1.Length > 0 && RestsOnItsDataAlone(listed.TransactionType);
+            if (!keeps || !FactsWhileItWaits.TryGet(key, out var facts))
+            {
+                if (whole(listed) is not { } wholeRow)
+                    return null;
+                Interlocked.Increment(ref WaitingReadsForTests);
+                facts = DataFacts.Of(wholeRow, state.BlockHeight);
+                // One that seems to take nothing may be a fault of this node's own: it is read again at the next tip.
+                if (keeps && facts.Reads && facts.Debits.Count > 0)
+                    FactsWhileItWaits.Set(key, facts);
+            }
             WaitingFacts.Put(listed.Hash, facts, readAt);
             return facts;
         }

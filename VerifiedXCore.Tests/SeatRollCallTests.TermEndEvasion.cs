@@ -327,7 +327,7 @@ namespace VerifiedXCore.Tests
             };
             hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
             TipMade(420);
-            Assert.True(VreeElection.HoldActive(new[] { hold }, Globals.LastBlock.Height, Globals.LastBlock.Timestamp, TimeUtil.GetTime(), VreeElection.BlockAt));
+            Assert.True(VreeElection.HoldActive(new[] { hold }, Globals.LastBlock.Height, Globals.LastBlock.Timestamp, TimeUtil.GetTime(), VreeElection.TimeAt));
             DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(1, hold);
             CasterMembershipStore.InvalidateCache();
             VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);

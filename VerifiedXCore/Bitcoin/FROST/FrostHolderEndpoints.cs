@@ -370,7 +370,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 .Distinct(StringComparer.Ordinal).ToList();
             if (wanted.Count == 0) return;
             bool SinceItValidated(string holder, long said) => !unlisted.TryGetValue(holder, out var seat)
-                || said > (BlockchainData.GetBlockByHeight(seat.LastHeartbeatBlock)?.Timestamp ?? 0);
+                || said > (BlockchainData.StoredBlockTimeAt(seat.LastHeartbeatBlock) ?? 0);
             var asked = peers.OrderBy(_ => Random.Shared.Next()).Take(LookUpPeers).ToList();
             using var places = new SemaphoreSlim(LookUpsAtOnce);
             await Task.WhenAll(wanted.Select(async holder =>
