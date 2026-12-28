@@ -721,7 +721,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var units = PaymentWindowUnits(vault, budget.Height, budget.Db);
             // Above LargeUnits the vault already has its own turn. A standing mark does
             // not read this whole window and must be checked under its existing rule.
-            if (units > LargeUnits || units <= Math.Max(PinVaultCharge, reserve / 8)) return false;
+            if (units > LargeUnits || units <= PinFixCharge) return false;
             if (!budget.InRetry && startLeft < left && IsHeldVault(vault)) left = startLeft;
             return left < StartShareNow && units + PinMatchCharge + PinVaultCharge + PinTryCharge > left - reserve;
         }
