@@ -54,8 +54,9 @@ namespace VerifiedXCore.Tests
         public void Dispose() { }
 
         /// <summary>Forwards every call to the real engine; counts Query and the documents its reader returns.</summary>
-        public class CountingEngine : DispatchProxy
+        public class CountingEngine : DispatchProxy, ILogWait
         {
+            public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
             private ILiteEngine _inner = null!;
             private CountedAttestStore _counts = null!;
 

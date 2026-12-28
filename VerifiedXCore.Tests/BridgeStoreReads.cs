@@ -116,8 +116,9 @@ namespace VerifiedXCore.Tests
                 r.Mode.StartsWith("INDEX SEEK(WithdrawalRequestHash", StringComparison.Ordinal) || r.Mode.StartsWith("INDEX SEEK(RequestInAnySpelling", StringComparison.Ordinal)),
             string.Join(Environment.NewLine, reads));
 
-        private sealed class Engine : ILiteEngine
+        private sealed class Engine : ILiteEngine, ILogWait
         {
+            public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
             private readonly ILiteEngine _inner;
             private readonly BridgeStoreReads _owner;
             public Engine(ILiteEngine inner, BridgeStoreReads owner) { _inner = inner; _owner = owner; }
