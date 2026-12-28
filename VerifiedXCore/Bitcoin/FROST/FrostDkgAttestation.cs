@@ -502,6 +502,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // One more than the most is still too many to who counts them; a name or a value cut is still none that a ceremony has.
             const int most = MaxParticipants + 1, name = 64, value = 256, signature = 512;
             static string Cut(string? s, int length) => VerifiedXCore.Models.TokenAccount.Cut(s!, length);
+            var participants = (proof.Participants ?? new()).Take(most).Where(p => p?.Length <= name).ToHashSet(StringComparer.Ordinal);
             return Encode(new Proof
             {
                 ProofType = Cut(proof.ProofType, name), ContractUID = Cut(proof.ContractUID, value), GroupPublicKey = Cut(proof.GroupPublicKey, value),
@@ -511,11 +512,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 Attestations = proof.Attestations?.Take(most).Select(a => a == null ? a! : new Attestation
                 {
                     ValidatorAddress = Cut(a.ValidatorAddress, name),
-                    Signature = a.Signature?.Length > signature ? Cut(string.Concat(a.Signature.Where(c => !char.IsWhiteSpace(c))), signature) : a.Signature!,
+                    Signature = a.Signature == null ? null! : Cut(string.Concat(a.Signature.Where(c => !char.IsWhiteSpace(c))), signature),
                 }).ToList()!,
                 PublicKeyPackageHash = Cut(proof.PublicKeyPackageHash, value),
-                Round1Proofs = proof.Round1Proofs?.Where(r => r.Key.Length <= name && r.Value is { ConstantTerm.Length: 66, PossessionSignature.Length: 128 })
-                    .Take(most).ToDictionary(r => r.Key, r => r.Value),
+                // A ceremony writes one for each participant, in hex: any other entry is left out.
+                Round1Proofs = proof.Round1Proofs?.Where(r => participants.Contains(r.Key) && r.Value is { ConstantTerm.Length: 66, PossessionSignature.Length: 128 }
+                    && r.Value.ConstantTerm.All(Uri.IsHexDigit) && r.Value.PossessionSignature.All(Uri.IsHexDigit)).ToDictionary(r => r.Key, r => r.Value),
             });
         }
 
