@@ -203,6 +203,36 @@ namespace VerifiedXCore.Tests
             Assert.Single(index.Listing["openFirst"]);
         }
 
+        [Fact]
+        public void ContractHoldersJoinTheRecordedRangesAtTheKeysOriginalPosition()
+        {
+            const string vault = "vContract:1";
+            Save(Key("0001", "before", 10, 40, "xBefore"));
+            Save(Key("0002", vault, 10));
+            Save(Key("0003", "after", 10, 60, "xAfter"));
+            Save(Key("0004", "overlap", 20, 30, "xBefore", "xAfter"));
+            var index = BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db);
+            Assert.Equal(40, BtcVaultKeys.FirstBlockNotListing("xAfter", 11, 40));
+
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = vault, MinterAddress = "xMinter", OwnerAddress = "xMinter",
+                ContractData = VbtcTestContracts.VaultContractData(vault, "xMinter", "bc1q0002",
+                    snapshot: new[] { "xBefore", "xAfter", "xContractOnly" }),
+            });
+            Assert.Same(index, BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db));
+            Assert.Equal(40, BtcVaultKeys.FirstBlockNotListing("xBefore", 11, 40));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xAfter", 11, 40));
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xContractOnly", 11, 40));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+
+            Retire("0002", 35);
+            Save(Key("0005", "later", 35, 65, "xContractOnly"));
+            Assert.Equal(66, BtcVaultKeys.FirstBlockNotListing("xContractOnly", 11, 100));
+            Assert.Equal(61, BtcVaultKeys.FirstBlockNotListing("xAfter", 11, 100));
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+        }
+
         private static string? DueByScan(string uid)
         {
             var hex = uid.Substring(0, 32).ToLowerInvariant();

@@ -663,14 +663,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             internal Dictionary<string, ListingRange[]> Listing { get; private init; } = new(StringComparer.Ordinal);
 
-            // A key without recorded holders takes them from its contract as it stands. In that case
-            // keep the original order too, to interleave such a span at its exact place when needed.
-            private Dictionary<string, List<Span>>? _original;
+            // A first key can take its holders from a contract which changes independently of the
+            // key rows. For these reads keep the furthest recorded end at each step of the scan.
+            private Dictionary<string, List<Span>>? _prefix;
             private (VaultDepositScriptRow Key, Span Span)[] _fromContract = Array.Empty<(VaultDepositScriptRow, Span)>();
+            private int[] _contractOrder = Array.Empty<int>();
 
-            private static ListingRange[] Merge(List<Span> spans)
+            private static ListingRange[] Merge(List<Span> spans, bool keepPrefix)
             {
                 spans.Sort(Span.ByFirst);
+                if (keepPrefix)
+                {
+                    for (var i = 1; i < spans.Count; i++)
+                        if (spans[i].Last < spans[i - 1].Last)
+                            spans[i] = spans[i] with { Last = spans[i - 1].Last };
+                }
                 var ranges = new List<ListingRange>();
                 foreach (var span in spans)
                 {
@@ -692,17 +699,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (address == null) return from;
                 Listing.TryGetValue(address, out var ranges);
-                List<Span>? extra = null;
-                foreach (var (key, span) in _fromContract)
-                    if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal))
-                        (extra ??= new List<Span>()).Add(span);
-                if (extra != null)
-                {
-                    if (_original!.TryGetValue(address, out var recorded)) extra.AddRange(recorded);
-                    ranges = Merge(extra);
-                }
-                if (ranges == null) return from;
 
+                // Read the live contracts in the same order as the rows. Apply the matches in
+                // first-block order, without copying or sorting the recorded spans again.
+                bool[]? matches = null;
+                for (var i = 0; i < _fromContract.Length; i++)
+                {
+                    var (key, span) = _fromContract[i];
+                    if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal))
+                        (matches ??= new bool[_fromContract.Length])[i] = true;
+                }
+                var at = from;
+                if (matches != null)
+                {
+                    _prefix!.TryGetValue(address, out var prefix);
+                    foreach (var i in _contractOrder)
+                    {
+                        if (!matches[i]) continue;
+                        var span = _fromContract[i].Span;
+                        at = RecordedGap(ranges, at, until, prefix, span);
+                        if (at >= until || span.First > at) return at;
+                        if (span.Last == long.MaxValue) return long.MaxValue;
+                        at = Math.Max(at, span.Last + 1);
+                        if (at >= until) return until;
+                    }
+                }
+                return RecordedGap(ranges, at, until);
+            }
+
+            private static long RecordedGap(ListingRange[]? ranges, long from, long until,
+                List<Span>? prefix = null, Span before = default)
+            {
+                if (ranges == null) return from;
                 // Only the last range starting at or before 'from' can contain it.
                 int lo = 0, hi = ranges.Length;
                 while (lo < hi)
@@ -713,6 +741,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (lo == 0) return from;
                 var range = ranges[lo - 1];
+                if (prefix != null)
+                {
+                    // Stop before the contract key, even at equal first heights. An earlier
+                    // open key already ends the scan, so the merged answer applies as is.
+                    lo = 0;
+                    hi = prefix.Count;
+                    while (lo < hi)
+                    {
+                        var mid = lo + (hi - lo) / 2;
+                        if (Span.ByFirst(prefix[mid], before) < 0) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo == 0) return from;
+                    var last = prefix[lo - 1].Last;
+                    if (last != long.MaxValue)
+                        range = new ListingRange(range.First, Math.Min(range.End, last + 1), false);
+                }
                 if (until <= range.End) return until;
                 return range.Open ? long.MaxValue : Math.Max(from, range.End);
             }
@@ -768,7 +813,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
-                var fromContract = new List<(VaultDepositScriptRow, Span)>();
+                var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
                 var order = 0;
                 foreach (var key in keys)
                 {
@@ -790,9 +835,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 return new KeyHolderIndex
                 {
-                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value), StringComparer.Ordinal),
-                    _original = fromContract.Count == 0 ? null : listing,
+                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value, fromContract.Count != 0), StringComparer.Ordinal),
+                    _prefix = fromContract.Count == 0 ? null : listing,
                     _fromContract = fromContract.ToArray(),
+                    _contractOrder = Enumerable.Range(0, fromContract.Count)
+                        .OrderBy(i => fromContract[i].Span.First).ToArray(),
                     _due = due,
                     _version = version,
                 };
