@@ -171,10 +171,12 @@ namespace VerifiedXCore.Tests
             // Two touching spans and an overlap. Then a gap and a finite span that overlaps a current one.
             Save(Key("3301", "vC", 25, 50, "xA"));
             Save(Key("1101", "vA", 10, 20, "xA"));
-            Save(Key("2201", "vB", 20, 30, "xA", "xA"));
+            Save(Key("2201", "vB", 20, 30, "xA", "xB", "xA"));
             Save(Key("4401", "vD", 55, 70, "xA"));
             Save(Key("5501", "vE", 60, 0, "xA"));
             Assert.Equal(51, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+            Assert.Equal(31, BtcVaultKeys.FirstBlockNotListing("xB", 21, 100));
+            Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("xB", 11, 100));
             Assert.Equal(54, BtcVaultKeys.FirstBlockNotListing("xA", 54, 100));
             Assert.Equal(71, BtcVaultKeys.FirstBlockNotListing("xA", 61, 71));
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 61, 72));

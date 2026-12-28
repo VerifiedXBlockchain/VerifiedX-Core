@@ -671,7 +671,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private static ListingRange[] Merge(List<Span> spans, bool keepPrefix)
             {
-                spans.Sort(Span.ByFirst);
                 if (keepPrefix)
                 {
                     for (var i = 1; i < spans.Count; i++)
@@ -837,6 +836,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
+                // Sort each recorded key once, regardless of how many holders it lists. Keep
+                // references to their lists so the script rows can be released as they are read.
+                var recorded = new List<(Span Span, int Start, int End)>();
+                var holders = new List<List<Span>>();
                 var order = 0;
                 foreach (var key in keys)
                 {
@@ -849,11 +852,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         fromContract.Add((key, span));
                         continue;
                     }
-                    foreach (var holder in key.Holders.Distinct(StringComparer.Ordinal))
+                    var start = holders.Count;
+                    foreach (var holder in key.Holders)
                     {
                         if (holder == null) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
-                        spans.Add(span);
+                        holders.Add(spans);
+                    }
+                    recorded.Add((span, start, holders.Count));
+                }
+
+                recorded.Sort(static (a, b) => Span.ByFirst(a.Span, b.Span));
+                foreach (var (span, start, end) in recorded)
+                {
+                    for (var i = start; i < end; i++)
+                    {
+                        var spans = holders[i];
+                        // A repeated holder in this key already has this row at the end.
+                        if (spans.Count == 0 || spans[^1].Order != span.Order) spans.Add(span);
                     }
                 }
                 return new KeyHolderIndex
