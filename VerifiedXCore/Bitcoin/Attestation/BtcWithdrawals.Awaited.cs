@@ -140,7 +140,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return true;
         }
 
-        // The first lookup in a turn can be larger than its allowance. It must finish so a cold
+        // The first lookup in each vault's turn can be larger than its allowance. It must finish so a cold
         // start never sends the same row back to the front without an answer.
         private static bool WaitForAwaited(string vault, long height, LiteDatabase? db)
         {
@@ -150,7 +150,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var room = _chargingCloses ? CloseAllowanceNow - budget.Closes.Used
                 : Math.Min(PinRoom(budget), VaultMatchShareNow - (budget.MatchByVault?.GetValueOrDefault(vault) ?? 0));
             if (start && !_chargingCloses) room = Math.Min(room, StartShareNow - budget.StartWork);
-            var turn = (_chargingCloses, start);
+            var turn = (vault, _chargingCloses, start);
             var first = !budget.AwaitedTurns.Contains(turn);
             var complete = TryAwaited(vault, height, db, out var read, first ? long.MaxValue : Math.Max(0, room));
             if (read.Charge > 0)

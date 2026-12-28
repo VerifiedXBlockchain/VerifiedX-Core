@@ -347,7 +347,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Checking a standing mark can use the last unit for its vault. As in TryPin,
             // keep the admission decision from before that read. A held part still defers the exit.
             var triedInFull = MatchBudgeted(vfxHeight, db) && !parts.Any(p => MatchSpent(p.SmartContractUID, vfxHeight, db));
-            if (parts.Any(p => MatchHeldBack(p, vfxHeight, db)))
+            // The first vault's booking read can spend the allowance for the whole exit.
+            // Keep the admission above for every part. A missing mark or an unfinished read still holds the exit.
+            if (parts.Any(p => triedInFull ? HeldForVaultTurn(p, vfxHeight, db) : MatchHeldBack(p, vfxHeight, db)))
             {
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
