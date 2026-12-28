@@ -787,31 +787,41 @@ namespace VerifiedXCore.Tests
                 }
                 var honest = await CreateVault(Tip + 1, keyHolders: Signers);
                 await MineAndReport(Pay(honest.Script, 200_000));
-                // A vault with no kept payments whose request, behind theirs in their block, is held back there too.
                 var plain = await CreateVault(Tip + 1, keyHolders: Signers);
                 await MineAndReport(Pay(plain.Script, 200_000));
                 var plainRequest = Request(plain.Uid, 10_000, 1);
+                // The plain request fits in the reserved room. A request requiring another
+                // whole window still waits for its turn, even at a higher fee rate.
+                var later = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(later.Script, 200_000));
+                var laterRequest = Request(later.Uid, 10_000, 2);
+                KeptWideOn(later.Uid, payments * outputsEach, vaults);
+                Assert.True(1 + payments * outputsEach / BtcWithdrawals.OutputsPerUnit > BtcWithdrawals.PinFixCharge);
                 BudgetFrom(fromTheHeight, blockBudget: budget);
-                // The ten vaults' requests in one block: each vault's read spends its share, and most of their requests are held back.
-                await ValidThenApply(Next(retry: false), heavy.SelectMany(h => h.Requests).Append(plainRequest).ToArray());
-                if (fromTheHeight) Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(plainRequest, plain.Uid).WaitingReason);
+                await ValidThenApply(Next(retry: false), heavy.SelectMany(h => h.Requests).Append(laterRequest).Append(plainRequest).ToArray());
+                if (fromTheHeight)
+                {
+                    Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
+                    Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(laterRequest, later.Uid).WaitingReason);
+                }
                 var held = heavy.Sum(h => h.Requests.Count(r => Row(r, h.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
                 if (fromTheHeight) Assert.True(held > vaults * requests / 2, $"{held} of their requests held back");
                 // The next block: their held requests are tried again at its start, and another vault's withdrawal comes in it.
                 var mine = Request(honest.Uid, 10_000, 2);
                 await ValidThenApply(Next(retry: false), mine);
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, honest.Uid).State);
-                // The plain request belongs to the starting half too. Its turn may fall after the cutoff.
+                // The held vaults still get a full window, but cannot count on taking the whole half.
                 if (fromTheHeight)
                 {
-                    Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2, $"{BtcWithdrawals.StartWorkUsedForTests} counted for the held vaults");
+                    Assert.InRange(BtcWithdrawals.StartWorkUsedForTests, budget / 4L, budget / 2L);
                     // Allow one ordinary block for each older row and the intervening periodic retries.
                     var bound = held + held / (BtcAttestRules.TakeRetryBlocks - 1) + 2;
-                    for (var i = 0; i < bound && Row(plainRequest, plain.Uid).State != VaultWithdrawalState.Pinned; i++)
+                    for (var i = 0; i < bound && Row(laterRequest, later.Uid).State != VaultWithdrawalState.Pinned; i++)
                     {
-                        Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(plainRequest, plain.Uid).WaitingReason);
+                        Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(laterRequest, later.Uid).WaitingReason);
                         await Apply(Tip + 1);
                     }
+                    Assert.Equal(VaultWithdrawalState.Pinned, Row(laterRequest, later.Uid).State);
                 }
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(plainRequest, plain.Uid).State);
             }

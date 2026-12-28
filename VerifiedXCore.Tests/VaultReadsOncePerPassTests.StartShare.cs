@@ -65,7 +65,8 @@ namespace VerifiedXCore.Tests
                 if (fromTheHeight)
                 {
                     Assert.Equal(VaultWithdrawalState.Pinned, Row(fresh, other.Uid).State);
-                    Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2);
+                    // The last quarter of the start is kept for other vaults.
+                    Assert.True(BtcWithdrawals.StartWorkUsedForTests >= budget / 2 * 3 / 4);
                     Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests - BtcWithdrawals.StartWorkUsedForTests, 1L, budget / 2L);
 
                     // With no new requests all of the work must count exactly once at the start.
