@@ -810,7 +810,8 @@ namespace VerifiedXCore.Data
                         tx.ToAddress != "Reserve_Base" &&
                         tx.ToAddress != "Token_Base")
                     {
-                        var to = GetSpecificAccountStateTrei(tx.ToAddress);
+                        // From BlockWriteLimitHeight read for a payment alone: an account's row can be large, and no other type needs it or is counted for it.
+                        var to = tx.TransactionType == TransactionType.TX || block.Height < Globals.BlockWriteLimitHeight ? GetSpecificAccountStateTrei(tx.ToAddress) : null;
                         if (tx.TransactionType == TransactionType.TX)
                         {
                             if (to == null)

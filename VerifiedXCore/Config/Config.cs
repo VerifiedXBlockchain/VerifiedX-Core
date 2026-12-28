@@ -71,7 +71,6 @@ namespace VerifiedXCore.Config
         
         // HAL-19 Fix: DoS protection settings for block validation
         public int MaxBlockSizeBytes { get; set; }
-        public int BlockValidationTimeoutMs { get; set; }
 
         // Base Bridge configuration (config.txt keys)
         public string? BaseBridgeRpcUrl { get; set; }
@@ -188,7 +187,6 @@ namespace VerifiedXCore.Config
 
                 // HAL-19 Fix: Load DoS protection configuration with secure defaults
                 config.MaxBlockSizeBytes = dict.ContainsKey("MaxBlockSizeBytes") ? Convert.ToInt32(dict["MaxBlockSizeBytes"]) : 10485760; // 10MB default
-                config.BlockValidationTimeoutMs = dict.ContainsKey("BlockValidationTimeoutMs") ? Convert.ToInt32(dict["BlockValidationTimeoutMs"]) : 5000;
 
                 var rejExtList = new List<string> { ".exe", ".pif", ".application", ".gadget", ".msi", ".msp", ".com", ".scr", ".hta",
 					".cpl", ".msc", ".jar", ".bat", ".cmd", ".vb", ".vbs", ".vbe", ".js", ".jse", ".ws", ".wsf" , ".wsc", ".wsh", ".ps1",
@@ -628,7 +626,6 @@ namespace VerifiedXCore.Config
 		
 		// HAL-19 Fix: Process DoS protection configuration
 		Globals.MaxBlockSizeBytes = config.MaxBlockSizeBytes;
-	Globals.BlockValidationTimeoutMs = config.BlockValidationTimeoutMs;
 
 		// Base Bridge: apply config.txt (three providers + contract). A provider setting that is left out is noted, and
 		// filled from the network's default providers when the bridge's configuration is loaded (BaseBridgeService.LoadConfig).

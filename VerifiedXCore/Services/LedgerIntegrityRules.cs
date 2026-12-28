@@ -3125,20 +3125,24 @@ namespace VerifiedXCore.Services
         public static bool OverTransactionCap(int transactionCount, long height) =>
             height >= Globals.BlockTransactionCapHeight && transactionCount > Globals.MaxTransactionsPerBlock;
 
-        /// <summary>Whether a block with these transactions at <paramref name="height"/> carries more than a block may: transactions, or withdrawals (<see cref="BlockWithdrawalCap"/>).</summary>
+        /// <summary>
+        /// Whether a block with these transactions at <paramref name="height"/> carries more than a block may: transactions, withdrawals
+        /// (<see cref="BlockWithdrawalCap"/>), or what they make every node write (<see cref="BlockWriteLimit"/>).
+        /// </summary>
         public static bool OverTransactionCap(ICollection<Transaction> transactions, long height) =>
-            OverTransactionCap(transactions.Count, height) || BlockWithdrawalCap.Over(transactions, height);
+            OverTransactionCap(transactions.Count, height) || BlockWithdrawalCap.Over(transactions, height) || BlockWriteLimit.Over(transactions, height);
 
         /// <summary>
         /// What a producer may put after its coinbase in a block at <paramref name="height"/>: below the cap height
         /// everything, from it no more than the cap leaves room for, in the order given. The priority lane
         /// (MempoolSizeUtility.InPriorityLane) is counted first, so the cap does not cut it by where its sender sorts. A
         /// sender with a transaction cut has its later ones cut too, so no sender is left with a gap. Of withdrawals no more
-        /// than a block may carry are taken first (<see cref="BlockWithdrawalCap.Within"/>).
+        /// than a block may carry are taken first (<see cref="BlockWithdrawalCap.Within"/>), and of all no more than a block may
+        /// make the nodes write (<see cref="BlockWriteLimit.Within"/>).
         /// </summary>
         public static List<Transaction> WithinTransactionCap(List<Transaction> afterCoinbase, int alreadyInBlock, long height)
         {
-            afterCoinbase = BlockWithdrawalCap.Within(afterCoinbase, height);
+            afterCoinbase = BlockWriteLimit.Within(BlockWithdrawalCap.Within(afterCoinbase, height), height);
             var room = Math.Max(0, Globals.MaxTransactionsPerBlock - alreadyInBlock);
             if (height < Globals.BlockTransactionCapHeight || afterCoinbase.Count <= room)
                 return afterCoinbase;
