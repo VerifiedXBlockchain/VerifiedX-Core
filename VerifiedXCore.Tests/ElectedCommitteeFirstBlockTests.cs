@@ -49,6 +49,7 @@ namespace VerifiedXCore.Tests
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly Func<long, VfxBlock?> _priorBlockAt = VreeElection.BlockAt;
         private readonly Func<long, string?> _priorStoredHashAt = VreeElection.HashAt;
+        private readonly Func<long, long?> _priorTimeAt = VreeElection.TimeAt;
         private readonly List<V> _outgoing = Enumerable.Range(0, 5).Select(_ => NewKey()).ToList();
         private readonly List<V> _candidates = Enumerable.Range(0, 8).Select(_ => NewKey()).ToList();
         private CasterMembershipRecord _old = null!, _elected = null!;
@@ -77,6 +78,7 @@ namespace VerifiedXCore.Tests
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.BlockAt = _priorBlockAt;
             VreeElection.HashAt = _priorStoredHashAt;
+            VreeElection.TimeAt = _priorTimeAt;
             Globals.VrfSeedHeight = _priorSeed;
             Globals.SlashableMessageV2Height = _priorV2;
             ConsensusMessageFormatter.ForgetGenesisForTests();
@@ -135,6 +137,7 @@ namespace VerifiedXCore.Tests
             VrfSeed.BlockHashAt = h => h == tip.Height ? tip.Hash : Sha($"block-{h}");
             VreeElection.BlockAt = h => h == Globals.LastBlock.Height ? Globals.LastBlock : new VfxBlock { Height = h, Hash = VrfSeed.BlockHashAt(h)!, Timestamp = tip.Timestamp - 1_000 };
             VreeElection.HashAt = h => VreeElection.BlockAt(h)?.Hash;
+            VreeElection.TimeAt = h => VreeElection.BlockAt(h)?.Timestamp;
             VreeElection.ElectorEligible = (_, _) => true;
             var ip = 1;
             var active = _candidates.Select(v => (v, $"10.8.1.{ip++}")).Concat(Signers.Take(2).Select(v => (v, "")))

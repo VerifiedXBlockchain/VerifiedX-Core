@@ -654,6 +654,29 @@ namespace VerifiedXCore.Data
             return hash.IsString ? hash.AsString : GetBlockByHeight(height)?.Hash;
         }
 
+        /// <summary>
+        /// The time of this node's block at <paramref name="height"/>, or null when it holds none: what <c>GetBlockByHeight(height)?.Timestamp</c>
+        /// gives, read as <see cref="StoredBlockHashAt"/> reads the hash. A stored time that is missing or of another kind is read with the whole block.
+        /// </summary>
+        internal static long? StoredBlockTimeAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select("{ t: $.Timestamp }").Limit(1).ToList();
+            if (held.Count == 0) return null;
+            var time = held[0]["t"];
+            return time.IsInt64 ? time.AsInt64 : GetBlockByHeight(height)?.Timestamp;
+        }
+
+        /// <summary>
+        /// The hash of the election record this node's block at <paramref name="height"/> carries, or null when it holds none or the block carries
+        /// none: what <c>GetBlockByHeight(height)?.MembershipRecord?.RecordHash</c> gives, read as <see cref="StoredBlockHashAt"/> reads the block's own.
+        /// </summary>
+        internal static string? StoredElectionHashAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select("{ r: $.MembershipRecord.RecordHash }").Limit(1).ToList();
+            if (held.Count == 0 || held[0]["r"].IsNull) return null;
+            return held[0]["r"].IsString ? held[0]["r"].AsString : GetBlockByHeight(height)?.MembershipRecord?.RecordHash;
+        }
+
         /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
         public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
             GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
@@ -675,8 +698,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static long? PathAuditRulesBlockTime(long height, long judgedAt)
         {
-            var block = GetBlockByHeight(height);
-            if (block != null) return block.Timestamp;
+            if (StoredBlockTimeAt(height) is { } held) return held;
             if (judgedAt <= height || Globals.PathAuditRulesHeight != Globals.PathAuditRulesTimesHeight) return null;
             if (height == Globals.PathAuditRulesHeight - 1) return Globals.PathAuditRulesPriorBlockTime;
             if (height == Globals.PathAuditRulesHeight) return Globals.PathAuditRulesBlockTime;
