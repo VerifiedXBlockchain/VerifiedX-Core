@@ -1178,7 +1178,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // judges it alike; a key that fell due before the height has none kept and is not held to one. Before the
             // height it was read from this node's block store, and skipped where the node does not hold that block.
             var dueTime = vfxHeight >= Globals.RekeyDueTimeHeight ? replaced.RekeyDueSinceTimestamp
-                : VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight)?.Timestamp ?? 0;
+                : VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(replaced.RekeyDueSinceVfxHeight) ?? 0;
             // The block at RekeyDueTimeBackfillHeight gives a key that fell due before RekeyDueTimeHeight its time as the block
             // starts, after its re-keys were judged against the key as the block before left it (no time). It judges its own
             // re-keys that way in its apply too, so one it carries is applied, not passed over; the time binds from the next block.

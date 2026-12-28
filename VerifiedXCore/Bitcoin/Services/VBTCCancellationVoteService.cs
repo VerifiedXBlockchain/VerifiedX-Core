@@ -72,9 +72,9 @@ namespace VerifiedXCore.Bitcoin.Services
             while (lo <= hi)
             {
                 var mid = lo + (hi - lo) / 2;
-                var block = BlockchainData.GetBlockByHeight(mid);
-                if (block == null) { hi = mid - 1; continue; }
-                if (block.Timestamp <= timestamp) { found = mid; lo = mid + 1; }
+                var time = BlockchainData.StoredBlockTimeAt(mid);
+                if (time == null) { hi = mid - 1; continue; }
+                if (time <= timestamp) { found = mid; lo = mid + 1; }
                 else hi = mid - 1;
             }
             return found;

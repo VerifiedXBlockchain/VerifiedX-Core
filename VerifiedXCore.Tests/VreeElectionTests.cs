@@ -46,6 +46,7 @@ namespace VerifiedXCore.Tests
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly Func<long, Block?> _priorBlockAt = VreeElection.BlockAt;
         private readonly Func<long, string?> _priorStoredHashAt = VreeElection.HashAt;
+        private readonly Func<long, long?> _priorTimeAt = VreeElection.TimeAt;
         private readonly Func<(string Address, PrivateKey? Key, string PublicKey)> _priorLocalKey = VreeService.LocalKey;
         private readonly Func<string, string, Task<string?>> _priorGet = VreeService.HttpGet;
         private readonly Func<string, string, string, Task<string?>> _priorPost = VreeService.HttpPost;
@@ -88,6 +89,7 @@ namespace VerifiedXCore.Tests
             VreeElection.ElectorEligible = (a, _) => !_unaged.Contains(a);
             VreeElection.BlockAt = h => _blocks.TryGetValue(h, out var b) ? b : new Block { Height = h, Hash = VrfSeed.BlockHashAt(h), Timestamp = TimeUtil.GetTime() - 1000 };
             VreeElection.HashAt = h => VreeElection.BlockAt(h)?.Hash;
+            VreeElection.TimeAt = h => VreeElection.BlockAt(h)?.Timestamp;
             VreeService.LocalKey = () => _who.Value is { } m ? (m.Address, m.Key, m.Pub) : ("", null, "");
             VreeService.HttpGet = (_, _) => Task.FromResult<string?>(null);
             VreeService.HttpPost = (_, _, _) => Task.FromResult<string?>(null);
@@ -118,6 +120,7 @@ namespace VerifiedXCore.Tests
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.BlockAt = _priorBlockAt;
             VreeElection.HashAt = _priorStoredHashAt;
+            VreeElection.TimeAt = _priorTimeAt;
             VreeService.LocalKey = _priorLocalKey;
             VreeService.HttpGet = _priorGet;
             VreeService.HttpPost = _priorPost;
@@ -422,8 +425,8 @@ namespace VerifiedXCore.Tests
         {
             const long tipTime = 1_000_000;
             var anchor = new Block { Height = H - 3, Timestamp = tipTime - 36 };
-            Assert.True(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 500, _ => anchor));
-            Assert.False(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 600, _ => anchor));
+            Assert.True(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 500, _ => anchor.Timestamp));
+            Assert.False(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 600, _ => anchor.Timestamp));
         }
 
         [Fact]
