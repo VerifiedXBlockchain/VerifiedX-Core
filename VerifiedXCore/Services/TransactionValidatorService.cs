@@ -1490,7 +1490,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
