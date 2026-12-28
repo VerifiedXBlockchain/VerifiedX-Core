@@ -31,7 +31,8 @@ namespace VerifiedXCore.Data
 
         // Four indexes whose keys begin with the reserve. Only letters, digits and the separators, always at the same places: such
         // texts sort alike on every machine, which others do not (ChangeOrder). By the height a row last changed they would not do: a
-        // row older than that field has 0 on some nodes and its height on others. Rows that are no reserve's have no key.
+        // row older than that field has 0 on some nodes and its height on others. Rows that are no reserve's have no key. Every contract's
+        // UID has the form asked for here (LedgerIntegrityRules.ContractUids at every height; those made before that rule have it too).
         private const string IsReserve = "'^xRBX[0-9A-Za-z]{1,60}$'";
         private const string UidKey = "IIF(IS_MATCH($.SmartContractUID, '^[0-9a-f]{1,64}:[0-9]{1,20}$') = true, REPLACE($.SmartContractUID, ':', 'g'), '')";
         private static string ByUid(string whose) => $"IIF(IS_MATCH({whose}, {IsReserve}) = true, {whose} + '|' + {UidKey}, null)";
@@ -128,7 +129,8 @@ namespace VerifiedXCore.Data
                         block.Height, GetAccountStateTrei(), named, keepLocked: true);
                 }
                 catch (Exception ex) when (IsTransactionDataFault(ex)) { RecoverPartFailed(reserve, "balances", ex); }
-                new ReserveRecovery { Id = ReserveRecovery.IdOf(reserve), Reserve = reserve, Recovery = recoveryAddress, Height = block.Height, Timestamp = block.Timestamp, Open = true }.Save();
+                new ReserveRecovery { Id = ReserveRecovery.IdOf(reserve), Reserve = reserve, Recovery = recoveryAddress, Height = block.Height, Timestamp = block.Timestamp, Open = true,
+                    Drawn = BtcWithdrawals.TurnOf($"{block.Height}|{block.PrevHash}|{reserve}") }.Save();
             }
             catch (Exception ex) { NoteApplyStepFailed(block.Height, ex); } // a fault of this node's storage is flagged (fourth review, round 6)
         }
@@ -138,18 +140,16 @@ namespace VerifiedXCore.Data
         /// begun after it, however much, cannot keep it waiting. The others, and it, have the rest in an order drawn for the
         /// block, which nobody can choose a reserve's name for ahead: each an even share of what is left, and what some do not need goes to
         /// those that still have something. With so many that the least share does not reach all, the others have their turn in a
-        /// later block. A block comes to so many only (BlockWriteLimit.RecoveriesPerBlock), half of them those that have waited longest.
+        /// later block. A block comes to so many only (BlockWriteLimit.RecoveriesPerBlock), half of them those that have waited longest, and
+        /// reads no more than those (ReserveRecovery.ForABlock).
         /// </summary>
         internal static async Task StepRecoveries(Block block)
         {
             if (block.Height < Globals.BlockWriteLimitHeight) return;
             lock (_recoveriesEnded) _recoveriesEnded.Clear();
-            const int half = BlockWriteLimit.RecoveriesPerBlock / 2;
-            string Drawn(ReserveRecovery r, string what) => BtcWithdrawals.TurnOf($"{block.Height}|{block.PrevHash}|{what}|{r.Reserve}");
-            var open = ReserveRecovery.AllOpen().OrderBy(r => r.Height).ThenBy(r => Drawn(r, "among equals"), StringComparer.Ordinal).ToList();
-            var turns = open.Take(half).Concat(open.Skip(half).OrderBy(r => Drawn(r, "chosen"), StringComparer.Ordinal).Take(half))
-                .OrderBy(r => Drawn(r, "turn"), StringComparer.Ordinal).ToList();
-            if (turns.Count == 0) return;
+            var chosen = ReserveRecovery.ForABlock(BlockWriteLimit.RecoveriesPerBlock / 2, BtcWithdrawals.TurnOf($"{block.Height}|{block.PrevHash}|chosen"));
+            if (chosen.Count == 0) return;
+            var turns = chosen.OrderBy(r => BtcWithdrawals.TurnOf($"{block.Height}|{block.PrevHash}|turn|{r.Reserve}"), StringComparer.Ordinal).ToList();
             long left = BlockWriteLimit.RecoveryUnitsPerBlock;
             // All of its share, or its last. One that fails has no other turn in this block, and the others go on.
             async Task Turn(ReserveRecovery r, long share)
@@ -158,7 +158,7 @@ namespace VerifiedXCore.Data
                 catch (Exception ex) when (IsTransactionDataFault(ex)) { turns.Remove(r); RecoverPartFailed(r.Reserve, $"{r.Part} after {r.After}", ex); }
                 if (!r.Open) turns.Remove(r);
             }
-            await Turn(open[0], left / 2);
+            await Turn(chosen[0], left / 2);
             while (left > 0 && turns.Count > 0)
             {
                 var round = turns.ToList();
@@ -209,10 +209,6 @@ namespace VerifiedXCore.Data
         }
 
         // ── What waits while it goes on ──────────────────────────────────────────────────────────────────────────
-
-        /// <summary>The recoveries that go on as the payments due by <paramref name="asOf"/> settle, by their reserve.</summary>
-        private static Dictionary<string, ReserveRecovery> RecoveriesThatTake(Block? asOf) =>
-            asOf == null || asOf.Height < Globals.BlockWriteLimitHeight ? new() : ReserveRecovery.AllOpen().ToDictionary(r => r.Reserve, StringComparer.Ordinal);
 
         /// <summary>
         /// Whether the recovery takes this waiting row back, now or when it comes to it: it does not go out meanwhile. Not a VFX payment

@@ -167,12 +167,13 @@ namespace VerifiedXCore.Tests
         }
 
         private static ReserveRecovery? Open(string reserve) => ReserveRecovery.OpenOf(reserve);
+        private static List<ReserveRecovery> AllOpen() => ReserveRecovery.Rows().Find(DbQuery.EQ("Open", true)).ToList();
 
         /// <summary>The blocks until no recovery is open.</summary>
         private async Task<int> MineToTheEnd()
         {
             var blocks = 0;
-            while (ReserveRecovery.AllOpen().Count > 0) { await Mine(); Assert.InRange(++blocks, 1, 50); }
+            while (AllOpen().Count > 0) { await Mine(); Assert.InRange(++blocks, 1, 50); }
             return blocks;
         }
 
@@ -278,9 +279,9 @@ namespace VerifiedXCore.Tests
             await Mine();
             Assert.InRange(Of(Recovery) + Of(SecondRecovery), 667, 668);                                        // a block's units: half for the first drawn, the rest half each
             Assert.InRange(Of(Recovery), 166, 501);
-            while (ReserveRecovery.AllOpen().Count == 2) { Assert.InRange(ChangedAt(Globals.LastBlock.Height), 1, BlockWriteLimit.RecoveryUnitsPerBlock / 2); await Mine(); }
+            while (AllOpen().Count == 2) { Assert.InRange(ChangedAt(Globals.LastBlock.Height), 1, BlockWriteLimit.RecoveryUnitsPerBlock / 2); await Mine(); }
             Assert.Equal(800, Of(Recovery));                                                                    // done first however the draws fall
-            Assert.Equal(Second, Assert.Single(ReserveRecovery.AllOpen()).Reserve);
+            Assert.Equal(Second, Assert.Single(AllOpen()).Reserve);
             Assert.InRange(await MineToTheEnd(), 1, 5);                                                          // and all of them for the one that is left
             Assert.Equal((800, 900), (Of(Recovery), Of(SecondRecovery)));
             Assert.Equal(900, VaultLedgerStore.Entries().FindAll().Count(e => e.Address == SecondRecovery && e.Balance == 0.5M));
@@ -296,7 +297,7 @@ namespace VerifiedXCore.Tests
             _seed();
             await MineTo(Recovers - 1);
             await Mine(Enumerable.Range(0, many).Select(i => Recover(Name("xRBXm", i), Name("Rrec", i))).ToArray());
-            Assert.Equal(many, ReserveRecovery.AllOpen().Count);
+            Assert.Equal(many, AllOpen().Count);
             await Mine();
             Assert.InRange(ReserveRecovery.Rows().Count(DbQuery.EQ("LastModifiedHeight", Recovers + 1)), 11, 12);  // up to half for one, and a hundred units each
             Assert.InRange(await MineToTheEnd(), 10, 20);
@@ -332,6 +333,46 @@ namespace VerifiedXCore.Tests
             var blocks = 1;
             while (Open(Reserve) != null) { await Mine(Again()); Assert.InRange(++blocks, 1, 10); }                // three, were it alone
             Assert.Equal(1_500, SmartContractStateTrei.GetSCST()!.Count(DbQuery.EQ("OwnerAddress", Recovery)));
+        }
+
+        /// <summary>
+        /// However many recoveries wait, a block reads no more of them than it goes on with and those it chooses from: half are those
+        /// that have waited longest, the others are drawn anew for each block. Each has its turn, and none twice in a block.
+        /// </summary>
+        [Fact]
+        public async Task ABlock_ReadsFewRecoveries_HoweverManyWait()
+        {
+            const int many = 3_000, first = BlockWriteLimit.RecoveriesPerBlock / 2;
+            string Name(int i) => $"xRBXw{i:D5}{new string('1', 24)}";
+            await MineTo(Recovers - 1);
+            // Begun four a block, long before; of reserves that hold nothing.
+            ReserveRecovery.Rows().InsertBulk(Enumerable.Range(0, many).Select(i => new ReserveRecovery
+            {
+                Id = ReserveRecovery.IdOf(Name(i)), Reserve = Name(i), Recovery = Recovery, Height = i / 4, Timestamp = Time, Open = true, Drawn = BtcWithdrawals.TurnOf(Name(i)),
+            }));
+            var read = 0;
+            ReserveRecovery.RowReadForTests = () => read++;
+            try
+            {
+                List<int> Done() => ReserveRecovery.Rows().Find(DbQuery.EQ("LastModifiedHeight", Globals.LastBlock.Height)).Select(r => int.Parse(r.Reserve.Substring(5, 5))).OrderBy(i => i).ToList();
+                await Mine();
+                Assert.InRange(read, BlockWriteLimit.RecoveriesPerBlock, 5 * first);
+                var one = Done();
+                Assert.Equal(BlockWriteLimit.RecoveriesPerBlock, one.Count);
+                Assert.Equal(Enumerable.Range(0, first), one.Take(first));                                   // those that have waited longest
+                Assert.InRange(one.Skip(first).Average(), many * 0.3, many * 0.7);                           // the others from all over
+                Assert.Equal(many - one.Count, AllOpen().Count);
+
+                for (var block = 2; block <= many / BlockWriteLimit.RecoveriesPerBlock; block++)
+                {
+                    read = 0;
+                    await Mine();
+                    Assert.InRange(read, 1, 5 * first);
+                    Assert.Equal(BlockWriteLimit.RecoveriesPerBlock, Done().Count);
+                }
+                Assert.Empty(AllOpen());
+            }
+            finally { ReserveRecovery.RowReadForTests = null; }
         }
 
         /// <summary>One that holds little is done as the next block starts, and the reserve is not frozen after it: it can be recovered again.</summary>

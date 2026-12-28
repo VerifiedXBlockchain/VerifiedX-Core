@@ -51,10 +51,10 @@ namespace VerifiedXCore.Models
         public static List<ReserveTransactions> DueRows(LiteDB.ILiteCollection<ReserveTransactions> col, long before)
         {
             var due = DbQuery.LT(DueIndexExpression, before);
-            var recovering = ReserveRecovery.AllOpen().ToDictionary(r => r.Reserve, StringComparer.Ordinal);
-            var rows = recovering.Count == 0 ? col.Find(due)
+            var recovering = ReserveRecovery.OpenByReserve();
+            var rows = !ReserveRecovery.AnyOpen() ? col.Find(due)
                 : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType }").ToEnumerable()
-                    .Where(row => !(recovering.TryGetValue(row["FromAddress"].AsString ?? "", out var recovery) && StateData.TakesBack(recovery, LiteDB.BsonMapper.Global.ToObject<ReserveTransactions>(row))))
+                    .Where(row => !(recovering(row["FromAddress"].AsString) is { } recovery && StateData.TakesBack(recovery, LiteDB.BsonMapper.Global.ToObject<ReserveTransactions>(row))))
                     .Select(row => row["_id"]).ToList().Select(id => col.FindById(id)).Where(x => x != null);
             return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
         }

@@ -1441,13 +1441,14 @@ namespace VerifiedXCore.Data
             using var walletRecordWrites = new Extensions.DbExtensions.FailureScope(IsWalletRecordFault, DbContext.RSRV_VBTC_V2_CONTRACTS);
             using var refusals = NodeStateFaultException.Watching();
             var settlementFaults = 0;
-            var recovering = RecoveriesThatTake(asOf);
+            // The recoveries that go on as these payments settle.
+            Func<string?, ReserveRecovery?> recovering = asOf?.Height >= Globals.BlockWriteLimitHeight ? ReserveRecovery.OpenByReserve() : _ => null;
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
             {
                 try
                 {
                     // Its reserve is being recovered, and the recovery takes it back when it comes to it.
-                    if (recovering.TryGetValue(rtx.FromAddress ?? "", out var recovery) && TakesBack(recovery, rtx)) continue;
+                    if (recovering(rtx.FromAddress) is { } recovery && TakesBack(recovery, rtx)) continue;
 
                     // HAL-070 Fix + reserve-vBTC hardening: re-read the row's CURRENT status from
                     // the DB (not the caller's snapshot) — real idempotence against re-entry and
