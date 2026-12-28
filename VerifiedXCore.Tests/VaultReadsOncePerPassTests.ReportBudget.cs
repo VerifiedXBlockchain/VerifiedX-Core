@@ -659,6 +659,7 @@ namespace VerifiedXCore.Tests
                 BudgetFrom(true, blockBudget: 10_000);
                 var vault = await PrepareVaultOfHeavyKeptPayments(payments, outputsEach);
                 var txs = Enumerable.Range(0, requests).Select(i => Request(vault, 10_000, 2 + i % 40)).ToArray();
+                var heights = txs.Select(t => t.Height).ToArray();
                 var before = Globals.LastBlock;
                 await VerifiedXCore.Services.StateSnapshotService.UpdateCycleAsync(Tip);
                 var slot = VerifiedXCore.Services.StateSnapshotService.GetSlots().First(x => x.Height == Tip);
@@ -672,6 +673,8 @@ namespace VerifiedXCore.Tests
                     BtcWithdrawals.ForgetNodeMemoryForTests();
                     KeptPaymentsCache.ClearForTests();
                     KeptPaymentsCache.OffForTests = off;
+                    // Applying a block writes its height into the transactions.
+                    for (var i = 0; i < txs.Length; i++) txs[i].Height = heights[i];
                     var reads = KeptPaymentsCache.StoreReadsForTests;
                     var history = new List<string>();
                     for (var b = 0; b <= blocks; b++)
@@ -679,7 +682,11 @@ namespace VerifiedXCore.Tests
                         if (b == 0) await ValidThenApply(Next(retry: false), txs);
                         else await Apply(Next(retry: false));
                         // Keep request order and compare every block, including all waiting reasons.
-                        history.Add(Newtonsoft.Json.JsonConvert.SerializeObject(txs.Select(t => Row(t, vault))));
+                        var rows = txs.Select(t => Row(t, vault)).ToArray();
+                        Assert.All(rows, row => Assert.NotNull(row));
+                        if (b == blocks)
+                            Assert.Contains(rows, row => row.WaitingReason == BtcWithdrawals.PinBudgetWaitingReason);
+                        history.Add(Newtonsoft.Json.JsonConvert.SerializeObject(rows));
                     }
                     return (KeptPaymentsCache.StoreReadsForTests - reads, string.Join("\n", history));
                 }
@@ -691,7 +698,6 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(readEachTime.Outcome, kept.Outcome);
                 Assert.Equal(readFirst.Outcome, keptSecond.Outcome);
                 Assert.Equal(kept.Outcome, keptSecond.Outcome);
-                Assert.Contains(BtcWithdrawals.PinBudgetWaitingReason, kept.Outcome);
                 foreach (var reads in new[] { readEachTime.Reads, readFirst.Reads })
                     Assert.True(reads >= blocks, $"{reads} reads without keeping them");
                 foreach (var reads in new[] { kept.Reads, keptSecond.Reads })
