@@ -2965,7 +2965,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(TransactionType.TX, 4, 4)]
         [InlineData(TransactionType.TX, 20, 0)]
-        [InlineData(TransactionType.VBTC_V2_TRANSFER, 20, ProposalPrecheck.MostNamedIdsAsked)]
+        [InlineData(TransactionType.VBTC_V2_TRANSFER, 20, 20)]
         public void ThePrecheck_AsksTheIdRuleOfABoundedNumberOfARowsIds(TransactionType type, int count, int expected)
         {
             var from = Funded();

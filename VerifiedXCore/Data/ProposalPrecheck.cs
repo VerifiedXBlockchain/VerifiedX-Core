@@ -12,7 +12,7 @@ namespace VerifiedXCore.Data
     /// <summary>
     /// What a block producer can tell about a pool transaction cheaply, before its full check (TransactionData.ProcessTxPool):
     /// whether it can no longer be valid at all. Each answer is one the full check would also give, read from the transaction,
-    /// the clock and one state row, so a pool of transactions that die together is cleared without a full check of each.
+    /// the clock and the relevant state, so a pool of transactions that die together is cleared without a full check of each.
     /// Node-local: a block is judged as before.
     /// </summary>
     public sealed class ProposalPrecheck
@@ -40,12 +40,12 @@ namespace VerifiedXCore.Data
         };
 
         private readonly long _height;
-        private readonly Dictionary<string, bool> _paused = new(StringComparer.Ordinal);
+        private readonly Bitcoin.Models.VBTCWithdrawalRequest.ProposalKeys _requestKeys = new();
         private readonly Dictionary<string, string?> _creations = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, (string? Refusal, string? MovedOwner)> _references = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (string? Refusal, SmartContractStateTrei.ProposalFields? Fields)> _references = new(StringComparer.Ordinal);
 
         /// <param name="height">The height of the block the proposal is for.</param>
-        public ProposalPrecheck(long height) => _height = height;
+        public ProposalPrecheck(long height, IEnumerable<Transaction>? pool = null) => (_height, _pool) = (height, pool);
 
         private readonly string _tip = CandidateFacts.TipNow();
         private readonly HashSet<string> _retired = new(StringComparer.Ordinal);
@@ -93,33 +93,34 @@ namespace VerifiedXCore.Data
             // Text written as a date that no date can hold: the full check refuses it in a mempool and a proposal at every height.
             if (facts.DateTextRefusal is { } dateText && !VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(tx))
                 return dateText;
+            if (_tip != CandidateFacts.TipNow()) return null;
+            AccountStateTrei? from = null;
             // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends. The
             // same row of the sender says too whether a reserve's send would leave less than the reserve must keep, which the
             // full check refuses for good.
             if (!PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType) && !string.IsNullOrEmpty(tx.FromAddress))
             {
-                var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
+                from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                 if ((from?.Balance ?? 0M) < tx.Amount + tx.Fee)
                     return "its sender's balance does not cover its amount and fee";
                 if (tx.TransactionType is TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER
                     && (from?.Balance ?? 0M) < ValidatorService.ValidatorRequiredAmount())
                     return "its sender no longer holds the validator balance";
-                // Use the same sender row and token spelling as the full TokenTransfer check.
+                // Use the same sender row and token spelling as the full transfer and burn checks.
                 // Other transactions taken in this proposal must not change this balance.
-                if (facts.Dispatched.Function == "TokenTransfer()")
+                if (tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE
+                    && facts.Dispatched.Function is "TokenTransfer()" or "TokenBurn()")
                     foreach (var (key, amount) in facts.Debits)
                         if (key.Kind == SameBlockDebitGuard.LedgerKind.Token && key.Holder == tx.FromAddress
                             && key.ContractUid == facts.Dispatched.ContractUID
                             && (from?.TokenAccounts?.FirstOrDefault(t => t.SmartContractUID == key.ContractUid)?.Balance ?? 0M) < amount)
-                            return "its sender's token balance does not cover the transfer";
+                            return "its sender's token balance does not cover the debit";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
             }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
             if (ClockRules.ProducerRefusal(tx, facts.Clock) is { } byTheClock)
                 return byTheClock;
-            if (CallsAPausedToken(tx, facts))
-                return "its token contract is paused";
             // A creation of a contract the state already holds (another's, a burned one's, a watched vault's, one minted): the
             // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.
             if (CreationRefused(tx, facts) is { } created)
@@ -128,12 +129,29 @@ namespace VerifiedXCore.Data
             // good (LedgerIntegrityRules.ContractUids), with the same look-up of each id, one indexed row an id.
             if (NamesAContractInAnotherSpelling(tx, facts) is { } inexact)
                 return inexact;
-            if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request)
-                foreach (var vault in request.Vaults)
-                    if (Bitcoin.Models.VBTCWithdrawalRequest.UniqueIdReuseError(tx.FromAddress, request.Id, vault, tx.Hash, _height) is { } reused)
-                        return reused;
-            if (WithdrawalExceedsBalance(tx, facts))
-                return "its sender's vBTC balance does not cover the withdrawal";
+            if (ContractRefusal(tx, facts, from) is { } unavailable) return unavailable;
+            if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request
+                && _requestKeys.ReuseError(tx.FromAddress, request.Id, request.Vaults, tx.Hash, _height) is { } reused)
+                return reused;
+            if (facts.Completion is { Vault: { Length: > 0 } vault, Hash: { Length: > 0 } hash })
+            {
+                // A missing row still goes through verification, which also reports the store gap.
+                var row = Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(hash, vault);
+                if (row != null && (row.IsCompleted || _height >= Globals.PathAuditRulesHeight && row.RequestorAddress != tx.FromAddress))
+                    return "the request is complete or belongs to another sender";
+            }
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && facts.Dispatched is ("VBTCBridgeLock()", { } uid)
+                && _references.TryGetValue(uid, out var entry) && entry.Fields?.Uid == uid)
+            {
+                if (facts.LockId != null && Bitcoin.Models.VBTCBridgeLockState.GetByLockId(facts.LockId) != null)
+                    return "the lock is already recorded";
+                _signing ??= new BtcVaultKeys.CannotSignAt(_height);
+                if (!_lockRefusals.TryGetValue(uid, out var reason))
+                    _lockRefusals[uid] = reason = _signing.Refusal(uid) ?? BtcVaultKeys.BridgeLockKeyRefusal(uid, _height);
+                if (reason != null) return reason;
+            }
+            if (ExceedsVaultBalance(tx, facts))
+                return "its sender's vBTC balance does not cover the debit";
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && (facts.BridgeUnreadable ?? facts.BridgeNamesLockNotDrawn) is { } bridge)
@@ -150,7 +168,7 @@ namespace VerifiedXCore.Data
                 or TransactionType.FTKN_TX or TransactionType.TKNZ_TX or TransactionType.SC_TX or TransactionType.VBTC_V2_TRANSFER
             && !(tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function is "Register()" or "CallBack()" or "Recover()");
 
-        /// <summary>Ordinary rows stop here. A withdrawal checks all its inputs, up to its own limit.</summary>
+        /// <summary>Ordinary rows stop here. Transfers and withdrawals check their own bounded set of inputs.</summary>
         internal const int MostNamedIdsAsked = 8;
 
         /// <summary>
@@ -165,8 +183,12 @@ namespace VerifiedXCore.Data
             // so is one that names more contracts than its kind takes, which the full check refuses for that before any look-up.
             if (facts.NamedUids.Length == 0 || facts.OverContractsNamed || TransactionValidatorService.NamesAVaultForEachLock(tx.TransactionType)) return null;
             var created = facts.CreatedAt(tx, _height);
-            var limit = tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
-                ? Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs : MostNamedIdsAsked;
+            var limit = tx.TransactionType switch
+            {
+                TransactionType.VBTC_V2_WITHDRAWAL_REQUEST => Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs,
+                TransactionType.VBTC_V2_TRANSFER => Bitcoin.Services.VBTCService.MaxMultiTransferInputs,
+                _ => MostNamedIdsAsked
+            };
             var asked = 0;
             foreach (var uid in facts.NamedUids)
             {
@@ -174,33 +196,88 @@ namespace VerifiedXCore.Data
                 if (asked++ == limit) return null;
                 if (!_references.TryGetValue(uid, out var reference))
                 {
-                    var (stored, owner) = SmartContractStateTrei.ProposalReference(uid);
-                    _references[uid] = reference = (LedgerIntegrityRules.ReferenceSpelling(uid, stored), owner);
+                    var fields = SmartContractStateTrei.ProposalReference(uid);
+                    _references[uid] = reference = (LedgerIntegrityRules.ReferenceSpelling(uid, fields?.Uid), fields);
                 }
                 if (reference.Refusal != null) return reference.Refusal;
             }
             return null;
         }
 
-        // The spelling check already read the moved ledger owners. An owner can have a deposit
-        // as well, so leave that input to the full check and continue with the other vaults.
-        private bool WithdrawalExceedsBalance(Transaction tx, CandidateFacts facts)
+        // A non-owner spends only its ledger balance. Owners can also have deposits. Leave those
+        // inputs to VerifyTX while still checking every other input, including the last one.
+        private bool ExceedsVaultBalance(Transaction tx, CandidateFacts facts)
         {
-            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || facts.OverContractsNamed
-                || facts.Dispatched.Function is not ("VBTCWithdrawalRequest()" or Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
-                || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
-
+            if (facts.OverContractsNamed || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
+            var shield = tx.TransactionType == TransactionType.VBTC_V2_SHIELD;
+            var withdrawal = tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST;
+            if (withdrawal && facts.Dispatched.Function is not ("VBTCWithdrawalRequest()" or Bitcoin.Services.VBTCService.MultiWithdrawalFunction))
+                return false;
+            if (!withdrawal && !shield && tx.TransactionType is not (TransactionType.VBTC_V2_TRANSFER or TransactionType.VBTC_V2_BRIDGE_LOCK)
+                && !(tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE && LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)
+                    && facts.Dispatched.Function == "TransferVBTCV2()"))
+                return false;
+            var limit = withdrawal ? Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs : Bitcoin.Services.VBTCService.MaxMultiTransferInputs;
             var inputs = 0;
             foreach (var (key, amount) in facts.Debits)
             {
                 if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.Holder != tx.FromAddress) continue;
-                if (++inputs > Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs) return false;
+                if (++inputs > limit) return false;
+                // A shield uses vbtc_uid rather than the ordinary contract fields. It can also
+                // use a locally recorded owner. Only judge a non-owner under both readings.
+                if (shield && !_references.ContainsKey(key.ContractUid))
+                {
+                    var fields = SmartContractStateTrei.ProposalReference(key.ContractUid);
+                    _references[key.ContractUid] = (LedgerIntegrityRules.ReferenceSpelling(key.ContractUid, fields?.Uid), fields);
+                }
                 if (!_references.TryGetValue(key.ContractUid, out var reference) || reference.Refusal != null
-                    || string.IsNullOrEmpty(reference.MovedOwner) || reference.MovedOwner == tx.FromAddress) continue;
-                var id = VaultLedgerStore.EntryId(key.ContractUid, tx.FromAddress);
-                if ((VaultLedgerStore.Entries().FindById(id)?.Balance ?? 0M) < amount) return true;
+                    || reference.Fields is not { } vault || string.IsNullOrEmpty(vault.Owner) || vault.Owner == tx.FromAddress) continue;
+                if (shield && Bitcoin.Models.VBTCContractV2.GetContract(key.ContractUid)?.OwnerAddress == tx.FromAddress) continue;
+                var balance = vault.Moved
+                    ? VaultLedgerStore.Entries().FindById(VaultLedgerStore.EntryId(key.ContractUid, tx.FromAddress))?.Balance ?? 0M
+                    : EmbeddedBalance(key.ContractUid, tx.FromAddress, shield);
+                if (balance < amount) return true;
             }
             return false;
+        }
+
+        private BtcVaultKeys.CannotSignAt? _signing;
+        private readonly Dictionary<string, string?> _lockRefusals = new(StringComparer.Ordinal);
+        private readonly IEnumerable<Transaction>? _pool;
+        private Dictionary<string, HashSet<string>>? _asked;
+        private readonly Dictionary<string, Dictionary<string, VaultLedgerStore.ProposalBalance>?> _balances = new(StringComparer.Ordinal);
+
+        private Dictionary<string, HashSet<string>> AskedBalances()
+        {
+            var asked = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            if (_pool == null) return asked;
+            // Only already prepared facts. Never parse the waiting pool to answer one question.
+            foreach (var tx in _pool)
+            {
+                if (CandidateFacts.Known(tx) is not { } facts) continue;
+                foreach (var (key, _) in facts.Debits)
+                {
+                    if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.Holder != tx.FromAddress) continue;
+                    if (!asked.TryGetValue(key.ContractUid, out var holders))
+                        asked[key.ContractUid] = holders = new(StringComparer.Ordinal);
+                    holders.Add(tx.FromAddress);
+                }
+            }
+            return asked;
+        }
+
+        private decimal? EmbeddedBalance(string uid, string sender, bool shield)
+        {
+            if (!_balances.TryGetValue(uid, out var balances))
+            {
+                _balances[uid] = null; // a failed read or sum leaves this vault to the full check
+                _asked ??= AskedBalances();
+                if (!_asked.Remove(uid, out var holders)) holders = new(StringComparer.Ordinal);
+                holders.Add(sender);
+                _balances[uid] = balances = VaultLedgerStore.ProposalBalances(uid, _references[uid].Fields!.Owner, holders);
+            }
+            if (balances == null || !balances.TryGetValue(sender, out var balance)) return null;
+            return shield ? balance.Received + balance.Sent : balance.Balance;
         }
 
         private string? CreationRefused(Transaction tx, CandidateFacts facts)
@@ -213,17 +290,98 @@ namespace VerifiedXCore.Data
             return refusal;
         }
 
-        private bool CallsAPausedToken(Transaction tx, CandidateFacts facts)
+        // A controller can change while an already admitted row is in the pool. Read the same
+        // oldest contract as VerifyTX and keep only the fields the proposal can decide from.
+        private sealed record TokenState(Models.SmartContracts.TokenDetails Details, HashSet<string>? Banned);
+        private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, HashSet<string>> _purchaseKeys = new(StringComparer.Ordinal);
+
+        private string? ContractRefusal(Transaction tx, CandidateFacts facts, AccountStateTrei? from)
         {
-            if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) || tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE)
-                return false;
             var (function, uid) = facts.Dispatched;
-            if (function == null || uid == null || !PausedRefused.Contains(function)
-                || (function == "TokenMint()" && _height < Globals.TokenMintRulesHeight))
-                return false;
-            if (!_paused.TryGetValue(uid, out var paused))
-                _paused[uid] = paused = SmartContractStateTrei.IsTokenPaused(uid);
-            return paused;
+            if (function == null || string.IsNullOrEmpty(uid) || !_references.TryGetValue(uid, out var named)
+                || named.Fields is not { } state || named.Refusal != null) return null;
+
+            if (tx.TransactionType == TransactionType.NFT_SALE)
+            {
+                var start = function is "Sale_Start()" or "M_Sale_Start()";
+                var finish = function is "Sale_Complete()" or "M_Sale_Complete()";
+                if (!start && !finish && function != "Sale_Cancel()") return null;
+                if (state.IsToken || (finish ? state.NextOwner : state.Owner) != tx.FromAddress
+                    || (start ? state.Locked || state.NextOwner != null : !state.Locked || state.NextOwner == null))
+                    return "the sale no longer agrees with the contract";
+                if (finish && from != null && facts.Sale.Payments is { } payments && tx.Amount + tx.Fee + payments > from.Balance)
+                    return "the buyer no longer covers the sale payments";
+                if (facts.Sale.Key is { } key)
+                {
+                    if (finish && _height >= Globals.SaleListingKeyHeight && state.SaleKey != null && state.SaleKey != key)
+                        return "the sale has a different purchase key";
+                    if (!_purchaseKeys.TryGetValue(uid, out var used))
+                    {
+                        var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
+                            .OrderBy(x => x.Id).Select(x => new { x.PurchaseKeys }).FirstOrDefault();
+                        _purchaseKeys[uid] = used = new HashSet<string>(row?.PurchaseKeys ?? new(), StringComparer.Ordinal);
+                    }
+                    if (used.Contains(key)) return "the purchase key was already used";
+                }
+                return null;
+            }
+            if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)
+                || tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE) return null;
+            switch (function)
+            {
+                case "Update()":
+                case "Transfer()":
+                case "Burn()":
+                    if (state.Owner != tx.FromAddress || state.Locked || (function != "Burn()" && state.NextOwner != null)
+                        || (function != "Update()" && state.IsToken))
+                        return "the contract is no longer available to its sender";
+                    return null;
+                case "Evolve()":
+                case "Devolve()":
+                case "ChangeEvolveStateSpecific()":
+                    return state.Locked || state.Minter != tx.FromAddress || state.Owner != tx.ToAddress
+                        ? "the change no longer names the minter and owner of an unlocked contract" : null;
+            }
+            if (!PausedRefused.Contains(function) && function != "TokenPause()") return null;
+            if (!_tokens.TryGetValue(uid, out var token))
+            {
+                var details = SmartContractStateTrei.ProposalToken(uid);
+                _tokens[uid] = token = details == null ? null : new TokenState(details, details.AddressBlackList?.ToHashSet(StringComparer.Ordinal));
+            }
+            if (token == null) return "the contract has no token details";
+            var t = token.Details;
+            if (t.IsPaused && function != "TokenPause()" && (function != "TokenMint()" || _height >= Globals.TokenMintRulesHeight))
+                return "its token contract is paused";
+            if (function is "TokenPause()" or "TokenMint()" or "TokenContractOwnerChange()" or "TokenBanAddress()" or "TokenVoteTopicCreate()"
+                && t.ContractOwner != tx.FromAddress)
+                return "only the current token owner can make this call";
+            if (function == "TokenContractOwnerChange()" && (state.Locked || state.NextOwner != null)) return "the contract is changing hands";
+            if (function == "TokenVoteTopicCreate()" && !t.TokenVoting) return "the token has no voting";
+            if (function is "TokenTransfer()" or "TokenVoteTopicCast()" && token.Banned?.Contains(tx.FromAddress) == true)
+                return "the token bars its sender";
+            if (function == "TokenTransfer()" && state.KeyRevealed) return "the token key is revealed";
+            if (function == "TokenBurn()" && !t.TokenBurnable) return "burning is disabled";
+            if (function is "TokenTransfer()" or "TokenBurn()")
+            {
+                foreach (var (key, amount) in facts.Debits)
+                    if (key.Kind == SameBlockDebitGuard.LedgerKind.Token && key.Holder == tx.FromAddress && key.ContractUid == uid
+                        && BitConverter.GetBytes(decimal.GetBits(amount)[3])[2] > t.DecimalPlaces) return "too many token decimal places";
+            }
+            if (function == "TokenMint()")
+            {
+                if (t.StartingSupply > 0M || !t.TokenMintable) return "minting is disabled";
+                if (facts.MintAmount is { } amount)
+                    return LedgerIntegrityRules.TokenMintRefusal(t, amount, from?.TokenAccounts?.FirstOrDefault(x => x.SmartContractUID == uid)?.Balance ?? 0M, _height);
+            }
+            if (function == "TokenVoteTopicCast()" && facts.Topic is { } topic)
+            {
+                var vote = t.TokenTopicList?.FirstOrDefault(x => x.TopicUID == topic);
+                var account = from?.TokenAccounts?.FirstOrDefault(x => x.SmartContractUID == uid);
+                if (vote == null || account == null || account.Balance < vote.MinimumVoteRequirement) return "the holder cannot vote on this topic";
+                if (TokenVote.CheckSpecificAddressTokenVoteOnTopic(tx.FromAddress, topic)) return "the holder already voted on this topic";
+            }
+            return null;
         }
     }
 }

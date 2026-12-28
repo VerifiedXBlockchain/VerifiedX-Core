@@ -130,6 +130,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return rows;
         }
 
+        // A shield asks for ReceivedPlusSent. Transfers, locks and requests ask for Balance.
+        // Keep both sums in stored order, even for an old row that names a holder on both sides.
+        internal sealed class ProposalBalance
+        {
+            public decimal Balance, Received, Sent;
+        }
+
+        internal static Dictionary<string, ProposalBalance>? ProposalBalances(string uid, string owner, HashSet<string> holders)
+        {
+            var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
+                .OrderBy(x => x.Id).Select(x => new { x.LedgerMoved, x.OwnerAddress, x.SCStateTreiTokenizationTXes }).FirstOrDefault();
+            if (row == null || row.LedgerMoved == true || row.OwnerAddress != owner) return null;
+            var balances = holders.ToDictionary(h => h, _ => new ProposalBalance(), StringComparer.Ordinal);
+            if (row.SCStateTreiTokenizationTXes == null) return balances;
+            foreach (var payment in row.SCStateTreiTokenizationTXes)
+            {
+                if (payment.FromAddress != null && balances.TryGetValue(payment.FromAddress, out var from))
+                {
+                    from.Balance += payment.Amount;
+                    from.Sent += payment.Amount;
+                }
+                if (payment.ToAddress != null && balances.TryGetValue(payment.ToAddress, out var to))
+                {
+                    if (payment.FromAddress != payment.ToAddress) to.Balance += payment.Amount;
+                    to.Received += payment.Amount;
+                }
+            }
+            return balances;
+        }
+
         /// <summary>
         /// <paramref name="address"/>'s balance on the contract's ledger: the sum, in order, of the rows that name it as
         /// sender or recipient (ordinal), zero when none does. Moved: its entry, plus the rows not yet saved.

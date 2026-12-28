@@ -267,7 +267,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void AHolderWithdrawal_LeavesAnEmbeddedLedgerAndAnOwnerToTheFullCheck()
+        public async Task AHolderWithdrawal_ChecksAnEmbeddedLedgerAndLeavesAnOwnerToTheFullCheck()
         {
             ConcurrencyOn();
             var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight);
@@ -280,8 +280,12 @@ namespace VerifiedXCore.Tests
                 SeedContract(uid, ("+", Requestor, 0.001M));
                 SeedContract("conc:other", ("+", OtherHolder, 0.001M));
                 var height = Globals.LastBlock.Height + 1;
+                Assert.True((await TransactionValidatorService.VerifyTX(single)).Item1);
                 Assert.Null(new ProposalPrecheck(height).DeadReason(single));
-                Assert.Null(new ProposalPrecheck(height).DeadReason(multi));
+                var (valid, refusal) = await TransactionValidatorService.VerifyTX(multi);
+                Assert.False(valid);
+                Assert.Contains("Insufficient vBTC balance for withdrawal input conc:other", refusal);
+                Assert.Contains("vBTC balance", new ProposalPrecheck(height).DeadReason(multi));
                 Assert.Equal(2, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
                 Assert.Contains("vBTC balance", new ProposalPrecheck(height).DeadReason(multi));
 

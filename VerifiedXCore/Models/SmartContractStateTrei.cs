@@ -107,14 +107,18 @@ namespace VerifiedXCore.Models
         /// <summary>Called with the UID each time a header is read (tests count reads).</summary>
         internal static Action<string>? HeaderReadForTests;
 
-        /// <summary>For a proposal's spelling check, the same oldest document as GetSmartContractHeader.
-        /// Keep the owner only if balances are in the holder index. No code or ledger rows are needed here.</summary>
-        internal static (string? Uid, string? MovedOwner) ProposalReference(string uid)
+        internal sealed record ProposalFields(string Uid, string Owner, string Minter, string? NextOwner, bool Locked,
+            bool IsToken, bool KeyRevealed, bool Moved, string? SaleKey);
+
+        /// <summary>The same oldest row as verification uses, without contract code, ledger or lists.</summary>
+        internal static ProposalFields? ProposalReference(string uid)
         {
             HeaderReadForTests?.Invoke(uid);
-            var first = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
-                .Select(x => new { x.SmartContractUID, x.LedgerMoved, x.OwnerAddress }).FirstOrDefault();
-            return (first?.SmartContractUID, first?.LedgerMoved == true ? first.OwnerAddress : null);
+            var f = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.MinterAddress, x.NextOwner, x.IsLocked,
+                    x.IsToken, x.KeyRevealed, x.LedgerMoved, x.SaleKey }).FirstOrDefault();
+            return f == null ? null : new(f.SmartContractUID, f.OwnerAddress, f.MinterAddress, f.NextOwner, f.IsLocked,
+                f.IsToken == true, f.KeyRevealed, f.LedgerMoved == true, f.SaleKey);
         }
 
         /// <summary>
@@ -262,14 +266,14 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
-        /// <summary>Whether the contract is a token contract that is paused (false when there is none), read without its ledger.</summary>
-        public static bool IsTokenPaused(string smartContractUID)
+        /// <summary>Only the token rules of the oldest contract, without its code or ledger.</summary>
+        internal static TokenDetails? ProposalToken(string smartContractUID)
         {
             var scs = GetSCST();
-            if (scs == null || smartContractUID == null) return false;
+            if (scs == null || smartContractUID == null) return null;
             var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.TokenDetails }).FirstOrDefault();
-            return row?.TokenDetails?.IsPaused == true;
+            return row?.TokenDetails;
         }
 
         /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>

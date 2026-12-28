@@ -601,11 +601,18 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A hundred token transfers carrying packed text at twice the smallest fee, each a full check of 40 ms, whose senders the
-        /// token's owner has banned since, come in every block beside 20 honest transfers of another token: the first place
-        /// gives one full check a proposal, so the honest transfers are in the first block.
+        /// token's owner has banned since, come in every block beside 20 honest transfers of another token: the proposal sees the ban
+        /// before any full check of them, so the honest transfers are in the first block.
         /// </summary>
         [Fact]
-        public async Task RefusedReadersAtTheFirstPlace_TakeOneCheckAProposal_AndTheHonestGoIn()
+        public Task BannedReadersAtTheFirstPlace_TakeNoFullCheck_AndTheHonestGoIn() =>
+            ReadersAheadOfHonestRows(banned: true);
+
+        [Fact]
+        public Task RefusedReadersAtTheFirstPlace_TakeOneCheckAProposal_AndTheHonestGoIn() =>
+            ReadersAheadOfHonestRows(banned: false);
+
+        private async Task ReadersAheadOfHonestRows(bool banned)
         {
             try
             {
@@ -626,10 +633,14 @@ namespace VerifiedXCore.Tests
                     Assert.True(await PeerTakes(tx), "a transfer carrying text is taken");
                     slow.Add(tx);
                 }
-                var contract = SmartContractStateTrei.GetSmartContractState(bad)!; // its owner bans their senders since
-                contract.TokenDetails!.AddressBlackList = (contract.TokenDetails.AddressBlackList ?? new List<string>()).Concat(slow.Select(t => t.FromAddress)).ToList();
-                SmartContractStateTrei.UpdateSmartContract(contract);
                 var hashes = slow.Select(t => t.Hash).ToHashSet();
+                if (banned)
+                {
+                    var contract = SmartContractStateTrei.GetSmartContractState(bad)!;
+                    contract.TokenDetails!.AddressBlackList = (contract.TokenDetails.AddressBlackList ?? new List<string>()).Concat(slow.Select(t => t.FromAddress)).ToList();
+                    SmartContractStateTrei.UpdateSmartContract(contract);
+                }
+                else TransactionData.FullCheckRefusalForTests = t => hashes.Contains(t.Hash) ? "refused at the full check" : null;
                 long clock = 0;
                 var slowChecked = 0;
                 TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
@@ -638,7 +649,13 @@ namespace VerifiedXCore.Tests
                 var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
 
                 Assert.All(honest, t => Assert.Contains(t.Hash, chosen));
-                Assert.True(slowChecked >= 1); // one at the first place; others in the readers' turn, after the lane's others
+                Assert.False(chosen.Overlaps(hashes));
+                if (banned)
+                {
+                    Assert.Equal(0, slowChecked);
+                    Assert.All(slow, t => Assert.False(InPool(t)));
+                }
+                else Assert.True(slowChecked >= 1);
             }
             finally { RestoreLanes(); }
         }

@@ -28,6 +28,11 @@ namespace VerifiedXCore.Data
         public string? CreationInText { get; }
         /// <summary>The function and the contract the Data names (LedgerIntegrityRules.DispatchedCall).</summary>
         public (string? Function, string? ContractUID) Dispatched { get; }
+        internal (string? Key, decimal? Payments) Sale { get; }
+        internal string? LockId { get; }
+        internal (string? Vault, string? Hash)? Completion { get; }
+        internal string? Topic { get; }
+        internal decimal? MintAmount { get; }
         /// <summary>The withdrawal key and its actual vaults, even before requests debit the ledger.</summary>
         public (string Id, string[] Vaults)? WithdrawalKey { get; }
         /// <summary>The call that the vault burn and V1 retirement rules see in a payment.</summary>
@@ -100,6 +105,26 @@ namespace VerifiedXCore.Data
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
             CreationInText = Safe(() => LedgerIntegrityRules.CreationNamedInText(tx), null);
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));
+            if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
+                LockId = Safe(() => ConsensusData.ParseObjectNoDates(tx.Data, height)["LockId"]?.ToObject<string?>(), null);
+            if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)
+                Completion = Safe<(string?, string?)?>(() =>
+                {
+                    var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    return (data["ContractUID"]?.ToObject<string?>(), data["WithdrawalRequestHash"]?.ToObject<string?>());
+                }, null);
+            if (tx.TransactionType == TransactionType.NFT_SALE)
+                Sale = Safe<(string?, decimal?)>(() =>
+                {
+                    var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var payments = Dispatched.Function is "Sale_Complete()" or "M_Sale_Complete()"
+                        ? data["Transactions"]?.ToObject<List<Transaction>?>()?.Sum(x => x.Amount + x.Fee) : null;
+                    return (data["KeySign"]?.ToObject<string?>(), payments);
+                }, default);
+            if (Dispatched.Function == "TokenVoteTopicCast()")
+                Topic = Safe(() => ConsensusData.ParseObject(tx.Data, height)["TopicUID"]?.ToObject<string?>(), null);
+            if (Dispatched.Function == "TokenMint()")
+                MintAmount = Safe(() => ConsensusData.ParseObject(tx.Data, height)["Amount"]?.ToObject<decimal?>(), null);
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST && !string.IsNullOrEmpty(tx.Data))
                 WithdrawalKey = Safe(() => ReadWithdrawalKey(tx, height), null);
             if (tx.TransactionType == TransactionType.TX && !string.IsNullOrEmpty(tx.Data))
