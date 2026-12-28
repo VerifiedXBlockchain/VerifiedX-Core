@@ -61,6 +61,8 @@ namespace VerifiedXCore.Services
         public const int RECOVERY_EXHAUSTED_LOG_INTERVAL_MINUTES = 5;
         private static DateTime _lastRecoveryExhaustedLogUtc = DateTime.MinValue;
 
+        internal static Action<Func<Task>>? ScheduleTransactionRecoveryForTests;
+
         internal static async Task RecoverAfterTransactionFailures(long expectedHeight, string? expectedHash)
         {
             // A scheduled retry may now belong to another tip. Take the same interlock
@@ -1974,28 +1976,32 @@ namespace VerifiedXCore.Services
 
                                     if (!throttled)
                                     {
-                                    LogUtility.Log(
-                                        $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
-                                        $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
-                                        $"Scheduling snapshot recovery for the current tip.",
-                                        "BlockValidatorService");
+                                        LogUtility.Log(
+                                            $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
+                                            $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
+                                            $"Scheduling snapshot recovery for the current tip.",
+                                            "BlockValidatorService");
 
-                                    var tipAtFailure = Globals.LastBlock;
-                                    _ = Task.Run(async () =>
-                                    {
-                                        try
+                                        var tipAtFailure = Globals.LastBlock;
+                                        var heightAtFailure = tipAtFailure.Height;
+                                        var hashAtFailure = tipAtFailure.Hash;
+                                        async Task RecoverLater()
                                         {
-                                            await Task.Delay(100);
+                                            try
+                                            {
+                                                await Task.Delay(100);
 
-                                            await RecoverAfterTransactionFailures(tipAtFailure.Height, tipAtFailure.Hash);
+                                                await RecoverAfterTransactionFailures(heightAtFailure, hashAtFailure);
+                                            }
+                                            catch (Exception ex)
+                                            {
+                                                LogUtility.Log(
+                                                    $"[ValidateBlock] STATE-REBUILD-ERROR: {ex.Message}",
+                                                    "BlockValidatorService");
+                                            }
                                         }
-                                        catch (Exception ex)
-                                        {
-                                            LogUtility.Log(
-                                                $"[ValidateBlock] STATE-REBUILD-ERROR: {ex.Message}",
-                                                "BlockValidatorService");
-                                        }
-                                    });
+                                        if (ScheduleTransactionRecoveryForTests is { } schedule) schedule(RecoverLater);
+                                        else _ = Task.Run(RecoverLater);
                                     }
                                 }
                             }
