@@ -37,9 +37,9 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
-        private async Task<ClusterSetup> Stand()
+        private async Task<ClusterSetup> Stand(bool namesTheChain = false)
         {
-            var setup = await NewSetup(producers: 1, namesTheChain: false);
+            var setup = await NewSetup(producers: 1, namesTheChain);
             var self = Casters[0];
             AccountData.GetAccounts().InsertSafe(new Account { Address = self.Address, PublicKey = self.Pub, PrivateKey = Secret(self), IsValidating = true });
             Globals.ValidatorAddress = self.Address;
@@ -73,7 +73,7 @@ namespace VerifiedXCore.Tests
         {
             DbContext.DB_Config.DropCollection("rsrv_attestation_signed");   // nothing signed at the height yet
             AttestationGuard.UseDatabaseStoreForTests();
-            Assert.True(AttestationGuard.TryClaim(block), what);
+            Assert.True(ConsensusMessageFormatter.NamesTheChainAt(block.Height) ? AttestationGuard.SignFor(block, out _) != null : AttestationGuard.TryClaim(block), what);
             AttestationGuard.ForgetMemoryForTests();
             var text = Encoding.UTF8.GetString(HeldClaimResolver.OwnText(Tip + 1));
             Assert.True(BoundedJson.Refusal(text, BoundedJson.ValidatorApi, typeof(Answer)) is null, what);
@@ -160,6 +160,51 @@ namespace VerifiedXCore.Tests
             var served = Served(BlockBy(Producers[0], TimeUtil.GetTime(), null, Enumerable.Repeat(payment, 380).ToArray()));
             Assert.True(Encoding.UTF8.GetByteCount(served) < Globals.MaxBlockSizeBytes);
             Assert.All(await Taken(served), b => Assert.Equal(taken, b != null));
+            if (taken) return;
+            // Three times what was served is not first written out to see that.
+            var block = JsonConvert.DeserializeObject<VfxBlock>(served)!;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            Assert.False(HeldClaimResolver.CanBeOffered(block));
+            Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1_000_000);
+        }
+
+        /// <summary>
+        /// The largest block that is taken is still taken from a caster that checked it, filled in its transactions' heights and
+        /// put an election's record on it, and still read when that caster offers it.
+        /// </summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, false)]
+        public async Task TheLargestBlock_IsTakenFromItsProducer_AndFromACasterThatSignedIt(int over, bool taken)
+        {
+            var setup = await Stand(namesTheChain: true);
+            var block = LargestBlock(over);
+            block.ConsensusCertificate = new ConsensusCertificate { BlockHash = new string('b', 10_000) };
+            var copies = await Taken(JsonConvert.SerializeObject(block));
+            Assert.All(copies, copy => Assert.Equal(taken, copy != null));
+            if (!taken) return;
+            var copy = copies[0]!;
+            Assert.True(await BlockValidatorService.ValidateBlock(copy, false, false, validateOnly: true));
+            Assert.All(copy.Transactions, tx => Assert.Equal(Tip + 1, tx.Height));
+            copy.MembershipRecord = JsonConvert.DeserializeObject<CasterMembershipRecord>(setup.Record);
+
+            var offered = OfferedAgain(copy, "largest");
+
+            IsTheSame(copy, offered, "largest");
+            Assert.True(HeldClaimResolver.CanBeOffered(offered!), "the next caster does not take it");
+        }
+
+        /// <summary>A certificate its producer put on a block is measured with nobody's copy, so no caster offers the block with it.</summary>
+        [Fact]
+        public async Task ACertificateItsProducerPutOnABlock_IsNotOfferedWithTheBlock()
+        {
+            await Stand();
+            var block = BlockBy(Producers[0], TimeUtil.GetTime());
+            block.ConsensusCertificate = new ConsensusCertificate { BlockHash = new string('b', 60_000) };
+            var copy = (await Taken(JsonConvert.SerializeObject(block)))[0]!;
+            var offered = OfferedAgain(copy, "certificate");
+            IsTheSame(copy, offered, "certificate");
+            Assert.Null(offered!.ConsensusCertificate);
         }
 
         /// <summary>A transaction's hash covers how its amount is spelled, and a whole number is written with a decimal place.</summary>

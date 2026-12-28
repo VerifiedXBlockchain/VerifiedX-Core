@@ -174,12 +174,40 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A payment from the cluster's payer.</summary>
-        private protected VfxTx Payment(string to, decimal amount = 1.5M, long nonce = 0)
+        private protected VfxTx Payment(string to, decimal amount = 1.5M, long nonce = 0, string? data = null)
         {
-            var tx = new VfxTx { Timestamp = TimeUtil.GetTime(), FromAddress = Payer.Address, ToAddress = to, Amount = amount, Fee = 0.00001M, Nonce = nonce, TransactionType = TransactionType.TX };
+            var tx = new VfxTx
+            {
+                Timestamp = TimeUtil.GetTime(), FromAddress = Payer.Address, ToAddress = to, Amount = amount, Fee = data == null ? 0.00001M : 0.01M, Nonce = nonce,
+                TransactionType = TransactionType.TX, Data = data,
+            };
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, Payer.Key, Payer.Pub);
             return tx;
+        }
+
+        /// <summary>
+        /// A block of the first producer's as large as a block may be, and <paramref name="over"/> bytes more: full of payments,
+        /// each measured with what a node fills in on it, and a text outside the hash that makes up what is missing.
+        /// </summary>
+        private protected VfxBlock LargestBlock(int over = 0)
+        {
+            var payments = Enumerable.Range(0, 360).Select(n => Payment(Casters[1].Address, 0.1M, n, new string('y', 28_000))).ToList();
+            while (true)
+            {
+                var block = BlockBy(Producers[0], TimeUtil.GetTime(), null, payments.ToArray());
+                block.StateRoot = "";
+                var widest = Relayed(block);
+                widest.Transactions = widest.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
+                var missing = PeerReplyLimits.MaxBlockBytes + over - Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(widest));
+                Assert.True(missing >= 0);
+                if (missing <= 60_000)
+                {
+                    block.StateRoot = new string('s', missing);
+                    return block;
+                }
+                payments.Add(Payment(Casters[1].Address, 0.1M, payments.Count, new string('y', 28_000)));
+            }
         }
 
         /// <summary>The same block, by its hash and its producer's signature, with its last transaction's signature spoiled.</summary>

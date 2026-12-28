@@ -116,6 +116,18 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 1, 2, 3);
         }
 
+        /// <summary>The signers' copies are larger than what they were served: a node fills in a transaction's height when it checks it.</summary>
+        [Fact]
+        public async Task TheLargestBlockThatIsTaken_IsTakenFromItsSignersToo()
+        {
+            var setup = await Blocks();
+            _block = LargestBlock();
+            (_sound, _damaged) = (JsonConvert.SerializeObject(_block), JsonConvert.SerializeObject(Damaged(_block)));
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
+            AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+        }
+
         /// <summary>
         /// A block of the reward alone, whose producer chose a text in it: a space at the end of the reward's hash, which the block's
         /// hash covers, is passed on with the block.

@@ -212,15 +212,19 @@ namespace VerifiedXCore.Services
         /// Whether the other casters read <paramref name="block"/> as the same copy when this caster offers it. A copy got from
         /// another node is written again for that, and its producer wrote it at will: a text as long as a reader takes can be
         /// three times as long, and a whole number is spelled another way. A caster takes and signs no other copy: the block it
-        /// signed could be had from nobody.
+        /// signed could be had from nobody. Its size is measured without what the casters fill in or add to a block, so every
+        /// caster's copy measures the same; that goes in the room a reader leaves beside the largest block.
         /// </summary>
         internal static bool CanBeOffered(Block block)
         {
             try
             {
-                if (BlockStaging.LocalSize(block) > PeerReplyLimits.MaxBlockBytes) return false;   // with room left for what goes out beside it
-                var read = Read(JsonConvert.SerializeObject(new Answer { Height = block.Height, Hash = block.Hash, Block = block }), block.Height);
-                return read?.Block != null && ProofUtility.CopyFingerprint(read.Block) == ProofUtility.CopyFingerprint(block);
+                if (BlockStaging.LocalSize(block, NodeHttp.MaxBlockAnswerBytes) > NodeHttp.MaxBlockAnswerBytes) return false;
+                var read = Read(JsonConvert.SerializeObject(new Answer { Height = block.Height, Hash = block.Hash, Block = block }), block.Height)?.Block;
+                if (read == null || ProofUtility.CopyFingerprint(read) != ProofUtility.CopyFingerprint(block)) return false;
+                read.Transactions = read.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
+                (read.MembershipRecord, read.ConsensusCertificate) = (null, null);
+                return BlockStaging.LocalSize(read) <= PeerReplyLimits.MaxBlockBytes;
             }
             catch { return false; }   // one that cannot be written, or read again
         }
@@ -253,9 +257,16 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.</summary>
-        public static Answer Own(long height) =>
-            WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) });
+        /// <summary>
+        /// This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.
+        /// Without a certificate its producer put on the block: whoever finishes the block makes that.
+        /// </summary>
+        public static Answer Own(long height)
+        {
+            var block = AttestationGuard.SignedBlockAt(height);
+            if (block != null) block.ConsensusCertificate = null;
+            return WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = block });
+        }
 
         private static Answer WithSignature(Answer answer)
         {
