@@ -109,6 +109,36 @@ foreach (var name in new[] { "BeginTrans", "AutoTransaction" })
     il.InsertBefore(start, Instruction.Create(Callvirt, ready));
 }
 
+// A preceding flush may fail between MoveToReadable and Run. Rollback still owns
+// its writable buffers, but the readable ones are already owned by the queue.
+// Keep the original cache assertion for every other discard.
+var failed = new MethodDefinition("HasFailed", MethodAttributes.Assembly | MethodAttributes.HideBySig, module.TypeSystem.Boolean);
+queue.Methods.Add(failed);
+il = failed.Body.GetILProcessor();
+il.Emit(Ldarg_0);
+il.Emit(Ldfld, log);
+il.Emit(Callvirt, Method(writer, "HasFailed"));
+il.Emit(Ret);
+
+var dirty = Method(disk, "DiscardDirtyPages");
+var discard = Invocation(dirty, "DiscardPage");
+var loadCache = discard.Previous.Previous.Previous;
+if (loadCache.OpCode != Ldarg_0 || discard.Previous.OpCode != Ldloc_1 || loadCache.Previous.OpCode != Stloc_1)
+    throw new InvalidDataException("Unexpected dirty page loop.");
+il = dirty.Body.GetILProcessor();
+il.InsertBefore(loadCache, Instruction.Create(Ldloc_1));
+il.InsertBefore(loadCache, Instruction.Create(Ldfld, Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter")));
+il.InsertBefore(loadCache, Instruction.Create(Ldsfld, Field(module.GetType("LiteDB.Constants"), "BUFFER_WRITABLE")));
+il.InsertBefore(loadCache, Instruction.Create(Beq, loadCache));
+il.InsertBefore(loadCache, Instruction.Create(Ldarg_0));
+il.InsertBefore(loadCache, Instruction.Create(Ldfld, Field(disk, "_queue")));
+il.InsertBefore(loadCache, Instruction.Create(Callvirt, Call(Method(disk, "Dispose"), "get_IsValueCreated")));
+il.InsertBefore(loadCache, Instruction.Create(Brfalse, loadCache));
+il.InsertBefore(loadCache, Instruction.Create(Ldarg_0));
+il.InsertBefore(loadCache, Instruction.Create(OpCodes.Call, Method(disk, "get_Queue")));
+il.InsertBefore(loadCache, Instruction.Create(Callvirt, failed));
+il.InsertBefore(loadCache, Instruction.Create(Brtrue, discard.Next));
+
 // Returning newly allocated pages during rollback uses the same log. If that write
 // fails, still dispose the snapshots and release the transaction on this thread.
 var transaction = module.GetType("LiteDB.Engine.TransactionService");

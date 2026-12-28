@@ -124,6 +124,77 @@ namespace VerifiedXCore.Tests
             Assert.Throws<IOException>(db.Dispose);
         }
 
+        private static object Field(object owner, string name) =>
+            owner.GetType().GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(owner)!;
+
+        private static object Engine(LiteDatabase db)
+        {
+            var store = Field(db, "_engine");
+            return store is StoreRoom ? Field(store, "_store") : store;
+        }
+
+        private static void AssertCollectionReleased(LiteDatabase db)
+        {
+            var locks = (System.Collections.Concurrent.ConcurrentDictionary<string, object>)Field(Field(Engine(db), "_locker"), "_collections");
+            var collection = locks["another"];
+            var entered = false;
+            var other = new Thread(() =>
+            {
+                entered = Monitor.TryEnter(collection, TimeSpan.FromSeconds(2));
+                if (entered) Monitor.Exit(collection);
+            });
+            other.Start();
+            Assert.True(other.Join(TimeSpan.FromSeconds(5)));
+            Assert.True(entered);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AFlushFailureAfterTheInsertQueuedItsPagesReleasesTheCollection(bool wrapped)
+        {
+            using var log = new Log();
+            var db = Open(log, wrapped);
+            var engine = Engine(db);
+            log.Pause = true;
+            db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 });
+            Assert.True(log.Entered.Wait(TimeSpan.FromSeconds(10)));
+            var queued = 0;
+            IOException? failure = null;
+            System.Collections.Generic.IEnumerable<BsonDocument> DuringCommit()
+            {
+                yield return new BsonDocument { ["_id"] = 2 };
+                // LiteDB calls the header event after queuing the collection pages, before Run.
+                var monitor = Field(engine, "_monitor");
+                var tx = monitor.GetType().GetMethod("GetThreadTransaction")!.Invoke(monitor, null)!;
+                var pages = Field(tx, "_transPages");
+                var disk = Field(engine, "_disk");
+                var queue = disk.GetType().GetProperty("Queue", System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)!.GetValue(disk)!;
+                Action<object> afterPages = _ =>
+                {
+                    queued = (int)queue.GetType().GetProperty("Length")!.GetValue(queue)!;
+                    log.Fail = true;
+                    log.Release.Set();
+                    failure = Task.Run(() => Assert.Throws<IOException>(db.WaitForLog))
+                        .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                };
+                var commit = pages.GetType().GetEvent("Commit")!;
+                // Delegate.Combine requires the actual Action<HeaderPage> type.
+                commit.AddEventHandler(pages, afterPages.Method.CreateDelegate(commit.EventHandlerType!, afterPages.Target));
+            }
+            var error = Record.Exception(() => db.GetCollection("another").Insert(DuringCommit()));
+            log.Release.Set();
+            Assert.True(queued > 0, error?.ToString());
+            Assert.NotNull(failure);
+            Assert.True(error?.GetType() == typeof(IOException), error?.ToString());
+            Assert.Same(failure!.InnerException, error!.InnerException);
+            AssertCollectionReleased(db);
+            Assert.False(db.Rollback());
+            Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
+            Assert.Throws<IOException>(db.Dispose);
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -151,6 +222,7 @@ namespace VerifiedXCore.Tests
             var error = Record.Exception(() => db.GetCollection("another").Insert(WhileAllocating()));
             Assert.NotNull(failure);
             Assert.Same(failure!.InnerException, Assert.IsType<IOException>(error).InnerException);
+            AssertCollectionReleased(db);
             Assert.False(db.Rollback());
             Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
             Assert.Throws<IOException>(db.Dispose);
@@ -171,6 +243,7 @@ namespace VerifiedXCore.Tests
             var failure = Task.Run(() => Assert.Throws<IOException>(db.WaitForLog))
                 .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
             Assert.Same(failure.InnerException, Assert.Throws<IOException>(() => db.Rollback()).InnerException);
+            AssertCollectionReleased(db);
             Assert.False(db.Rollback());
             Assert.Same(failure.InnerException, Assert.Throws<IOException>(db.WaitForLog).InnerException);
             Assert.Throws<IOException>(db.Dispose);

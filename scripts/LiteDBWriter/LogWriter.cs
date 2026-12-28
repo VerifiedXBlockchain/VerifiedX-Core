@@ -25,6 +25,11 @@ internal sealed class LogWriter
         _flush = flush;
     }
 
+    public bool HasFailed()
+    {
+        lock (this) return _failure != null;
+    }
+
     public void ThrowIfFailed()
     {
         lock (this)
