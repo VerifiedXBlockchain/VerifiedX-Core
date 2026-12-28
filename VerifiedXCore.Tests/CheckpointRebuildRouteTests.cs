@@ -352,6 +352,50 @@ namespace VerifiedXCore.Tests
             Transactions = payments.Select(p => Signed(Casters[0], p.To, p.Amount, height)).ToList(),
         };
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AnUnmarkedCreditNeedsItsHistoryBeforeEitherAccountIsChanged(bool existed, bool hasSlot)
+        {
+            var recipient = NewKey().Address;
+            await StartTheChain(existed ? new[] { new AccountStateTrei { Key = recipient } } : Array.Empty<AccountStateTrei>());
+            Globals.FinalityVoteHeight = long.MaxValue;
+            StateSnapshotService.InvalidateAbove(-1);
+            var target = Tip;
+            if (hasSlot) await StateSnapshotService.UpdateCycleAsync(target, Globals.LastBlock.Hash);
+            await Take(Made(Signed(Casters[0], recipient, 0.25M, Tip + 1)));
+
+            // The same unmarked credit could have inserted a row or updated an empty one.
+            var account = StateData.GetSpecificAccountStateTrei(recipient)!;
+            Assert.Equal((0.25M, 0L), (account.Balance, account.Nonce));
+            var raw = DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI);
+            var document = raw.FindById(account.Id);
+            Assert.True(document.Remove(nameof(AccountStateTrei.FirstBlockWrite)));
+            Assert.True(raw.Update(document));
+
+            var tip = Globals.LastBlock;
+            var rows = Rows();
+            var reversed = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try { Assert.Equal(hasSlot, await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(0, reversed);
+            if (hasSlot)
+            {
+                Assert.Equal(target, Tip);
+                var restored = StateData.GetSpecificAccountStateTrei(recipient)!;
+                Assert.Equal((recipient, 0M, 0L), (restored.Key, restored.Balance, restored.Nonce));
+            }
+            else
+            {
+                Assert.Equal(tip.Height, Tip);
+                Assert.Equal(tip.Hash, BlockchainData.GetBlockByHeight(tip.Height)!.Hash);
+                AssertSame(rows, Rows());
+                Assert.Equal(account.Id, StateData.GetSpecificAccountStateTrei(recipient)!.Id);
+            }
+        }
+
         private const string Spelt = "xSpeltOneWay", SpeltAgain = "xspeltoneway", SpeltThird = "XSPELTONEWAY";
 
         /// <summary>
