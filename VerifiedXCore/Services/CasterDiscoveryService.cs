@@ -2339,16 +2339,20 @@ namespace VerifiedXCore.Services
         /// node's head as it is now (<see cref="VerifiedRun"/>), every one signed as the successor of the one before. A
         /// record that is unsigned, signed by others or not a successor is no evidence that the peers disagree; counted,
         /// one peer's made-up hash at the next seq kept this node from adopting the record every other peer held.
+        /// On the chain's record an election takes the place of what a committee signed there and no block carries, and any
+        /// rung of one election leaves the others their turn (CasterMembershipStore.TryAppend): there only two elections disagree.
         /// </remarks>
         internal static long? ContestedSeq(long localHeadSeq, IEnumerable<(string Ip, long HeadSeq, List<CasterMembershipRecord> Records)> responses)
         {
             long? lowest = null;
+            var onChain = MembershipChain.ChainBefore((Globals.LastBlock?.Height ?? -1) + 1) is { Count: > 0 } chain ? chain[^1].RecordSeq : (long?)null;
             foreach (var group in responses
                          .SelectMany(r => VerifiedRun(r.Records))
                          .Where(rec => rec != null && rec.RecordSeq > localHeadSeq)
                          .GroupBy(rec => rec.RecordSeq))
             {
-                if (group.Select(rec => rec.RecordHash).Distinct(StringComparer.Ordinal).Count() > 1
+                var elections = group.Key == onChain + 1 ? group.Where(VreeElection.IsElectionRecord).Select(rec => ConsensusMessageFormatter.NormalizeHash(rec.EpochHash)).ToList() : new List<string>();
+                if ((elections.Count > 0 ? elections : group.Select(rec => rec.RecordHash)).Distinct(StringComparer.Ordinal).Count() > 1
                     && (lowest == null || group.Key < lowest))
                     lowest = group.Key;
             }
@@ -2509,6 +2513,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static int MaxMembershipReplyBytes = 16 * 1024 * 1024;
 
+        /// <summary>How many records no block carries a node may hold and still ask its peers for all of them again (<see cref="FetchAndAdoptMembershipAsync"/>).</summary>
+        private const long MaxUncarriedAskedAgain = 64;
+
         /// <summary>What an answer to GetMembershipRecord may hold before any of it is turned into objects, with the list bounds of <see cref="MembershipRecordResponse"/>.</summary>
         internal static readonly JsonShape MembershipReplyShape = new(MaxDepth: 8, MaxItems: 256, MaxContainers: 262_144, MaxStringBytes: 4 * 1024, ObjectRoot: true);
 
@@ -2566,10 +2573,18 @@ namespace VerifiedXCore.Services
             // DbBackgroundWork, so closing them waits for it; the peers are asked outside it. While a close is under way
             // nothing is adopted.
             CasterMembershipRecord? localHead;
+            var from = -2L;
             using (var reading = DbBackgroundWork.Enter())
             {
                 if (!reading.Entered) return null;
                 localHead = CasterMembershipStore.GetCurrent();
+                // ROTATION-LIVENESS: GetSince is exclusive; ask from head-1 so the peer also returns its record
+                // AT our head seq — a canonical sibling (same set, lower hash) is adopted by TryAppend.
+                if (localHead != null) from = localHead.RecordSeq - 1;
+                // From lower where this node holds more than one record no block carries: an election has the number of the first of them.
+                // Not over any number of them: every peer sends all that lie above.
+                if (localHead != null && Globals.IsChainSynced && CasterMembershipStore.HeadToExtend() is { } onChain && localHead.RecordSeq - onChain.RecordSeq <= MaxUncarriedAskedAgain)
+                    from = Math.Min(from, onChain.RecordSeq);
             }
             var localHeadSeq = localHead?.RecordSeq ?? -1;
 
@@ -2579,9 +2594,7 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    // ROTATION-LIVENESS: GetSince is exclusive; ask from head-1 so the peer also returns its record
-                    // AT our head seq — a canonical sibling (same set, lower hash) is adopted by TryAppend.
-                    var parsed = await FetchMembershipResponse(ip, localHeadSeq - 1);
+                    var parsed = await FetchMembershipResponse(ip, from);
                     // A lone election text for a rung that never opened here is left out before any of its signatures is verified.
                     // That reads the stores: inside DbBackgroundWork once the answer is in (a close waits for it, not for the peer).
                     if (parsed != null)

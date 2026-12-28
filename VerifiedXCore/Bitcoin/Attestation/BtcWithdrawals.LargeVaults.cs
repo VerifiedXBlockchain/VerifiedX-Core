@@ -775,7 +775,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (payment.ClaimedByRef != null || payment.Dropped) continue;
                     var outputs = PaymentOutputs.Of(payment.Outputs, payment.InputSats);
                     if (!outputs.CouldPay(row)) continue;
-                    row.ShortfallShareSats = ShareLeftUnpaid(row, figure, outputs.LeftTheVault(payment.Outputs, own));
+                    row.ShortfallShareSats = ShareLeftUnpaid(row, figure, CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db, own, outputs));
                     if (outputs.Paid(row, payment.Outputs, vfxHeight, db, own) != null) return true;
                 }
                 return false;

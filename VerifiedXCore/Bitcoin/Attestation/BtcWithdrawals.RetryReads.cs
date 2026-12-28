@@ -33,6 +33,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public KeptPaymentsCache.KeptSet? Payments;
             /// <summary>The same by destination (<see cref="KeptPaymentsByDestination"/>), kept with the list.</summary>
             public KeptPaymentsByDestination? PaymentsByDestination;
+            /// <summary><see cref="AwaitedPayments"/>.</summary>
+            public Dictionary<string, long>? Awaited;
             public long TakeableHeight;
             public List<TakeableFact>? Takeable;
             /// <summary>What they are chosen from, from Globals.CoinsInValueOrderHeight (<see cref="HeldCoinsRead"/>).</summary>

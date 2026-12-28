@@ -30,7 +30,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>A row with a pin of a transaction, as <see cref="BtcAttestStore.WithdrawalsPinnedBy"/> gave it.</summary>
         /// <param name="Pays">The coins the row's pin of the transaction spends, one set for each pin of it that is not a release.</param>
-        private sealed record PinnedByRead(string Ref, VaultWithdrawalState State, string? SettledTxid, List<HashSet<string>> Pays)
+        /// <param name="Fixed">The chain fixed the transaction for the row, a release or a payment; not when it only settled the row by what it paid.</param>
+        private sealed record PinnedByRead(string Ref, VaultWithdrawalState State, string? SettledTxid, List<HashSet<string>> Pays, bool Fixed)
         {
             /// <summary>The row was looked at for one coin of the transaction and had nothing to write; nor has it for the others.</summary>
             public bool NothingToWrite;
@@ -134,7 +135,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (reads != null && reads.PinnedBy.TryGetValue((vault, txid), out var kept)) return kept;
             var rows = BtcAttestStore.WithdrawalsPinnedBy(vault, txid, db)
                 .Select(r => new PinnedByRead(r.Ref, r.State, r.SettledTxid,
-                    r.Pins.Where(p => !p.IsRelease && p.Txid == txid).Select(p => p.Inputs.ToHashSet(StringComparer.Ordinal)).ToList()))
+                    r.Pins.Where(p => !p.IsRelease && p.Txid == txid).Select(p => p.Inputs.ToHashSet(StringComparer.Ordinal)).ToList(),
+                    r.Pins.Any(p => p.Txid == txid && p.ByUnfixedPayment != true)))
                 .OrderBy(r => r.Ref, StringComparer.Ordinal).ToList();
             if (reads == null) return rows;
             if (reads.PinnedBy.Count >= MostPinnedByKept) reads.PinnedBy.Clear();

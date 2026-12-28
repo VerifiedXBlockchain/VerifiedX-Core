@@ -158,6 +158,7 @@ namespace VerifiedXCore
             Globals.VaultBlockTotalExactHeight = Globals.IsTestNet ? Globals.VaultBlockTotalExactTestnetHeight : Globals.VaultBlockTotalExactHeight;
             Globals.VaultUidBoundHeight = Globals.IsTestNet ? Globals.VaultUidBoundTestnetHeight : Globals.VaultUidBoundHeight;
             Globals.TakeoverPayoutBoundHeight = Globals.IsTestNet ? Globals.TakeoverPayoutBoundTestnetHeight : Globals.TakeoverPayoutBoundHeight;
+            Globals.SignedPaymentSettlesHeight = Globals.IsTestNet ? Globals.SignedPaymentSettlesTestnetHeight : Globals.SignedPaymentSettlesHeight;
             Globals.CoinBacksHeight = Globals.IsTestNet ? Globals.CoinBacksTestnetHeight : Globals.CoinBacksHeight;
             Globals.DepthAtCreditHeight = Globals.IsTestNet ? Globals.DepthAtCreditTestnetHeight : Globals.DepthAtCreditHeight;
             Globals.ReplacedKeyCoinsHeight = Globals.IsTestNet ? Globals.ReplacedKeyCoinsTestnetHeight : Globals.ReplacedKeyCoinsHeight;
@@ -317,6 +318,13 @@ namespace VerifiedXCore
             // Suspended seats are no voters from the enforce height: from there few voters could decide. On mainnet, which has no finality
             // yet, never without the rule against that.
             Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityLeastVotesHeight, Globals.FinalityEnforceHeight) : Globals.FinalityEnforceHeight;
+            // A signed payment settles its withdrawal by a booking, and a booking of a payment the chain keeps: on any network.
+            Globals.SignedPaymentSettlesHeight = Math.Max(Globals.SignedPaymentSettlesHeight, Math.Max(Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight));
+            // From the payout bound a payment signed at a fee the chain has no raise for is not taken for its withdrawal's own. On
+            // mainnet, which does not have the bound yet, never without the rule that books such a payment, nor before finality, under
+            // which hardly any request or raise is lost after its payment is signed.
+            if (!Globals.IsTestNet)
+                Globals.TakeoverPayoutBoundHeight = Math.Max(Globals.TakeoverPayoutBoundHeight, Math.Max(Globals.SignedPaymentSettlesHeight, Globals.FinalityEnforceHeight));
             // The seats' roll call replaces how a finality outage is judged, tells who is online by the finality votes heard, and
             // brings suspended seats back at once; the attestation outage, which also reads what the committee carried, has
             // ended by then: on any network.
@@ -600,6 +608,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetFinalityLeastVotesHeight = 244_900;
         /// <summary>
+        /// Marigold's height for signed payments settling their withdrawals (Globals.SignedPaymentSettlesHeight): that of
+        /// <see cref="CustomTestNetFinalityLeastVotesHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetSignedPaymentSettlesHeight = 244_900;
+        /// <summary>
         /// Marigold's height for the seats in force voting after a whole exit time without a final checkpoint
         /// (Globals.FinalityVotersRenewedHeight): about two days after <see cref="CustomTestNetFinalityLeastVotesHeight"/>, to upgrade every
         /// Marigold node first. Move it if the devnet is near it before the rollout. A seat change point (107,500 + 253 x 600).
@@ -848,6 +861,7 @@ namespace VerifiedXCore
             Globals.SeatRollCallHeight = CustomTestNetReportV4RulesHeight;
             Globals.EarlyTermEndHeight = CustomTestNetReportV4RulesHeight;
             Globals.FinalityLeastVotesHeight = CustomTestNetFinalityLeastVotesHeight;
+            Globals.SignedPaymentSettlesHeight = CustomTestNetSignedPaymentSettlesHeight;
             Globals.FinalityVotersRenewedHeight = CustomTestNetFinalityVotersRenewedHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;

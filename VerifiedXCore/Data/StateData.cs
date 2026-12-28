@@ -4606,6 +4606,13 @@ namespace VerifiedXCore.Data
         internal static bool RefundVbtcWithdrawalEscrow(string scUID, string address, decimal amount) =>
             WriteWithdrawalRefundCredit(scUID, address, amount);
 
+        /// <summary>
+        /// The refund of such a withdrawal taken back: a payment booking showed it was paid after all
+        /// (<see cref="VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking"/>, which has made sure the address holds the amount).
+        /// </summary>
+        internal static bool DebitVbtcWithdrawalEscrow(string scUID, string address, decimal amount) =>
+            WriteWithdrawalEscrowDebit(scUID, address, amount);
+
         private static bool AppendWithdrawalLedgerRow(string scUID, SmartContractStateTreiTokenizationTX row)
         {
             var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(scUID);
