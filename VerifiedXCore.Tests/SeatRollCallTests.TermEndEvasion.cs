@@ -386,7 +386,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal((781, Hex(781), true), (Globals.LastBlock.Height, Globals.LastBlock.Hash, TermEnd.Waiting));
             _seconds += TermEndService.PullSeconds;
             var asked = await WithSeats(async _ => await TermEndService.TickAsync(), Elected(first));
-            Assert.Equal(new[] { "6 GetTermEnd/610", "6 GetElectionAbove/750", "6 GetBlock/781" }, asked);
+            // Three seats are asked for an order, at the addresses their rows keep, and the first of them already has the block.
+            Assert.Equal(TermEndService.PullFrom, asked.Take(asked.Count - 2).Distinct().Count(a => a.EndsWith(" GetTermEnd/610")));
+            var gives = asked[^1].Split(' ')[0];
+            Assert.Equal(new[] { $"{gives} GetElectionAbove/750", $"{gives} GetBlock/781" }, asked.Skip(TermEndService.PullFrom));
             Assert.Equal((781, first.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             Assert.Equal(elected!.RecordHash, MembershipChain.RecordFor(782)?.RecordHash);
             Assert.Empty(TermEnd.Unanswered());
@@ -416,6 +419,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(TermEnd.StillWaits());
                 for (var h = 782; h <= tip; h++) { await Apply(h); Snapshots(h); }
             }
+            OnlyTheDirectoryKnowsASeat();
 
             async Task<List<string>> Pulls(Func<long, Block> serves)
             {

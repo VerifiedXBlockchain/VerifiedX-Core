@@ -15,7 +15,11 @@ namespace VerifiedXCore.Services
     /// The casters ask each other what they signed at the height. Each answer carries its caster's signature over the block
     /// it names; one that does not verify counts as unknown. A held block that can still gather a certificate is signed again
     /// by its holders (the same block, which the guard allows) and committed; a caster that signed nothing signs it only when
-    /// the round's new block can no longer win.
+    /// the round's new block can no longer win, or when the others' signatures in hand lack only its own.
+    ///
+    /// That last case does not wait for a restart or a third round (<see cref="FinishInHandAsync"/>). A block's hash does not
+    /// cover its transactions' signatures, so its producer can give some casters a sound copy and others one they refuse. With
+    /// a caster silent, neither that block nor the next producer's could gather a certificate, and the height waited for it.
     ///
     /// A height split across blocks none of which can gather a certificate is unstuck without risking two certified blocks.
     /// A caster never signs a block made before, or at the same time as, one it signed there (<see cref="AttestationGuard"/>),
@@ -101,10 +105,13 @@ namespace VerifiedXCore.Services
         /// not prove what they signed. <paramref name="withBody"/> are the claimed hashes whose block is in hand and extends
         /// the tip; <paramref name="stamps"/> their times (none: no claim is ever counted given up). <paramref name="witnessed"/>,
         /// from the V2 height, are the blocks proven never to be certified by witnesses in hand (<see cref="WitnessedDead"/>):
-        /// then this only chooses the target, and <see cref="DeadClaims"/> decides nothing.
+        /// then this only chooses the target, and <see cref="DeadClaims"/> decides nothing. <paramref name="lacksOnlyThis"/> are the
+        /// blocks whose certificate lacks only this caster's signature, by the others' in hand
+        /// (<see cref="ConsensusCertificateHelper.LacksOnlyThisCaster"/>): what the counts here say is no proof of it.
         /// </summary>
         public static Decision Decide(string self, IReadOnlyDictionary<string, string?> claims, int unknown, int required, ISet<string> withBody,
-            IReadOnlyDictionary<string, long>? stamps = null, Func<string, Verifier?>? verifierFor = null, ISet<string>? witnessed = null)
+            IReadOnlyDictionary<string, long>? stamps = null, Func<string, Verifier?>? verifierFor = null, ISet<string>? witnessed = null,
+            ISet<string>? lacksOnlyThis = null)
         {
             stamps ??= new Dictionary<string, long>(StringComparer.Ordinal);
             var dead = witnessed ?? DeadClaims(claims, stamps, verifierFor ?? OneCommittee(claims, unknown, required));
@@ -126,6 +133,9 @@ namespace VerifiedXCore.Services
             // A given-up block's holder signs only a block made after it.
             if (releaseOwn && stamps[mine!] >= stamps.GetValueOrDefault(target))
                 return new Decision(Step.None, null, true);
+            // Signed nothing, and the others' signatures in hand lack only its own: its signature finishes the block at once,
+            // and nobody can leave it half signed by taking one back.
+            if (string.IsNullOrEmpty(mine) && lacksOnlyThis?.Contains(target) == true) return new Decision(Step.Resume, target);
             // Free (signed nothing, or gave its block up): help finish the held block only when too few members are free for
             // the round's new block to win.
             var free = open + claims.Values.Count(h => !string.IsNullOrEmpty(h) && dead.Contains(h!));
@@ -172,34 +182,95 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Asks a caster what it signed at the height. Replaceable in tests.</summary>
-        internal static Func<Peers, long, Task<Answer?>> AskPeer = AskPeerAsync;
+        internal static Func<Peers, long, TimeSpan, Task<Answer?>> AskPeer = AskPeerAsync;
 
         /// <summary>Commits a held block once its certificate is gathered. Replaceable in tests.</summary>
         internal static Func<Block, Task> Commit = Nodes.BlockcasterNode.CommitHeldBlockAsync;
 
-        private static async Task<Answer?> AskPeerAsync(Peers peer, long height)
+        private static async Task<Answer?> AskPeerAsync(Peers peer, long height, TimeSpan within)
         {
             if (string.IsNullOrEmpty(peer.PeerIP)) return null;
             try
             {
                 var ip = peer.PeerIP.Replace("::ffff:", "");
                 var body = await NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetSignedBlock/{height}",
-                    default, TimeSpan.FromSeconds(3), NodeHttp.MaxBlockAnswerBytes);
-                if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, BoundedJson.ValidatorApi, typeof(Answer)) != null) return null;
-                var answer = JsonConvert.DeserializeObject<Answer>(body, JsonSecurityHelper.PeerObjectSettings);
-                return answer != null && answer.Height == height ? answer : null;
+                    default, within, NodeHttp.MaxBlockAnswerBytes);
+                return Read(body, height);
             }
             catch { return null; }
+        }
+
+        /// <summary>A caster's answer at the height as this node reads it; null when the text is none, or holds more than one may.</summary>
+        private static Answer? Read(string? body, long height)
+        {
+            if (string.IsNullOrEmpty(body) || BoundedJson.Refusal(body, BoundedJson.ValidatorApi, typeof(Answer)) != null) return null;
+            var answer = JsonConvert.DeserializeObject<Answer>(body, JsonSecurityHelper.PeerObjectSettings);
+            return answer != null && answer.Height == height ? answer : null;
+        }
+
+        /// <summary>
+        /// Whether the other casters read <paramref name="block"/> as the same copy when this caster offers it. A copy got from
+        /// another node is written again for that, and its producer wrote it at will: a text as long as a reader takes can be
+        /// three times as long, and a whole number is spelled another way. A caster takes and signs no other copy: the block it
+        /// signed could be had from nobody. Its size is measured without what the casters fill in or add to a block, so every
+        /// caster's copy measures the same; that goes in the room a reader leaves beside the largest block.
+        /// </summary>
+        internal static bool CanBeOffered(Block block)
+        {
+            try
+            {
+                if (BlockStaging.LocalSize(block, NodeHttp.MaxBlockAnswerBytes) > NodeHttp.MaxBlockAnswerBytes) return false;
+                var read = Read(JsonConvert.SerializeObject(new Answer { Height = block.Height, Hash = block.Hash, Block = block }), block.Height)?.Block;
+                if (read == null || ProofUtility.CopyFingerprint(read) != ProofUtility.CopyFingerprint(block)) return false;
+                read.Transactions = read.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
+                (read.MembershipRecord, read.ConsensusCertificate) = (null, null);
+                return BlockStaging.LocalSize(read) <= PeerReplyLimits.MaxBlockBytes;
+            }
+            catch { return false; }   // one that cannot be written, or read again
         }
 
         /// <summary>The signature this node gave in its answer at a height, so a request does not cost a signature each time.</summary>
         private static (long Height, string Hash, string Signature) _ownSignature = (-1, "", "");
         private static readonly object OwnLock = new();
 
-        /// <summary>This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.</summary>
+        /// <summary>The last answer with a block that was given to a caller, and its text.</summary>
+        private static (Answer Answer, byte[] Text)? _given;
+        private static readonly object Giving = new();
+
+        /// <summary>
+        /// <see cref="Own"/> as UTF-8 text, for whoever asks. Anyone may, and a block can be long: while this caster's answer is the
+        /// one given last, that text is given again, and one caller at a time makes it.
+        /// </summary>
+        public static byte[] OwnText(long height)
+        {
+            lock (Giving)
+            {
+                if (_given is { } given && given.Answer.Height == height && given.Answer.Hash == AttestationGuard.SignedAt(height))
+                {
+                    var now = WithSignature(new Answer { Height = height, Hash = given.Answer.Hash, Block = given.Answer.Block });
+                    if (now.Text == given.Answer.Text && now.Signature == given.Answer.Signature) return given.Text;
+                }
+                var answer = Own(height);
+                var text = System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(answer));
+                if (answer.Block != null) _given = (answer, text);
+                return text;
+            }
+        }
+
+        /// <summary>
+        /// This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.
+        /// Without a certificate its producer put on the block: whoever finishes the block makes that.
+        /// </summary>
         public static Answer Own(long height)
         {
-            var answer = new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = AttestationGuard.SignedBlockAt(height) };
+            var block = AttestationGuard.SignedBlockAt(height);
+            if (block != null) block.ConsensusCertificate = null;
+            return WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = block });
+        }
+
+        private static Answer WithSignature(Answer answer)
+        {
+            var height = answer.Height;
             if (answer.Block == null || string.IsNullOrEmpty(answer.Hash)) return answer;
             if (ConsensusMessageFormatter.NamesTheChainAt(height))
             {
@@ -301,6 +372,95 @@ namespace VerifiedXCore.Services
             };
         }
 
+        /// <summary>The signers <see cref="FinishInHandAsync"/> asked, at which height and when: not asked again there for a while.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, long At)> _asked = new(StringComparer.Ordinal);
+        private const int AskAgainAfterMs = 30_000;
+        internal static void ForgetWhoWasAskedForTests() => _asked.Clear();
+
+        /// <summary>
+        /// Finishes a block at the height that at least two other casters signed and that lacks only this caster's signature:
+        /// taken from its signers until a copy passes this node's full check, then signed and committed. The others' signatures
+        /// are in hand before this caster makes its own. For a caster that signed nothing at the height, or that block; not for
+        /// one that may not sign there yet after a restart. Runs at the start of each round, and before a signature on
+        /// <paramref name="about"/>: that block goes first when it is such a one itself. Returns whether the height was committed.
+        ///
+        /// The signers are asked at once, for as long as a round's own block may take (<see cref="CasterBlockFetch.RequestTimeout"/>),
+        /// and each copy is judged as it comes. The round waits for that, so a signer whose answer did not finish the block, or
+        /// that gave none, is left alone for the next <see cref="AskAgainAfterMs"/>: the round's own block may pass without it.
+        /// </summary>
+        public static async Task<bool> FinishInHandAsync(long height, Block? about = null)
+        {
+            var tip = Globals.LastBlock;
+            var self = Globals.ValidatorAddress;
+            // Without a certificate to gather, no height waits for a signature.
+            if (tip == null || height != tip.Height + 1 || height < Globals.CertEnforceHeight || string.IsNullOrEmpty(self)) return false;
+            try
+            {
+                var mine = AttestationGuard.SignedAt(height);
+                if (mine == null ? SigningRecord.Refusal(height) != null : about != null) return false;
+                var waiting = ConsensusAttestationStore.SignersByBlock(height)
+                    .Where(b => b.Key != about?.Hash && (mine == null || mine == b.Key) && b.Value.Count(s => s != self) >= 2)
+                    .ToDictionary(b => b.Key, b => b.Value, StringComparer.Ordinal);
+                if (waiting.Count == 0 || (about != null && ConsensusCertificateHelper.LacksOnlyThisCaster(about, null, out _))) return false;
+                if (mine != null && await FinishAsync(AttestationGuard.SignedBlockAt(height), mine, height, tip, own: true, Array.Empty<CasterAttestation>())) return true;
+
+                var now = Environment.TickCount64;
+                var signers = waiting.Values.SelectMany(s => s).Where(s => s != self
+                    && !(_asked.TryGetValue(s, out var last) && last.Height == height && now - last.At < AskAgainAfterMs)).ToHashSet(StringComparer.Ordinal);
+                var asks = Globals.BlockCasters.ToList().Where(p => p.ValidatorAddress != null && signers.Remove(p.ValidatorAddress)).Select(async p =>
+                {
+                    _asked[p.ValidatorAddress!] = (height, now);
+                    return (Signer: p.ValidatorAddress!, Answer: await AskPeer(p, height, CasterBlockFetch.RequestTimeout));
+                }).ToList();
+                while (asks.Count > 0 && Globals.LastBlock.Height < height)   // (the block can arrive from elsewhere meanwhile)
+                {
+                    await Task.WhenAny(asks.Append<Task>(Task.Delay(250)));
+                    foreach (var ask in asks.Where(a => a.IsCompleted).ToList())
+                    {
+                        asks.Remove(ask);
+                        var (signer, answer) = await ask;
+                        if (answer?.Hash != null && waiting.ContainsKey(answer.Hash)
+                            && await FinishAsync(answer.Block, answer.Hash, height, tip, own: false, new[] { AttestationIn(signer, answer) })) return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CasterLogUtility.Log($"HELD-CLAIM: h={height} not finished from the signatures in hand: {ex.GetType().Name}: {ex.Message}", "CERT");
+            }
+            return Globals.LastBlock.Height >= height;
+        }
+
+        /// <summary>A caster's answer as the certificate entry its signature is.</summary>
+        private static CasterAttestation AttestationIn(string member, Answer answer) =>
+            new() { CasterAddress = member, Signature = answer.Signature ?? "", Text = answer.Text, Proof = answer.Proof, Timestamp = TimeUtil.GetTime() };
+
+        /// <summary>
+        /// Signs and commits one copy of a block whose certificate then is complete with the attestations in hand; false when
+        /// this copy is not one (another caster's may be). A copy from another caster is judged itself, not by its hash.
+        /// </summary>
+        private static async Task<bool> FinishAsync(Block? copy, string hash, long height, Block tip, bool own, IReadOnlyList<CasterAttestation> held)
+        {
+            try
+            {
+                if (!Extends(copy, hash, height, tip) || !ConsensusCertificateHelper.LacksOnlyThisCaster(copy!, held, out var others)) return false;
+                if (await ConsensusCertificateHelper.WhyNotSign(copy!, thisCopy: !own) is { } why)
+                {
+                    CasterLogUtility.Log($"HELD-CLAIM: h={height} a copy of block {hash[..Math.Min(16, hash.Length)]}, signed by others, is not signed here: {why}.", "CERT");
+                    return false;
+                }
+                CasterLogUtility.Log($"HELD-CLAIM: h={height} finishing block {hash[..Math.Min(16, hash.Length)]}: it lacks only this caster's signature.", "CERT");
+                if (!await ConsensusCertificateHelper.TryAttachCertificateAsync(copy!, copy!.Validator, maxPollRounds: 4, others)) return false;
+                await Commit(copy);
+                return Globals.LastBlock.Height >= height;
+            }
+            catch (Exception ex)   // a peer's copy this node cannot read; the next signer's may be sound
+            {
+                CasterLogUtility.Log($"HELD-CLAIM: h={height} a copy of block {hash[..Math.Min(16, hash.Length)]} could not be judged: {ex.GetType().Name}: {ex.Message}", "CERT");
+                return false;
+            }
+        }
+
         /// <summary>
         /// Runs at the height when this caster holds a claim there from before its restart, or its rounds there keep failing.
         /// Returns true when it committed a held block.
@@ -328,11 +488,13 @@ namespace VerifiedXCore.Services
             var answers = new Dictionary<string, Answer?>(StringComparer.Ordinal) { [self] = Own(height) };
             var peers = Globals.BlockCasters.ToList().Where(p => p.ValidatorAddress != null && p.ValidatorAddress != self && committee.Contains(p.ValidatorAddress))
                 .GroupBy(p => p.ValidatorAddress!, StringComparer.Ordinal).Select(g => g.First()).ToList();
-            foreach (var (address, answer) in await Task.WhenAll(peers.Select(async p => (p.ValidatorAddress!, await AskPeer(p, height)))))
+            foreach (var (address, answer) in await Task.WhenAll(peers.Select(async p => (p.ValidatorAddress!, await AskPeer(p, height, TimeSpan.FromSeconds(3))))))
                 answers[address] = answer;
 
             var claims = new Dictionary<string, string?>(StringComparer.Ordinal);
             var bodies = new Dictionary<string, Block>(StringComparer.Ordinal);
+            // Every signer's copy of a block (this caster's own first), with the attestation it came with.
+            var copies = new Dictionary<string, List<(string Member, Block Block)>>(StringComparer.Ordinal);
             var unknown = 0;
             foreach (var member in committee)
             {
@@ -340,8 +502,10 @@ namespace VerifiedXCore.Services
                 var proven = member == self ? answer?.Hash ?? "" : Proven(member, answer, height, tip);
                 if (proven == null) { unknown++; continue; }
                 claims[member] = proven;
-                if (proven.Length > 0 && !bodies.ContainsKey(proven) && Extends(answer?.Block, proven, height, tip))
-                    bodies[proven] = answer!.Block!;
+                if (proven.Length == 0 || !Extends(answer?.Block, proven, height, tip)) continue;
+                bodies.TryAdd(proven, answer!.Block!);
+                if (!copies.TryGetValue(proven, out var of)) copies[proven] = of = new();
+                of.Insert(member == self ? 0 : of.Count, (member, answer.Block!));
             }
 
             // A block's time is known only from the block itself, in hand: every other member's claim counted above came with its.
@@ -352,18 +516,40 @@ namespace VerifiedXCore.Services
             if (ConsensusMessageFormatter.NamesTheChainAt(height))
                 (witnessed, ownWitnesses) = WitnessedDead(self, claims, bodies,
                     answers.Where(kv => kv.Value != null && committee.Contains(kv.Key)).SelectMany(kv => WitnessesIn(kv.Key, kv.Value!)), height);
+            var heard = copies.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<CasterAttestation>)kv.Value.Where(c => c.Member != self)
+                .Select(c => AttestationIn(c.Member, answers[c.Member]!)).ToList(), StringComparer.Ordinal);
+            // The same rule as FinishInHandAsync, for signatures whose push did not arrive: they came with the answers.
+            var others = SigningRecord.Refusal(height) != null ? new() : copies.Select(kv => (Hash: kv.Key, Counted: LacksOnlyThis(kv.Value, heard[kv.Key])))
+                .Where(b => b.Counted != null).ToDictionary(b => b.Hash, b => b.Counted!, StringComparer.Ordinal);
             var decision = Decide(self, claims, unknown, required, new HashSet<string>(bodies.Keys, StringComparer.Ordinal), stamps,
-                witnessed == null ? VerifierOf(bodies, height) : null, witnessed);
+                witnessed == null ? VerifierOf(bodies, height) : null, witnessed, others.Keys.ToHashSet(StringComparer.Ordinal));
             if (decision.ReleaseOwn && claims.TryGetValue(self, out var mine) && !string.IsNullOrEmpty(mine))
                 AttestationGuard.Release(height, mine, ownWitnesses);
             if (decision.Step != Step.Resume) return false;
-            var block = bodies[decision.Hash!];
             CasterLogUtility.Log($"HELD-CLAIM: h={height} offering again block {decision.Hash![..Math.Min(16, decision.Hash.Length)]} signed before the casters stopped.", "CERT");
             // Signed again (or for the first time) through the round's own certificate collector: the same checks, the same
-            // one-block-per-height claim, and the casters' signatures gathered as for any round's block.
-            if (!await ConsensusCertificateHelper.TryAttachCertificateAsync(block, block.Validator, maxPollRounds: 8)) return false;
-            await Commit(block);
+            // one-block-per-height claim, and the casters' signatures gathered as for any round's block. A copy this node's
+            // check refuses leaves the next signer's to try; without enough signatures no other copy helps.
+            var held = others.GetValueOrDefault(decision.Hash!) ?? heard[decision.Hash!];
+            foreach (var (member, block) in copies[decision.Hash!])
+            {
+                if (await ConsensusCertificateHelper.WhyNotSign(block, thisCopy: member != self) != null) continue;
+                if (!await ConsensusCertificateHelper.TryAttachCertificateAsync(block, block.Validator, maxPollRounds: 8, held)) break;
+                await Commit(block);
+                break;
+            }
             return Globals.LastBlock.Height >= height;
+        }
+
+        /// <summary>The others' attestations in hand when a block, by one of its copies, lacks only this caster's; else null.</summary>
+        private static IReadOnlyList<CasterAttestation>? LacksOnlyThis(List<(string Member, Block Block)> copies, IReadOnlyList<CasterAttestation> heard)
+        {
+            foreach (var (_, block) in copies)
+            {
+                try { if (ConsensusCertificateHelper.LacksOnlyThisCaster(block, heard, out var counted)) return counted; }
+                catch { }   // a peer's copy this node cannot judge
+            }
+            return null;
         }
     }
 }

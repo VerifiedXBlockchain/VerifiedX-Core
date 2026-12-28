@@ -191,10 +191,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The waiting token-vote check (a holder's second vote on a topic is refused at admission) finds the keys reading
-        /// the votes whole finds, and reads each vote's data once for a tip, not for every later transaction of its sender.
+        /// the votes whole finds, and reads each vote's data once while it waits, whatever blocks come meanwhile.
         /// </summary>
         [Fact]
-        public void TheWaitingTokenVoteCheck_FindsTheKeysOfTheVotesReadWhole_AndReadsEachOnceForATip()
+        public void TheWaitingTokenVoteCheck_FindsTheKeysOfTheVotesReadWhole_AndReadsEachOnceWhileItWaits()
         {
             string Vote(int i, int chars) => JsonConvert.SerializeObject(new { Function = "TokenVoteTopicCast()", FromAddress = Sender, TopicUID = $"topic-{i}", Note = new string('p', chars) });
             void Fill(int chars)
@@ -205,13 +205,17 @@ namespace VerifiedXCore.Tests
                 Pool.InsertSafe(Row(TransactionType.TX, 100, Vote(100, chars), fee: Fee)); // not a kind a vote is sent as
             }
             var probe = Row(TransactionType.NFT_TX, 999, "{}");
-            DoesNotGrowWithTheData("the waiting token-vote check", Fill, () => TransactionData.WaitingTokenVoteKeys(probe, Height + 1));
+            DoesNotGrowWithTheData("the waiting token-vote check after a block", Fill, () =>
+            {
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                TransactionData.WaitingTokenVoteKeys(probe);
+            });
 
             var readWhole = Pool.Find(x => x.FromAddress == Sender).ToList()
                 .Where(p => LedgerIntegrityRules.ContractFunctionTypes.Contains(p.TransactionType))
                 .Select(p => LedgerIntegrityRules.TokenVoteKey(p, Height + 1)).Where(k => k != null).ToHashSet();
             Assert.Equal(25, readWhole.Count);
-            Assert.True(readWhole.SetEquals(TransactionData.WaitingTokenVoteKeys(probe, Height + 1)));
+            Assert.True(readWhole.SetEquals(TransactionData.WaitingTokenVoteKeys(probe)));
         }
 
         /// <summary>
@@ -274,8 +278,9 @@ namespace VerifiedXCore.Tests
             var shield = Row(TransactionType.VFX_SHIELD, 1, amount: 6M, fee: Fee);           // takes 6 of the sender's 10 VFX
             var cancel = Row(TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, 2);                 // takes nothing
             var request = Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 3, fee: Fee);     // its debits are in its data
-            var create = Row(TransactionType.VBTC_V2_CONTRACT_CREATE, 4, fee: 0.5M);        // a fee: shares the VFX debit
-            foreach (var r in new[] { shield, cancel, request, create }) Pool.InsertSafe(r);
+            var create = Row(TransactionType.VBTC_V2_CONTRACT_CREATE, 4, fee: 0.4M);        // a fee: shares the VFX debit
+            var booking = Row(TransactionType.VBTC_V2_PAYMENT_BOOKED, 5, fee: 0.1M);        // likewise
+            foreach (var r in new[] { shield, cancel, request, create, booking }) Pool.InsertSafe(r);
             var waiting = TransactionData.WaitingRows(Pool, x => x.FromAddress == Sender);
             var readWhole = new List<string>();
 
@@ -292,17 +297,18 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(fits, lazy.Ok);
                 Assert.Equal(fits, TransactionData.PendingOverspendReason(tx) == null);
             }
-            // The shield, the request and the creation share the VFX debit and are judged with it. The request and the
-            // creation are read whole, once for this tip (their judging reads their data); the shield is judged without its
-            // data. The cancel shares nothing and is not read.
-            Assert.Equal(new[] { request.Hash, create.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
+            // The shield, the request, the creation and the booking share the VFX debit and are judged with it. The last three are
+            // read whole, once (their judging reads their data); the shield is judged without its data. The cancel shares nothing
+            // and is not read.
+            Assert.Equal(new[] { request.Hash, create.Hash, booking.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
 
-            // At the next tip they are read again, once.
+            // At the next tip the booking, whose debit depends on the state, is read again, once. The request and the creation are
+            // read once while they wait.
             readWhole.Clear();
             Globals.LastBlock = new Block { Height = Height + 1 };
             for (var i = 0; i < 3; i++)
                 SameBlockDebitGuard.CheckAgainstPending(Transfer(3M), waiting.Select(w => w.WithoutData()), row => { readWhole.Add(row.Hash); return Pool.FindById(row.Id); });
-            Assert.Equal(new[] { request.Hash, create.Hash }.OrderBy(h => h), readWhole.OrderBy(h => h));
+            Assert.Equal(new[] { booking.Hash }, readWhole);
             Globals.LastBlock = new Block { Height = Height };
 
             // A transaction whose debit is read from its data reads whole the waiting rows whose debits are too.
@@ -311,7 +317,129 @@ namespace VerifiedXCore.Tests
             var readForVbtc = new List<string>();
             var lazyVbtc = SameBlockDebitGuard.CheckAgainstPending(vbtc, waiting.Select(w => w.WithoutData()), row => { readForVbtc.Add(row.Hash); return Pool.FindById(row.Id); });
             Assert.Equal(SameBlockDebitGuard.CheckAgainstPending(vbtc, Pool.Find(x => x.FromAddress == Sender).ToList()), lazyVbtc);
-            Assert.Equal(new[] { request.Hash, create.Hash }.OrderBy(h => h), readForVbtc.OrderBy(h => h));
+            Assert.Equal(new[] { booking.Hash }, readForVbtc);
+        }
+
+        private static (Func<long> Get, Action<long> Set)[] RuleHeights => new (Func<long>, Action<long>)[]
+        {
+            (() => Globals.WithdrawalEscrowHeight, h => Globals.WithdrawalEscrowHeight = h),
+            (() => Globals.PrivateTxSupplyRulesHeight, h => Globals.PrivateTxSupplyRulesHeight = h),
+            (() => Globals.StrictDataReaderHeight, h => Globals.StrictDataReaderHeight = h),
+            (() => Globals.DataDatesAsTextHeight, h => Globals.DataDatesAsTextHeight = h),
+            (() => Globals.SalePaymentsReadAsAppliedHeight, h => Globals.SalePaymentsReadAsAppliedHeight = h),
+        };
+
+        private static void WithRulesFrom(long height, Action run)
+        {
+            var prior = RuleHeights.Select(rule => rule.Get()).ToList();
+            try { foreach (var rule in RuleHeights) rule.Set(height); run(); }
+            finally { foreach (var (rule, was) in RuleHeights.Zip(prior)) rule.Set(was); }
+        }
+
+        /// <summary>Data that says for every kind what it takes: vBTC of a vault, or for a private transaction what leaves the pool.</summary>
+        private static string Takes(TransactionType type) => VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(type)
+            ? VerifiedXCore.Privacy.PrivateTxPayloadCodec.SerializeToJson(new VerifiedXCore.Models.Privacy.PrivateTxPayload { Asset = "VFX", Fee = 0.1M, VbtcTransparentAmount = 0.1M })
+            : JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = "vault:1", Amount = 0.1M });
+
+        /// <summary>
+        /// A sender's waiting transactions are read once while they wait, by the check every peer's transaction and every submitted
+        /// one is put to: whatever blocks come, its next transaction reads none of them again. Of every kind but a booking, whose
+        /// debit depends on the state, and a reserve's and a caster's (a few at most).
+        /// </summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void WaitingTransactionsOfEveryKind_AreReadOnceWhileTheyWait() => WithRulesFrom(1, () =>
+        {
+            foreach (var type in Enum.GetValues<TransactionType>().Where(t => t is not (TransactionType.VBTC_V2_PAYMENT_BOOKED or TransactionType.RESERVE or TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK)))
+            {
+                Pool.DeleteAll();
+                var from = VerifiedXCore.Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(type) ? VerifiedXCore.Privacy.PrivacyConstants.ShieldedPoolAddress : Sender;
+                for (var i = 0; i < 5; i++) Pool.InsertSafe(Row(type, i, Takes(type), fee: Fee, from: from));
+                var next = Row(type, 100, Takes(type), fee: Fee, from: from);
+                long ReadAfterABlock()
+                {
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                    var before = SameBlockDebitGuard.WaitingReadsForTests;
+                    TransactionData.DoubleSpendReplayCheck(next).GetAwaiter().GetResult();
+                    TransactionData.PendingOverspendReason(next);
+                    return SameBlockDebitGuard.WaitingReadsForTests - before;
+                }
+                // A private vBTC transfer takes nothing that is counted, and is compared with none.
+                Assert.Equal((type, SameBlockDebitGuard.DebitsReadData(type) && type != TransactionType.VBTC_V2_PRIVATE_TRANSFER ? 5 : 0), (type, ReadAfterABlock()));
+                for (var block = 0; block < 3; block++) Assert.Equal((type, 0), (type, ReadAfterABlock()));
+            }
+        });
+
+        /// <summary>What was read of a waiting transaction before the height of a rule its Data is read by is read again from that height, once.</summary>
+        [Fact]
+        public void AWaitingTransaction_IsReadAgainFromTheHeightOfARuleItsDataIsReadBy() => WithRulesFrom(long.MaxValue, () =>
+        {
+            foreach (var rule in RuleHeights)
+            {
+                Pool.DeleteAll();
+                Pool.InsertSafe(Row(TransactionType.NFT_SALE, 1, Takes(TransactionType.NFT_SALE), fee: Fee));
+                rule.Set(Globals.LastBlock.Height + 4);
+                var read = new List<long>();
+                for (var block = 0; block < 5; block++)
+                {
+                    Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                    var before = SameBlockDebitGuard.WaitingReadsForTests;
+                    TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult();
+                    read.Add(SameBlockDebitGuard.WaitingReadsForTests - before);
+                }
+                Assert.Equal(new long[] { 1, 0, 1, 0, 0 }, read);
+                rule.Set(long.MaxValue);
+            }
+        });
+
+        /// <summary>
+        /// More than there is room to keep are read once for each tip, as before, not for each transaction: requests that draw on
+        /// ten vaults each, as many as the pool takes.
+        /// </summary>
+        [Fact]
+        public void MoreWaitingTransactionsThanAreKept_AreReadOnceForATip() => WithRulesFrom(1, () =>
+        {
+            var data = JsonConvert.SerializeObject(new
+            {
+                Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiWithdrawalFunction,
+                Inputs = Enumerable.Range(0, 10).Select(i => new { SCUID = new string((char)('a' + i), 200) + ":1", Amount = 0.00001M }),
+            });
+            Pool.InsertSafe(Enumerable.Range(0, 5_000).Select(i => Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, i, data, fee: 0.00001M)).ToList());
+            for (var block = 0; block < 2; block++)
+            {
+                Globals.LastBlock = new Block { Height = Globals.LastBlock.Height + 1 };
+                TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult();
+                var before = SameBlockDebitGuard.WaitingReadsForTests;
+                TransactionData.DoubleSpendReplayCheck(Transfer(1M)).GetAwaiter().GetResult();
+                Assert.Equal(0, SameBlockDebitGuard.WaitingReadsForTests - before);
+            }
+        });
+
+        /// <summary>What a waiting request takes is not kept when it could not be read: it is read again at the next tip, and counts then.</summary>
+        [Fact]
+        public void AWaitingRequestThatCouldNotBeRead_IsReadAgainAtTheNextTip()
+        {
+            var escrow = Globals.WithdrawalEscrowHeight;
+            Globals.WithdrawalEscrowHeight = 1;
+            try
+            {
+                string Request(decimal amount) => JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = "vault:1", Amount = amount });
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = "vault:1", ContractData = "c", OwnerAddress = "xOwner", MinterAddress = "xOwner",
+                    SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = Sender, Amount = 1M } },
+                });
+                var waits = Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 1, Request(0.7M), fee: Fee);
+                var next = Row(TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, 2, Request(0.4M), fee: Fee);
+                Transaction Listed() => new() { Hash = waits.Hash, FromAddress = Sender, Fee = Fee, Nonce = 1, TransactionType = waits.TransactionType };
+                var cutShort = Listed();
+                cutShort.Data = waits.Data[..20];
+
+                Assert.True(SameBlockDebitGuard.CheckAgainstPending(next, new[] { Listed() }, _ => cutShort).Ok);
+                Globals.LastBlock = new Block { Height = Height + 1 };
+                Assert.False(SameBlockDebitGuard.CheckAgainstPending(next, new[] { Listed() }, _ => waits).Ok);
+            }
+            finally { Globals.WithdrawalEscrowHeight = escrow; }
         }
 
         /// <summary>

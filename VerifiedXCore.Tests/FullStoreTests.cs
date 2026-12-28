@@ -32,7 +32,7 @@ namespace VerifiedXCore.Tests
     public partial class FullStoreTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
-        private readonly (int, int, int, int, int) _room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs);
+        private readonly (int, int, int, int, int, int) _room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs, VerifiedXCore.Utilities.RequestTurns.Places);
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;
         private readonly int _doorWait = ContractRequestReads.DoorWaitMs;
         private readonly (long, long, long, long) _heights = (Globals.VaultLedgerHeight, Globals.PathAuditRulesHeight, Globals.ContractBlockReadBudgetHeight, Globals.OneMovePerContractHeight);
@@ -48,7 +48,7 @@ namespace VerifiedXCore.Tests
         {
             CloseStores();
             StoreRoom.OpenForTests = null;
-            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs) = _room;
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs, StoreRoom.PatienceMs, VerifiedXCore.Utilities.RequestTurns.Places) = _room;
             ChangeOrder.RowReadForTests = null;
             StateData.TxApplyForTests = null;
             SignatureService.BeforeVerifyForTests = null;

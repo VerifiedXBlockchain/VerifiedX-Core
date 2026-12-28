@@ -120,6 +120,7 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(Tip);
             Startup.APIEnabled = true;
             StoreRoom.RequestWaitMs = 60_000; // however long this machine takes for the rest
+            VerifiedXCore.Utilities.RequestTurns.Places = 500; // (the validators' port lets so many no longer in at once)
             var block = MintBlock(21);
             var store = validatorPort ? DbContext.DB_BtcAttest : DbContext.DB_SmartContractStateTrei;
             var (room, own) = (RoomIn(store), store.GetCollectionNames().ToHashSet());
@@ -220,7 +221,7 @@ namespace VerifiedXCore.Tests
             Assert.True(again.ElapsedMilliseconds >= 150, $"{again.ElapsedMilliseconds} ms");
         }
 
-        /// <summary>The lock a validator signs under is held by requests for its health as they read its signing record.</summary>
+        /// <summary>A validator signs, whoever asks for its health meanwhile, while other requests have all the room requests may take in the store its signing record is in.</summary>
         [Fact]
         public async Task AValidatorSigns_WhileRequestsTakeAllTheRoomTheyMay()
         {
@@ -230,6 +231,7 @@ namespace VerifiedXCore.Tests
             StoreRoom.RequestWaitMs = 2_000; // long enough to be seen
             Hold(Signed(Record(0, 1, "GENESIS", Casters.Take(4), "Genesis"), Casters.Take(3)));
             CasterMembershipStore.GetCurrent();
+            Assert.Null(SigningRecord.Refusal(Tip + 1)); // read once, as at the start of a node
             using var host = new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new FromHeader())).UseStartup<StartupP2PCaster>());
             using var release = new ManualResetEventSlim();
             StoreRoom.OpenForTests = c => { if (c == "rsrv_caster_membership") release.Wait(60_000); };
@@ -238,15 +240,15 @@ namespace VerifiedXCore.Tests
             try
             {
                 var room = RoomIn(DbContext.DB_Config);
-                var asked = Enumerable.Range(0, 75).Select(_ => Task.Run(() => Ask(host, "/valapi/Validator/GetMembershipRecord/-1", "10.1.0.1"))).ToList();
+                var asked = Enumerable.Range(0, 75).Select(_ => Task.Run(() => { using var request = StoreRoom.ForARequest("10.1.0.1"); CasterMembershipStore.GetSince(-1); })).ToList();
                 try
                 {
                     Until(() => room.NowForTests.Rooms == 75, $"{room.NowForTests}");
                     asked.AddRange(Enumerable.Range(0, 20).Select(_ => Task.Run(() => Ask(host, "/valapi/Validator/Health", "10.1.0.1"))));
-                    Until(() => room.NowForTests.Waiting > 0, "one asks for room with the lock");
+                    await Task.Delay(500);
                     var took = Stopwatch.StartNew();
                     Assert.Null(await Task.Run(() => SigningRecord.Refusal(Tip + 1)));
-                    Assert.InRange(took.ElapsedMilliseconds, 0, 10_000); // (up to 40 seconds, did each wait for itself)
+                    Assert.InRange(took.ElapsedMilliseconds, 0, 1_000); // (the first that asked for room with the lock would wait two seconds)
                 }
                 finally
                 {

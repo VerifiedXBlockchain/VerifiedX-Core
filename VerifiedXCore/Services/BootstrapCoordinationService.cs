@@ -312,8 +312,7 @@ namespace VerifiedXCore.Services
             if (commonHeight < 0)
                 return false;
 
-            var myBlockAtCommon = commonHeight == myHeight ? Globals.LastBlock : BlockchainData.GetBlockByHeight(commonHeight);
-            var myHashAtCommon = myBlockAtCommon?.Hash;
+            var myHashAtCommon = commonHeight == myHeight ? Globals.LastBlock?.Hash : BlockchainData.StoredBlockHashAt(commonHeight);
             if (string.IsNullOrEmpty(myHashAtCommon))
                 return false;
 
@@ -455,8 +454,7 @@ namespace VerifiedXCore.Services
             if (notice.Height > myHeight)
                 return null;
 
-            var myBlock = notice.Height == myHeight ? Globals.LastBlock : BlockchainData.GetBlockByHeight(notice.Height);
-            var myHash = myBlock?.Hash;
+            var myHash = notice.Height == myHeight ? Globals.LastBlock?.Hash : BlockchainData.StoredBlockHashAt(notice.Height);
             if (string.IsNullOrEmpty(myHash))
                 return null;
 

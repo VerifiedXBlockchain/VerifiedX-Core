@@ -23,6 +23,7 @@ namespace VerifiedXCore
 
             services.AddControllers(options => {
                 options.EnableEndpointRouting = true;
+                options.Filters.Add(new Utilities.RequestTurns());
             }).ConfigureApplicationPartManager(apm =>
             {
                 var controllerFeatureProvider = new ExcludeControllersFeatureProvider<ValidatorController>();

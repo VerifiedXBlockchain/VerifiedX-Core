@@ -95,8 +95,10 @@ namespace VerifiedXCore.Services
             }
             EvidenceWatcher.SawSameBlock(height, casterAddress, kept, attestation);
 
-            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             error = "Duplicate attestation for caster";
+            // The text kept, sent again with no witnesses, says nothing the kept one does not: anyone can send that, and judging the two reads the block.
+            if (string.Equals(kept.Text, attestation.Text, StringComparison.Ordinal) && !(attestation.Proof?.Count > 0)) return false;
+            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             if (proofCounts == null || ReferenceEquals(kept, attestation) || proofCounts(kept) || !proofCounts(attestation))
                 return false;
             lock (Mut)
@@ -117,6 +119,16 @@ namespace VerifiedXCore.Services
                 return Store.TryGetValue(height, out var inner) && inner.TryGetValue(casterAddress, out var mine)
                     ? Enumerable.Reverse(mine).Select(x => x.Attestation).ToList()
                     : Array.Empty<CasterAttestation>();
+        }
+
+        /// <summary>The casters heard at the height by the block each signed (one that signed several is under each).</summary>
+        public static IReadOnlyDictionary<string, List<string>> SignersByBlock(long height)
+        {
+            lock (Mut)
+                return Store.TryGetValue(height, out var inner)
+                    ? inner.SelectMany(kv => kv.Value.Select(x => (x.Hash, Caster: kv.Key))).GroupBy(x => x.Hash, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.Select(x => x.Caster).ToList(), StringComparer.Ordinal)
+                    : new Dictionary<string, List<string>>();
         }
 
         /// <summary>

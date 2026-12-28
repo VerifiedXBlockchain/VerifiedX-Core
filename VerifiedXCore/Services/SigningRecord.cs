@@ -162,6 +162,15 @@ namespace VerifiedXCore.Services
         private static FinalityRepairRow? _memoryRepairRow;
 
         /// <summary>
+        /// The two stored rows (null: none stored) of the config database this process has open, as last read from it or put on
+        /// disk in it; no value while that is not known, and then the next question reads it. Nothing but this class writes
+        /// them, and no other process may. Every signature waits for <see cref="Mut"/>, and requests to this node take it too
+        /// (Health): with the rows here it is held for no look-up in a store, which many requests can make slow.
+        /// </summary>
+        private static (LiteDB.LiteDatabase Db, SilenceRow? Row)? _stored;
+        private static (LiteDB.LiteDatabase Db, FinalityRepairRow? Row)? _storedRepair;
+
+        /// <summary>
         /// Production start-up (StartupService.StartupDatabase), once the databases are open: takes the one-writer lock
         /// beside the databases, notes whether the record was there when they opened, and sets the restart floor pending
         /// with the tip they opened at (<paramref name="tipAtOpen"/>).
@@ -175,6 +184,9 @@ namespace VerifiedXCore.Services
                 _floorPending = true;
                 _floorThrough = 0;
                 _tipAtOpen = tipAtOpen;
+                // Read before anyone can ask: no request is the one that reads them, with the lock.
+                _ = TryRead(out _);
+                _ = TryReadStoredRepairUnsafe(out _);
                 CasterLogUtility.Log($"SIGNING-RECORD: started at tip {tipAtOpen}; once synced, nothing slashable is signed for {RestartFloorBlocks} blocks from the V2 height.", "CERT");
                 try
                 {
@@ -492,11 +504,13 @@ namespace VerifiedXCore.Services
         {
             stored = null;
             if (_memory) { stored = _memoryRepairRow; return true; }
+            var db = DbContext.DB_Config;
+            if (_storedRepair is { } known && ReferenceEquals(known.Db, db)) { stored = known.Row; return true; }
             try
             {
-                var col = RepairCollection();
-                if (col == null) return false;
-                stored = col.FindById(1);
+                if (db == null) return false;
+                stored = RepairCollection(db).FindById(1);
+                _storedRepair = (db, stored);
                 return true;
             }
             catch { return false; }
@@ -505,12 +519,14 @@ namespace VerifiedXCore.Services
         private static bool WriteRepairUnsafe(FinalityRepairRow row)
         {
             if (_memory) { _memoryRepairRow = row; return true; }
+            _storedRepair = null; // what a write that fails leaves is read again
             try
             {
-                var col = RepairCollection();
-                if (col == null) return false;
-                col.Upsert(row);
-                return Durable();
+                if (DbContext.DB_Config is not { } db) return false;
+                RepairCollection(db).Upsert(row);
+                if (!Durable()) return false;
+                _storedRepair = (db, row);
+                return true;
             }
             catch (Exception ex)
             {
@@ -522,12 +538,14 @@ namespace VerifiedXCore.Services
         private static bool DeleteRepairUnsafe()
         {
             if (_memory) { _memoryRepairRow = null; return true; }
+            _storedRepair = null;
             try
             {
-                var col = RepairCollection();
-                if (col == null) return false;
-                col.DeleteAll();
-                return Durable();
+                if (DbContext.DB_Config is not { } db) return false;
+                RepairCollection(db).DeleteAll();
+                if (!Durable()) return false;
+                _storedRepair = (db, null);
+                return true;
             }
             catch (Exception ex)
             {
@@ -536,7 +554,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static LiteDB.ILiteCollection<FinalityRepairRow>? RepairCollection() => DbContext.DB_Config?.GetCollection<FinalityRepairRow>(RepairCollectionName);
+        private static LiteDB.ILiteCollection<FinalityRepairRow> RepairCollection(LiteDB.LiteDatabase db) => db.GetCollection<FinalityRepairRow>(RepairCollectionName);
 
         /// <summary>
         /// The own-key alarm's silence (<see cref="OwnKeyAlarm"/>): nothing slashable through <paramref name="through"/> at
@@ -622,11 +640,13 @@ namespace VerifiedXCore.Services
         {
             row = null;
             if (_memory) { row = _memoryRow; return true; }
+            var db = DbContext.DB_Config;
+            if (_stored is { } known && ReferenceEquals(known.Db, db)) { row = known.Row; return true; }
             try
             {
-                var col = Collection();
-                if (col == null) return false;
-                row = col.FindById(1);
+                if (db == null) return false;
+                row = Collection(db).FindById(1);
+                _stored = (db, row);
                 return true;
             }
             catch { return false; }
@@ -645,13 +665,14 @@ namespace VerifiedXCore.Services
             if (_memory) _memoryRow = row;
             else
             {
+                _stored = null; // what a write that fails leaves is read again
                 try
                 {
-                    var col = Collection();
-                    if (col == null) return null;
+                    if (DbContext.DB_Config is not { } db) return null;
                     BeforeWriteForTests?.Invoke(row);
-                    col.Upsert(row);
+                    Collection(db).Upsert(row);
                     if (!Durable()) return null;
+                    _stored = (db, row);
                 }
                 catch (Exception ex)
                 {
@@ -664,7 +685,7 @@ namespace VerifiedXCore.Services
             return row;
         }
 
-        private static LiteDB.ILiteCollection<SilenceRow>? Collection() => DbContext.DB_Config?.GetCollection<SilenceRow>(COLLECTION_NAME);
+        private static LiteDB.ILiteCollection<SilenceRow> Collection(LiteDB.LiteDatabase db) => db.GetCollection<SilenceRow>(COLLECTION_NAME);
 
         /// <summary>
         /// Puts what was just written to the config database on disk before anything is signed over it. The vendored LiteDB
@@ -709,15 +730,19 @@ namespace VerifiedXCore.Services
                 _memoryRepairRow = null;
                 _repairInProcess = null;
                 ResetFloorUnsafe();
-                try { Collection()?.DeleteAll(); } catch { }
-                try { RepairCollection()?.DeleteAll(); } catch { }
+                (_stored, _storedRepair) = (null, null);
+                try { if (DbContext.DB_Config is { } db) Collection(db).DeleteAll(); } catch { }
+                try { if (DbContext.DB_Config is { } db) RepairCollection(db).DeleteAll(); } catch { }
             }
         }
+
+        /// <summary>Test hook: the rows are read from the config database again, as after a restart (a test that writes one itself).</summary>
+        internal static void ForgetReadForTests() { lock (Mut) (_stored, _storedRepair) = (null, null); }
 
         /// <summary>Test hook: keep the silence in memory (true) or in the config database, as production does (false).</summary>
         internal static void UseMemoryForTests(bool memory)
         {
-            lock (Mut) { _memory = memory; _memoryRow = null; _alarmInProcess = null; _memoryRepairRow = null; _repairInProcess = null; if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
+            lock (Mut) { _memory = memory; _memoryRow = null; _alarmInProcess = null; _memoryRepairRow = null; _repairInProcess = null; (_stored, _storedRepair) = (null, null); if (memory) { _noRecordAtStart = false; _anotherWriter = false; ResetFloorUnsafe(); } }
         }
 
         private static void ResetFloorUnsafe()

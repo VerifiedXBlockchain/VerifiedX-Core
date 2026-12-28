@@ -167,8 +167,8 @@ namespace VerifiedXCore.Services
             if (parentHere && block.Height > 0)
             {
                 var tip = Globals.LastBlock;
-                var parent = tip != null && tip.Height == block.Height - 1 ? tip : BlockchainData.GetBlockByHeight(block.Height - 1);
-                if (parent?.Hash != block.PrevHash) return false;
+                var parentHash = tip != null && tip.Height == block.Height - 1 ? tip.Hash : BlockchainData.StoredBlockHashAt(block.Height - 1);
+                if (parentHash != block.PrevHash) return false;
             }
             var before = ChainBefore(block.Height);
             if (before == null || before.Count == 0) return true;
@@ -553,8 +553,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Called once a block is written to the store: this node's own records follow what the chain now holds, and the
-        /// casters it works with follow the committee the block's run puts in force from the next block. Both are brought
-        /// to the chain again after every block, so a crash before this runs leaves nothing the next block does not fix.
+        /// casters it works with follow the committee the block's run puts in force from the next block, or the one that
+        /// stays in office when the chain went on without a record this node held. Both are brought to the chain again after
+        /// every block, so a crash before this runs leaves nothing the next block does not fix.
         /// </summary>
         public static void AfterCommit(Block block)
         {
@@ -564,8 +565,8 @@ namespace VerifiedXCore.Services
             {
                 if (ChainAt(block.Height + 1) is { } chain)
                 {
-                    CasterMembershipStore.FollowChain(chain, block.Height + 1);
-                    if (block.MembershipRun is { Count: > 0 })
+                    var changed = CasterMembershipStore.FollowChain(chain, block.Height + 1);
+                    if (block.MembershipRun is { Count: > 0 } || (changed && Globals.IsChainSynced))
                         CasterMembershipService.ReconcileBlockCastersToRecord(chain[^1]);
                 }
             }

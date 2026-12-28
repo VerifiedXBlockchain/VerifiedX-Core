@@ -153,7 +153,39 @@ namespace VerifiedXCore.Data
         private int _blocksWaiting;
         private long _fullSince; // since when no query or write found room; 0: the last one did
 
-        public StoreRoom(ILiteEngine store) => _store = store;
+        // A derived in-memory index can watch one collection, including writes through the
+        // underlying LiteDatabase API. No extra store query is needed to test its revision.
+        internal sealed class CollectionRevision
+        {
+            private readonly string _name;
+            private long _version;
+            private int _pending;
+
+            public CollectionRevision(string name) => _name = name;
+            public bool Watches(string name) => string.Equals(_name, name, StringComparison.OrdinalIgnoreCase);
+            public long Version => Interlocked.Read(ref _version);
+            // Null outside an explicit transaction. A transaction can hold an older view even before its first write.
+            internal ThreadLocal<bool?> TransactionWrite { get; } = new();
+            public bool Pending => Volatile.Read(ref _pending) != 0;
+            public void Changed() => Interlocked.Increment(ref _version);
+            public void BeginWrite() => Interlocked.Increment(ref _pending);
+            public void EndWrite()
+            {
+                Changed();
+                Interlocked.Decrement(ref _pending);
+            }
+        }
+
+        private readonly CollectionRevision? _revision;
+        // Null outside an explicit transaction, false until it writes the watched collection.
+        private readonly ThreadLocal<bool?>? _changed;
+
+        public StoreRoom(ILiteEngine store, CollectionRevision? revision = null)
+        {
+            _store = store;
+            _revision = revision;
+            _changed = revision?.TransactionWrite;
+        }
 
         /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>
         internal (int Rooms, int Waiting) NowForTests { get { lock (_gate) return (_ofRequests, _line.Count); } }
@@ -380,12 +412,19 @@ namespace VerifiedXCore.Data
             }
         }
 
+        private bool Begin()
+        {
+            var began = _store.BeginTrans();
+            if (began && _changed != null) _changed.Value = false;
+            return began;
+        }
+
         public bool BeginTrans()
         {
-            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(_store.BeginTrans);
+            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(Begin);
             var room = Enter(caller, write: true);
             var began = false;
-            try { return began = Found(_store.BeginTrans()); }
+            try { return began = Found(Begin()); }
             finally
             {
                 if (began) _transaction.Value = room;
@@ -401,6 +440,11 @@ namespace VerifiedXCore.Data
             try { return transaction(); }
             finally
             {
+                if (_changed != null)
+                {
+                    if (_changed.Value == true) _revision!.EndWrite();
+                    _changed.Value = null;
+                }
                 if (_transaction.Value is { } room)
                 {
                     _transaction.Value = null;
@@ -409,20 +453,43 @@ namespace VerifiedXCore.Data
             }
         }
 
-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Insert(collection, docs, autoId));
-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Write(() => _store.Update(collection, docs));
-        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Write(() => _store.UpdateMany(collection, transform, predicate));
-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Upsert(collection, docs, autoId));
-        public int Delete(string collection, IEnumerable<BsonValue> ids) => Write(() => _store.Delete(collection, ids));
-        public int DeleteMany(string collection, BsonExpression predicate) => Write(() => _store.DeleteMany(collection, predicate));
-        public bool DropCollection(string name) => Write(() => _store.DropCollection(name));
-        public bool RenameCollection(string name, string newName) => Write(() => _store.RenameCollection(name, newName));
+        private T Change<T>(string name, Func<T> write, string? renamed = null)
+        {
+            if (_revision == null || (!_revision.Watches(name) && (renamed == null || !_revision.Watches(renamed))))
+                return Write(write);
+            // Explicit transactions can see their own changes before other threads do.
+            // Keep the shared index out of use until the commit or rollback completes.
+            if (_changed!.Value == false)
+            {
+                _revision.BeginWrite();
+                _changed.Value = true;
+            }
+            try { return Write(write); }
+            finally { _revision.Changed(); }
+        }
+
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Insert(collection, docs, autoId));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => _store.Update(collection, docs));
+        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => _store.UpdateMany(collection, transform, predicate));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Upsert(collection, docs, autoId));
+        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => _store.Delete(collection, ids));
+        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => _store.DeleteMany(collection, predicate));
+        public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
+        public bool RenameCollection(string name, string newName) => Change(name, () => _store.RenameCollection(name, newName), newName);
         public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Write(() => _store.EnsureIndex(collection, name, expression, unique));
         public bool DropIndex(string collection, string name) => Write(() => _store.DropIndex(collection, name));
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
         public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
-        public void Dispose() => _store.Dispose();
+        public void Dispose()
+        {
+            try { _store.Dispose(); }
+            finally
+            {
+                _revision?.Changed(); // a retained handle cannot serve a cached answer after close
+                _changed?.Dispose();
+            }
+        }
     }
 }
