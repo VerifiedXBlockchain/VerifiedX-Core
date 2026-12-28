@@ -4,7 +4,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Newtonsoft.Json;
+using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -15,7 +18,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// The committee records a node holds itself decide who may certify a block the membership chain does not judge. They are answered from
-    /// memory (<see cref="CasterMembershipStore.HeldForHeight"/>, <see cref="CasterMembershipStore.GetBySeq"/>): each answer is the one the
+    /// memory (<see cref="CasterMembershipStore.HeldForHeight"/>, <see cref="CasterMembershipStore.GetBySeq"/>, <see cref="CasterMembershipStore.RecordsFrom"/>): each answer is the one the
     /// store gives, whoever changed the records, however far that change got, and whoever was reading them meanwhile.
     /// </summary>
     [Collection("DbContextSequential")]
@@ -24,12 +27,14 @@ namespace VerifiedXCore.Tests
         private const string Rows = "rsrv_caster_membership";
         private const long Heights = 60;
         private readonly ITestOutputHelper _out;
+        private readonly int _priorWait = CasterMembershipStore.TriedAgainAfterMs;
 
         public OwnCommitteeRecordsTests(ITestOutputHelper output) => _out = output;
 
         public override void Dispose()
         {
             StoreRoom.OpenForTests = null;
+            CasterMembershipStore.TriedAgainAfterMs = _priorWait;
             base.Dispose();
         }
 
@@ -44,7 +49,7 @@ namespace VerifiedXCore.Tests
             return Stored.Query().Where(x => x.EffectiveFromHeight <= height).OrderByDescending(x => x.RecordSeq).FirstOrDefault();
         }
 
-        private static string Text(CasterMembershipRecord? record) => JsonConvert.SerializeObject(record);
+        private static string Text(object? record) => JsonConvert.SerializeObject(record);
 
         /// <summary>Asks as a request does, and gives the queries of the records it took.</summary>
         private static int Asked(Action ask)
@@ -60,11 +65,13 @@ namespace VerifiedXCore.Tests
         private static void IsAsStored(Random random, string after)
         {
             var newest = Stored.Query().OrderByDescending(x => x.RecordSeq).FirstOrDefault()?.RecordSeq ?? 0;
-            var asks = Enumerable.Range(-1, (int)Heights + 3).Select(h => (IsHeight: true, At: (long)h)).Concat(Enumerable.Range(-1, (int)newest + 4).Select(s => (IsHeight: false, At: (long)s))).OrderBy(_ => random.Next()).ToList();
-            foreach (var (isHeight, at) in asks)
+            var seqs = Enumerable.Range(-1, (int)newest + 4).ToList();
+            var asks = Enumerable.Range(-1, (int)Heights + 3).Select(h => (What: "height", At: (long)h)).Concat(seqs.Select(s => (What: "sequence", At: (long)s))).Concat(seqs.Select(s => (What: "from sequence", At: (long)s))).OrderBy(_ => random.Next()).ToList();
+            foreach (var (what, at) in asks)
             {
-                var given = Text(isHeight ? CasterMembershipStore.HeldForHeight(at) : CasterMembershipStore.GetBySeq(at));
-                Assert.True(Text(isHeight ? StoredForHeight(at) : at < 0 ? null : Stored.FindById(at)) == given, $"{after}: {(isHeight ? "height" : "sequence")} {at}");
+                var given = Text(what switch { "height" => CasterMembershipStore.HeldForHeight(at), "sequence" => CasterMembershipStore.GetBySeq(at), _ => CasterMembershipStore.RecordsFrom(at) });
+                var stored = Text(what switch { "height" => StoredForHeight(at), "sequence" => at < 0 ? null : Stored.FindById(at), _ => Stored.Query().Where(x => x.RecordSeq >= at).ToList() });
+                Assert.True(stored == given, $"{after}: {what} {at}");
             }
         }
 
@@ -184,7 +191,7 @@ namespace VerifiedXCore.Tests
                 if (now.Count == 0) continue;
                 CasterMembershipStore.GetCurrent();
                 CasterMembershipStore.GetBySeq(0);
-                Assert.Equal(0, Asked(() => { for (var h = 0; h <= Heights; h++) { CasterMembershipStore.HeldForHeight(h); CasterMembershipStore.GetBySeq(h); } }));
+                Assert.Equal(0, Asked(() => { for (var h = 0; h <= Heights; h++) { CasterMembershipStore.HeldForHeight(h); CasterMembershipStore.GetBySeq(h); CasterMembershipStore.RecordsFrom(h); } }));
             }
             _out.WriteLine(string.Join("; ", changed.Select(c => $"{c.Key}: {c.Value}")));
             Assert.Equal(new[] { "a block's record, in place of others", "a block's record, the next", "a reset", "an announced record", "records put back", "records put back, failing", "the chain's records", "the chain's records, failing", "the peers' history" },
@@ -292,6 +299,58 @@ namespace VerifiedXCore.Tests
             StoreRoom.OpenForTests = null;
             Assert.Equal(1, Asked(() => Assert.Equal(records[0].RecordHash, CasterMembershipStore.GetBySeq(1)!.RecordHash)));
             Assert.Equal(0, Asked(() => CasterMembershipStore.GetBySeq(2)));
+        }
+
+        /// <summary>A reading that failed once, though every record can be read, is tried again after a while, not only once the records change.</summary>
+        [Fact]
+        public async Task AReadingThatFailedOnce_IsTriedAgainAfterAWhile()
+        {
+            var records = await Three();
+            var failed = 0;
+            StoreRoom.OpenForTests = c => { if (c == Rows && Interlocked.Exchange(ref failed, 1) == 0) throw new InvalidOperationException("the store fails once"); };
+            using (StoreRoom.ForARequest("a")) Assert.Equal(records[0].RecordHash, CasterMembershipStore.GetBySeq(1)!.RecordHash);
+            Assert.Equal(1, failed);
+            Assert.Equal(10, Asked(() => { for (var i = 0; i < 10; i++) CasterMembershipStore.GetBySeq(2); }));
+            CasterMembershipStore.TriedAgainAfterMs = 0;
+            Assert.Equal(1, Asked(() => { for (var i = 0; i < 10; i++) Assert.Equal(records[1].RecordHash, CasterMembershipStore.GetBySeq(2)!.RecordHash); }));
+            IsAsStored(new Random(1), "once they could be read");
+        }
+
+        /// <summary>
+        /// This node holds a demotion that no block has carried yet. Elections and seed resets that nobody signed are announced to it, each on
+        /// the chain's record and so in place of that demotion: they are refused, and none of them has the node read its records again.
+        /// </summary>
+        [Theory]
+        [InlineData(VreeElection.ScheduledRotationChangeType)]
+        [InlineData(VreeElection.EmergencyElectionChangeType)]
+        [InlineData(CasterMembershipStore.BootstrapResetChangeType)]
+        public async Task UnsignedAnnouncesInPlaceOfAHeldRecord_ReadNoRecordAgain(string type)
+        {
+            var anchor = (await Three())[^1];
+            Globals.MembershipChainHeight = Tip + 1;
+            Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, new List<CasterMembershipRecord> { anchor })), false));
+            var held = Next(anchor, Casters.Take(3), "Demotion", Casters[3].Address, Tip + 2);
+            Assert.True(CasterMembershipStore.TryAppend(held, out var why), why);
+            Globals.ValidatorAddress = Casters[0].Address;
+            var reads = BridgeStoreReads.OpenOwnCommitteeRecords();
+            CasterMembershipStore.GetCurrent();
+            CasterMembershipStore.GetBySeq(1);
+
+            var api = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+            var refusals = new HashSet<string>();
+            var read = reads.During(() =>
+            {
+                for (var i = 0; i < 20; i++)
+                {
+                    var unsigned = Record(anchor.RecordSeq + 1, Tip + 50 + i, anchor.RecordHash, Casters.Take(4), type);
+                    unsigned.Signatures = new List<RecordSignature>();
+                    refusals.Add((string)Assert.IsType<ConflictObjectResult>(api.AnnounceMembershipRecord(unsigned).Result).Value!);
+                }
+            });
+            _out.WriteLine($"{type}: {read.Count} queries; {string.Join(" | ", refusals)}");
+            Assert.Empty(read);
+            Assert.Equal(held.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
         }
     }
 }

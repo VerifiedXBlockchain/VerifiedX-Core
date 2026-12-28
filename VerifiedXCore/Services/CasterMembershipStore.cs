@@ -529,9 +529,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The stored records, oldest first and by their sequence, as they stood at <paramref name="At"/> (<see cref="AsStored"/>). <paramref name="InOrder"/> is null where they could not all be read.</summary>
-        private sealed record AllRecords((LiteDB.LiteDatabase? Db, long Change) At, List<CasterMembershipRecord>? InOrder, Dictionary<long, CasterMembershipRecord> BySeq);
+        private sealed record AllRecords((LiteDB.LiteDatabase? Db, long Change) At, List<CasterMembershipRecord>? InOrder, Dictionary<long, CasterMembershipRecord> BySeq)
+        {
+            private readonly long _readAt = Environment.TickCount64;
+            public bool StandAt((LiteDB.LiteDatabase? Db, long Change) at) => At.Equals(at) && (InOrder != null || Environment.TickCount64 - _readAt < TriedAgainAfterMs);
+        }
         private static AllRecords? _kept;
         private static readonly object KeptRead = new();
+        /// <summary>Records that could not all be read are tried again after this long, or once they change.</summary>
+        internal static int TriedAgainAfterMs = 60_000;
 
         /// <summary>
         /// The stored records from memory, or null where the store itself has to be asked. Anyone may name the height a tip or a block is
@@ -546,13 +552,13 @@ namespace VerifiedXCore.Services
             if (Volatile.Read(ref _headToRead) == null) return null;
             var at = AsStored;
             var kept = Volatile.Read(ref _kept);
-            if (kept == null || !kept.At.Equals(at))
+            if (kept?.StandAt(at) != true)
             {
                 if (!Monitor.TryEnter(KeptRead)) return null;
                 try
                 {
                     kept = _kept;
-                    if (kept == null || !kept.At.Equals(at))
+                    if (kept?.StandAt(at) != true)
                     {
                         kept = ReadAll(at);
                         if (Volatile.Read(ref _headToRead) == null || !at.Equals(AsStored)) return null; // they changed meanwhile
@@ -684,7 +690,7 @@ namespace VerifiedXCore.Services
             if (EffectiveHeightHasPassed(candidate.EffectiveFromHeight, tip)) return false;
             var col = Collection();
             if (col == null) return false;
-            var held = col.Query().Where(x => x.RecordSeq >= candidate.RecordSeq).ToList();
+            var held = RecordsFrom(candidate.RecordSeq);
             if (held.Count == 0 || held.Any(r => string.Equals(r.RecordHash, candidate.RecordHash, StringComparison.OrdinalIgnoreCase))) return false;
             // Only records a block carries in a run (promotions, demotions, departures, holds) are put aside here. An election or
             // reset held at or above the sequence is a sibling the existing rules choose between (a later rung over an earlier
@@ -1615,7 +1621,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>The stored records from this seq up, so a block refused after its carried record was adopted can put them back.</summary>
-        public static List<CasterMembershipRecord> RecordsFrom(long seq) =>
+        public static List<CasterMembershipRecord> RecordsFrom(long seq) => Kept() is { } kept ? kept.InOrder!.Where(r => r.RecordSeq >= seq).ToList() :
             Collection()?.Query().Where(x => x.RecordSeq >= seq).ToList() ?? new List<CasterMembershipRecord>();
 
         /// <summary>
