@@ -1514,7 +1514,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Token transfers that fail their full check for a reason the precheck does not know, older than an ordinary payment and
-        /// more than the block's 25 full checks: transfers from senders holding none of the token (their Data an object, as the
+        /// more than the block's 25 full checks: transfers of a token whose key is revealed (their Data an object, as the
         /// wallet builds it), or with Data the transfer cannot read (an array). They use the rest lane's checks and what the
         /// other lanes left; the payment is checked in its own lane's part and proposed, and the transfers not reached wait.
         /// </summary>
@@ -1530,15 +1530,25 @@ namespace VerifiedXCore.Tests
                 const string token = "cd:2";
                 SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
                 {
-                    SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x",
+                    SmartContractUID = token, MinterAddress = _otherAddress, OwnerAddress = _otherAddress, ContractData = "x", KeyRevealed = !unreadable,
                     TokenDetails = new VerifiedXCore.Models.SmartContracts.TokenDetails { ContractOwner = _otherAddress, TokenName = "T", TokenTicker = "T" },
                 });
                 var now = TimeUtil.GetTime();
-                var group = Enumerable.Range(0, 30).Select(i => TokenCall(Funded(), token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i, asArray: unreadable)).ToList();
+                var group = Enumerable.Range(0, 30).Select(i =>
+                {
+                    var sender = Funded();
+                    if (!unreadable)
+                    {
+                        var row = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+                        row.TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(token, "T", "T", 1M, 2, 0) };
+                        StateData.GetAccountStateTrei().UpdateSafe(row);
+                    }
+                    return TokenCall(sender, token, AccountData.GetHumanAddress(NewKey().Pub), now - 3000 + i, asArray: unreadable);
+                }).ToList();
                 var precheck = new ProposalPrecheck(Globals.LastBlock.Height + 1);
                 Assert.All(group, tx => Assert.Null(precheck.DeadReason(tx))); // a reason the precheck does not know
                 var refusal = (await TransactionValidatorService.VerifyTX(group[0])).Item2;
-                Assert.Contains(unreadable ? "could not be parsed" : "No tokens exist for this account", refusal, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains(unreadable ? "could not be parsed" : "Key has been revealed", refusal, StringComparison.OrdinalIgnoreCase);
                 foreach (var tx in group) Pooled(tx);
                 var payment = OtherSend(0);
                 Assert.True(await PeerTakes(payment));

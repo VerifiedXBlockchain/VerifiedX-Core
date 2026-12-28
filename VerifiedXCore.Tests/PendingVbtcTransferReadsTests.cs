@@ -217,17 +217,26 @@ namespace VerifiedXCore.Tests
         [InlineData(true)]
         public async Task ATransferNoLongerCoveredOnItsOwnLeavesThePool(bool multi)
         {
-            var vault = Vault(7);
-            SeedVault(vault, 2M);
-            SeedVault(Vault(8), 5M);
-            var data = multi
-                ? MultiData(new[] { (Vault(8), 1M), (vault, 3M) })
-                : JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Sender, ToAddress = Recipient, Amount = 3M });
-            var tx = Transfer(data, 1);
-            Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
+            var prior = Globals.V2TransferMultiHeight;
+            try
+            {
+                Globals.V2TransferMultiHeight = 1;
+                var vault = Vault(7);
+                SeedVault(vault, 2M);
+                SeedVault(Vault(8), 5M);
+                var data = multi
+                    ? MultiData(new[] { (Vault(8), 1M), (vault, 3M) })
+                    : JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = Sender, ToAddress = Recipient, Amount = 3M });
+                var tx = Transfer(data, 1);
+                var (valid, refusal) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.False(valid);
+                Assert.Contains("Insufficient vBTC balance", refusal);
+                Assert.NotNull(TransactionData.GetPool().InsertSafe(tx));
 
-            Assert.DoesNotContain(await TransactionData.ProcessTxPool(), t => t.Hash == tx.Hash);
-            Assert.False(TransactionData.GetPool().Exists(t => t.Hash == tx.Hash));
+                Assert.DoesNotContain(await TransactionData.ProcessTxPool(), t => t.Hash == tx.Hash);
+                Assert.False(TransactionData.GetPool().Exists(t => t.Hash == tx.Hash));
+            }
+            finally { Globals.V2TransferMultiHeight = prior; }
         }
 
         /// <summary>

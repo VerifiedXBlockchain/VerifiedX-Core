@@ -1150,8 +1150,10 @@ namespace VerifiedXCore.Tests
             Assert.All(payments, p => Assert.False(InPool(p))); // what its balance no longer covers is gone
         }
 
-        [Fact]
-        public async Task ATokenTransferNoLongerCoveredLeavesBeforeItsFullCheck()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATokenTransferNoLongerCoveredLeavesBeforeItsFullCheck(bool missing)
         {
             try
             {
@@ -1166,9 +1168,12 @@ namespace VerifiedXCore.Tests
                 account.Balance = 1M;
                 StateData.GetAccountStateTrei().UpdateSafe(row);
                 Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(transfer));
-                account.Balance = 0.99M;
+                if (missing) row.TokenAccounts!.Remove(account);
+                else account.Balance = 0.99M;
                 StateData.GetAccountStateTrei().UpdateSafe(row);
 
+                var refusal = (await TransactionValidatorService.VerifyTX(transfer)).Item2;
+                Assert.Contains(missing ? "No tokens exist for this account" : "Insufficient Balance", refusal);
                 var checks = CountFullChecks(tx => tx.Hash == transfer.Hash);
                 Assert.DoesNotContain(await TransactionData.ProcessTxPool(), tx => tx.Hash == transfer.Hash);
                 Assert.False(InPool(transfer));
