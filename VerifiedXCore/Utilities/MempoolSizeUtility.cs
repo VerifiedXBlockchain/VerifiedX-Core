@@ -569,9 +569,10 @@ namespace VerifiedXCore.Utilities
                     .ThenBy(x => x.Timestamp).ToList();
                 // Evidence first and bounded (TakeEvidence); evidence it does not take waits for the next block. Then one priority
                 // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
-                // and validator signatures). After reports, votes, bookings, validator rows and burns,
-                // take one caster bridge row, one exit control and one recovery per turn. Within a kind,
-                // a vault's or reserve's rows take their places
+                // and validator signatures). After reports, votes and bookings, validators keep their
+                // usual places unless a burn or caster transaction is waiting. Then these three kinds
+                // share turns with exit controls and recoveries. Only recoveries can use their reserve.
+                // Within a kind, a vault's or reserve's rows take their places
                 // alternately by when this node first saw the vault's or reserve's first row, oldest first, and by the lowest
                 // SHA-256 of the previous block's hash and the vault or reserve: what is added once that hash is known cannot move
                 // an older one back in the first half of the places, and nobody chooses the second half.
@@ -581,16 +582,21 @@ namespace VerifiedXCore.Utilities
                 var exits = InPlaces(thirdRank.Where(x => !RecoverRow(x)), x => Data.CandidateFacts.Of(x).Groups[0], seed);
                 var controls = InPlaces(quick.Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL),
                     x => Data.CandidateFacts.Of(x).Groups[0], seed);
-                var byKind = new List<Transaction>(thirdRank.Count + controls.Count);
-                for (var i = 0; i < Math.Max(controls.Count, Math.Max(recovers.Count, exits.Count)); i++)
-                {
-                    if (i < exits.Count) byKind.Add(exits[i]);
-                    if (i < controls.Count) byKind.Add(controls[i]);
-                    if (i < recovers.Count) byKind.Add(recovers[i]);
-                }
-                var ahead = quick.Where(x => !InPriorityLane(x) && x.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
+                var burns = quick.Where(x => !InPriorityLane(x) && x.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
                     .OrderBy(x => x.Timestamp).ToList();
-                laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 3).Concat(ahead).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
+                var validators = laneOrder.Where(x => PriorityLaneRank(x) == 2).ToList();
+                var byKind = new List<Transaction>(thirdRank.Count + controls.Count + burns.Count + validators.Count);
+                if (burns.Count == 0 && exits.Count == 0)
+                {
+                    byKind.AddRange(validators);
+                    validators.Clear();
+                }
+                var kinds = new[] { burns, exits, validators, controls, recovers };
+                var priorityTurns = kinds.Max(kind => kind.Count);
+                for (var i = 0; i < priorityTurns; i++)
+                    foreach (var kind in kinds)
+                        if (i < kind.Count) byKind.Add(kind[i]);
+                laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 2).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
                     if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) || placed.Add(tx.FromAddress ?? ""))

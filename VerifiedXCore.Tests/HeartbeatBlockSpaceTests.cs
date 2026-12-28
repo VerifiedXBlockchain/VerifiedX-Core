@@ -177,6 +177,44 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_REGISTER)]
+        public void ValidatorsShareTheirPartWithBurnsAndCasterWork(TransactionType validator)
+        {
+            const MempoolSizeUtility.Lane lane = MempoolSizeUtility.Lane.Priority;
+            var validators = Enumerable.Range(0, 20).Select(i => Tx("v" + i, "validator" + i, i, validator, 12_000)).ToList();
+            var recover = Tx("recovery", "xRBXowner", 25, TransactionType.RESERVE, 8_000, "Recover()");
+            var burn = Tx("burn", BtcAttestRules.SystemAddress, 30, TransactionType.VBTC_V2_BURN_ATTESTATION, 90_000);
+            var bridge = Tx("bridge", "caster", 31, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, 20_000);
+
+            List<Transaction> OwnPart(params Transaction[] waiting)
+            {
+                var cut = new MempoolSizeUtility.BlockCut(validators.Append(recover).Concat(waiting).ToList(), "tip");
+                var budget = new MempoolSizeUtility.LaneBudget();
+                var selected = new List<Transaction>();
+                foreach (var tx in cut.Order(lane))
+                {
+                    var ahead = MempoolSizeUtility.AheadOfRecovers(tx);
+                    if (!budget.HasRoom(lane, cut.SizeOf(tx), ownPart: true, aheadOfRecovers: ahead)) continue;
+                    selected.Add(tx);
+                    budget.Add(lane, cut.SizeOf(tx), aheadOfRecovers: ahead);
+                }
+                return selected;
+            }
+
+            var mixed = OwnPart(burn, bridge);
+            Assert.Contains(burn, mixed);
+            Assert.Contains(bridge, mixed);
+            Assert.Contains(validators[0], mixed);
+            Assert.Contains(recover, mixed);
+            var alone = OwnPart();
+            Assert.Equal(validators.Take(alone.Count - 1).Append(recover), alone);
+            var room = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, lane) * 3 / 4;
+            var used = alone.Where(t => t != recover).Sum(MempoolSizeUtility.CandidateBytes);
+            Assert.InRange(used, room - MempoolSizeUtility.CandidateBytes(validators[alone.Count - 1]) + 1, room);
+        }
+
         [Fact]
         public void ExitControlsAndBridgeWorkTakeOneTurnEachWithRecoveries()
         {
