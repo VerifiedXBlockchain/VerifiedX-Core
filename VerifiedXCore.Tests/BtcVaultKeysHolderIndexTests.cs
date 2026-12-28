@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using LiteDB;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
@@ -238,6 +239,64 @@ namespace VerifiedXCore.Tests
             Assert.NotSame(built, BtcVaultKeys.KeyHolderIndex.Of(store));
             Assert.Equal(851, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000));
             KeyHolderIndexOracle.AssertMatchesTheScan();
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void UncommittedKeyChanges_StayWithTheWriterUntilCommitOrRollback(bool commit)
+        {
+            var store = BtcAttestStore.Db;
+            var scripts = store.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            var key = Key("7701", "vG", 700, 800, "xM");
+            scripts.Insert(key);
+            void Check(long expected)
+            {
+                Assert.Equal(expected, KeyHolderIndexOracle.Scan("xM", 701, 10_000, store));
+                Assert.Equal(expected, BtcVaultKeys.FirstBlockNotListing("xM", 701, 10_000, store));
+            }
+
+            Check(801); // Warm the shared index before the in-place update.
+            var final = commit ? 851L : 801L;
+            using var pending = new ManualResetEventSlim();
+            using var inspected = new ManualResetEventSlim();
+            Exception? error = null;
+            var writer = new Thread(() =>
+            {
+                error = Record.Exception(() =>
+                {
+                    Assert.True(store.BeginTrans());
+                    var publish = false;
+                    try
+                    {
+                        key.RetiredAtVfxHeight = 850;
+                        Assert.True(scripts.Update(key));
+                        Check(851);
+                        pending.Set();
+                        Assert.True(inspected.Wait(TimeSpan.FromSeconds(30)));
+                        Check(851); // The other reader must not replace the writer's view either.
+                        publish = commit;
+                    }
+                    finally { Assert.True(publish ? store.Commit() : store.Rollback()); }
+                    Check(final);
+                });
+                pending.Set(); // Let the reader report an early failure without waiting for the timeout.
+            }) { IsBackground = true };
+
+            writer.Start();
+            try
+            {
+                Assert.True(pending.Wait(TimeSpan.FromSeconds(15)));
+                Check(801);
+            }
+            finally
+            {
+                inspected.Set();
+                Assert.True(writer.Join(TimeSpan.FromSeconds(15)));
+            }
+            Assert.Null(error);
+            Check(final);
+            Assert.Same(BtcVaultKeys.KeyHolderIndex.Of(store), BtcVaultKeys.KeyHolderIndex.Of(store));
         }
 
         /// <summary>A key read for a database the node replays into is that database's, not the live one's.</summary>
