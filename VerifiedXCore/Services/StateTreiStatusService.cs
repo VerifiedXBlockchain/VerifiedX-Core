@@ -272,14 +272,14 @@ namespace VerifiedXCore.Services
         /// This method handles the edge case where the DB wasn't fully wiped.
         /// </summary>
         /// <summary>Records or clears <see cref="StateTreiStatus.RestoreDestroyed"/> on the current (unsynced) status.</summary>
-        public static void SetRestoreDestroyed(bool destroyed)
+        public static void SetRestoreDestroyed(bool destroyed, bool preserveSyncTime = false)
         {
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return;
             lock (_marking)
             {
                 var now = GetStatus() ?? new StateTreiStatus { IsSynced = false };
-                var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
+                var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = preserveSyncTime ? now.LastSyncTime : DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
                 status.RestoreDestroyed = destroyed;
                 ReplaceRecord(db, db.GetCollection<StateTreiStatus>(COLLECTION_NAME), status);
                 Written(db, status);

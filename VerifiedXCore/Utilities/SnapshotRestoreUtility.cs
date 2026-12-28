@@ -14,6 +14,26 @@ namespace VerifiedXCore.Utilities
     /// </summary>
     public static class SnapshotRestoreUtility
     {
+        // A second recovery must not replace account rows or lift a stop while the first one
+        // is reversing them. Only that rollback may switch to its own snapshot fallback.
+        internal sealed class Recovery : IDisposable
+        {
+            private static Recovery? _active;
+
+            private Recovery() { }
+
+            internal static Recovery? TryBegin()
+            {
+                var recovery = new Recovery();
+                return Interlocked.CompareExchange(ref _active, recovery, null) == null ? recovery : null;
+            }
+
+            internal Task<bool> RestoreAsync(long targetHeight, bool manageFlags, bool askedByOperator = false) =>
+                RestoreCoreAsync(targetHeight, manageFlags, askedByOperator);
+
+            public void Dispose() => Interlocked.CompareExchange(ref _active, null, this);
+        }
+
         private static volatile bool _isRestoreRunning = false;
 
         /// <summary>Public accessor so block validation can hold off while a restore is in progress.</summary>
@@ -103,6 +123,12 @@ namespace VerifiedXCore.Utilities
         /// Pass false when the caller manages those flags itself.</param>
         /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
         public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
+        {
+            using var recovery = Recovery.TryBegin();
+            return recovery != null && await recovery.RestoreAsync(targetHeight, manageFlags, askedByOperator);
+        }
+
+        private static async Task<bool> RestoreCoreAsync(long targetHeight, bool manageFlags, bool askedByOperator)
         {
             if (_isRestoreRunning)
             {

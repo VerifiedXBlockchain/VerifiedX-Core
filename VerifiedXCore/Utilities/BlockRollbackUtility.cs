@@ -31,6 +31,12 @@ namespace VerifiedXCore.Utilities
         /// to prevent a premature clear during multi-step recovery operations.</param>
         public static async Task<bool> RollbackBlocks(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            return recovery != null && await RollbackToHeight(recovery, Globals.LastBlock.Height - numBlocksRollback, manageIsResyncing);
+        }
+
+        private static async Task<bool> RollbackToHeight(SnapshotRestoreUtility.Recovery recovery, long newHeight, bool manageIsResyncing)
+        {
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -39,7 +45,6 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var height = Globals.LastBlock.Height;
-                var newHeight = height - (long)numBlocksRollback;
                 if (VerifiedXCore.Services.Finality.RollbackRefusal(newHeight) is { } belowFinal)
                 {
                     ErrorLogUtility.LogError($"[RollbackBlocks] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocks");
@@ -51,7 +56,7 @@ namespace VerifiedXCore.Utilities
                 // NO AUTOMATIC REBUILD: if no slot covers the target, fail the rollback and leave
                 // the chain untouched — the caller's recovery loop retries/escalates, and the
                 // multi-hour genesis replay stays operator-only ('rebuildstate' startup argument).
-                var restored = await SnapshotRestoreUtility.TryRestoreAsync(newHeight, manageFlags: false);
+                var restored = await recovery.RestoreAsync(newHeight, manageFlags: false);
                 if (restored)
                     return true;
 
@@ -65,12 +70,14 @@ namespace VerifiedXCore.Utilities
 
                 ErrorLogUtility.LogError(
                     $"[RollbackBlocks] No usable snapshot covers rollback target {newHeight} (tip {height}). " +
-                    $"Rollback aborted with chain untouched. If this node stays stuck, restart it with the 'rebuildstate' argument.",
+                    $"Rollback stopped. If this node stays stuck, restart it with the 'rebuildstate' argument.",
                     "BlockRollbackUtility.RollbackBlocks");
                 return false;
             }
-            catch {
-                return default;
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not restore height {newHeight}: {ex.Message}", "BlockRollbackUtility.RollbackToHeight");
+                return false;
             }
             finally
             {
@@ -216,6 +223,11 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            if (recovery == null) return false;
+            var currentHeight = Globals.LastBlock.Height;
+            // Keep this target even if a late failure happens after the in-memory tip moved.
+            var targetHeight = currentHeight - (long)numBlocksRollback;
             using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
@@ -239,7 +251,7 @@ namespace VerifiedXCore.Utilities
             async Task<bool> FallBackAfterUndo()
             {
                 var restored = false;
-                try { restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false); }
+                try { restored = await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false); }
                 finally
                 {
                     if (!restored)
@@ -260,8 +272,6 @@ namespace VerifiedXCore.Utilities
 
             try
             {
-                var currentHeight = Globals.LastBlock.Height;
-                var targetHeight = currentHeight - (long)numBlocksRollback;
                 if (VerifiedXCore.Services.Finality.RollbackRefusal(targetHeight) is { } belowFinal)
                 {
                     ErrorLogUtility.LogError($"[RollbackBlocksFast] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocksFast");
@@ -282,7 +292,7 @@ namespace VerifiedXCore.Utilities
                     if (block == null)
                     {
                         LogUtility.Log($"[RollbackFast] Block at height {h} not found in DB. Falling back to full rollback.", "BlockRollback");
-                        return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                        return await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                     }
                     blocksToRemove.Add(block);
                 }
@@ -294,7 +304,7 @@ namespace VerifiedXCore.Utilities
                 if (whyNot != null)
                 {
                     LogUtility.Log($"[RollbackFast] {whyNot} Falling back to full rollback.", "BlockRollback");
-                    return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                    return await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                 }
 
                 // Step 2b: Remove the evidence rows the removed blocks recorded, and their slashing digest entries, before any balance is touched, so a failure
@@ -314,7 +324,7 @@ namespace VerifiedXCore.Utilities
                 catch (Exception ex)
                 {
                     LogUtility.Log($"[RollbackFast] Could not remove the evidence rows above block {targetHeight}: {ex.Message}. Falling back to full rollback.", "BlockRollback");
-                    var restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                    var restored = await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                     if (!restored && Globals.LastBlock?.Height == currentHeight && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                         StateData.NoteStateAppliedThrough(appliedBeforeUndo); // nothing was removed: the state is as it was
                     return restored;
@@ -351,7 +361,7 @@ namespace VerifiedXCore.Utilities
                             {
                                 // The account and block stores checkpoint separately. Keep a durable stop
                                 // until both agree, even for a payment with no pending evidence row.
-                                StateTreiStatusService.SetRestoreDestroyed(true);
+                                StateTreiStatusService.SetRestoreDestroyed(true, preserveSyncTime: true);
                                 reversalBegan = true;
                             }
 
@@ -426,7 +436,6 @@ namespace VerifiedXCore.Utilities
                 // Step 4: Delete the blocks from the block store
                 DropBlocksAbove(targetHeight);
                 DbContext.DB_AccountStateTrei.Checkpoint();
-                if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false);
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
                 try { StateSnapshotService.InvalidateAbove(targetHeight); }
@@ -435,6 +444,9 @@ namespace VerifiedXCore.Utilities
                 // Step 5 + 6: Update Globals.LastBlock to the new tip and clear stale in-memory
                 // queues (shared with SnapshotRestoreUtility).
                 RefreshInMemoryTip(targetHeight);
+                if (Globals.LastBlock.Height != targetHeight)
+                    throw new InvalidOperationException($"Could not load the rollback target {targetHeight}.");
+                if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false, preserveSyncTime: true);
 
                 // The blocks are gone and the tip moved: the evidence rows they recorded no longer need putting back.
                 ClearEvidenceRollbackPending();
@@ -960,6 +972,8 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            if (recovery == null) return false;
             using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation

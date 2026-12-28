@@ -1261,7 +1261,11 @@ namespace VerifiedXCore.Tests
             var reversals = 0;
             BlockRollbackUtility.ReverseTxForTests = _ => { if (++reversals == 2) throw new IOException("injected second reversal"); };
             try { Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1)); }
-            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            finally
+            {
+                BlockRollbackUtility.ReverseTxForTests = null;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+            }
             Assert.Equal(2, reversals);
             Assert.Equal(tip, Tip);
             Assert.Equal(recorded, Image());

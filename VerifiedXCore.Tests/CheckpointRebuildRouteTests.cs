@@ -501,6 +501,92 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ABackgroundRestoreCannotReplaceAPaymentRollbackInProgress()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var before = Rows();
+            var target = Tip;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1),
+                Signed(Casters[1], NewKey().Address, 0.5M, Tip + 1)));
+            var tip = Tip;
+            var touched = Rows().Where(r => r.Stamp == tip).Select(r => r.Row).ToHashSet();
+            await StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash);
+            Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(tip));
+            using var firstDone = new System.Threading.ManualResetEventSlim();
+            using var resume = new System.Threading.ManualResetEventSlim();
+            var count = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ =>
+            {
+                if (++count != 2) return;
+                firstDone.Set();
+                if (!resume.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException("Waiting for the other restore.");
+            };
+            var rollback = Task.Run(() => BlockRollbackUtility.RollbackBlocksFast(1));
+            try
+            {
+                Assert.True(firstDone.Wait(TimeSpan.FromSeconds(10)));
+                Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(tip));
+                Assert.True(StateTreiStatusService.IsBeingReplaced());
+            }
+            finally
+            {
+                resume.Set();
+                await rollback;
+                BlockRollbackUtility.ReverseTxForTests = null;
+            }
+            Assert.True(await rollback);
+            Assert.Equal(target, Tip);
+            // The fast path stamps restored rows above the discarded tip, so the next snapshot copies them.
+            var expected = before.Select(r => touched.Contains(r.Row) ? (r.Row, r.Content, tip + 1) : r).ToList();
+            AssertSame(expected, Rows());
+            Assert.False(StateTreiStatusService.IsBeingReplaced());
+        }
+
+        [Fact]
+        public async Task APaymentRollbackPreservesTheProbationTimestamp()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            StateTreiStatusService.SetFailed("Waiting for clean blocks.");
+            var before = StateTreiStatusService.GetStatus()!;
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            var after = StateTreiStatusService.GetStatus()!;
+            Assert.False(after.IsSynced);
+            Assert.Equal(before.LastFailureReason, after.LastFailureReason);
+            Assert.Equal(before.LastSyncTime, after.LastSyncTime);
+        }
+
+        [Fact]
+        public async Task AFailureAfterClearingTheStopCannotLeaveTheOldTipInMemory()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var target = Tip;
+            var targetHash = Globals.LastBlock.Hash;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            StateSnapshotService.InvalidateAbove(-1);
+            var statusWrites = 0;
+            var failed = false;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, collection) =>
+            {
+                if (collection != "state_trei_status") return;
+                if (method == "Upsert") statusWrites++;
+                if (method == "DeleteMany" && statusWrites == 2 && !failed)
+                {
+                    failed = true;
+                    throw new System.IO.IOException("Failed after the cleared status was written.");
+                }
+            });
+            Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1));
+            Assert.True(failed);
+            Assert.Equal(target, BlockchainData.GetLastBlock()!.Height);
+            Assert.Equal(target, Tip);
+            Assert.Equal(targetHash, Globals.LastBlock.Hash);
+        }
+
+        [Fact]
         public async Task AVerifiedSnapshotLiftsTheStopWhenTheSecondDeletionSucceeds()
         {
             await StartTheChain();
