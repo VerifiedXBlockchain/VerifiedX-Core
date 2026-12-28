@@ -203,6 +203,109 @@ namespace VerifiedXCore.Tests
             Assert.Single(index.Listing["openFirst"]);
         }
 
+        private static string? DueByScan(string uid)
+        {
+            var hex = uid.Substring(0, 32).ToLowerInvariant();
+            foreach (var key in BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
+                if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0 && BtcVaultKeys.NextKeyHex(key) == hex)
+                    return key.SmartContractUID;
+            return null;
+        }
+
+        private static void CheckBothLookups(params string[] uids)
+        {
+            KeyHolderIndexOracle.AssertMatchesTheScan();
+            foreach (var uid in uids)
+                Assert.Equal(DueByScan(uid), BtcVaultKeys.DueKeyClaiming(uid));
+        }
+
+        [Fact]
+        public void RepeatedDueKeyLookupsUseTheSameRowsAsTheHolderIndex()
+        {
+            var prior = Globals.ReplacedKeyCoinsHeight;
+            try
+            {
+                Globals.ReplacedKeyCoinsHeight = long.MaxValue;
+                var due = Key("1101", "vA", 10, 0, "xA");
+                due.RekeyDueSinceVfxHeight = 20;
+                Save(due);
+                Save(Key("2201", "vB", 10, 0, "xB"));
+                var counts = CountedAttestStore.Install(DbContext.OpenAttestation);
+                var uid = BtcVaultKeys.NextKeyHex(due) + ":1";
+                var other = new string('0', 32) + ":1";
+                Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 11, 60));
+                counts.Reset();
+                for (var i = 0; i < 32; i++)
+                {
+                    Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(uid.ToUpperInvariant()));
+                    Assert.Null(BtcVaultKeys.DueKeyClaiming(other));
+                }
+                Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
+
+                // The spelling of the successor also depends on the existing network setting.
+                Globals.ReplacedKeyCoinsHeight = 1;
+                var changed = BtcVaultKeys.NextKeyHex(due) + ":1";
+                Assert.NotEqual(uid, changed);
+                Assert.Null(BtcVaultKeys.DueKeyClaiming(uid));
+                Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(changed));
+                CheckBothLookups(uid, other, changed);
+            }
+            finally { Globals.ReplacedKeyCoinsHeight = prior; }
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task HolderAndDueAnswersMatchTheScanAfterRollbackRetirementAndRestore()
+        {
+            var updating = Globals.TreisUpdating;
+            try
+            {
+                Globals.TreisUpdating = false;
+                var db = BtcAttestStore.Db;
+                var first = Key("1101", "vA", 10, 0, "xA", "xB");
+                first.RekeyDueSinceVfxHeight = 20;
+                var next = Key("2201", "vB", 41, 0, "xB", "xC");
+                next.RekeyDueSinceVfxHeight = 42;
+                var a = BtcVaultKeys.NextKeyHex(first) + ":1";
+                var b = BtcVaultKeys.NextKeyHex(next) + ":2";
+                Save(first);
+                CheckBothLookups(a, b);
+                Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(a));
+                StateTreiStatusService.SetSynced(40);
+                await StateSnapshotService.UpdateCycleAsync(40);
+                var slot = Assert.Single(StateSnapshotService.GetSlots(), s => s.Height == 40);
+
+                Assert.True(db.BeginTrans());
+                try
+                {
+                    Retire("1101", 41);
+                    Save(next);
+                    CheckBothLookups(a, b);
+                    Assert.Null(BtcVaultKeys.DueKeyClaiming(a));
+                    Assert.Equal("vB", BtcVaultKeys.DueKeyClaiming(b));
+                }
+                finally { Assert.True(db.Rollback()); }
+                CheckBothLookups(a, b);
+                Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(a));
+                Assert.Null(BtcVaultKeys.DueKeyClaiming(b));
+
+                Retire("1101", 41);
+                Save(next);
+                CheckBothLookups(a, b);
+                Assert.Equal(42, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+                Assert.Equal("vB", BtcVaultKeys.DueKeyClaiming(b));
+
+                BtcAttestStore.WipeAll();
+                CheckBothLookups(a, b);
+                Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                CheckBothLookups(a, b);
+                Assert.Equal("vA", BtcVaultKeys.DueKeyClaiming(a));
+                Assert.Null(BtcVaultKeys.DueKeyClaiming(b));
+                Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
+                Assert.Equal(42, BtcVaultKeys.FirstBlockNotListing("xC", 42, 100));
+            }
+            finally { Globals.TreisUpdating = updating; }
+        }
+
         [Fact]
         public void RepeatedUnlockChecks_ReadNoKeyRowsOrCountsUntilAKeyChanges()
         {

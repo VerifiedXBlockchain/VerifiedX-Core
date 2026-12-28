@@ -719,7 +719,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // ScriptsVersion covers replay stores, wipes, restores and rollbacks. The live store
             // also reports direct inserts and in-place changes, including at the same height.
-            private (long Scripts, long Writes) _version;
+            // NextKeyHex also depends on the configured spelling change for successor keys.
+            private (long Scripts, long Writes, long ReplacedHeight) _version;
+            private Dictionary<string, string> _due = new(StringComparer.Ordinal);
+
+            internal static string? DueVault(string hex, LiteDatabase db)
+            {
+                if (Shared(db) is { } index) return index._due.GetValueOrDefault(hex);
+                // A private view only needs the due rows. Avoid building every holder's ranges for a single read.
+                foreach (var key in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                             .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0))
+                    if (NextKeyHex(key) == hex) return key.SmartContractUID;
+                return null;
+            }
 
             private sealed class Slot
             {
@@ -732,30 +744,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Slots.GetValue(db, _ => new Slot()).Writes = writes;
 
             /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
-            internal static KeyHolderIndex Of(LiteDatabase db)
+            internal static KeyHolderIndex Of(LiteDatabase db) =>
+                Shared(db) ?? Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
+
+            private static KeyHolderIndex? Shared(LiteDatabase db)
             {
                 // The version is read before the rows: a write after this read moves it on, and the next use builds again.
                 // A caller can supply an independent database without the node's store wrapper.
                 // Its direct writes cannot invalidate an index, so never share one on that handle.
                 // An explicit transaction sees its own snapshot. Neither consume nor publish a shared answer there.
-                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes || writes.TransactionWrite.Value.HasValue)
-                    return Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
-                var version = (BtcAttestStore.ScriptsVersion, writes.Version);
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes
+                    || writes.TransactionWrite.Value.HasValue || writes.Pending) return null;
+                var version = (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight);
                 var index = Volatile.Read(ref slot.Index);
                 if (index != null && index._version == version && !writes.Pending) return index;
                 index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version))
+                if (!writes.Pending && version == (BtcAttestStore.ScriptsVersion, writes.Version, Globals.ReplacedKeyCoinsHeight))
                     Volatile.Write(ref slot.Index, index);
                 return index;
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Scripts, long Writes) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Scripts, long Writes, long ReplacedHeight) version)
             {
+                var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow, Span)>();
                 var order = 0;
                 foreach (var key in keys)
                 {
+                    if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0)
+                        due.TryAdd(NextKeyHex(key), key.SmartContractUID);
                     var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
                     if (key.Holders is not { Count: > 0 })
@@ -775,6 +793,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value), StringComparer.Ordinal),
                     _original = fromContract.Count == 0 ? null : listing,
                     _fromContract = fromContract.ToArray(),
+                    _due = due,
                     _version = version,
                 };
             }
@@ -1383,10 +1402,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(uid) || uid.IndexOf(':') != 32) return null;
             var hex = uid.Substring(0, 32).ToLowerInvariant();
-            foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
-                         .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0))
-                if (NextKeyHex(key) == hex) return key.SmartContractUID;
-            return null;
+            return KeyHolderIndex.DueVault(hex, db ?? BtcAttestStore.Db);
         }
 
         private static bool LooksLikeContractUid(string uid)
