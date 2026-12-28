@@ -449,6 +449,72 @@ namespace VerifiedXCore.Tests
             Assert.Equal(commitments, AllFormats());
         }
 
+        [Fact]
+        public async Task AReplacementCanFirstUpdateAnOlderAccountAtAnEarlierHeight()
+        {
+            await StartTheChain(new AccountStateTrei { Key = Spelt });
+            Globals.FinalityVoteHeight = long.MaxValue;
+            var target = Tip;
+            StateSnapshotService.InvalidateAbove(-1);
+            await ApplyStored(PaymentWithRoot(Tip + 1, (NewKey().Address, 0.25M)));
+            await ApplyStored(PaymentWithRoot(Tip + 1, (Spelt, 0.5M)));
+            Assert.Equal(target + 2, StateData.GetSpecificAccountStateTrei(Spelt)!.FirstBlockWrite!.Height);
+            var reversed = 0;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try
+            {
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(2));
+                Assert.Equal(target, Tip);
+                _nonces.Clear();
+                await ApplyStored(PaymentWithRoot(Tip + 1, (SpeltAgain, 0.75M)));
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+            }
+            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            Assert.Equal(3, reversed);
+            Assert.Equal(target, Tip);
+            var row = StateData.GetSpecificAccountStateTrei(Spelt)!;
+            Assert.Equal((Spelt, 0M), (row.Key, row.Balance));
+            Assert.Null(row.FirstBlockWrite);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReversingAnInsertionRemovesItFromTheRetainedCheckpoint(bool folded)
+        {
+            await StartTheChain();
+            if (!folded) Globals.CheckpointFoldHeight = long.MaxValue;
+            while (Tip < 106) await ApplyStored(Paying(Tip + 1));
+            var address = NewKey().Address;
+            await ApplyStored(PaymentWithRoot(Tip + 1, (address, 0.25M)));
+            StateTreiStatusService.SetSynced(Tip);
+            CheckpointAccumulator.BuildAtStart();
+            IEnumerable<BsonDocument> Entries() => BtcAttestStore.Db!.GetCollection(CheckpointAccumulator.ElementsCollection)
+                .FindAll().Where(r => r["Tag"].AsString == "astate" && address.Equals(r["Key"].AsString, StringComparison.OrdinalIgnoreCase));
+            Assert.Single(Entries());
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            var reversed = 0;
+            var votes = Globals.FinalityVoteHeight;
+            Globals.FinalityVoteHeight = long.MaxValue;
+            BlockRollbackUtility.ReverseTxForTests = _ => reversed++;
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally
+            {
+                Globals.FinalityVoteHeight = votes;
+                BlockRollbackUtility.ReverseTxForTests = null;
+            }
+            Assert.Equal(1, reversed);
+            Assert.Null(StateData.GetSpecificAccountStateTrei(address));
+            _nonces.Clear();
+            await ApplyStored(PaymentWithRoot(Tip + 1, (NewKey().Address, 0.5M)));
+            while (Tip < 111) await ApplyStored(Paying(Tip + 1));
+            Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
+            Assert.Empty(Entries());
+            var live = CheckpointCommitment.At(110)!.Commitment;
+            await RebuildAtStartup();
+            Assert.Equal(live, CheckpointCommitment.At(110)!.Commitment);
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

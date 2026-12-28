@@ -328,6 +328,13 @@ namespace VerifiedXCore.Utilities
                     // The same account may occur on either side of several transfers. Remove it once,
                     // after the last reversal in the block that first inserted it.
                     var created = new Dictionary<long, string>();
+                    void UndoFirstWrite(AccountStateTrei account)
+                    {
+                        if (account.FirstBlockWrite is not { } first || first.Height != block.Height) return;
+                        if (first.Created) created[account.Id] = account.Key;
+                        else account.FirstBlockWrite = null; // a replacement branch may first update it earlier
+                    }
+
                     // Process transactions in reverse order for correctness
                     var txList = block.Transactions.ToList();
                     txList.Reverse();
@@ -345,7 +352,7 @@ namespace VerifiedXCore.Utilities
                                 var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                                 if (from != null)
                                 {
-                                    if (from.FirstBlockWrite is { Created: true } origin && origin.Height == block.Height) created[from.Id] = from.Key;
+                                    UndoFirstWrite(from);
                                     from.Balance += (tx.Amount + tx.Fee);
                                     from.Nonce = Math.Max(0, from.Nonce - 1);
                                     accStTrei.UpdateSafe(from);
@@ -370,7 +377,7 @@ namespace VerifiedXCore.Utilities
                                 var to = StateData.GetSpecificAccountStateTrei(tx.ToAddress);
                                 if (to != null)
                                 {
-                                    if (to.FirstBlockWrite is { Created: true } origin && origin.Height == block.Height) created[to.Id] = to.Key;
+                                    UndoFirstWrite(to);
                                     to.Balance -= tx.Amount;
                                     // Don't go below zero due to floating point
                                     if (to.Balance < 0) to.Balance = 0;
