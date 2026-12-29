@@ -397,7 +397,8 @@ namespace VerifiedXCore.Tests
                 await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
                     $"POST /frost/dkg/round2/{session.SessionId} HTTP/1.1\r\nHost: frost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
                 var first = new byte["HTTP/1.1 200".Length];
-                Assert.Equal(first.Length, await client.GetStream().ReadAsync(first).AsTask().WaitAsync(TimeSpan.FromSeconds(20)));
+                using (var answered = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+                    for (int read = 0, more = 1; read < first.Length && more > 0; read += more) more = await client.GetStream().ReadAsync(first.AsMemory(read), answered.Token);
                 Assert.Equal("HTTP/1.1 200", Encoding.ASCII.GetString(first));
                 await Task.Delay(TimeSpan.FromSeconds(30)); // nothing else read meanwhile
                 var (bytes, whole) = await DrainAsync(client);
