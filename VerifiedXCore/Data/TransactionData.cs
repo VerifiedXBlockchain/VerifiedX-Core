@@ -2683,6 +2683,11 @@ namespace VerifiedXCore.Data
             return result;
         }
 
+        // Waiting amounts matter only when this transaction can add a charge. Keep the checks for
+        // ledger debits encoded in Data and calls that cannot share a contract with a waiting move.
+        private static bool NeedsWaitingSum(Transaction tx) =>
+            tx.Amount != 0M || tx.Fee != 0M || SameBlockDebitGuard.JudgingReadsData(tx.TransactionType) || MayStepContract(tx.TransactionType);
+
         /// <summary>
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
         /// transactions already waiting in the mempool; null when it would not. The check peers make on receipt
@@ -2692,6 +2697,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static string? PendingOverspendReason(Transaction tx)
         {
+            if (!NeedsWaitingSum(tx)) return null;
             var pool = GetPool();
             return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
         }
@@ -3066,6 +3072,8 @@ namespace VerifiedXCore.Data
             {
                 return result;//replay or douple spend has occured
             }
+
+            if (beside == null && takenBeside == null && !NeedsWaitingSum(tx)) return false;
 
             var mempool = GetPool();
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check

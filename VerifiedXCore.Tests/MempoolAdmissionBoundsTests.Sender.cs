@@ -19,6 +19,47 @@ namespace VerifiedXCore.Tests
             MempoolEvictionUtility.InvalidateAdmissionStats();
         }
 
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_EXIT)]
+        [InlineData(TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)]
+        [InlineData(TransactionType.VBTC_V2_BTC_REPORT)]
+        public async Task SenderRoom_NoDebitNeedsNoWaitingSumButAReplayStillFails(TransactionType type)
+        {
+            WaitingForSender(150, kind: TransactionType.TX);
+            var tx = Send(0M, fee: 0M);
+            tx.TransactionType = type;
+            tx.Build();
+            var before = TransactionData.WaitingRowsReadForTests;
+            Assert.Null(TransactionData.PendingOverspendReason(tx));
+            Assert.False(await TransactionData.DoubleSpendReplayCheck(tx));
+            Assert.True(Globals.MemBlocks.TryAdd(tx.Hash, 1));
+            try { Assert.True(await TransactionData.DoubleSpendReplayCheck(tx)); }
+            finally { Globals.MemBlocks.TryRemove(tx.Hash, out _); }
+            Assert.Equal(before, TransactionData.WaitingRowsReadForTests);
+        }
+
+        [Theory]
+        [InlineData(TransactionType.TX, 1, 0)]
+        [InlineData(TransactionType.TX, 0, 1)]
+        [InlineData(TransactionType.VBTC_V2_TRANSFER, 0, 0)]
+        [InlineData(TransactionType.VBTC_V2_PAYMENT_BOOKED, 0, 0)]
+        [InlineData(TransactionType.NFT_BURN, 0, 0)]
+        public async Task SenderRoom_AChargeOrPossibleLedgerStepStillReadsWaitingRows(TransactionType type, int amount, int fee)
+        {
+            WaitingForSender(2, kind: TransactionType.TX);
+            var tx = Send(amount, fee: fee, data: "{}");
+            tx.TransactionType = type;
+            tx.Build();
+            var before = TransactionData.WaitingRowsReadForTests;
+            TransactionData.PendingOverspendReason(tx);
+            Assert.True(TransactionData.WaitingRowsReadForTests >= before + 2);
+            before = TransactionData.WaitingRowsReadForTests;
+            await TransactionData.DoubleSpendReplayCheck(tx);
+            Assert.True(TransactionData.WaitingRowsReadForTests >= before + 2);
+        }
+
         [Fact]
         public async Task SenderRoom_ConcurrentAdmissionsShareOneLastPlace()
         {
