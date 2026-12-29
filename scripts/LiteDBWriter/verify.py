@@ -13,6 +13,7 @@ ROOT = HERE.parents[1]
 DLL = ROOT / "Assemblies" / "LiteDB.dll"
 CHANGED = {
     "LiteDB/LiteDatabase.cs",
+    "LiteDB.Engine/CollectionService.cs",
     "LiteDB.Engine/DiskService.cs",
     "LiteDB.Engine/DiskWriterQueue.cs",
     "LiteDB.Engine/LiteEngine.cs",

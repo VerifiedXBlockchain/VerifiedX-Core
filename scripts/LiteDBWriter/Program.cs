@@ -249,6 +249,7 @@ var releaseTransaction = Method(module.GetType("LiteDB.Engine.TransactionMonitor
 Release.Monitor(releaseTransaction);
 Release.Finalizer(Method(transaction, "Finalize"));
 Opening.Snapshot(Method(snapshot, ".ctor"), disposeSnapshot);
+Opening.ReadHeader(Method(snapshot, ".ctor"), Call(getFree, "Enter"), Call(getFree, "Exit"));
 Opening.Query(module.GetType("LiteDB.Engine.QueryExecutor"), releaseTransaction);
 Allocation.ReadFreeHead(snapshot);
 Allocation.Publish(Method(transaction, "Commit"), Call(getFree, "Enter"), Call(getFree, "Exit"));

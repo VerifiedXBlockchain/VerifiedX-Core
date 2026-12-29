@@ -17,7 +17,7 @@ For a full comparison, run the following command with `ilspycmd` on the path. Th
 python3 scripts/LiteDBWriter/verify.py "$scratch/previous.dll"
 ```
 
-The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the eleven changed classes and the two new types. Any other changed file, including the project references, fails the check.
+The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the twelve changed classes and the two new types. Any other changed file, including the project references, fails the check.
 
 ## What the writer waits for
 
@@ -42,5 +42,7 @@ A writer can start before another collection returns a page. The shared header t
 A commit that changes the header holds it until the corresponding log entries are confirmed. This keeps the free list and the version used for allocation in step. Rollback already holds the header through confirmation when returning new pages.
 
 ## Opening a collection or a query
+
+A snapshot reads the log version and the collection page number together under the header lock. For a write, the collection lock is already held. The header lock ends before the page read or a call to create a collection. A commit that creates, removes or renames a collection keeps the header locked through confirmation, so the new page number cannot be paired with the older log version. Later reads still use the snapshot’s original version.
 
 The transaction receives a snapshot only after the constructor returns. A failed open after lock acquisition disposes the snapshot inside the constructor. When a query fails during its first read, the caller has no reader to dispose. Remove the cursor if the iterator has not already done so. Only the query that opened a transaction releases it. A caller’s explicit transaction stays open.
