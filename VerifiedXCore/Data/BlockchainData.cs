@@ -907,7 +907,7 @@ namespace VerifiedXCore.Data
                 var currentTime = TimeUtil.GetTime();
                 Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
                 Globals.LastBlockAddedTimestamp = currentTime;
-                VreeElection.NoteArrival(block.Height, currentTime);
+                VreeElection.NoteArrival(block.Height, currentTime, block.Timestamp);
                 VreeElection.NoteReached(block, currentTime);
 
                 Blockchain.AddBlockHeader(block);
