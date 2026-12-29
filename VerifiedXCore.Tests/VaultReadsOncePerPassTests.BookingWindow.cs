@@ -251,6 +251,54 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task BookingWindow_FallingReferencesResumeAfterThePaymentTheyLost()
+        {
+            var prior = Globals.SignedPaymentSettlesHeight;
+            try
+            {
+                await Start();
+                Globals.SignedPaymentSettlesHeight = 1;
+                using var write = StateWriteContext.WritingAt(Tip);
+                long CountSteps(int count)
+                {
+                    var uid = $"falling-{count}";
+                    var script = BookingAddress(count);
+                    for (int n = 1; n <= count; n++)
+                        BtcAttestStore.SavePayment(BookingPayment(uid, 1000 * count + n, count + 1 - n, Tip, (script, 50_000)));
+
+                    var report = new BtcWithdrawals.ReportOpenRows(uid, null, Tip);
+                    var owners = new SortedDictionary<string, string>(StringComparer.Ordinal);
+                    BtcWithdrawals.BookingChosenForTests = (reference, txid) => owners[txid] = reference;
+                    for (int n = count; n > 0; n--)
+                    {
+                        var row = HeldForBooking(uid, $"{uid}-{n:D4}", script, 51_000);
+                        BtcAttestStore.SaveWithdrawal(row);
+                        report.RowSaved(row, null);
+                        Assert.Equal(count - n + 1, report.Awaited().Count);
+                    }
+
+                    var fresh = new SortedDictionary<string, string>(StringComparer.Ordinal);
+                    BtcWithdrawals.BookingChosenForTests = (reference, txid) => fresh.Add(txid, reference);
+                    Assert.Equal(count, BtcWithdrawals.AwaitedPayments(uid, Tip, null).Count);
+                    Assert.Equal(count, fresh.Count);
+                    Assert.Equal(fresh.ToArray(), owners.ToArray());
+                    Console.WriteLine($"{count} falling references took {report.BookingStepsForTests} payment steps");
+                    return report.BookingStepsForTests;
+                }
+
+                var small = CountSteps(32);
+                var large = CountSteps(128);
+                Assert.True(small > 0);
+                Assert.InRange(large, small, 16 * small);
+            }
+            finally
+            {
+                BtcWithdrawals.BookingChosenForTests = null;
+                Globals.SignedPaymentSettlesHeight = prior;
+            }
+        }
+
+        [Fact]
         public async Task BookingWindow_AReportAddsEarlierReferencesAndSeesAssignmentsMove()
         {
             var prior = Globals.SignedPaymentSettlesHeight;

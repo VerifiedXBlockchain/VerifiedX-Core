@@ -7,6 +7,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Spending a coin can put another withdrawal on hold. Later coins must see
             // its effect on backing, including a change of which payments count.
             private ReportBookings? _bookings;
+            internal long BookingStepsForTests { get; private set; }
 
             internal IReadOnlyDictionary<string, long> Awaited()
             {
@@ -36,26 +37,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public readonly Dictionary<int, string> Assigned = new();
                 public readonly List<VaultWithdrawalRow> Added = new();
                 private readonly Dictionary<string, int[]> _payers = new(StringComparer.OrdinalIgnoreCase);
+                private readonly Dictionary<string, int> _next = new(StringComparer.Ordinal);
                 private readonly Dictionary<int, VaultPaymentRow> _views = new();
 
                 public ReportBookings(((string, long), long, long) version, KeptPaymentsCache.KeptSet set, AwaitedRead read) =>
                     (Version, _set, Read) = (version, set, read);
 
                 // Only an earlier reference can displace a winner. The displaced
-                // row still loses every earlier choice, so it can start over in
-                // payment order. Each displacement strictly increases the ref.
+                // row still loses every earlier choice, so resume just after
+                // the payment it lost. Each displacement increases the ref.
                 // No payment leaves the total until a hold or payment changes,
                 // at which point the report rebuilds the assignment.
                 public void Assign(VaultWithdrawalRow row, ReportOpenRows report)
                 {
+                    var lost = -1;
                     while (!string.IsNullOrEmpty(row.DestinationScriptHex))
                     {
                         var script = row.DestinationScriptHex;
                         if (!_payers.TryGetValue(script, out var payers))
                             _payers[script] = payers = KeptPaymentsCache.OpenPayers(_set, new[] { script }).ToArray();
+                        // The initial match walked all destinations together. Locate
+                        // its winner in this script's list only on first displacement.
+                        if (!_next.TryGetValue(row.Ref, out var start) && lost >= 0)
+                            start = Array.IndexOf(payers, lost) + 1;
                         string? displaced = null;
-                        foreach (var at in payers)
+                        for (int i = start; i < payers.Length; i++)
                         {
+                            report.BookingStepsForTests++;
+                            var at = payers[i];
                             var winner = Assigned.GetValueOrDefault(at);
                             if (winner != null && string.CompareOrdinal(winner, row.Ref) <= 0) continue;
                             if (!_views.TryGetValue(at, out var payment))
@@ -63,11 +72,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             if (PaidOutput(row, payment.Outputs, payment.InputSats, report._vfxHeight, report._db, report.OwnScripts, atLeastItsOwn: false) == null)
                                 continue;
                             Assigned[at] = row.Ref;
+                            _next[row.Ref] = i + 1;
+                            BookingChosenForTests?.Invoke(row.Ref, payment.Txid);
                             if (winner == null)
                             {
                                 Read.Payments.Add(payment.Txid, LeftTheVault(report._vault, payment.InputSats, payment.Outputs, report._db, report.OwnScripts));
                                 return;
                             }
+                            lost = at;
                             displaced = winner;
                             break;
                         }
