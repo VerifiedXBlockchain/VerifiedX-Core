@@ -1867,7 +1867,8 @@ namespace VerifiedXCore.Controllers
 
         /// <summary>
         /// Operator maintenance, LOCALHOST ONLY, on a committee member: a majority-signed hold so a planned restart of the
-        /// committee does not trigger an election. Issue it before stopping anything.
+        /// committee does not trigger an election. Issue it before stopping anything. All holds of one term together keep an elector
+        /// from electing for no longer than the longest one can (VreeService.HoldsMayGoOn); a hold beyond that has no effect.
         /// </summary>
         [HttpPost]
         [OperatorRoute]
