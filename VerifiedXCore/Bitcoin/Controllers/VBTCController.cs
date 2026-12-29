@@ -2876,6 +2876,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 await TransactionData.OwnReserveSend(tx.FromAddress, async () =>
                 {
+                    // A recovery can displace the transfer between admission and this wallet step.
+                    // Check inside the send scope so a later removal still triggers reconciliation.
+                    if (!TransactionData.GetPool().Exists(waiting => waiting.Hash == tx.Hash)) return false;
                     await TransactionData.AddTxToWallet(tx, true);
                     if (TransactionData.BeforeOwnBalanceWriteForTests is { } beforeWrite) await beforeWrite();
                     ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
