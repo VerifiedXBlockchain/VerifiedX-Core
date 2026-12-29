@@ -368,11 +368,23 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static async Task AtTheEndAsync()
         {
-            if (!TermEnd.StillWaits() || TermEnd.Standing() is not { } order) return;
+            if (!TermEnd.StillWaits(CannotElect() ? WaitsInVainSeconds : TermEnd.WaitsSeconds) || TermEnd.Standing() is not { } order) return;
             var now = TermEnd.Seconds();
             if (Globals.LastBlock.Height < order.EndsAt || now < _nextRewind) return;
             _nextRewind = now + RewindAgainSeconds;
             await ForkRecoveryUtility.RewindToTermEndAsync(order);
         }
+
+        /// <summary>How long an elector waits at the end of a term when it sees that no election can come there: as long as the first one takes, twice over.</summary>
+        internal const long WaitsInVainSeconds = 2 * VreeElection.ElectSeconds;
+
+        /// <summary>
+        /// Whether no election can come at the end of the term where this elector waits: by its fresh survey more electors are past the end than one can do
+        /// without. They learnt of the order too late to go back (TermEnd.Keep). If the committee stops as well, nobody makes a block until both are
+        /// at the same tip again.
+        /// </summary>
+        private static bool CannotElect() =>
+            TermEnd.Standing() is { } order && VreeService.CurrentView() is { } view && VreeService.SurveyedTips(view) is { } tips
+            && view.Epoch.Electors.Values.Count(e => ElectorTurns.TipOf(e, tips)?.Height >= order.EndsAt) > view.Epoch.Electors.Count - view.Epoch.RatifyNeeded;
     }
 }

@@ -342,7 +342,8 @@ namespace VerifiedXCore.Services
         /// it gives up every order that stands. All of them, as the next one would hold it a few blocks on for the same
         /// reason. The order the electors sign after that is a new one.
         /// </summary>
-        internal static bool StillWaits()
+        /// <param name="most">How long it waits: less when it sees that no election can come (TermEndService.CannotElect).</param>
+        internal static bool StillWaits(long most = WaitsSeconds)
         {
             lock (Sync)
             {
@@ -352,7 +353,7 @@ namespace VerifiedXCore.Services
                     return false;
                 }
                 var now = Seconds();
-                if (now - (_waitingSince ??= now) < WaitsSeconds) return true;
+                if (now - (_waitingSince ??= now) < most) return true;
                 var tip = Globals.LastBlock?.Height ?? -1;
                 foreach (var k in KeptUnsafe().Where(k => !k.GivenUp && Stands(k.Order, tip)))
                 {
@@ -362,7 +363,7 @@ namespace VerifiedXCore.Services
                 _changes++;
                 _waitingSince = null;
             }
-            CasterLogUtility.Log($"TERM-END: no election came in {WaitsSeconds}s; this node follows the chain again.", "VREE");
+            CasterLogUtility.Log($"TERM-END: no election came in {most}s; this node follows the chain again.", "VREE");
             return false;
         }
 

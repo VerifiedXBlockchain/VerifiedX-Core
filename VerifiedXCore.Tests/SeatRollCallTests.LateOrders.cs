@@ -130,5 +130,41 @@ namespace VerifiedXCore.Tests
             await TermEndService.AtTheEndAsync();
             Assert.Equal(goesBack ? 781 : 900, Globals.LastBlock.Height);
         }
+
+        /// <summary>
+        /// The order is shown to some of the fifteen electors in time and to the others too late, and the committee stops: ten must sign an election, and neither side has
+        /// them. One that waits at the end sees by its survey that more than five went on, and follows them after ten minutes. With five the election can
+        /// still come, and it waits its half hour.
+        /// </summary>
+        [Theory]
+        [InlineData(6, 600)]
+        [InlineData(5, 1_800)]
+        public async Task AnElectorAtTheEnd_WaitsLessWhenTooManyWentOn(int wentOn, long waits)
+        {
+            await NetworkThatEndsTerms(seats: 20);
+            await RunCommittee(781, _ => _seats, Honest, Snapshots);
+            Assert.Null(TermEndService.Take(Order(750, Outside.Take(10))));
+            TipMade(1_500);
+            var next = Certified(1_400);
+            var tips = Enumerable.Range(6, wentOn).ToDictionary(i => i, _ => new Shown(782, next.Hash));
+            var from = _seconds;
+            async Task<bool> WaitsAfter(long seconds)
+            {
+                _seconds = from + seconds;
+                Stands(610);
+                TurnOf(6);
+                await SurveyAndTick(tips, new[] { next }, casting: _ => false);
+                await TermEndService.AtTheEndAsync();
+                Assert.Equal(781, Globals.LastBlock.Height);
+                return TermEnd.Waiting;
+            }
+            Assert.Equal(10, VreeService.CurrentView()!.Epoch.RatifyNeeded);
+            foreach (var seconds in new[] { 0, waits - 1 }) Assert.True(await WaitsAfter(seconds));
+            Assert.NotNull(TermEnd.BlockRefusal(next));
+            Assert.False(await WaitsAfter(waits));
+            var (taken, step) = await Takes(next);
+            Assert.True(taken, step);
+            Assert.Equal(750, Assert.Single(TermEnd.Unanswered()).Checkpoint);                    // it still goes over if they elect one there after all
+        }
     }
 }
