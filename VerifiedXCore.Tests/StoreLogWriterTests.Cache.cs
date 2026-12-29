@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -22,6 +23,62 @@ namespace VerifiedXCore.Tests
 
         private static byte[] BytesOf(object page) =>
             ((byte[])ValueOf(page, "Array")).AsSpan((int)ValueOf(page, "Offset"), (int)ValueOf(page, "Count")).ToArray();
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void APageReleaseErrorStillReleasesLaterPagesAndTheTransaction(bool finalizing)
+        {
+            using var log = new Log();
+            using var db = Open(log, false);
+            var rows = db.GetCollection("releases");
+            rows.Insert(new BsonDocument { ["_id"] = 1, ["text"] = "one" });
+            db.WaitForLog();
+            var engine = Engine(db);
+            var monitor = Field(engine, "_monitor");
+            var gate = (ReaderWriterLockSlim)Field(Field(engine, "_locker"), "_transaction");
+            Assert.True(db.BeginTrans());
+            Assert.Equal("one", rows.FindById(1)["text"].AsString);
+            var transaction = Invoke(monitor, "GetThreadTransaction");
+            var snapshot = ((IDictionary)Field(transaction, "_snapshots")).Values.Cast<object>().Single();
+            var data = ((IEnumerable)ValueOf(snapshot, "LocalPages")).Cast<object>().First();
+            var bad = ValueOf(data, "Buffer");
+            var collection = ValueOf(ValueOf(snapshot, "CollectionPage"), "Buffer");
+            var shares = bad.GetType().GetField("ShareCounter")!;
+            Assert.True((int)shares.GetValue(collection)! > 0);
+            Assert.True(gate.IsReadLockHeld);
+            // Simulate one page already released, with the collection page still to go.
+            Assert.Equal(1, (int)shares.GetValue(bad)!);
+            Invoke(bad, "Release");
+            GC.SuppressFinalize(transaction);
+            try
+            {
+                if (finalizing)
+                    transaction.GetType().GetMethod("Finalize", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(transaction, null);
+                else
+                {
+                    var error = Assert.Throws<TargetInvocationException>(() => Invoke(monitor, "ReleaseTransaction", transaction));
+                    Assert.Contains("share counter must be > 0", error.InnerException!.Message);
+                }
+                Assert.Equal(0, (int)shares.GetValue(collection)!);
+                Assert.Equal("Disposed", ValueOf(transaction, "State").ToString());
+                Assert.Empty((IDictionary)Field(monitor, "_transactions"));
+                Assert.Null(Invoke(monitor, "GetThreadTransaction"));
+                Assert.False(gate.IsReadLockHeld);
+                Assert.True(db.BeginTrans());
+                Assert.True(db.Rollback());
+                db.Checkpoint();
+                Assert.Equal("one", rows.FindById(1)["text"].AsString);
+            }
+            finally
+            {
+                if (Invoke(monitor, "GetThreadTransaction") == transaction)
+                {
+                    shares.SetValue(bad, 1);
+                    Invoke(monitor, "ReleaseTransaction", transaction);
+                }
+            }
+        }
 
         [Fact]
         public void AReaderWhosePageWasRecycledBeforeItCouldCountItselfInLooksAgain()

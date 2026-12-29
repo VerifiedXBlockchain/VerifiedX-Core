@@ -234,6 +234,12 @@ il.InsertBefore(resetPage, Instruction.Create(Ldloc_2));
 il.InsertBefore(resetPage, Instruction.Create(Ldfld, Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter")));
 il.InsertBefore(resetPage, Instruction.Create(Brtrue, Invocation(clearCache, "MoveNext").Previous));
 
+Release.Pages(Method(disk, "DiscardDirtyPages"));
+Release.Pages(Method(disk, "DiscardCleanPages"));
+Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters));
+Release.Monitor(Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction"));
+Release.Finalizer(Method(transaction, "Finalize"));
+
 if (module.AssemblyReferences.Any(a => a.Name == source.Assembly.Name.Name))
     throw new InvalidDataException("The output must not depend on the build utility.");
 using var output = File.Open(args[1], FileMode.CreateNew, FileAccess.ReadWrite);
