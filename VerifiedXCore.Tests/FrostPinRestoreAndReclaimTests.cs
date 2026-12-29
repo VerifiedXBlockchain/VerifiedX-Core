@@ -108,9 +108,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ReleasingAnObservedPinWaitsForDiskAndLeavesAReplacementAlone(bool replace)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task ReleasingAnObservedPinWaitsForDiskAndLeavesAReplacementAlone(bool replace, bool keepMap)
         {
             await Start();
             var pin = OldPin("request-" + Guid.NewGuid().ToString("N"));
@@ -124,12 +125,15 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(pin.BtcTxId, Assert.Single(FrostWithdrawalSigningTracker.GetContractPins(Unwatched)).BtcTxId);
                 if (replace)
                 {
+                    // A second request keeps the same dictionary alive while this entry is replaced.
+                    if (keepMap) Assert.True(FrostWithdrawalSigningTracker.RestorePin(Unwatched, "other", new string('f', 64), Coins, TimeUtil.GetTime()));
                     FrostWithdrawalSigningTracker.ClearContractPin(Unwatched, request, "replaced");
                     Assert.True(FrostWithdrawalSigningTracker.RestorePin(Unwatched, request, new string('e', 64), Coins, TimeUtil.GetTime()));
                 }
             }
             finally { resume(); await release.WaitAsync(TimeSpan.FromSeconds(10)); }
             var left = FrostWithdrawalSigningTracker.GetContractPins(Unwatched);
+            if (keepMap) Assert.Equal(1, left.RemoveAll(p => p.WithdrawalRequestHash == "other"));
             if (replace) Assert.Equal(new string('e', 64), Assert.Single(left).BtcTxId);
             else Assert.Empty(left);
         }
