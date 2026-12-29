@@ -745,7 +745,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (Spent) { Recheck = true; return null; }
                     Units++; // one index lookup, including a miss
                     var added = _rows[--_from];
-                    foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(added.ScriptHex, _db))
+                    foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(_vault, added.ScriptHex, _db))
                     {
                         if (!Take(payment)) return null;
                         _hits.Add((_from, payment));

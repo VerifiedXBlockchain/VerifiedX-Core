@@ -124,10 +124,10 @@ namespace VerifiedXCore.Tests
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
             var paying = KeptPaying(vault.Uid, 1, (key, 5_000), ("0014" + new string('c', 40), 5_000), (new string('6', 4_000), 0));
             KeptPaying(vault.Uid, 2, (other, 5_000));
-            Assert.Equal(new[] { paying }, BtcAttestStore.PaymentsPayingKeyScript(key).Select(p => p.Txid));
-            Assert.Equal(new[] { paying }, BtcAttestStore.PaymentsPayingKeyScript(key.ToUpperInvariant()).Select(p => p.Txid));
-            Assert.Empty(BtcAttestStore.PaymentsPayingKeyScript("0014" + new string('c', 40)));
-            Assert.Single(BtcAttestStore.PaymentsPayingKeyScript(other));
+            Assert.Equal(new[] { paying }, BtcAttestStore.PaymentsPayingKeyScript(vault.Uid, key).Select(p => p.Txid));
+            Assert.Equal(new[] { paying }, BtcAttestStore.PaymentsPayingKeyScript(vault.Uid, key.ToUpperInvariant()).Select(p => p.Txid));
+            Assert.Empty(BtcAttestStore.PaymentsPayingKeyScript(vault.Uid, "0014" + new string('c', 40)));
+            Assert.Single(BtcAttestStore.PaymentsPayingKeyScript(vault.Uid, other));
         }
 
         [Theory]
@@ -184,7 +184,7 @@ namespace VerifiedXCore.Tests
                 for (var n = 1; n < 7; n++) KeptPaying(vault, n, (other, 19_000));
                 await Apply(Tip + 1);
                 var paying = KeptPaying(vault, 7, Enumerable.Range(0, outputs).Select(i => (i == 0 ? script : other, 1_000L)).ToArray());
-                Assert.Equal(paying, BtcAttestStore.PaymentsPayingKeyScript(script).Single().Txid);
+                Assert.Equal(paying, BtcAttestStore.PaymentsPayingKeyScript(vault, script).Single().Txid);
                 await Apply(Tip + 1);
                 var request = await HeldRequest(vault);
                 VaultWithdrawalRow Row() => BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault))!;

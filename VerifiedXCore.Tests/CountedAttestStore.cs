@@ -22,6 +22,8 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
         private long _withTransactions;
         private long _keyPaymentQueries;
+        private long _keyLinksWritten;
+        public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
         private int _openReaders;
         private int _overlaps;
         public int OpenReaders => Volatile.Read(ref _openReaders);
@@ -59,6 +61,7 @@ namespace VerifiedXCore.Tests
         {
             Interlocked.Exchange(ref _withTransactions, 0);
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
+            Interlocked.Exchange(ref _keyLinksWritten, 0);
             Interlocked.Exchange(ref _overlaps, 0);
             _scriptReads.Clear();
             _queries.Clear();
@@ -88,13 +91,16 @@ namespace VerifiedXCore.Tests
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                     throw;
                 }
+                if (args is { Length: > 0 } && args[0] is BtcAttestStore.PaymentKeyScripts
+                    && method.Name is nameof(ILiteEngine.Insert) or nameof(ILiteEngine.Upsert) or nameof(ILiteEngine.Update) or nameof(ILiteEngine.DeleteMany))
+                    Interlocked.Add(ref _counts._keyLinksWritten, result is int changes ? Math.Max(1, changes) : 1);
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
                     if (Interlocked.Increment(ref _counts._openReaders) > 1) Interlocked.Increment(ref _counts._overlaps);
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
-                    if (collection == BtcAttestStore.Payments && args[1] is LiteDB.Query query)
+                    if (collection == BtcAttestStore.PaymentKeyScripts && args[1] is LiteDB.Query query)
                         foreach (var test in query.Where)
-                            if (test.Source.Contains(".Outputs[", StringComparison.Ordinal))
+                            if (test.Source.Contains("BETWEEN", StringComparison.OrdinalIgnoreCase))
                             {
                                 Interlocked.Increment(ref _counts._keyPaymentQueries);
                                 _counts._scriptReads.AddOrUpdate(test.Parameters["0"].AsString, 1, (_, n) => n + 1);

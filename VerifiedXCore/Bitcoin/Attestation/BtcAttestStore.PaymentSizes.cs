@@ -15,8 +15,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const string PaymentSizes = "btc_vault_payment_sizes";
         internal const long SizeBucketBlocks = 1_000;
-        // Rebuild the exact heights together with the size buckets on upgrade.
-        private const string SizesBuiltMarker = "~builtWithPaymentHeights";
+        // Rebuild the heights and key links together with the size buckets on upgrade.
+        private const string SizesBuiltMarker = "~builtWithPaymentKeys";
         internal const string PaymentHeights = "btc_vault_payment_heights";
 
         // A compound expression on the payment itself needs the document in LiteDB. Keep one
@@ -109,10 +109,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             col.DeleteAll();
             var heights = d.GetCollection(PaymentHeights);
             heights.DeleteAll();
+            d.GetCollection(PaymentKeyScripts).DeleteAll();
             var counts = new Dictionary<string, long>(StringComparer.Ordinal);
             var sums = new Dictionary<string, PaymentSizeRow>(StringComparer.Ordinal);
-            foreach (var (vault, seenAt, items) in EachPaymentSize(d))
+            foreach (var payment in PaymentsForRebuild(d))
             {
+                var vault = payment.SmartContractUID;
+                if (string.IsNullOrEmpty(vault)) continue;
+                var seenAt = payment.SeenAtVfxHeight;
+                var items = PaymentItems(payment);
                 var height = HeightId(d, vault, seenAt);
                 counts[height] = counts.GetValueOrDefault(height) + 1;
                 var id = SizeId(d, vault, Math.Max(0, seenAt) / SizeBucketBlocks);

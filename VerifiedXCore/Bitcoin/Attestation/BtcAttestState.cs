@@ -731,8 +731,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // And by tag after the height: a large vault's pass reads its payments in parts, from where it stopped.
             try { payments.EnsureIndex(PaymentChangedIdIndexName, PaymentChangedIdIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment vault and change index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
-            // A retry must see this range in payment order. A scan is not a fallback for a failed build.
-            payments.EnsureIndex(PaymentDestinationIndexName, PaymentDestinationExpression);
+            // Older builds indexed every output on the payment itself.
+            payments.DropIndex("PaymentDestination");
             payments.DropIndex("PaymentKeyScripts");
             try { payments.DropIndex("PaymentVaultChangedId"); } // the same order once kept by id (not whole on every node): no longer read
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment index PaymentVaultChangedId: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1875,8 +1875,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (string Vault, long SeenAt, long Items)? stored = !built ? null
                 : was is { } known ? (known.New ? null : (row.SmartContractUID, known.SeenAtVfxHeight, PaymentItems(row)))
                 : payments.FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
-            payments.Upsert(row);
-            if (built) NotePaymentSize(db ?? Db, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row))); // in the same transaction as the row
+            var store = db ?? Db;
+            var began = stored == null && store.BeginTrans();
+            try
+            {
+                if (payments.Upsert(row)) KeepPaymentKeys(row, store);
+                if (built) NotePaymentSize(store, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row)));
+                if (began) store.Commit();
+            }
+            catch
+            {
+                if (began) store.Rollback();
+                throw;
+            }
             KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
@@ -1998,29 +2009,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal const string PaymentChangedIdIndexExpression = PaymentChangedIndexExpression + " + '|' + " + TagEndExpression;
         internal const string PaymentChangedIdIndexName = "PaymentVaultChangedTag";
-
-        // Script first so that the same index serves a newly added key across all vaults. Inside one
-        // vault fixed-width heights and hexadecimal transaction ids give the order for a held withdrawal.
-        internal const string PaymentDestinationIndexName = "PaymentDestination";
-        internal static readonly string PaymentDestinationExpression =
-            "MAP($.Outputs[LENGTH(@.ScriptHex) > 0 AND LENGTH(@.ScriptHex) <= " + AddressScriptChars.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            + "] => LOWER(@.ScriptHex) + '|' + " + VaultKeyExpression + " + '|' + FORMAT($.BitcoinHeight, 'D19') + '|' + $.Txid)";
-
-        internal static BsonExpression PaymentDestinationRange(string script, string? vault)
-        {
-            var prefix = script.ToLowerInvariant() + "|";
-            if (vault != null) prefix += VaultKeyOf(vault) + "|";
-            return BsonExpression.Create(PaymentDestinationExpression + " ANY BETWEEN @0 AND @1",
-                new BsonValue(prefix), new BsonValue(prefix + (vault == null ? "\uffff" : new string('9', 20))));
-        }
-
-        internal static IEnumerable<VaultPaymentRow> PaymentsTo(string vault, string script, LiteDatabase? db) =>
-            (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(PaymentDestinationRange(script, vault));
-
-        internal static IEnumerable<VaultPaymentRow> PaymentsPayingKeyScript(string script, LiteDatabase? db = null) =>
-            script.Length == 68 && script.StartsWith("5120", StringComparison.Ordinal)
-                ? (db ?? Db).GetCollection<VaultPaymentRow>(Payments).Find(PaymentDestinationRange(script, null))
-                : Enumerable.Empty<VaultPaymentRow>();
 
         /// <summary>A kept payment's place in the change index (<see cref="EachPaymentChangedAfter"/>): its last write's height, then its tag.</summary>
         internal static (long Height, string Key) ChangePlaceOf(VaultPaymentRow payment) =>

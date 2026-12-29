@@ -66,14 +66,14 @@ namespace VerifiedXCore.Tests
             }
             void Check()
             {
-                var index = payments.Query().Where(BtcAttestStore.PaymentDestinationRange(script, vault)).GetPlan()["index"].AsDocument;
-                Assert.Equal(BtcAttestStore.PaymentDestinationIndexName, index["name"].AsString);
-                Assert.StartsWith("INDEX RANGE", index["mode"].AsString);
-                Assert.Equal(new[] { 2, 3, 4, 1 }.Select(n => n.ToString("x64")), BtcAttestStore.PaymentsTo(vault, script, null).Select(p => p.Txid));
+                var kept = KeptPaymentsCache.PackedSeenSince(vault, 0, Tip, null);
+                var ids = KeptPaymentsCache.OpenPayers(kept, new[] { script }).Select(i => kept.Payments[i].Txid);
+                Assert.Equal(new[] { 2, 3, 4, 1 }.Select(n => n.ToString("x64")), ids);
             }
             Check();
-            Assert.True(payments.DropIndex(BtcAttestStore.PaymentDestinationIndexName));
+            Assert.True(payments.EnsureIndex("PaymentDestination", "$.Txid"));
             BtcAttestStore.EnsureIndexes(BtcAttestStore.Db);
+            Assert.False(payments.DropIndex("PaymentDestination"));
             Check();
         }
 
@@ -191,7 +191,7 @@ namespace VerifiedXCore.Tests
 
                 var cold = Run(false);
                 Assert.Equal(cold, Run(true));
-                Assert.True(BtcAttestStore.Db.GetCollection(BtcAttestStore.Payments).DropIndex(BtcAttestStore.PaymentDestinationIndexName));
+                Assert.False(BtcAttestStore.Db.GetCollection(BtcAttestStore.Payments).DropIndex("PaymentDestination"));
                 Assert.Equal(cold, Run(false));
             }
             finally { Globals.SignedPaymentSettlesHeight = signed; RestoreBudgetHeights(prior); }
