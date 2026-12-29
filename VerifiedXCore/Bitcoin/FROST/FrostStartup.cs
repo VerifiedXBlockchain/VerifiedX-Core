@@ -4461,10 +4461,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var (verdict, detail) = await VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.GetOutpointSpendVerdict(depositAddress, pin.Outpoints);
                 if (verdict == VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed)
                 {
-                    // Persist first. On failure the caller keeps the pin and retries.
-                    VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.NotePinReleased(scUID, pin.WithdrawalRequestHash, pin.BtcTxId);
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
-                        .ClearContractPin(scUID, pin.WithdrawalRequestHash, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
+                        .ReleaseObservedPin(pin, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
                     return;
                 }
                 utxoCheckDetail = $"spendcheck={verdict} ({detail})";
