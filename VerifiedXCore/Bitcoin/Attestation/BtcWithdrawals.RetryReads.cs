@@ -421,9 +421,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long ExpiryRoom(string vault) =>
                 Math.Min(CloseAllowanceNow * 3 / 4 - Used, VaultLimit * 3 / 4 - _byVault.GetValueOrDefault(vault));
 
-            public bool Spent(string? vault) =>
-                Used - Math.Max(0, _largest - VaultLimit) >= CloseAllowanceNow
-                || vault != null && _byVault.GetValueOrDefault(vault) >= VaultLimit;
+            private long Remaining => CloseAllowanceNow - (Used - Math.Max(0, _largest - VaultLimit));
+
+            public long Room(string vault) => Math.Min(Remaining, VaultLimit - _byVault.GetValueOrDefault(vault));
+
+            public bool Spent(string? vault) => vault == null ? Remaining <= 0 : Room(vault) <= 0;
         }
 
         private sealed class PinBudget

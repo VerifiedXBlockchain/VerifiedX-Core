@@ -860,44 +860,81 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && height >= Globals.VaultPinBudgetHeight && Matchable(row, height)
             && HasPaymentInWindow(row.SmartContractUID, height, db);
 
-        // A cancel need not price the vault's held rows when no kept payment could settle
-        // this request. The candidate contributes either to backing through a booking or to
-        // the amount paid out. In either case its credit reduces the possible shortfall.
-        private static bool CouldPayCancel(VaultWithdrawalRow row, long height, LiteDatabase? db)
+        private enum CancelCheck { Refund, Match, Wait }
+
+        // Like a claim, a cancel reads the current window once per vault and block. Unlike
+        // the closing pass each cancel walks the destination again, even on a warm node.
+        private static CancelCheck CouldPayCancel(VaultWithdrawalRow row, long height, LiteDatabase? db)
         {
             var vault = row.SmartContractUID;
             var destination = row.DestinationScriptHex!;
-            if (destination.Length > BtcAttestStore.AddressScriptChars) return true;
             var since = height - BtcAttestRules.RememberedPaymentBlocks;
+            var key = $"{since}|{vault}";
+            var closes = MatchBudgeted(height, db) || MatchCountedOutsidePass(height, db) ? _pinBudget!.Closes : null;
+            long Room() => (closes?.Room(vault) ?? long.MaxValue) - CloseCharge;
+            if (PinBudgetSpent(height, db) || Room() < PinMatchCharge || IsLargeVault(vault, height, db))
+                return CancelCheck.Wait;
+            if (closes != null)
+            {
+                ChargeVaultKeys(vault, height, db);
+                if (Room() < PinMatchCharge + (closes.Payments.Contains(key) ? 0 : PaymentWindowUnits(vault, height, db)))
+                    return CancelCheck.Wait;
+            }
+            var set = PaymentsSeenSince(vault, since, height, db);
+            var own = OwnScriptsOf(vault, db);
+            var kept = KeptPaymentsCache.Reduced(set, destination, own);
+            if (closes != null)
+            {
+                ChargePaymentsRead(vault, key, SizeOf(set), inPass: true);
+                ChargeMatch(vault, PinMatchCharge + OpenPaymentsTo(row, kept, db) + OutputsTo(destination, kept) / OutputsPerUnit);
+                if (Room() < 0) return CancelCheck.Wait;
+            }
+
+            CancelCheck Refund()
+            {
+                if (closes != null) ChargeMatch(vault, CloseCharge);
+                return CancelCheck.Refund;
+            }
+
+            if (PaysOwnVault(row, destination, height, db, own)) return Refund();
+            // The candidate contributes either to backing through a booking or to the
+            // amount paid out. In either case its credit reduces the possible shortfall.
             var highest = OwedSats(row);
             var shared = SharesShortfall(row, height);
             var lowest = (shared ? highest : PayableSats(row)) - BtcCanonicalWithdrawal.DustSats;
             var floor = PayoutFloor(row, height);
             VaultShortfall? withoutBookings = null, exact = null;
-            HashSet<string>? own = null;
             using var decision = new AwaitedScope();
-            foreach (var payment in BtcAttestStore.PaymentsTo(vault, destination, db))
+            foreach (var payment in kept)
             {
-                if (payment.SeenAtVfxHeight < since || payment.Dropped || payment.ClaimedByRef != null || payment.Outputs == null
-                    || (db ?? BtcAttestStore.Db).Collation.Compare(payment.SmartContractUID, vault) != 0) continue;
-                foreach (var (amount, index) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination))
+                if (payment.Dropped || payment.ClaimedByRef != null || payment.Outputs == null) continue;
+                var figures = PaymentOutputs.Of(payment.Outputs, payment.InputSats);
+                foreach (var (amount, index) in figures.AmountsTo(destination))
                 {
                     if (amount > highest || payment.Outputs[index].Sats < floor) continue;
-                    if (amount >= lowest) return !PaysOwnVault(row, destination, height, db);
+                    if (amount >= lowest) return CancelCheck.Match;
                     if (!shared) continue;
                     withoutBookings ??= new VaultShortfall(OwnerFigure(vault, withBookings: false), BtcVaultKeys.BackingSats(vault, db));
                     if (withoutBookings.Value.Owner is not < 0M) continue;
-                    own ??= OwnScriptsOf(vault, db);
-                    if (PaysOwnVault(row, destination, height, db, own)) return false;
-                    var paidOut = LeftTheVault(vault, payment.InputSats, payment.Outputs, db, own);
+                    var paidOut = figures.LeftTheVault(payment.Outputs, own);
                     if (withoutBookings.Value.BackingSats >= 0 && amount < lowest - ShareOf(withoutBookings.Value, highest, paidOut)) continue;
-                    // Only a smaller payout still in range needs the exact share including other bookings.
-                    exact ??= ShortfallOf(vault, height, db);
-                    var lost = CountedAsLost(vault, payment.Txid, payment.InputSats, payment.Outputs, height, db, own);
-                    if (amount >= lowest - ShareOf(exact.Value, highest, lost)) return true;
+                    // Price the exact share only after its booking lookup fits. A partial answer
+                    // is never used by ShortfallOf or by the refund decision.
+                    if (exact == null)
+                    {
+                        if (closes != null)
+                        {
+                            var complete = TryAwaited(vault, height, db, out var read, allowance: Room());
+                            ChargeMatch(vault, read.Charge);
+                            if (!complete) return CancelCheck.Wait;
+                        }
+                        exact = ShortfallOf(vault, height, db);
+                    }
+                    var lost = CountedAsLost(vault, payment.Txid, payment.InputSats, payment.Outputs, height, db, own, figures);
+                    if (amount >= lowest - ShareOf(exact.Value, highest, lost)) return CancelCheck.Match;
                 }
             }
-            return false;
+            return Refund();
         }
 
         // True when a remembered payment settles the row or the check must wait. No refund in either case.
@@ -934,11 +971,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = BtcAttestStore.Withdrawal(RefOf(data["WithdrawalRequestHash"]!.ToObject<string>()!, Stored(data["ContractUID"]!.ToObject<string>())!), db);
                 if (row != null && row.State == VaultWithdrawalState.Waiting)
                 {
-                    if (vfxHeight >= Globals.SignedPaymentSettlesHeight && HasRememberedPayment(row, vfxHeight, db)
-                        && !CouldPayCancel(row, vfxHeight, db))
+                    if (vfxHeight >= Globals.SignedPaymentSettlesHeight && HasRememberedPayment(row, vfxHeight, db))
                     {
-                        Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
-                        return true;
+                        var check = ChargingCloses(() => CouldPayCancel(row, vfxHeight, db));
+                        if (check == CancelCheck.Refund)
+                        {
+                            Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
+                            return true;
+                        }
+                        if (check == CancelCheck.Wait)
+                        {
+                            row.CancelRequestedAtVfxHeight = vfxHeight;
+                            if (HeldSince(row) != null) BtcAttestStore.SaveWithdrawal(row, db);
+                            else NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db);
+                            return true;
+                        }
                     }
                     // A held row can still be paid by a payment in the window. Only then does the
                     // cancel need to wait for the vault's turn. A report in this block can change the answer.
