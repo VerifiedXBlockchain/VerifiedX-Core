@@ -354,5 +354,44 @@ namespace VerifiedXCore.Tests
                 TransactionData.GetPool().DeleteAllSafe();
             }
         }
+
+        /// <summary>
+        /// A node that is out of memory as it reads the allocations does not take a pool unlock for one it cannot read: it stays in the pool, whether
+        /// or not what the producer reads of it was read before, and is proposed for the next block.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task APoolUnlockReadWhileThisNodeIsOutOfMemory_StaysInThePool_AndIsProposedAfter(bool readBefore)
+        {
+            var prior = (Globals.BridgeBurnBindingHeight, Globals.BridgeAllocationsArrayHeight, Globals.BridgeAllocationsDrawnHeight);
+            try
+            {
+                await Start();
+                SeatTheCommittee();
+                (Globals.BridgeBurnBindingHeight, Globals.BridgeAllocationsArrayHeight, Globals.BridgeAllocationsDrawnHeight) = (1, 1, 1);
+                var vault = await CreateVault(Tip + 1);
+                await Deposit(vault.Script, 1_000_000);
+                var unlock = VotedPoolUnlock(Minter, (await Lock(vault.Uid, 0.004M), vault.Uid, 0.002M));
+                unlock.TransactionRating = TransactionRating.A;
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(unlock, TransactionData.GetPool(), out var refused), refused);
+                if (!readBefore) CandidateFacts.ForgetAllForTests();
+                Assert.Equal(readBefore, CandidateFacts.Holds(unlock.Hash));
+
+                var proposed = new List<VfxTx>();
+                var failed = await RawSendWaitingOverspendTests.OutOfMemoryIn("UnreadableAllocations", async () => proposed = await TransactionData.ProcessTxPool());
+                Assert.True(failed > 0);
+                Assert.Empty(proposed);
+                Assert.NotNull(TransactionData.GetPool().FindOne(t => t.Hash == unlock.Hash));
+
+                Assert.Equal(unlock.Hash, Assert.Single(await TransactionData.ProcessTxPool()).Hash);
+            }
+            finally
+            {
+                (Globals.BridgeBurnBindingHeight, Globals.BridgeAllocationsArrayHeight, Globals.BridgeAllocationsDrawnHeight) = prior;
+                TransactionData.GetPool().DeleteAllSafe();
+                CandidateFacts.ForgetAllForTests();
+            }
+        }
     }
 }

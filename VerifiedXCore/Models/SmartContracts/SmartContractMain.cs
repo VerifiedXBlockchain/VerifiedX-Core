@@ -1348,7 +1348,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => VerifiedXCore.Services.LedgerIntegrityRules.UnpackedText(scText));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
-            if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
+            if (textFromByte.AsSpan().TrimStart().StartsWith("#", StringComparison.Ordinal)) // no copy of the text: outside ReadText, a lack of memory for it would say something of the code
                 throw new InvalidOperationException("A contract body cannot be a console command.");
             // Within a read's own budget the work its calls lay out is counted for every run, as the carried-body rules
             // count it (the clock calls a block answers with code included). Outside a block's clock (admission) the

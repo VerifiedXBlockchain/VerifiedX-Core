@@ -487,6 +487,7 @@ namespace VerifiedXCore.Data
         {
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var TransactionPool = GetPool();
+            if (SenderWaitingLimit.Refusal(transaction, TransactionPool) != null) return false;
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the
             // routes of this node that send their own (every vBTC route, local and raw) did not, so this node never
@@ -509,7 +510,7 @@ namespace VerifiedXCore.Data
             lock (MempoolEvictionUtility.AdmitLock)
             {
                 if (MempoolEvictionUtility.RecoveryPastDeadline(transaction, facts)) return false;
-                if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
+                if (MempoolEvictionUtility.SenderLimitRefusal(transaction, TransactionPool) is { } overLimit)
                 {
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
                     return false;
@@ -560,16 +561,20 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static List<WaitingRow> WaitingRows(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
         {
-            // Mapped by the pool's own mapper, as a Find maps a row (text kept as stored).
-            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
-            var rows = pool.Query().Where(filter)
-                .Select(WaitingRowFields)
-                .ToEnumerable()
-                .Select(doc => mapper.ToObject<Transaction>(doc))
+            return WaitingFields(pool, filter)
                 .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating))
                 .ToList();
-            Interlocked.Add(ref _waitingRowsReadForTests, rows.Count);
-            return rows;
+        }
+
+        /// <summary>Read only the fields of the rows the caller reaches, in the pool's index order.</summary>
+        internal static IEnumerable<Transaction> WaitingFields(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
+        {
+            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
+            foreach (var doc in pool.Query().Where(filter).Select(WaitingRowFields).ToEnumerable())
+            {
+                Interlocked.Increment(ref _waitingRowsReadForTests);
+                yield return mapper.ToObject<Transaction>(doc);
+            }
         }
 
         /// <summary>How many waiting rows <see cref="WaitingRows"/> has read (tests).</summary>
@@ -795,7 +800,7 @@ namespace VerifiedXCore.Data
 
         // Field by field and case-sensitive: the hash preimage concatenates fields without separators, so two transactions
         // can share it, and the mempool lookup ignores case.
-        private static bool SameHashedFields(Transaction a, Transaction b) =>
+        internal static bool SameHashedFields(Transaction a, Transaction b) =>
             string.Equals(a.Hash, b.Hash, StringComparison.Ordinal)
             && string.Equals(a.Signature, b.Signature, StringComparison.Ordinal)
             && a.Timestamp == b.Timestamp
@@ -1456,9 +1461,9 @@ namespace VerifiedXCore.Data
                 }
             }
 
-            // Candidates whose full check found them spending more than their balance beside their sender's other waiting
-            // transactions: they wait for a later proposal, and count for their sender as ones the block did not take.
-            var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
+            // A row left out only because of another transaction stays in the pool. Count it
+            // against the sender's skipped rows in this proposal, just like a combined overspend.
+            var waitsBesideOthers = new HashSet<string>(StringComparer.Ordinal);
 
             // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
@@ -1662,7 +1667,7 @@ namespace VerifiedXCore.Data
                     else
                     {
                         if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)) privateFailed++;
-                        if (sender != null && overspendWaits.Contains(tx.Hash))
+                        if (sender != null && waitsBesideOthers.Contains(tx.Hash))
                             CountLeftOut(sender); // waits beside its sender's other transactions
                         else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
                         {
@@ -1727,6 +1732,7 @@ namespace VerifiedXCore.Data
                         if (!txExist && !queuedTxExist)
                         {
                             var reject = false;
+                            var siblingTaken = false;
 
                             var fromAddress = tx.FromAddress;
                             if (Globals.ABL.Exists(x => x == fromAddress))
@@ -1777,8 +1783,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1816,8 +1821,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1895,7 +1899,7 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE_TOPIC);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
                             }
 
@@ -1908,7 +1912,7 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
                             }
 
@@ -2034,7 +2038,7 @@ namespace VerifiedXCore.Data
                             if (overspendsBesideTaken)
                             {
                                 LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's transfers this block takes it spends more than the vault holds for it", "TransactionData.ProcessTxPool()");
-                                overspendWaits.Add(tx.Hash);
+                                waitsBesideOthers.Add(tx.Hash);
                                 continue;
                             }
 
@@ -2189,8 +2193,11 @@ namespace VerifiedXCore.Data
                                     // Judged beside its sender's transactions this proposal took already, not beside those that
                                     // only wait: the first in the lane's order goes in, and the next waits if both do not fit.
                                     // What the senders hold is read once for the pass (held).
+                                    // A sibling already has to wait. Check it alone so a combined overspend
+                                    // cannot mask its own refusal (for example, a validator's bonded stake).
                                     var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true,
-                                        takenBeside: approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
+                                        takenBeside: siblingTaken ? Array.Empty<Transaction>() :
+                                            approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
                                     // Spending more than the balance beside what the proposal took of its sender (not a replay, nor
                                     // one a block already carries): it is not invalid, and waits for a later proposal, where it is
@@ -2198,7 +2205,7 @@ namespace VerifiedXCore.Data
                                     if (dblspndChk && !isCraftedIntoBlock && !Globals.MemBlocks.ContainsKey(tx.Hash))
                                     {
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's other waiting transactions it spends more than its balance", "TransactionData.ProcessTxPool()");
-                                        overspendWaits.Add(tx.Hash);
+                                        waitsBesideOthers.Add(tx.Hash);
                                         continue;
                                     }
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
@@ -2222,6 +2229,13 @@ namespace VerifiedXCore.Data
 
                                     if (txVerify.Item1 && !dblspndChk && !isCraftedIntoBlock)
                                     {
+                                        // Only a row still valid on its own waits for the sibling to leave the proposal.
+                                        if (siblingTaken)
+                                        {
+                                            waitsBesideOthers.Add(tx.Hash);
+                                            continue;
+                                        }
+
                                         // HAL-067 Fix: RBF + Nonce Ordering (only after TXHeightRule4 activation). Not for the
                                         // Bitcoin attestation's transactions: they have no sender and no nonce, and the
                                         // shared sender name's "next nonce" counts the mempool's own copy (1 against their 0),
@@ -2610,7 +2624,7 @@ namespace VerifiedXCore.Data
                 var call = ContractSiblingTypes.Contains(tx.TransactionType) && !string.IsNullOrWhiteSpace(function);
                 return moves || call ? ($"{tx.FromAddress}|{(string?)scInfo.Item5[0]["ContractUID"]}", moves, call) : (null, false, false);
             }
-            catch (Exception) { return (null, false, false); } // the closing pass drops it
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return (null, false, false); } // the closing pass drops it
         }
 
         /// <summary>
@@ -2673,6 +2687,11 @@ namespace VerifiedXCore.Data
             return result;
         }
 
+        // Waiting amounts matter only when this transaction can add a charge. Keep the checks for
+        // ledger debits encoded in Data and calls that cannot share a contract with a waiting move.
+        private static bool NeedsWaitingSum(Transaction tx) =>
+            tx.Amount != 0M || tx.Fee != 0M || SameBlockDebitGuard.DebitsReadData(tx.TransactionType) || MayStepContract(tx.TransactionType);
+
         /// <summary>
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
         /// transactions already waiting in the mempool; null when it would not. The check peers make on receipt
@@ -2682,6 +2701,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static string? PendingOverspendReason(Transaction tx)
         {
+            if (!NeedsWaitingSum(tx)) return null;
             var pool = GetPool();
             return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
         }
@@ -2720,6 +2740,7 @@ namespace VerifiedXCore.Data
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
                 var mark = MempoolEvictionUtility.ArrivalMark;
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full) return (full, false);
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
@@ -2774,6 +2795,11 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
+                {
+                    if (RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
+                    return new(true, true, false, full);
+                }
                 // Nothing the rules say of a plain payment depends on what waits: judged again, it is only compared with that.
                 if (judged == 0 || tx.TransactionType != TransactionType.TX)
                 {
@@ -3050,6 +3076,8 @@ namespace VerifiedXCore.Data
             {
                 return result;//replay or douple spend has occured
             }
+
+            if (beside == null && takenBeside == null && !NeedsWaitingSum(tx)) return false;
 
             var mempool = GetPool();
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check

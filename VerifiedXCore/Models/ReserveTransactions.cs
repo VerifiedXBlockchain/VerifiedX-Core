@@ -238,16 +238,17 @@ namespace VerifiedXCore.Models
                     if (string.IsNullOrEmpty(rtx.Data)) continue;
                     try
                     {
-                        var jobj = Newtonsoft.Json.Linq.JObject.Parse(rtx.Data);
+                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
                         var amt = jobj["Amount"]?.ToObject<decimal?>();
                         if (amt.HasValue && amt.Value > 0) found.Add((rtx.Hash, jobj["ContractUID"]?.ToObject<string>(), amt.Value));
                     }
-                    catch { }
+                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                 }
                 return found;
             }
             catch (Exception ex)
             {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
                 ErrorLogUtility.LogError(ex.ToString(), "ReserveTransactions.PendingVBTCTransfers()");
                 return new();
             }
