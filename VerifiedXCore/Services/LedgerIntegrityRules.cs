@@ -230,7 +230,7 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                var root = ConsensusData.IsStrict(height) ? ConsensusData.Read(txData) : JToken.Parse(txData);
+                var root = ConsensusData.IsStrict(height) ? ConsensusData.Read(txData) : TextReads.TokenParse(txData);
                 return root is JArray arr ? (arr.Count > 0 ? arr[0] as JObject : null) : root as JObject;
             }
             catch { return null; }
@@ -264,9 +264,9 @@ namespace VerifiedXCore.Services
                     : height < Globals.VbtcEnvelopeRulesHeight || DispatchedCall(tx.Data, height).Function is not ("TransferVBTCV2()" or "TransferVBTCMultiV2()"))
                 return null;
             JToken root;
-            try { root = JToken.Parse(tx.Data); }
+            try { root = TextReads.TokenParse(tx.Data); }
             catch { return null; } // not JSON: the type's own rules judge it
-            try { JToken.Parse(tx.Data, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error }); }
+            try { TextReads.Parsed(tx.Data, text => JToken.Parse(text, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error })); }
             catch { return "This vBTC transaction's Data names a key twice."; }
             // Values too: lock ids, burn hashes and other identifiers are looked up through LiteDB's case-insensitive
             // collation and lowercased by consensus, both of which follow the same platform tables for other characters.
@@ -308,7 +308,7 @@ namespace VerifiedXCore.Services
                 return "A transaction's addresses are plain ASCII.";
             if (string.IsNullOrEmpty(tx.Data)) return null;
             JObject j;
-            try { j = JObject.Parse(tx.Data); }
+            try { j = TextReads.ObjectParse(tx.Data); }
             catch { return null; } // not an object: the type's own rules judge it
             // Each field on its own: one that cannot be read (a typed object given as a string) left the rest unchecked
             // when the whole switch shared one catch (fifth review, round 28).
@@ -2783,7 +2783,7 @@ namespace VerifiedXCore.Services
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string?>();
                 if (function == "Sale_Start()" || function == "M_Sale_Start()")
                 {
@@ -2810,7 +2810,7 @@ namespace VerifiedXCore.Services
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             if (blockHeight != null && blockHeight.Value < Globals.SaleCompleteContractRulesHeight) return null;
             List<Transaction>? entries = null;
-            try { entries = JObject.Parse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch { }
+            try { entries = TextReads.ObjectParse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch { }
             if (entries == null) return null;
             foreach (var e in entries)
                 if (e == null || e.Amount < 0M || e.Fee < 0M)
@@ -2928,7 +2928,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrWhiteSpace(data)) return null;
             try
             {
-                var token = JToken.Parse(data);
+                var token = TextReads.TokenParse(data);
                 if (token is JArray arr) token = arr.Count > 0 ? arr[0] : null;
                 return token is JObject obj ? obj["Function"]?.ToObject<string?>() : null;
             }
@@ -3070,7 +3070,7 @@ namespace VerifiedXCore.Services
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
-                var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
+                var root = TextReads.TokenParse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
                 {
                     if (!UidFieldNames.Contains(prop.Name)) continue;

@@ -1756,7 +1756,7 @@ namespace VerifiedXCore.Services
                                                                 if (otherTxs.Count() > 0)
                                                                 {
                                                                     decimal xferBurnAmount = 0.0M;
-                                                                    var originaljobj = JObject.Parse(blkTransaction.Data);
+                                                                    var originaljobj = TextReads.ObjectParse(blkTransaction.Data);
                                                                     var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
                                                                     var amount = originaljobj["Amount"]?.ToObject<decimal?>();
 

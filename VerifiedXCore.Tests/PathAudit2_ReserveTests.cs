@@ -231,6 +231,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_later.Address, Vault.OwnerAddress);
         }
 
+        /// <summary>A vault's re-key read without memory was passed over, and its vault kept its old key on this node alone with nothing said of it.</summary>
+        [Fact]
+        public async Task ARekeyAppliedWhileThisNodeIsOutOfMemory_DoesNotCountAsAppliedInFull()
+        {
+            Block Rekeyed(int n) => new() { Height = _height + n, Hash = $"rekey{n}", StateRoot = $"rekey{n}", Timestamp = _now, Transactions = new List<Transaction>
+            {
+                new() { Hash = $"rekey-tx{n}", FromAddress = _later.Address, ToAddress = _later.Address, Timestamp = _now, TransactionType = TransactionType.VBTC_V2_VAULT_REKEY, Data = "{}" },
+            } };
+            Assert.True(await StateData.UpdateTreis(Rekeyed(1)));
+
+            var applied = true;
+            Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse), async () => applied = await StateData.UpdateTreis(Rekeyed(2)), only: 1));
+
+            Assert.False(applied);
+        }
+
         /// <summary>A transfer of the vault by an ordinary owner of it, which takes effect at once.</summary>
         private Transaction FromOrdinary(TransactionType type, string to, object data)
         {

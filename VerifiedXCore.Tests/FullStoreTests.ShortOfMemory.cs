@@ -60,7 +60,7 @@ namespace VerifiedXCore.Tests
             {
                 using (var watch = NodeStateFaultException.Watching())
                 {
-                    foreach (var read in new Action[] { () => TextReads.DeserializeArray(mint.Data!), () => ConsensusData.ParseArrayNoDates(mint.Data, 1), () => ConsensusData.ParseArray(mint.Data, 1) })
+                    foreach (var read in new Action[] { () => TextReads.DeserializeArray(mint.Data!), () => ConsensusData.ParseArrayNoDates(mint.Data, 1), () => ConsensusData.ParseArray(mint.Data, 1), () => new TransactionUtility.ScDataOnce().Info(mint) })
                         Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(ATextReadWithoutMemory_IsNoted_AndReadAgain), () =>
                         {
                             using var one = NodeStateFaultException.Watching();

@@ -221,7 +221,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_CANCEL)
             {
                 string? scUID = null;
-                try { scUID = JObject.Parse(tx.Data)["ContractUID"]?.ToObject<string?>(); } catch { }
+                try { scUID = VerifiedXCore.Utilities.TextReads.ObjectParse(tx.Data)["ContractUID"]?.ToObject<string?>(); } catch { }
                 if (IsLegacy(scUID)) return Refused(scUID!);
             }
             return null;

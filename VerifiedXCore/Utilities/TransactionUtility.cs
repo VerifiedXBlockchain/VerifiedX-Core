@@ -74,7 +74,7 @@ namespace VerifiedXCore.Utilities
                 if (!_object.TryGetValue(tx, out var known))
                 {
                     Reads++;
-                    _object[tx] = known = JObject.Parse(tx.Data);
+                    _object[tx] = known = TextReads.ObjectParse(tx.Data);
                 }
                 return known;
             }

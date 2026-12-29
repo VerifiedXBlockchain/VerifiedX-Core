@@ -60,7 +60,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 if (tx?.TransactionType != TransactionType.VBTC_V2_COIN_PIN || string.IsNullOrWhiteSpace(tx.Data)) return null;
-                var data = JObject.Parse(tx.Data);
+                var data = VerifiedXCore.Utilities.TextReads.ObjectParse(tx.Data);
                 var scUID = Stored(data["ContractUID"]?.ToObject<string?>());
                 var hash = data["WithdrawalRequestHash"]?.ToObject<string?>();
                 return string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(hash) ? null : RefOf(hash, scUID);

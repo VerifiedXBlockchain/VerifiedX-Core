@@ -5263,7 +5263,7 @@ namespace VerifiedXCore.Services
                 foreach (var t in block?.Transactions ?? new List<Transaction>())
                 {
                     if (t.TransactionType != TransactionType.VOTE_TOPIC || string.IsNullOrEmpty(t.Data)) continue;
-                    var written = JObject.Parse(t.Data)["Topic"]?.ToObject<TopicTrei>();
+                    var written = TextReads.ObjectParse(t.Data)["Topic"]?.ToObject<TopicTrei>();
                     if (written != null && written.TopicUID == topic.TopicUID)
                         return written.VotingEndDate.Kind == DateTimeKind.Unspecified;
                 }

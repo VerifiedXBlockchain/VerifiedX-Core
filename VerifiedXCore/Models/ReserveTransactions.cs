@@ -246,7 +246,7 @@ namespace VerifiedXCore.Models
                     if (string.IsNullOrEmpty(rtx.Data)) continue;
                     try
                     {
-                        var jobj = Newtonsoft.Json.Linq.JObject.Parse(rtx.Data);
+                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
                         if (jobj["ContractUID"]?.ToObject<string>() != scUID) continue;
                         var amt = jobj["Amount"]?.ToObject<decimal?>();
                         if (amt.HasValue && amt.Value > 0) total += amt.Value;
