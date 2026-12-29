@@ -17,7 +17,7 @@ For a full comparison, run the following command with `ilspycmd` on the path. Th
 python3 scripts/LiteDBWriter/verify.py "$scratch/previous.dll"
 ```
 
-The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the ten changed classes and the two new types. Any other changed file, including the project references, fails the check.
+The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the eleven changed classes and the two new types. Any other changed file, including the project references, fails the check.
 
 ## What the writer waits for
 
@@ -40,3 +40,7 @@ A failed page release leaves the first exception with the cleanup operation unti
 A writer can start before another collection returns a page. The shared header then names a page that was still in use at the writer’s original read version. Allocation reads the free-list head at the latest confirmed version while holding the header. The transaction’s own dirty pages still take precedence. Ordinary reads and the system dump keep their snapshot version. An empty page cannot link to the header at page zero.
 
 A commit that changes the header holds it until the corresponding log entries are confirmed. This keeps the free list and the version used for allocation in step. Rollback already holds the header through confirmation when returning new pages.
+
+## Opening a collection or a query
+
+The transaction receives a snapshot only after the constructor returns. A failed open after lock acquisition disposes the snapshot inside the constructor. When a query fails during its first read, the caller has no reader to dispose. Remove the cursor if the iterator has not already done so. Only the query that opened a transaction releases it. A caller’s explicit transaction stays open.
