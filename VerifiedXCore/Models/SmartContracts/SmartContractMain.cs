@@ -59,7 +59,7 @@ namespace VerifiedXCore.Models.SmartContracts
 
         /// <summary>
         /// When <see cref="OfAVault"/> was asked (unix time), as <see cref="PhasesAskedTime"/>: of code that can answer otherwise later with no
-        /// change of the contract, or whose read failed. Null for other code.
+        /// change of the contract, or whose read failed. <see cref="SmartContractData.UntilItChanges"/> for other code.
         /// </summary>
         [JsonIgnore]
         public long? VaultAskedTime { get; set; }
@@ -82,8 +82,8 @@ namespace VerifiedXCore.Models.SmartContracts
 
         /// <summary>
         /// When <see cref="EvolvesByItself"/> was asked (unix time), of code that can answer otherwise later with no change of the contract: it reads
-        /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>. Null for other
-        /// code.
+        /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>.
+        /// <see cref="SmartContractData.UntilItChanges"/> for other code.
         /// </summary>
         [JsonIgnore]
         public long? PhasesAskedTime { get; set; }
@@ -149,8 +149,15 @@ namespace VerifiedXCore.Models.SmartContracts
             /// <summary>How long a note holds of what code says that can answer otherwise later (<see cref="PhasesAskedTime"/>, <see cref="VaultAskedTime"/>).</summary>
             internal const int PhasesHoldSeconds = 60 * 60;
 
-            /// <summary>Whether a note asked at <paramref name="askedTime"/> still holds; one without a time holds until the contract changes.</summary>
-            private static bool Holds(long? askedTime) => askedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds;
+            /// <summary>The time of a note that holds until the contract changes.</summary>
+            internal const long UntilItChanges = long.MaxValue;
+
+            /// <summary>
+            /// Whether a note asked at <paramref name="askedTime"/> still holds. One without a time is an earlier build's, which noted for good what
+            /// does not always stay so: it does not hold, and the code is asked once more.
+            /// </summary>
+            private static bool Holds(long? askedTime) =>
+                askedTime is { } asked && (asked == UntilItChanges || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds);
 
             /// <summary>What is noted on the copy of the contract's phases, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
             internal static bool? NotedPhases(SmartContractMain copy, SmartContractHolding state) =>
@@ -167,7 +174,7 @@ namespace VerifiedXCore.Models.SmartContracts
             internal static void NotePhases(long id, SmartContractHolding state, string? code, bool evolvesByItself)
             {
                 var changedAt = state.LastModifiedHeight;
-                long? asked = LedgerIntegrityRules.CanAnswerOtherwiseLater(code) ? TimeUtil.GetTime() : null;
+                long? asked = LedgerIntegrityRules.CanAnswerOtherwiseLater(code) ? TimeUtil.GetTime() : UntilItChanges;
                 Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, PhasesAskedTime = asked, EvolvesByItself = evolvesByItself });
             }
 
@@ -178,7 +185,7 @@ namespace VerifiedXCore.Models.SmartContracts
             internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault, bool forAWhile = false)
             {
                 var changedAt = state.LastModifiedHeight;
-                long? asked = forAWhile ? TimeUtil.GetTime() : null;
+                long? asked = forAWhile ? TimeUtil.GetTime() : UntilItChanges;
                 Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, VaultAskedTime = asked, OfAVault = ofAVault });
             }
 

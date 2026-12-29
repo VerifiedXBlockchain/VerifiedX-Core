@@ -1015,8 +1015,8 @@ namespace VerifiedXCore.Tests
             int[] SecondPage(bool withIt) => withIt ? Down(2, 1) : Down(2, 2);
             void AnHourPasses()
             {
-                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds;
-                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != null);
+                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds, forGood = SmartContractMain.SmartContractData.UntilItChanges;
+                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != forGood);
             }
 
             for (var i = 1; i <= all; i++) Hold(i, false, false, null);
@@ -1204,6 +1204,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An earlier build noted for good that a V1 vault is none, and that an ordinary contract evolves by itself, and said nowhere how long that
+        /// holds. Such a note does not hold: the code is asked once more, and both lists are right again.
+        /// </summary>
+        [Fact]
+        public async Task WhatAnEarlierBuildNotedForGood_IsAskedOnceMore()
+        {
+            using var _ = new NoTextsKept();
+            void NotedBefore(string uid, string notedAt, string time, string answer, bool says)
+            {
+                var copies = DbContext.DB_Assets.GetCollection(DbContext.RSRV_ASSETS);
+                var copy = copies.FindAll().Single(c => c["SmartContractUID"] == uid);
+                (copy[notedAt], copy[answer]) = (SmartContractStateTrei.GetSmartContractHolding(uid)!.LastModifiedHeight, says);
+                copy.Remove(time);
+                Assert.True(copies.Update(copy));
+            }
+
+            var vault = Sent(2, CodeOf("V1"));
+            NotedBefore(vault, "VaultAskedAt", "VaultAskedTime", "OfAVault", false);
+            async Task<int> Listed() => (int)(await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"))["Count"]!;
+            Assert.Equal(0, await Listed());
+            Assert.True(Copy(vault).OfAVault);
+            Assert.Equal(0, await RunsOfCode(Listed));
+
+            for (var i = 11; i <= 13; i++) Hold(i, false, false, null);
+            for (var i = 11; i <= 13; i++) NotedBefore($"{i:x32}:1700000000", "PhasesAskedAt", "PhasesAskedTime", "EvolvesByItself", i == 12);
+            Assert.Equal((3 + 3, 3, Down(13, 11)), await MintedPage(1), PageEquality);
+            Assert.Equal((3, 3, Down(13, 11)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
         /// The code of a V1 vault takes more to read than one read may while it is handed one height, and less at the next: that it is no vault's is
         /// not kept for good, and the vault leaves the NFT list again.
         /// </summary>
@@ -1285,7 +1315,7 @@ namespace VerifiedXCore.Tests
         private static void AnHourPassesForTheVaultNotes()
         {
             var copies = DbContext.DB_Assets.GetCollection(DbContext.RSRV_ASSETS);
-            foreach (var copy in copies.FindAll().Where(c => c["VaultAskedTime"].IsInt64).ToList())
+            foreach (var copy in copies.FindAll().Where(c => c["VaultAskedTime"].IsInt64 && c["VaultAskedTime"].AsInt64 != SmartContractMain.SmartContractData.UntilItChanges).ToList())
             {
                 copy["VaultAskedTime"] = copy["VaultAskedTime"].AsInt64 - SmartContractMain.SmartContractData.PhasesHoldSeconds;
                 copies.Update(copy);
