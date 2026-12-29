@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
@@ -21,6 +22,46 @@ namespace VerifiedXCore.Tests
 
         private static byte[] BytesOf(object page) =>
             ((byte[])ValueOf(page, "Array")).AsSpan((int)ValueOf(page, "Offset"), (int)ValueOf(page, "Count")).ToArray();
+
+        [Fact]
+        public void AReaderWhosePageWasRecycledBeforeItCouldCountItselfInLooksAgain()
+        {
+            // One page in use, one spare, then one at a time. A freshly published page has
+            // the oldest timestamp until its reader takes a share.
+            var type = typeof(LiteDatabase).Assembly.GetType("LiteDB.Engine.MemoryCache")!;
+            using var cache = (IDisposable)Activator.CreateInstance(type, new object[] { new[] { 2, 1 } })!;
+            var get = type.GetMethod("GetReadablePage")!;
+            var parameters = get.GetParameters();
+            var data = Enum.Parse(parameters[1].ParameterType, "Data");
+            int loads = 0;
+            void Fill(long position, object page)
+            {
+                if (position == 0) return;
+                var bytes = (byte[])ValueOf(page, "Array");
+                bytes[(int)ValueOf(page, "Offset")] = (byte)Interlocked.Increment(ref loads);
+            }
+            Action<long, object> fill = Fill;
+            var factory = Delegate.CreateDelegate(parameters[2].ParameterType, fill.Target, fill.Method);
+            object Read(long offset) => get.Invoke(cache, new[] { (object)offset, data, factory })!;
+            Invoke(Read(0), "Release");
+            Task<object> reader;
+            lock (Field(cache, "_free"))
+            {
+                reader = Task.Run(() => Read(8192));
+                Assert.True(SpinWait.SpinUntil(() => ((System.Collections.ICollection)Invoke(cache, "GetPages")).Count == 2, TimeSpan.FromSeconds(5)));
+                type.GetMethod("Extend", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(cache, null);
+            }
+            var held = reader.GetAwaiter().GetResult();
+            try
+            {
+                Assert.Equal(2, loads);
+                Assert.Equal(2, BytesOf(held)[0]);
+                var again = Read(8192);
+                try { Assert.Same(held, again); }
+                finally { Invoke(again, "Release"); }
+            }
+            finally { Invoke(held, "Release"); }
+        }
 
         [Fact]
         public void ACheckpointDetachesAPageStillInUseAndTheNextReaderGetsTheNewHeader()

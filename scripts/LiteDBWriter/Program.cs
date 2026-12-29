@@ -216,6 +216,9 @@ il.Remove(reset);
 // A page still in use leaves the map at Clear just like any other. Skip the reset
 // and free queue for that buffer. Its outstanding readers keep their own bytes.
 var cache = module.GetType("LiteDB.Engine.MemoryCache");
+var getFree = Method(cache, "GetFreePage");
+PageReads.Protect(Method(cache, "GetReadablePage"), Field(cache, "_free"), Field(cache, "_readable"),
+    Call(Method(cache, "GetWritablePage"), "TryGetValue"), Call(getFree, "Enter"), Call(getFree, "Exit"));
 var clearCache = Method(cache, "Clear");
 il = clearCache.Body.GetILProcessor();
 var afterCheck = Invocation(clearCache, "ENSURE").Next;
