@@ -1502,7 +1502,7 @@ namespace VerifiedXCore.Services
             if (height < 0 || !FollowingTheChain(height)) return;
             if (_startedUnsure)
             {
-                if (at - made > FreshSeconds) return;
+                if (at - made > FreshSeconds && height + 2 < P2P.P2PClient.NetworkHeight(Globals.Nodes.Values.Select(n => n.NodeHeight).ToList())) return;
                 _startedUnsure = false;
             }
             try
@@ -1527,7 +1527,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// This node counts as synced since its start though its tip is old: no peer gave a height, it waits at the end of a term, or its few peers are no
         /// further. It may be days behind, and what it takes then comes faster than any committee makes blocks. So it notes no times before a block as
-        /// fresh as a synced node's: with a chain that stopped as a whole that is the first one.
+        /// fresh as a synced node's, or one at the height its peers report: a committee may date its blocks back. With a chain that stopped as a whole
+        /// that is the first one.
         /// </summary>
         internal static void StartedUnsure() => _startedUnsure = true;
 

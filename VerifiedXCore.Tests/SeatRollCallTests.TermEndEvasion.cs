@@ -741,10 +741,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A node that waits at the end of a term is started again days later, and counts as synced though its peers are far ahead (TermEnd.StillWaits). The blocks it takes while it catches up
-        /// say nothing of how fast the committee makes them: it notes no time of theirs, and notes them again from the first block that is as fresh as a synced node's.
+        /// say nothing of how fast the committee makes them: it notes no time of theirs, and notes them again from the first block that is as fresh as a synced node's. A node that is at its
+        /// peers' height notes them however old the committee dates its blocks.
         /// </summary>
-        [Fact]
-        public async Task ANodeStartedBehind_NotesNoTimesBeforeItHasCaughtUp()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANodeStartedBehind_NotesNoTimesBeforeItHasCaughtUp(bool behind)
         {
             await OrderStands(781);
             Assert.True(TermEnd.StillWaits());
@@ -760,13 +763,19 @@ namespace VerifiedXCore.Tests
                 Assert.True(await run.Synced(TimeSpan.FromSeconds(30)));
             }
             Globals.LastBlock = tip;
-            foreach (var (made, noted) in new[] { (900L, false), (890L, false), (30L, true), (20L, true) })
+            var peers = new[] { "10.0.1.1", "10.0.1.2" };
+            foreach (var ip in peers) Globals.Nodes[ip] = new NodeInfo { NodeIP = ip, NodeHeight = behind ? 5_000 : 782 };
+            try
             {
-                var block = RealBlock(MembersOf(record!), Globals.LastBlock.Height == 781 ? record : null, TimeUtil.GetTime() - made);
-                var (taken, step) = await Takes(block);
-                Assert.True(taken, step);
-                Assert.Equal(noted, VreeElection.ArrivalAt(block.Height) != null);
+                foreach (var (made, noted) in new[] { (900L, !behind), (890L, !behind), (30L, true), (20L, true) })
+                {
+                    var block = RealBlock(MembersOf(record!), Globals.LastBlock.Height == 781 ? record : null, TimeUtil.GetTime() - made);
+                    var (taken, step) = await Takes(block);
+                    Assert.True(taken, step);
+                    Assert.Equal(noted, VreeElection.ArrivalAt(block.Height) != null);
+                }
             }
+            finally { foreach (var ip in peers) Globals.Nodes.TryRemove(ip, out _); }
         }
 
         /// <summary>
