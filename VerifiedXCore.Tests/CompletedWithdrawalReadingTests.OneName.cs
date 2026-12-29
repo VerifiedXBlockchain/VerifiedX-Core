@@ -57,6 +57,82 @@ namespace VerifiedXCore.Tests
             static Client Client(BitcoinServer server) => new(server.Settings);
         }
 
+        /// <summary>
+        /// Bitcoin has forked, and the two machines of a name are on different branches at the same height, or one apart: the withdrawal is in the last blocks of one and in none of the
+        /// other's. The heights are no help. The coin is never given twice, and an owner of what is left has an answer after a few tries.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 1_000, 0)]
+        [InlineData(1, 1_000, 1)]
+        [InlineData(2, 1_000, 0)]
+        [InlineData(2, 1_000, 1)]
+        [InlineData(1, 1_001, 0)]
+        [InlineData(2, 1_001, 1)]
+        [InlineData(1, 1_002, 0)]
+        public async Task TwoMachinesOnTwoBranches_GiveNoCoinTwice(int confirmations, int otherTip, int first)
+        {
+            var withdrawal = Withdrawal(10, confirmations);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            using var other = new BitcoinServer(_server) { Balance = 100_000_000, Tip = otherTip, Fork = 1_000 - confirmations + 1 };
+            other.Confirm(withdrawal.Txid, 0);
+            var both = new[] { _server, other };
+            using var name = new BitcoinServer { Machines = first == 0 ? both : both.Reverse().ToArray() };
+            Use(name);
+            var said = new List<OwnerDepositCheck>();
+            for (var i = 0; i < 16; i++)
+            {
+                HalfAMinuteLater();
+                if (i % 5 == 4) DepositBalanceLookup.ClearCache();
+                if (i % 7 == 3) await new Client(name.Settings).GetServerVersion(); // (someone else is served by the next one)
+                var most = await OwnerNeeds(0.95M, _vault);
+                Assert.True(most.Status == OwnerDepositStatus.Unverifiable || most.DepositBalance <= 0.9M, $"{i}: {most}");
+                HalfAMinuteLater();
+                said.Add(await OwnerNeeds(0.9M, _vault));
+            }
+            Assert.All(said, c => Assert.True(c == Left || c == NotVerified, $"{c}"));
+            Assert.Contains(Left, said);
+        }
+
+        /// <summary>One server alone changes to another branch, at the same height, without having said a lower block. A history from before does not go with a balance from after.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task ChangedToAnotherBranch_GivesNoCoinTwice(int confirmations)
+        {
+            var withdrawal = Withdrawal(10, confirmations);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            Use(_server);
+            await Probe(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            (_server.Balance, _server.Fork) = (100_000_000, 1_000 - confirmations + 1);
+            _server.Confirm(withdrawal.Txid, 0);
+            HalfAMinuteLater();
+            Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            DepositBalanceLookup.ClearCache();
+            Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+        }
+
+        /// <summary>A block comes while a history is kept. It is mined on the one the withdrawal is in, or on the next, so that history still goes with the balance: nobody waits, and it is not asked for again.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public async Task ABlockThatComesMeanwhile_KeepsNoOwnerWaiting(int confirmations)
+        {
+            var withdrawal = Withdrawal(10, confirmations);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            Use(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            _server.Tip++;
+            _server.Confirm(withdrawal.Txid, confirmations + 1);
+            HalfAMinuteLater();
+            Assert.Equal((Left, 1), (await OwnerNeeds(0.9M, _vault), _server.Histories));
+        }
+
         /// <summary>The two machines are one block apart, and both have the withdrawal deep in their blocks. That their confirmations differ keeps nobody waiting.</summary>
         [Theory]
         [InlineData(0)]
@@ -274,7 +350,7 @@ namespace VerifiedXCore.Tests
             Completed(Withdrawal(10, 10));
             (_server.Balance, _server.TellsOfNewBlocks, _server.DelayMs) = (90_000_000, tellsOfNewBlocks, 500);
             var balance = await DepositBalanceLookup.GetConfirmedBalanceAsync(Vault.ToString());
-            Assert.Equal((0.9M, 1_000, 1), (balance.ConfirmedBtc, balance.Tip, _server.Connections));
+            Assert.Equal((0.9M, 1_000, 1), (balance.ConfirmedBtc, balance.Tip?.Height, _server.Connections));
             Assert.InRange(_server.Settings.LastLatencyMs!.Value, 490, 980);
             _server.NoHistory = true;
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));

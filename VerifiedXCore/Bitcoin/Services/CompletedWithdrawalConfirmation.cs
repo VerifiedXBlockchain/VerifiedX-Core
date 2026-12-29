@@ -341,9 +341,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var height = Math.Max(0, given.Heights.GetValueOrDefault(txid));
                     highest = Math.Max(highest, height);
-                    Found(given.Server, txid, given.AtUtc, height > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, height, check.History.PutBacks);
+                    Found(given.Server, txid, given.AtUtc, height > 0 ? Math.Max(1, (given.Tip?.Height ?? 0) - height + 1) : 0, height, check.History.PutBacks);
                 }
-                of[given.Server] = new(given.AtUtc, highest);
+                of[given.Server] = new(given.AtUtc, highest, given.Tip);
             }
             (check.History.MayHaveLeft, check.History.Of) = (mayHaveLeft, of.Count > 0 ? of : null);
             return notCounted;
@@ -826,7 +826,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 if (!history.Heights.TryGetValue(txid, out var height) || height < 1)
                     return new BtcTxFacts { MayHaveLeft = true };
-                confirmations = Math.Max(1, (history.TipHeight ?? 0) - height + 1);
+                confirmations = Math.Max(1, (history.Tip?.Height ?? 0) - height + 1);
                 if (_onlyPay.TryGetValue(onlyPays, out var spent) && !spent.Any(history.Lists))
                     return new BtcTxFacts { Confirmations = confirmations, NotRead = spent };
             }

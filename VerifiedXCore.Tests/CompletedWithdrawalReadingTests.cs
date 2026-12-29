@@ -1190,6 +1190,8 @@ namespace VerifiedXCore.Tests
             public string? Shows { get; set; }
             /// <summary>Its name stands for these machines, and each new connection reaches the next of them.</summary>
             public BitcoinServer[]? Machines { get; set; }
+            /// <summary>From this height on its blocks are others than those of the servers without it.</summary>
+            public int Fork { get; set; } = int.MaxValue;
             /// <summary>Who asked for its last block is told of a new one on the same connection, just before the next answer.</summary>
             public bool TellsOfNewBlocks { get; set; }
             private static readonly X509Certificate2 Cert = MakeCertificate();
@@ -1273,10 +1275,10 @@ namespace VerifiedXCore.Tests
                 switch (method)
                 {
                     case "blockchain.headers.subscribe":
-                        return new JObject { ["height"] = Claims ?? Tip, ["hex"] = Header(Tip) };
+                        return new JObject { ["height"] = Claims ?? Tip, ["hex"] = Header(Tip, Fork) };
                     case "blockchain.block.headers":
                         var heights = Enumerable.Range((int)p[0]!, (int)p[1]!).Where(h => h <= Tip).ToList();
-                        return new JObject { ["count"] = heights.Count, ["hex"] = Shows ?? string.Concat(heights.Select(Header)), ["max"] = 2016 };
+                        return new JObject { ["count"] = heights.Count, ["hex"] = Shows ?? string.Concat(heights.Select(h => Header(h, Fork))), ["max"] = 2016 };
                     case "blockchain.transaction.get_merkle":
                         Interlocked.Increment(ref _places);
                         return _transactions.TryGetValue((string)p[0]!, out var mined) && mined.Confirmations > 0 && (NodeTip ?? Tip) - mined.Confirmations + 1 == (int)p[1]!

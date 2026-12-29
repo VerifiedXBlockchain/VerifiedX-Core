@@ -6,11 +6,21 @@ using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
+    /// <summary>The last block a server said: its height, and by its header its hash and that of the block before it (null when it gave none).</summary>
+    public readonly record struct LastBlock(int Height, string? Hash = null, string? Before = null)
+    {
+        internal static LastBlock? Of(Results.BlockchainHeadersSubscribeResult? said) => said == null ? null
+            : Attestation.BtcHeader.TryParse(said.BlockHeader, out var header) ? new(said.Height, header!.Hash, header.PrevHash) : new(said.Height);
+
+        /// <summary>The hash of the block that server has at a height, when it is one of its last two.</summary>
+        public string? At(int height) => height == Height ? Hash : height == Height - 1 ? Before : null;
+    }
+
     /// <summary>
-    /// A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>) and the height of the last block that server had then (null when it
+    /// A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>) and the last block that server had then (null when it
     /// did not say), or the fact that no server answered.
     /// </summary>
-    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default, int? Tip = null)
+    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default, LastBlock? Tip = null)
     {
         public static DepositBalanceAnswer NoAnswer(bool noOtherServer = false) => new(false, 0M, null, noOtherServer);
     }
@@ -18,18 +28,21 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     /// <summary>
     /// Which balances of a server are without the withdrawals that count as gone from a vault: those asked for after a time, of a machine that had the withdrawals' blocks. The
     /// server's name does not say which machine it was: it can stand for several, and one can be put back to an earlier state.
+    /// When Bitcoin forks, two can have different blocks at one height. So while the latest block with one of the withdrawals is among the last two of who showed it
+    /// (<paramref name="Shown"/>), the machine has to have that very block, or the one after it.
     /// </summary>
-    public readonly record struct BalancesFrom(DateTime AtUtc, int Height)
+    public readonly record struct BalancesFrom(DateTime AtUtc, int Height, LastBlock? Shown = null)
     {
-        public bool Has(DateTime askedAtUtc, int? tip) => askedAtUtc >= AtUtc && (tip ?? 0) >= Height;
+        public bool Has(DateTime askedAtUtc, LastBlock? tip) => askedAtUtc >= AtUtc && (tip?.Height ?? 0) >= Height
+            && (Shown is not { } shown || shown.At(Height) is not { } block || tip is not { Hash: not null } last || last.At(Height) == block || last.At(shown.Height) == shown.Hash);
     }
 
     /// <summary>
     /// The transactions of one address, those that pay it and those that spend its coins, as one server has them: the txid (lower
-    /// case) with the height of its block, 0 or less while it is in none. With <paramref name="PutBacks"/>, how often servers had said their last block when it was
+    /// case) with the height of its block, 0 or less while it is in none. With the last block it said right after, over the same connection, and <paramref name="PutBacks"/>, how often servers had said their last block when it was
     /// asked for (<see cref="CompletedWithdrawalConfirmation.PutBackSince"/>).
     /// </summary>
-    public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights, long PutBacks = 0)
+    public sealed record DepositHistory(string Server, DateTime AtUtc, LastBlock? Tip, IReadOnlyDictionary<string, int> Heights, long PutBacks = 0)
     {
         /// <summary>Of a text that is no address on this network: nothing can pay it.</summary>
         public static readonly DepositHistory None = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
@@ -64,14 +77,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>The most addresses whose answers are remembered; past it the oldest answers are let go first. (Tests lower it.)</summary>
         internal static int MaxRememberedAddresses = 20_000;
 
-        private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc, int? Tip)> _cache = new();
+        private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc, LastBlock? Tip)> _cache = new();
         private static readonly object _rememberLock = new();
 
         /// <summary>
-        /// How one server is asked for a balance (Ok, BTC and the height of its last block). Tests replace it; production asks Electrum through
+        /// How one server is asked for a balance (Ok, BTC and its last block). Tests replace it; production asks Electrum through
         /// <see cref="ElectrumServerPool.AttemptAsync"/>, which also records the server's health.
         /// </summary>
-        internal static Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, int? Tip) Value)>> QueryServer = QueryElectrumAsync;
+        internal static Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, LastBlock? Tip) Value)>> QueryServer = QueryElectrumAsync;
 
         /// <param name="address">The Bitcoin address.</param>
         /// <param name="bypassCache">Ask the network even when a recent answer is remembered.</param>
@@ -101,7 +114,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 var answer = await QueryServer(s, address);
                 if (!answer.Ok || of == null || of[s.Label].Has(askedAt, answer.Value.Tip)) return answer;
                 // Another machine of that name, or put back since. What was found in the blocks it does not have is not taken for it again.
-                if (answer.Value.Tip is { } height) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, height);
+                if (answer.Value.Tip is { } last) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, last.Height);
                 return (false, default);
             });
             allowance?.TookABalance(Environment.TickCount64 - began);
@@ -216,21 +229,26 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (silent == MostSilent || allowance is { Another: false })
                     return DepositHistory.NoAnswer;
                 var (bytes, heard, from, putBacks) = (0, false, Environment.TickCount64, CompletedWithdrawalConfirmation.PutBacks);
+                LastBlock? tip = null;
                 var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
                 {
-                    try { return await c.GetHistory(destination); }
+                    c.OneConnection = true;
+                    List<Results.BlockchainScripthashGetHistoryResult> given;
+                    try { given = await c.GetHistory(destination); }
                     finally { (bytes, heard) = (c.LastAnswerBytes, c.LastCallAnswered || c.LastAnswerBytes > Client.MaxResponseSize); }
+                    if (c.LastCallSucceeded) tip = LastBlock.Of(await c.GetTip());
+                    return given;
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
-                    return Keep(address, server, rows, putBacks, remember: !bypassCache || exclude.Length == 0);
+                    return Keep(address, server, rows, tip, putBacks, remember: !bypassCache || exclude.Length == 0);
                 Refused(address, server.Label);
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;
         }
 
-        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, long putBacks, bool remember)
+        private static DepositHistory Keep(string address, ClientSettings server, List<Results.BlockchainScripthashGetHistoryResult> rows, LastBlock? tip, long putBacks, bool remember)
         {
             var heights = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var tx in rows)
@@ -239,7 +257,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 if (tx?.TxHash?.ToLowerInvariant() is { } txid)
                     heights[txid] = Math.Max(tx.Height, heights.GetValueOrDefault(txid, int.MinValue));
             }
-            var history = new DepositHistory(server.Label, RunningTime.UtcNow, server.TipHeight, heights, putBacks);
+            var history = new DepositHistory(server.Label, RunningTime.UtcNow, tip, heights, putBacks);
             if (!remember)
                 return history;
             lock (_histories)
@@ -305,7 +323,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// it is never remembered. Writes are one per server answer, so they are taken one at a time: the count, the
         /// letting go of the oldest and the new answer are one step, and the table never holds more than its limit.
         /// </summary>
-        private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc, int? Tip) answer)
+        private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc, LastBlock? Tip) answer)
         {
             if (!IsBitcoinAddress(address))
                 return;
@@ -347,7 +365,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         }
 
         /// <summary>The server is asked for its last block and then, over the same connection, for the balance: that is of a machine that had the block.</summary>
-        private static Task<(bool Ok, (decimal Btc, int? Tip) Value)> QueryElectrumAsync(ClientSettings server, string address)
+        private static Task<(bool Ok, (decimal Btc, LastBlock? Tip) Value)> QueryElectrumAsync(ClientSettings server, string address)
         {
             BitcoinAddress destination;
             try
@@ -356,13 +374,13 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch
             {
-                return Task.FromResult((true, (0M, (int?)null))); // not an address on this network: it holds nothing, no server needed
+                return Task.FromResult((true, (0M, (LastBlock?)null))); // not an address on this network: it holds nothing, no server needed
             }
 
             return ElectrumServerPool.AttemptAsync(server, async c =>
             {
                 (c.OneConnection, c.ConnectTimeout, c.RequestTimeout) = (true, AttemptTimeout, AttemptTimeout);
-                var tip = (await c.GetTip())?.Height;
+                var tip = LastBlock.Of(await c.GetTip());
                 if (!c.LastCallAnswered) return default;
                 return ((await c.GetBalance(destination)).Confirmed / 100_000_000M, tip);
             }, 2 * AttemptTimeout);

@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
     internal sealed class FakeElectrum : IDisposable
     {
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
-        private readonly Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, int? Tip) Value)>> _priorQuery = DepositBalanceLookup.QueryServer;
+        private readonly Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, LastBlock? Tip) Value)>> _priorQuery = DepositBalanceLookup.QueryServer;
         private readonly Dictionary<string, (bool Answers, decimal Btc)> _answers = new();
 
         /// <summary>Hosts asked, in order.</summary>
@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
                     ElectrumServerPool.ReportSuccess(server, 1);
                 else
                     ElectrumServerPool.ReportFailure(server, "fake: no answer");
-                return Task.FromResult((answers, (btc, (int?)int.MaxValue)));
+                return Task.FromResult((answers, (btc, (LastBlock?)new LastBlock(int.MaxValue, null, null))));
             };
         }
 

@@ -24,11 +24,20 @@ namespace VerifiedXCore.Tests
     {
         private static readonly ConcurrentDictionary<int, BlockHeader> _mined = new();
 
-        /// <summary>The header of the block at a height, from 900 on: each is mined on the one before it.</summary>
-        private static string Header(int height)
+        private static readonly ConcurrentDictionary<(int Fork, int Height), BlockHeader> _minedOnFork = new();
+
+        /// <summary>The header of the block at a height, from 900 on: each is mined on the one before it. With a <paramref name="fork"/>, those from that height on are others.</summary>
+        private static string Header(int height, int fork = int.MaxValue)
         {
             lock (_mined)
             {
+                if (height >= fork)
+                {
+                    _ = Header(fork - 1);
+                    for (var h = fork; h <= height; h++)
+                        if (!_minedOnFork.ContainsKey((fork, h))) _minedOnFork[(fork, h)] = MinedOn((h == fork ? _mined[h - 1] : _minedOnFork[(fork, h - 1)]).GetHash());
+                    return Hex(_minedOnFork[(fork, height)]);
+                }
                 for (var h = 900; h <= height; h++)
                     if (!_mined.ContainsKey(h)) _mined[h] = MinedOn(h == 900 ? uint256.Zero : _mined[h - 1].GetHash());
                 return Hex(_mined[height]);
