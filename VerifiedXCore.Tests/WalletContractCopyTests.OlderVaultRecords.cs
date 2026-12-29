@@ -271,12 +271,13 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A record made while the pass runs, for a balance on its way to an address here (credited once it unlocks, which makes no record): the
         /// pass, which read the pending sends before, leaves it and its copy, also where a restore puts it back under a lower store id than the
-        /// others have. A record there before the pass that nothing here has a claim on goes.
+        /// others have, or under the store id another vault's record had. A record there before the pass that nothing here has a claim on goes.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ARecordMadeDuringThePass_IsNotJudgedByWhatThePassReadBefore(bool restored)
+        [InlineData(0L)]
+        [InlineData(10L)]
+        [InlineData(20L)]
+        public async Task ARecordMadeDuringThePass_IsNotJudgedByWhatThePassReadBefore(long underId)
         {
             LocalOwner();
             var (gone, made) = (NewUid(), NewUid());
@@ -285,7 +286,7 @@ namespace VerifiedXCore.Tests
             VBTCContractV2.BeforeBoundingForTests = _ =>
             {
                 SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(made)), null);
-                VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = restored ? 10 : 0, SmartContractUID = made, OwnerAddress = "xSomeoneElse" });
+                VBTCContractV2.GetDb().Upsert(new VBTCContractV2 { Id = underId, SmartContractUID = made, OwnerAddress = "xSomeoneElse" });
             };
             try { await StartupService.UpdateSCOwnership(); }
             finally { VBTCContractV2.BeforeBoundingForTests = null; }
