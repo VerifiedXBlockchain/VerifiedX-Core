@@ -651,7 +651,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// One control of a burn's exit waits in the mempool at a time, and a rate is taken only above the last: a cancellation
+        /// One rate of a burn's exit waits in the mempool at a time, and is taken only above the last: a cancellation
         /// goes first, then the highest rate each part of the exit had a transaction at: a payment signed at it or at a lower one is
         /// then the exit's own, however soon it is reported. The others follow, the lowest first: after one that a part cannot bear,
         /// or can no more on other coins, that part would have no transaction at a lower one. An exit goes last, after the rate it is
@@ -1067,7 +1067,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     LogUtility.Log($"{name} (removed with block {row.RemovedAtHeight}) is needed no more on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return null;
             }
-            if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlInMempool(asked.BurnHash, null)) return null;
+            if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlWaitsFor(asked, null)) return null;
             var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
             var exit = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.LiveExitOf(asked.BurnHash);
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data);

@@ -352,6 +352,38 @@ namespace VerifiedXCore.Tests
             finally { Globals.OrphanedPaymentBookingHeight = prior; }
         }
 
+        /// <summary>
+        /// Two passes at once would make a wallet's transaction anew twice. A validator's pass waits for the one that runs; a wallet's
+        /// own is left out, as the one that runs has its rows too.
+        /// </summary>
+        [Fact]
+        public async Task OnePassRunsAtATime()
+        {
+            await Start();
+            using var release = new System.Threading.ManualResetEventSlim();
+            var (entered, inTheFirst) = (0, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            SignedRequestCarry.AtNetworkHeight = () =>
+            {
+                if (System.Threading.Interlocked.Increment(ref entered) > 1) return true;
+                inTheFirst.SetResult();
+                return release.Wait(60_000);
+            };
+            var first = Task.Run(SignedRequestCarry.ResubmitDueAsync);
+            try
+            {
+                await inTheFirst.Task;
+                var second = SignedRequestCarry.ResubmitDueAsync();                      // runs on this thread as far as it can
+                await SignedRequestCarry.OwnPassAsync();
+                Assert.Equal((1, false, false), (entered, first.IsCompleted, second.IsCompleted));
+                release.Set();
+                await Task.WhenAll(first, second);
+                Assert.Equal(2, entered);
+                await SignedRequestCarry.OwnPassAsync();
+                Assert.Equal(3, entered);                                                // none is left out for good
+            }
+            finally { release.Set(); await first; }
+        }
+
         // ── From the activation height: a request past the age limit, in a key holder's block ─────────────────────────
 
         private static long TooOld => Globals.MaxTxAgeSeconds + LedgerIntegrityRules.BlockTimeMarginSeconds + 60;
