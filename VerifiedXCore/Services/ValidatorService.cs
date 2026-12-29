@@ -1897,7 +1897,7 @@ namespace VerifiedXCore.Services
                         {
                             // CHURN-FIX: cooldown the evicted validator so ConnectToValidators does not
                             // rebuild the same SignalR connection on its next pass.
-                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0);
+                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0, node.NodeHeight);
                             await P2PValidatorClient.RemoveNode(node);
                         }
                     }

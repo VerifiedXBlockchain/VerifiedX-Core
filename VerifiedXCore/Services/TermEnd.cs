@@ -25,7 +25,8 @@ namespace VerifiedXCore.Services
     /// The early end of a committee's term: the rules. A validator that holds the proof that the committee keeps finality
     /// standing still acknowledges it no more, and a committee that lost two thirds of the validators stands down; the chain stalls and
     /// the electors choose another (VreeElection). One that runs altered software goes on instead, and as its chain never
-    /// stalls no election opens. So the electors end its term themselves, at a block that is still ahead: from there every
+    /// stalls no election opens. Nor does one for a committee that makes each block just before an election would open: a term is counted
+    /// in blocks, so it would sit for weeks. So the electors end its term themselves, at a block that is still ahead: from there every
     /// node takes only a block that carries an election, the chain stands still for whoever holds the order, and the
     /// ordinary emergency election follows.
     ///
@@ -56,7 +57,7 @@ namespace VerifiedXCore.Services
         {
             [LiteDB.BsonId] public string Id { get; set; } = "";
             public long Checkpoint { get; set; }
-            /// <summary>This node waited for the election in vain, and follows the chain past the order.</summary>
+            /// <summary>This node follows the chain past the order: it waited for the election in vain, or the order came too late (<see cref="ComesTooLate"/>).</summary>
             public bool GivenUp { get; set; }
             public TermEndOrder Order { get; set; } = new();
         }
@@ -116,8 +117,36 @@ namespace VerifiedXCore.Services
         // ── Signing ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// A committee is slow when its last <see cref="SlowBlocks"/> blocks took this node more than <see cref="SlowSeconds"/> together, 72 seconds
+        /// each where a block takes 12, with no one wait counted for more than <see cref="SlowestWaitSeconds"/>: two outages of any
+        /// length among ordinary blocks stay below it, and a longer one is for an election to end, not for an order.
+        /// </summary>
+        internal const int SlowBlocks = 25;
+        internal const long SlowSeconds = 1_800;
+        internal const long SlowestWaitSeconds = VreeElection.CommitteeWordSeconds;
+
+        /// <summary>How long the last <see cref="SlowBlocks"/> blocks took this node by its own clock, or null when it did not note when each of them came.</summary>
+        internal static long? LastBlocksTook(long tip) => VreeElection.WaitedFor(tip - SlowBlocks, tip, SlowestWaitSeconds);
+
+        /// <summary>
+        /// What this node holds against the committee in office, for which its term may be ended, or null: that it keeps finality standing
+        /// still (Finality.CommitteeStopsFinality), or that it is slow. That is judged by when this node took the blocks, never by the times in them,
+        /// which are the committee's word, and only over blocks the committee made after another of its own: the wait for its first
+        /// is that of the committee before and of the election. A node that takes blocks late says nothing: one that falls behind waits
+        /// longer for them than the chain did.
+        /// </summary>
+        /// <param name="term">The term the committee serves; read from the chain when not given.</param>
+        internal static string? ProofAgainst(long tip, CasterMembershipRecord? term = null)
+        {
+            if (Finality.CommitteeStopsFinality(tip) is { } stops) return stops;
+            if ((term ?? TermAt(tip + 1)) is not { } serving || tip - SlowBlocks < serving.EffectiveFromHeight) return null;
+            if (LastBlocksTook(tip) is not long took || took <= SlowSeconds || P2P.P2PClient.MayBeBehind(tip, SlowBlocks)) return null;
+            return $"its last {SlowBlocks} blocks took {took}s to come";
+        }
+
+        /// <summary>
         /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
-        /// the proof that the committee in office keeps finality standing still (Finality.CommitteeStopsFinality), while the
+        /// a proof against the committee in office (<see cref="ProofAgainst"/>), while the
         /// end is far enough ahead for the order to spread and before the term's own rotation opens. A signature given twice
         /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
         /// </summary>
@@ -134,7 +163,7 @@ namespace VerifiedXCore.Services
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
             if (endsAt > VreeElection.RotationOpensAt(term!)) return "the term's own rotation opens before";
-            if (Finality.CommitteeStopsFinality(tip.Height) == null) return "no proof against the committee";
+            if (ProofAgainst(tip.Height, term) == null) return "no proof against the committee";
             if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
             electors = ElectorsAt(checkpoint, hash);
             if (electors == null || electors.Epoch.Dark) return "too few electors";
@@ -221,6 +250,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether an order comes too late for this node to go back by itself: further past the end than any reorganisation goes, on a chain where
+        /// finality was not standing still at the end, or two thirds of the seats voted for a checkpoint past it. Then the electors did not have the order
+        /// either. The committee can ask for the signatures itself in the moment it gives the proof, and show the order when it likes: every node would
+        /// take back what was built since, and the seats, bound by votes from a checkpoint past the end, could finalize nothing on the branch elected
+        /// there. The node keeps such an order as one it gave up: it follows its chain, and goes over when the electors did elect.
+        /// </summary>
+        private static bool ComesTooLate(TermEndOrder order)
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            return tip >= order.EndsAt + ForkChoiceUtility.MAX_REORG_DEPTH
+                && ((Finality.LastFinal() is { } final && FinalityVote.EpochOf(order.EndsAt) - final.Epoch < Globals.FinalityCensorshipEpochs)
+                    || (Finality.LastJustified() is { } justified && FinalityVote.HeightOf(justified.Epoch) >= order.EndsAt));
+        }
+
+        /// <summary>
         /// Judges an order and keeps it. It is on disk before it counts: a node that restarts at the end of the term must not
         /// follow the committee it no longer follows. True when it is kept and was not before.
         /// </summary>
@@ -229,12 +273,13 @@ namespace VerifiedXCore.Services
             refusal = "";
             if (order != null && !string.IsNullOrEmpty(order.CheckpointHash) && Holds(order)) { refusal = "known"; return false; }
             if (Refusal(order) is { } not) { refusal = not; return false; }
+            var late = ComesTooLate(order!);
             lock (Sync)
             {
                 var kept = KeptUnsafe();
                 if (kept.Any(k => k.Id == IdOf(order!))) { refusal = "known"; return false; }
                 if (Rows() is not { } rows) { refusal = "the orders cannot be written"; return false; }
-                var row = new KeptOrder { Id = IdOf(order!), Checkpoint = order!.Checkpoint, Order = order };
+                var row = new KeptOrder { Id = IdOf(order!), Checkpoint = order!.Checkpoint, GivenUp = late, Order = order };
                 rows.Upsert(row);
                 kept.Add(row);
                 foreach (var old in kept.OrderByDescending(k => k.Checkpoint).Skip(MostKept).ToList())
@@ -297,7 +342,8 @@ namespace VerifiedXCore.Services
         /// it gives up every order that stands. All of them, as the next one would hold it a few blocks on for the same
         /// reason. The order the electors sign after that is a new one.
         /// </summary>
-        internal static bool StillWaits()
+        /// <param name="most">How long it waits: less when it sees that no election can come (TermEndService.CannotElect).</param>
+        internal static bool StillWaits(long most = WaitsSeconds)
         {
             lock (Sync)
             {
@@ -307,7 +353,7 @@ namespace VerifiedXCore.Services
                     return false;
                 }
                 var now = Seconds();
-                if (now - (_waitingSince ??= now) < WaitsSeconds) return true;
+                if (now - (_waitingSince ??= now) < most) return true;
                 var tip = Globals.LastBlock?.Height ?? -1;
                 foreach (var k in KeptUnsafe().Where(k => !k.GivenUp && Stands(k.Order, tip)))
                 {
@@ -317,7 +363,7 @@ namespace VerifiedXCore.Services
                 _changes++;
                 _waitingSince = null;
             }
-            CasterLogUtility.Log($"TERM-END: no election came in {WaitsSeconds}s; this node follows the chain again.", "VREE");
+            CasterLogUtility.Log($"TERM-END: no election came in {most}s; this node follows the chain again.", "VREE");
             return false;
         }
 

@@ -360,6 +360,20 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
+        /// Whether this node may be behind the network: most of the peers that gave a height are more than <paramref name="by"/> blocks above
+        /// <paramref name="tip"/>, or none gave one. Most of them, not the highest: a few must not be able to make this node look behind. So those
+        /// that were dropped because a few claimed more count as well, and one this node is connected to as a peer and as a validator counts once.
+        /// </summary>
+        internal static bool MayBeBehind(long tip, int by)
+        {
+            var given = Services.PeerConnectionBackoff.DroppedHeights();
+            // A connection that has not answered yet stands at 0, one that did not answer at -1.
+            foreach (var peer in Globals.Nodes.Values.Concat(Globals.ValidatorNodes.Values).Where(n => n.NodeHeight > 0).GroupBy(n => Services.PeerConnectionBackoff.Normalize(n.NodeIP)))
+                given[peer.Key] = peer.Max(n => n.NodeHeight);
+            return given.Values.Count(h => h > tip + by) * 2 >= given.Count;
+        }
+
+        /// <summary>
         /// The height below which a peer is dropped for being behind: three blocks under the network's. While the network may be on two
         /// branches because the electors ended a committee's term (TermEnd), only a peer that gave no height is: the branch that
         /// goes on without them is the higher one, and dropping the others would leave this node with that branch alone.
