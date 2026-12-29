@@ -58,7 +58,7 @@ namespace VerifiedXCore.Tests
             var uid = NewUid();
             var body = PaddedVault(uid, doublings: 8, proofDoublings: 11);  // a proof of two million characters
             State(uid, body);
-            const int starts = 12, tooLong = 4;
+            const int starts = 48, tooLong = 4;
             var ids = Enumerable.Range(0, starts).Select(_ => NewUid()).ToList();
             var read = SmartContractMain.GenerateSmartContractInMemory(body);
             foreach (var id in ids) SavedByAnEarlierBuild(id, read, _owner);
@@ -89,6 +89,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Records stored under other kinds of ids than this build gives stop neither the start pass, nor the snapshot, nor the contract ids: they stay
+        /// and are copied as they are, beside the records of an earlier build, which are brought to their form.
+        /// </summary>
+        [Fact]
+        public async Task ARecordUnderAnotherKindOfId_StopsNoPassAndNoSnapshot()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = PaddedVault(uid, doublings: 8, proofDoublings: 4);
+            State(uid, body);
+            SavedByAnEarlierBuild(uid, SmartContractMain.GenerateSmartContractInMemory(body), _owner);
+            var live = DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS);
+            live.Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "vbtc:1" });                       // the store's own kind of id
+            live.Insert(new LiteDB.BsonDocument { ["_id"] = "a text", ["SmartContractUID"] = "vbtc:2" });
+            var others = Stored().Where(d => !d["_id"].IsNumber).Select(d => d.ToString()).ToHashSet();
+            Assert.Equal(2, others.Count);
+
+            await StateSnapshotService.UpdateCycleAsync(90, "kinds");
+
+            Assert.Equal(uid, Assert.Single(VBTCContractV2.RecordIds()).Uid);
+            var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 90).SlotId;
+            foreach (var docs in new[] { Stored().ToList(), DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c").FindAll().ToList() })
+            {
+                Assert.True(others.SetEquals(docs.Where(d => !d["_id"].IsNumber).Select(d => d.ToString())));
+                Assert.True(Assert.Single(docs, d => d["_id"].IsNumber)["DKGProof"].IsNull);
+            }
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
+            Assert.Equal(3, Stored().Count());
+        }
+
+        /// <summary>
         /// A restore from a slot an earlier build filled holds one of its records at a time and puts each back small, but for those under ids no
         /// contract on the chain can have, which stay out. A vault made here and not mined yet comes back with all it needs, and an owner longer
         /// than any address is the chain's.
@@ -104,7 +136,7 @@ namespace VerifiedXCore.Tests
             await StateSnapshotService.UpdateCycleAsync(90, "older");
             var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 90).SlotId;
 
-            const int starts = 12, tooLong = 4;
+            const int starts = 48, tooLong = 4;
             var read = SmartContractMain.GenerateSmartContractInMemory(body);
             var ids = Enumerable.Range(0, starts).Select(_ => NewUid()).ToList();
             foreach (var id in ids) SavedByAnEarlierBuild(id, read, _owner);
