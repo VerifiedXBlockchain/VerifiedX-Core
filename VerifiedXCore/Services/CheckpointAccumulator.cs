@@ -1962,6 +1962,16 @@ namespace VerifiedXCore.Services
             Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
         }
 
+        // A state repair clears and checks these tables with the other attestation tables.
+        // Ordinary checkpoint changes still choose their indexes at the new height.
+        internal static void WipeForReplay(LiteDatabase d, Action<string> clear)
+        {
+            foreach (var name in new[] { MetaCollection, ElementsCollection, UndoCollection, FoldsCollection, LaterCollection, RemovedCollection })
+                clear(name);
+            IndexedSources.Remove(d);
+            _through = (d, -1);
+        }
+
         /// <summary>Drops the kept value, its elements and the noted removals (a wipe of the chain-derived state).</summary>
         public static void Wipe(LiteDatabase d)
         {

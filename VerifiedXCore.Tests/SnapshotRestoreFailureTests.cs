@@ -100,6 +100,114 @@ namespace VerifiedXCore.Tests
             Assert.True(StateTreiStatusService.IsSynced());
         }
 
+        /// <summary>
+        /// One index page stands as the checkpoint before left it, chosen so that a clear ends without an error, both ends of
+        /// the index read empty, and rows are left that only a search by id finds. The repair must not end as synced over them.
+        /// </summary>
+        [Theory]
+        [InlineData(DbContext.RSRV_DNR, false)]
+        [InlineData(DbContext.RSRV_DNR, true)]
+        [InlineData(DbContext.RSRV_BITCOIN_ADNR, false)]
+        [InlineData(DbContext.RSRV_BITCOIN_ADNR, true)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, false)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, true)]
+        public async Task ARepairOverRowsTheIndexNoLongerReaches_LeavesNone_OrSaysItFailed(string name, bool restore)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore)
+            {
+                await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+                Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(45));
+            }
+            Globals.LastBlock = AddBlock(46);
+            using var copy = new MemoryStream();
+            copy.Write(TableThatHidesRowsFromAClear(name));
+            using var damaged = new LiteDB.LiteDatabase(copy);
+            var previous = (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals);
+            if (name == DbContext.RSRV_TOKENIZED_WITHDRAWALS) DbContext.DB_TokenizedWithdrawals = damaged;
+            else DbContext.DB_DNR = damaged;
+            try
+            {
+                var repaired = restore ? await SnapshotRestoreUtility.TryRestoreAsync(46) : await BlockRollbackUtility.ResetTreis();
+                Assert.Equal(repaired, StateTreiStatusService.IsSynced());
+                if (repaired) Assert.False(HasDataPages(damaged, name));
+            }
+            finally { (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals) = previous; }
+        }
+
+        private static bool HasDataPages(LiteDB.LiteDatabase db, string name) => db.GetCollection("$dump").FindAll()
+            .Any(page => page["pageType"].AsString == "Data" && page["collection"].AsString == name);
+
+        // How LiteDB links its index is random, so tables are made until one lost page write has this effect (about one in ten).
+        private static byte[] TableThatHidesRowsFromAClear(string name)
+        {
+            const int size = 8192, indexPage = 3; // LiteDB 5: 8 KiB pages, the page's type at byte four
+            for (var attempt = 0; attempt < 300; attempt++)
+            {
+                using var image = new MemoryStream();
+                using var db = new LiteDB.LiteDatabase(image);
+                var before = Array.Empty<byte>();
+                for (var first = 1; first <= 1000; first += 250)
+                {
+                    db.GetCollection(name).Insert(Enumerable.Range(first, 250).Select(id => new LiteDB.BsonDocument { ["_id"] = id, ["Height"] = id }));
+                    db.Checkpoint();
+                    var after = image.ToArray();
+                    for (var at = size; at < before.Length; at += size)
+                    {
+                        if (before[at + 4] != indexPage || before.AsSpan(at, size).SequenceEqual(after.AsSpan(at, size))) continue;
+                        var stale = (byte[])after.Clone();
+                        Array.Copy(before, at, stale, at, size);
+                        try
+                        {
+                            using var trial = new MemoryStream();
+                            trial.Write(stale);
+                            using var opened = new LiteDB.LiteDatabase(trial);
+                            var rows = opened.GetCollection(name);
+                            rows.DeleteAll();
+                            if (rows.FindAll().FirstOrDefault() == null && HasDataPages(opened, name)) return stale;
+                        }
+                        catch (Exception) { } // this damage makes the clear fail, which stops a repair already
+                    }
+                    before = after;
+                }
+            }
+            throw new InvalidOperationException("No table was found that hides rows from a clear.");
+        }
+
+        [Fact]
+        public void ARepairReadsThePagesOncePerFileAndLeavesOtherTablesAlone()
+        {
+            var db = DbContext.DB_BtcAttest;
+            var tables = new[] { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers,
+                CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.RemovedCollection };
+            foreach (var name in tables)
+                db.GetCollection(name).Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            db.GetCollection("local").Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            var reads = 0;
+            DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_BTC_ATTEST, (method, name) =>
+            {
+                if (method == "Query" && name == "$dump") reads++;
+            });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.Equal(1, reads);
+            foreach (var name in tables) Assert.Empty(DbContext.DB_BtcAttest.GetCollection(name).FindAll());
+            Assert.Single(DbContext.DB_BtcAttest.GetCollection("local").FindAll());
+        }
+
+        [Fact]
+        public void AFailedPageReadStopsTheRepairAndKeepsTheWithdrawalStoreMarkedForRebuild()
+        {
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests,
+                DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (method, name) =>
+                {
+                    if (method == "Query" && name == "$dump") throw new IOException("Cannot read data pages.");
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Contains(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS, error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
         [Fact]
         public void AnEmptyTableIsCheckedAtBothEndsOfEachIndex()
         {

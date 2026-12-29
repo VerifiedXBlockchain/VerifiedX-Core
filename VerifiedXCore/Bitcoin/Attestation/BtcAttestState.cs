@@ -1509,17 +1509,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
-            WipeAll(d, (_, clear) => clear());
+            WipeTables(name => d.GetCollection(name).DeleteAll(), () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
         }
 
-        internal static void WipeAll(LiteDatabase d, Action<string, Action> attempt)
+        internal static void WipeForReplay(LiteDatabase d, Action<string> clear) =>
+            WipeTables(clear, () => VerifiedXCore.Services.CheckpointAccumulator.WipeForReplay(d, clear));
+
+        private static void WipeTables(Action<string> clear, Action clearCheckpoint)
         {
             try
             {
-                foreach (var name in AllCollections)
-                    attempt($"DB_BtcAttest.{name}", () => d.GetCollection(name).DeleteAll());
-                attempt($"DB_BtcAttest.{FixedFigures.Collection}", () => d.GetCollection(FixedFigures.Collection).DeleteAll());
-                attempt("DB_BtcAttest.CheckpointAccumulator", () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
+                foreach (var name in AllCollections) clear(name);
+                clear(FixedFigures.Collection);
+                clearCheckpoint();
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

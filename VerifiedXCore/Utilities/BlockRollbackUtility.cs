@@ -768,7 +768,8 @@ namespace VerifiedXCore.Utilities
 
             // A clear can finish without an error while one index still reaches a row.
             // Read both ends of the primary index and of each other index on the table.
-            static void CheckEmpty(LiteDatabase db, string name)
+            var cleared = new Dictionary<LiteDatabase, HashSet<string>>();
+            void CheckEmpty(LiteDatabase db, string name)
             {
                 var rows = db.GetCollection(name);
                 var keys = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", name))
@@ -780,6 +781,27 @@ namespace VerifiedXCore.Utilities
                         || rows.Query().OrderByDescending(order).Limit(1).FirstOrDefault() != null)
                         throw new System.IO.IOException($"Rows remain in {name} through {key}.");
                 }
+                if (!cleared.TryGetValue(db, out var tables))
+                    cleared.Add(db, tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                tables.Add(name);
+            }
+
+            // An empty index need not reach every stored row. Read the file once after
+            // all its clears. Ignore data pages belonging to tables that the node keeps.
+            void CheckDataPages(LiteDatabase db)
+            {
+                if (db == null || !cleared.Remove(db, out var tables)) return;
+                Attempt($"Data pages for {string.Join(", ", tables)}", () =>
+                {
+                    foreach (var page in db.GetCollection("$dump").FindAll())
+                    {
+                        if (page["pageType"].AsString != "Data") continue;
+                        var name = page["collection"].AsString;
+                        if (!tables.Remove(name)) continue;
+                        failed.Add(name);
+                        Console.WriteLine($"[WipeChainDerivedState] Data pages remain in {name}.");
+                    }
+                });
             }
 
             void Clear(LiteDatabase db, string name, string? label = null) => Attempt(label ?? name, () =>
@@ -837,6 +859,8 @@ namespace VerifiedXCore.Utilities
             Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeBtcExitState.CollectionName);
             Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeConsumedBurn.CollectionName);
             Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeRefundState.CollectionName);
+            CheckDataPages(DbContext.DB_vBTC);
+            CheckDataPages(DbContext.DB_VBTCWithdrawalRequests);
             Attempt("vBTC checkpoint", () => DbContext.DB_vBTC.Checkpoint());
             Attempt("withdrawal checkpoint", () => DbContext.DB_VBTCWithdrawalRequests.Checkpoint());
             WithdrawalStoreWiped = failed.Count == beforeWithdrawals;
@@ -844,16 +868,8 @@ namespace VerifiedXCore.Utilities
             Attempt("DB_BtcAttest", () =>
             {
                 var db = DbContext.DB_BtcAttest;
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll(db, Attempt);
-                var tables = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.AllCollections.Concat(new[]
-                {
-                    VerifiedXCore.Bitcoin.Attestation.FixedFigures.Collection,
-                    CheckpointAccumulator.MetaCollection, CheckpointAccumulator.RemovedCollection,
-                    CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.UndoCollection,
-                    CheckpointAccumulator.FoldsCollection, CheckpointAccumulator.LaterCollection,
-                });
-                foreach (var name in tables)
-                    Attempt($"DB_BtcAttest.{name}", () => CheckEmpty(db, name));
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeForReplay(db, name =>
+                    Clear(db, name, $"DB_BtcAttest.{name}"));
             });
 
             // Replay inserts the commitments again. Leave the local shielded wallets intact.
@@ -861,6 +877,8 @@ namespace VerifiedXCore.Utilities
             Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_NULLIFIERS);
             Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_POOL_STATE);
             Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_MERKLE_NODES);
+
+            foreach (var db in cleared.Keys.ToList()) CheckDataPages(db);
 
             Attempt("AccountStateTrei checkpoint", () => DbContext.DB_AccountStateTrei.Checkpoint());
             Attempt("WorldTrei checkpoint", () => DbContext.DB_WorldStateTrei.Checkpoint());
