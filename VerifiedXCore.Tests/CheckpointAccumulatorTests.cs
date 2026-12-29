@@ -1873,6 +1873,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// One damaged row among what the folds keep for themselves: the kept value is dropped as above, and the checkpoint builds it whole,
+        /// where it failed at that row, and each later one with it. A disk that fails for a moment drops nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(CheckpointAccumulator.FoldsCollection)]
+        [InlineData(CheckpointAccumulator.MetaCollection)]
+        public void ADamagedRowOfTheFoldsOwn_DropsTheKeptValue_AndTheCheckpointBuildsItWhole(string collection)
+        {
+            Checkpoint(Gate);
+            for (var b = 1; b <= 3; b++)
+            {
+                var key = $"xA{b:D3}";
+                At(Gate + b, () => { var a = Account(key); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                Start(Gate + b + 1);
+            }
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_BTC_ATTEST, collection, DbContext.DB_BtcAttest.GetCollection(collection).FindAll().First()["_id"]);
+            for (var b = 5; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            At(Gate + 11, () => { var a = Account("xA005"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            for (var b = 12; b <= 20; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);                   // and brought along again from there
+        }
+
+        /// <summary>
         /// A stop in which the account store loses its last block's writes (a commit returns while its pages are still queued)
         /// while the attestation store keeps the fold that hashed them. After the restart the value kept from before is not
         /// trusted: built whole at the node's start or at the next checkpoint, the node's next commitment is the one of the state

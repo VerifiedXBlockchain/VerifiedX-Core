@@ -68,7 +68,18 @@ namespace VerifiedXCore.Services
         /// transaction's own rules read it, and the answer is false when that fails or when a transaction whose kind always
         /// moves vBTC names none; without it the answer is always true, with the debits read before a failure.
         /// </summary>
-        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, out List<(DebitKey Key, decimal Amount)> debits)
+        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, out List<(DebitKey Key, decimal Amount)> debits) =>
+            ReadDebits(tx, height, asJudged, proposal: height == null, out debits);
+
+        /// <summary>
+        /// The debits a proposal for the block at <paramref name="height"/> reads (as admission and a proposal read them: Data as
+        /// the transaction's own rules read it), and whether they could be read: what the block producer reads once of a row for
+        /// that height (Data.CandidateFacts), which the guard of a proposal at it reads the same.
+        /// </summary>
+        internal static bool ProposalDebits(Transaction tx, long height, out List<(DebitKey Key, decimal Amount)> debits) =>
+            ReadDebits(tx, height, asJudged: true, proposal: true, out debits);
+
+        private static bool ReadDebits(Transaction tx, long? height, bool asJudged, bool proposal, out List<(DebitKey Key, decimal Amount)> debits)
         {
             // The height the transaction is judged at, never its own Height field: a sender sets that, and only block
             // validation overwrites it. A withdrawal request carrying "Height": 1 was counted as no debit at admission and
@@ -132,7 +143,7 @@ namespace VerifiedXCore.Services
                         // the height the guard is given, never the transaction's own Height field (round 17).
                         if (!Bitcoin.Models.VBTCWithdrawalRequest.EscrowAppliesTo(judged))
                             return true;
-                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, judged, asWritten: asJudged && height == null))
+                        foreach (var (uid, amt) in Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, judged, asWritten: asJudged && proposal))
                             debits.Add((new DebitKey(LedgerKind.VbtcV2, uid, tx.FromAddress), amt));
                         return !asJudged || debits.Count > beforeData;
                     }
@@ -486,9 +497,10 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// What judging a transaction reads from its Data, read once: its debits, whether it is a reserve's Recover() or
         /// Register(), a pool unlock's shares, whether it is a vBTC transfer. Each is read as <see cref="Register"/> reads
-        /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain.
+        /// it, at <c>height</c> (the tip + 1 when not given), so it holds for one tip of the chain, and for most kinds longer
+        /// (<see cref="FactsWhileItWaits"/>). <c>Reads</c> is false when what it moves could not be read.
         /// </summary>
-        internal sealed record DataFacts(List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
+        internal sealed record DataFacts(bool Reads, List<(DebitKey Key, decimal Amount)> Debits, bool IsSweep, bool IsReserveRegister,
             List<(string ContractUid, string Holder, decimal Share)> PoolUnlockShares, bool IsVbtcTransfer, List<DebitKey> Leaving)
         {
             internal static DataFacts Of(Transaction tx, long? height)
@@ -497,7 +509,8 @@ namespace VerifiedXCore.Services
                 var shares = judgedAt < Globals.VaultRemainderMinimumHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK
                     ? new List<(string, string, decimal)>()
                     : Bitcoin.Attestation.BtcVaultLedger.PoolUnlockShares(tx, judgedAt);
-                return new DataFacts(JudgedDebits(tx, height), IsReserveRecover(tx, height), SameBlockDebitGuard.IsReserveRegister(tx, height), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
+                var reads = ReadDebits(tx, height, ReadsAsJudged(height), out var debits);
+                return new DataFacts(reads, debits, IsReserveRecover(tx, height), SameBlockDebitGuard.IsReserveRegister(tx, height), shares, SameBlockDebitGuard.IsVbtcTransfer(tx), RecoveryTokens.Leaving(tx, judgedAt));
             }
         }
 
@@ -507,6 +520,27 @@ namespace VerifiedXCore.Services
         /// for every later transaction of its sender. Node-local.
         /// </summary>
         internal static readonly Data.PerTipCache<DataFacts> WaitingFacts = new();
+
+        /// <summary>
+        /// The facts of waiting transactions that rest on their Data and on the <see cref="ReadingRules"/> alone, not on the state:
+        /// each one's Data is read once for as long as it waits. Read again for each tip, the first transaction of a sender after
+        /// every block cost what all its waiting ones carry. Bounded; one it has no room for is read once for each tip. Node-local.
+        /// </summary>
+        private static readonly Utilities.TwoGenerationCache<(string Hash, ReadingRules Rules), DataFacts> FactsWhileItWaits =
+            new(Globals.MaxMempoolEntries, 16L * 1024 * 1024, static facts => 256 + facts.Debits.Sum(d => 64L + 2L * (d.Key.ContractUid.Length + d.Key.Holder.Length)));
+
+        /// <summary>Every rule with a height that <see cref="ReadDebits"/> reads Data by outside a block: one more is named here too, or what waits across its height is judged as before it.</summary>
+        private readonly record struct ReadingRules(bool Strict, bool DatesAsText, bool RequestsDebit, bool PoolIsJudged, bool SalesAsApplied)
+        {
+            internal static ReadingRules At(long height) => new(ConsensusData.IsStrict(height), height >= Globals.DataDatesAsTextHeight,
+                Bitcoin.Models.VBTCWithdrawalRequest.EscrowAppliesTo(height), height >= Globals.PrivateTxSupplyRulesHeight, height >= Globals.SalePaymentsReadAsAppliedHeight);
+        }
+
+        /// <summary>A booking's debit depends on whether its request was refunded; every other kind's is in its Data.</summary>
+        private static bool RestsOnItsDataAlone(TransactionType type) => DebitsReadData(type) && type != TransactionType.VBTC_V2_PAYMENT_BOOKED;
+
+        /// <summary>Tests only: how often <see cref="FactsOf"/> read a waiting transaction whole.</summary>
+        internal static long WaitingReadsForTests;
 
         private static (bool Ok, string Reason) Register(Transaction tx, State state, DataFacts? facts)
         {
@@ -655,6 +689,22 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Proposal: whether a transaction debits or credits a token entry that a Recover() already taken names to leave its row
+        /// (<paramref name="taken"/>'s <see cref="State.Leaving"/>, from RecoveryTokens.Leaving). Such a transaction and the
+        /// Recover() do not share a block (<see cref="DropSameBlockOverspends"/>), so it waits for a later block.
+        /// </summary>
+        internal static bool TouchesEntryARecoverLeaves(Transaction tx, State taken, long height, IEnumerable<(DebitKey Key, decimal Amount)>? debits = null, DebitKey? credit = null, bool creditRead = false)
+        {
+            if (taken.Leaving.Count == 0 || tx == null) return false;
+            if ((debits ?? GetDebits(tx, height)).Any(d => taken.Leaving.Contains(Canonical(d.Key, taken.CanonicalUids))))
+                return true;
+            return (creditRead ? credit : TokenCredit(tx, height)) is { } entry && taken.LeavesTheRow(entry);
+        }
+
+        /// <summary>The token entry <paramref name="tx"/>'s apply credits (a transfer's payee's, a mint's owner's), as <see cref="TouchesEntryARecoverLeaves"/> reads it.</summary>
+        internal static DebitKey? TokenCreditOf(Transaction tx, long height) => TokenCredit(tx, height);
+
+        /// <summary>
         /// The token entry a transaction's apply credits, read as the apply reads it (StateData.TokenTransfer and TokenMint): a
         /// transfer's payee's, a mint's owner's. From the height a recovery names tokens (RecoveryTokens.Active); null below it and
         /// for every other transaction (a token deploy credits a contract no row holds yet).
@@ -726,7 +776,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Whether a transaction moves vBTC V2 to another holder (single or multi), as GetDebits reads it.</summary>
-        private static bool IsVbtcTransfer(Transaction tx)
+        internal static bool IsVbtcTransfer(Transaction tx)
         {
             if (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER) return true;
             if (!IsFunctionDispatchType(tx.TransactionType)) return false;
@@ -783,14 +833,21 @@ namespace VerifiedXCore.Services
         /// not read. In a block below <see cref="Globals.SameBlockReadsHeight"/> read with date-shaped text turned into dates,
         /// otherwise (at admission and proposal, <paramref name="blockHeight"/> null, always) as its own rules read it.
         /// </summary>
-        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, out string? function)
+        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, out string? function) =>
+            ReadReserveFunction(tx, blockHeight, proposal: false, out function);
+
+        /// <summary>Whether <paramref name="tx"/> is a reserve's Recover(), read as a proposal for the block at <paramref name="height"/> reads it.</summary>
+        internal static bool IsReserveRecoverInAProposalAt(Transaction tx, long height) =>
+            ReadReserveFunction(tx, height, proposal: true, out var function) && function == "Recover()";
+
+        private static bool ReadReserveFunction(Transaction? tx, long? blockHeight, bool proposal, out string? function)
         {
             function = null;
             if (tx?.TransactionType != TransactionType.RESERVE || string.IsNullOrEmpty(tx.Data))
                 return true;
             try
             {
-                var data = ReadsAsJudged(blockHeight)
+                var data = proposal || ReadsAsJudged(blockHeight)
                     ? ConsensusData.ParseObjectNoDates(tx.Data, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) : JObject.Parse(tx.Data);
                 function = data["Function"]?.ToObject<string?>();
                 return true;
@@ -811,6 +868,32 @@ namespace VerifiedXCore.Services
                 return true;
             return RecoverSignatureTime(incoming) is { } incomingSigned && incomingSigned > waitingSigned.Value;
         }
+
+        /// <summary>
+        /// The most characters of Data a mempool and a proposal take for a Recover(): its fields as a wallet writes them
+        /// (Function, RecoveryAddress, RecoverySigScript of about 185 characters, SignatureTime: about 300 characters, the
+        /// largest of them measured 930 bytes as a whole transaction) with room to spare, <see cref="MostRecoverChars"/>, and the
+        /// token ids it names (RecoveryTokens, at most 100 of each list), each with its quotes and comma. Node-local: a block is
+        /// judged as before.
+        /// </summary>
+        internal static string? RecoverOverItsSize(Transaction tx)
+        {
+            if (string.IsNullOrEmpty(tx?.Data) || !IsReserveRecover(tx)) return null;
+            var named = 0;
+            try
+            {
+                if (ConsensusData.ParseObjectNoDates(tx.Data)[RecoveryTokens.Field] is JObject tokens)
+                    foreach (var list in new[] { "Take", "Leave" })
+                        if (tokens[list] is JArray ids)
+                            named += ids.Take(RecoveryTokens.MaxNames).Sum(id => Math.Min(RecoveryTokens.MaxIdLength, id.ToString().Length) + 4);
+            }
+            catch (Exception) { return null; } // one that does not read is refused by its own rules
+            var most = MostRecoverChars + named;
+            return tx.Data.Length > most ? $"A Recover() carries at most {most} characters of data." : null;
+        }
+
+        /// <summary>The characters of a Recover()'s Data besides the token ids it names (<see cref="RecoverOverItsSize"/>).</summary>
+        internal const int MostRecoverChars = 4_096;
 
         /// <summary>A Recover()'s SignatureTime as VerifyTX reads it, null when it has none it can be read as.</summary>
         internal static long? RecoverSignatureTime(Transaction tx)
@@ -986,8 +1069,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// What judging a waiting transaction passed without its Data reads of it, its Data read once for each tip; null when it has
-        /// left the pool. Of a reserve's calls only a Recover() and a Register() are judged by their Data.
+        /// What judging a waiting transaction passed without its Data reads of it, its Data read once while it waits
+        /// (<see cref="FactsWhileItWaits"/>) or once for each tip; null when it has left the pool. Of a reserve's calls only a
+        /// Recover() and a Register() are judged by their Data.
         /// </summary>
         private static DataFacts? FactsOf(Transaction listed, State state, Func<Transaction, Transaction?> whole)
         {
@@ -997,9 +1081,18 @@ namespace VerifiedXCore.Services
                 return DataFacts.Of(listed, state.BlockHeight);
             if (WaitingFacts.Get(listed.Hash, out var readAt) is { } known)
                 return known;
-            if (whole(listed) is not { } wholeRow)
-                return null;
-            var facts = DataFacts.Of(wholeRow, state.BlockHeight);
+            var key = (listed.Hash ?? "", ReadingRules.At(state.BlockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)));
+            var keeps = key.Item1.Length > 0 && RestsOnItsDataAlone(listed.TransactionType);
+            if (!keeps || !FactsWhileItWaits.TryGet(key, out var facts))
+            {
+                if (whole(listed) is not { } wholeRow)
+                    return null;
+                Interlocked.Increment(ref WaitingReadsForTests);
+                facts = DataFacts.Of(wholeRow, state.BlockHeight);
+                // One that seems to take nothing may be a fault of this node's own: it is read again at the next tip.
+                if (keeps && facts.Reads && facts.Debits.Count > 0)
+                    FactsWhileItWaits.Set(key, facts);
+            }
             WaitingFacts.Put(listed.Hash, facts, readAt);
             return facts;
         }

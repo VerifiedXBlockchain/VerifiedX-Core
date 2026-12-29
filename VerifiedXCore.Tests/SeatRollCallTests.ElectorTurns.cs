@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Hosting;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
@@ -202,28 +203,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The elector's branch begins with the block that carries the election, and the one after it is bad. This node stays on the elected block and does not go
-        /// back to its own three: they carry no election, so no fork choice would prefer them. The committee that stopped does not get it back either, and the next good
-        /// block of the elected one follows as usual.
+        /// The elector's branch has the block that carries the election, first or on top of one more of the committee that stopped, and the one after it is bad. This
+        /// node stays on the elected block and does not go back to its own three: they carry no election, so no fork choice would prefer them. The committee that
+        /// stopped does not get it back either, and the next good block of the elected one follows as usual.
         /// </summary>
-        [Fact]
-        public async Task ABranchThatIsBadAfterTheElectedBlock_LeavesTheNodeOnThatBlock()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABranchThatIsBadAfterTheElectedBlock_LeavesTheNodeOnThatBlock(bool oneBelow)
         {
             await NetworkThatEndsTerms(seats: 20);
             Globals.VreeRungReplaceHeight = Start;
             await RunCommittee(700, _ => _seats, Honest, Snapshots);
-            var (record, refusals) = ElectedAtTheTip(Outside, stood: 1_500);
-            Assert.True(record != null, string.Join(" | ", refusals));
             TipMade(1_500);
-            var elected = Above(Globals.LastBlock, 700, MembersOf(record!), record);
+            var shared = Globals.LastBlock;
+            var ordinary = Above(shared, 1_405);
+            if (oneBelow) Assert.True((await Takes(ordinary)).Taken);
+            var (record, refusals) = ElectedAtTheTip(Outside, stood: oneBelow ? 1_405 : 1_500);
+            Assert.True(record != null, string.Join(" | ", refusals));
+            if (oneBelow) Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(700));
+            var elected = Above(oneBelow ? ordinary : shared, 700, MembersOf(record!), record);
             var (good, bad) = (Above(elected, 690, MembersOf(record!)), Altered(Above(elected, 689, MembersOf(record!)), false));
             var own = new List<Block>();
             for (var i = 0; i < 3; i++) { own.Add(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10)); var (taken, why) = await Takes(own[i]); Assert.True(taken, why); }
             Stands(610);
             TurnOf(12);
             var began = ElectorTurns.Now();
-            await Turn(new() { [12] = new(702, bad.Hash) }, new[] { elected, bad });
-            Assert.Equal((701, elected.Hash, 701), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
+            await Turn(new() { [12] = new(bad.Height, bad.Hash) }, new[] { ordinary, elected, bad });
+            Assert.Equal((elected.Height, elected.Hash, elected.Height), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
 
             ElectorTurns.Now = () => began + 100;
             await ForkCorrectionService.HandleForkCorrectionAsync(701, JsonConvert.SerializeObject(own[0]), AddressOf(0));
@@ -307,6 +314,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The elector gives the first block of its branch and not the second, and this node's own store cannot be read when it goes back to its own blocks. Then too others may move it in the
+        /// rest of the turn.
+        /// </summary>
+        [Fact]
+        public async Task ANodeWhoseOwnBlocksCouldNotBePutBack_IsNotLeftToTheTurns()
+        {
+            var (mine, theirs) = await Split();
+            Assert.True((await Takes(Above(mine, 830))).Taken);
+            Stands(610);
+            var next = Above(theirs, 835);
+            var unreadable = false;
+            TurnOf(8);
+            var began = ElectorTurns.Now();
+            await WithSeats(async _ =>
+            {
+                Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                VreeService.HttpGet = _priorVree.Item2;
+                await VreeService.RunSurveyAsync(VreeService.CurrentView()!);
+                try { await ElectorTurns.TakeTurnAsync(VreeService.CurrentView()!, Globals.ValidatorAddress); }
+                catch (NodeStateFaultException) { }
+            }, (seat, path, _) =>
+            {
+                if (path == "Health") return seat == 8 ? JsonConvert.SerializeObject(new { next.Height, TipHash = next.Hash, Casting = false }) : JsonConvert.SerializeObject(new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 });
+                if (path == "GetBlock/701") return JsonConvert.SerializeObject(theirs);
+                if (path != "GetBlock/702") return "0";
+                var stored = BlockchainData.GetBlocks().FindOne(x => x.Height == 701);
+                if (stored.Hash != theirs.Hash) return JsonConvert.SerializeObject(next);
+                (stored.Hash, unreadable) = ("", true);                                                 // asked once more when this node has the first of them
+                BlockchainData.GetBlocks().DeleteManySafe(x => x.Height == 701);
+                BlockchainData.GetBlocks().InsertSafe(stored);
+                return "0";
+            });
+            Assert.Equal((true, 701L, theirs.Hash), (unreadable, Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            ElectorTurns.Now = () => began + 60;
+            Assert.False(ElectorTurns.Decide());
+        }
+
+        /// <summary>
         /// An elector named a block in its turn and did not give it. In the last seconds of that turn a committee member corrects this node, and a peer says it
         /// is a block higher and gives none, so the correction waits for it. This node still goes over at the start of the next turn.
         /// </summary>
@@ -387,6 +432,83 @@ namespace VerifiedXCore.Tests
             TurnOf(6);
             await Turn(new() { [6] = new(701, theirs.Hash) }, new[] { theirs });
             Assert.Equal(theirs.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
+        /// The turns of two electors fail, and each time fork detection looks for the block three casters name until the next turn ends its search. The first caster it asks does not
+        /// give the block. The second search begins with another.
+        /// </summary>
+        [Fact]
+        public async Task ASearchThatANewTurnEnded_GoesOnWithTheNextPeer()
+        {
+            var (mine, theirs) = await Split();
+            var spare = Enumerable.Range(700, 700).Select(ago => Above(BlockchainData.GetBlockByHeight(700)!, ago)).First(b => string.CompareOrdinal(b.Hash, mine.Hash) < 0);
+            var asked = new System.Collections.Concurrent.ConcurrentQueue<int>();
+            foreach (var elector in new[] { 8, 9 })
+            {
+                TurnOf(elector);
+                var starts = ElectorTurns.Now();
+                await Turn(new() { [elector] = new(701, Hex(8_888)) }, Array.Empty<Block>());
+                ElectorTurns.Now = () => starts + 200;
+                Assert.False(ElectorTurns.Decide());
+                await WithSeats(async _ =>
+                {
+                    Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                    VreeService.HttpGet = _priorVree.Item2;
+                    typeof(ForkDetectionService).GetField("_nextAttemptUtc", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, DateTime.MinValue);   // the wait between two searches is over
+                    for (var i = 0; i < 2; i++) await ForkDetectionService.CheckAsync("test");
+                }, (seat, path, _) =>
+                {
+                    var its = seat < 3 ? spare : seat < 5 ? mine : theirs;
+                    if (path == "GetBlockHash/700") return JsonConvert.SerializeObject(new { Hash = BlockchainData.GetBlockHashByHeight(700), Validator = "", Height = 700, Committed = true });
+                    if (path == "GetBlockHash/701") return JsonConvert.SerializeObject(new { its.Hash, its.Validator, its.Height, Committed = true });
+                    if (path.StartsWith("GetBlockHeight")) return "701";
+                    if (path != "GetBlock/701" || seat >= 3) return "0";
+                    asked.Enqueue(seat);
+                    ElectorTurns.Now = () => starts + ElectorTurns.TurnSeconds;
+                    return "0";
+                });
+            }
+            Assert.Equal(2, asked.Count);
+            Assert.Equal(2, asked.Distinct().Count());
+        }
+
+        /// <summary>
+        /// The committee announced an hour's hold that counts from the block below the tip, and the hour is over. In an elector's turn this node goes over to two blocks the
+        /// committee made just now. The hold does not begin again.
+        /// </summary>
+        [Fact]
+        public async Task ABlockBelowTheTipMadeAnew_DoesNotBeginAHoldAgain()
+        {
+            var (mine, _) = await Split(3_610);
+            var root = BlockchainData.GetBlockByHeight(700)!;
+            Assert.True((await Takes(Above(mine, 840))).Taken);
+            var head = CasterMembershipStore.GetCurrent()!;
+            var hold = new CasterMembershipRecord
+            {
+                RecordSeq = head.RecordSeq + 1, EffectiveFromHeight = 702, PrevRecordHash = head.RecordHash,
+                ChangeType = VreeElection.MaintenanceHoldChangeType, HoldSeconds = 3_600, Casters = head.Casters,
+            };
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Upsert(hold.RecordSeq, hold);
+            CasterMembershipStore.InvalidateCache();
+            var stored = BlockchainData.GetBlocks().FindOne(x => x.Height == 701);
+            stored.Timestamp = TimeUtil.GetTime() - 3_700;
+            BlockchainData.GetBlocks().DeleteManySafe(x => x.Height == 701);
+            BlockchainData.GetBlocks().InsertSafe(stored);
+            Stands(3_610);
+            string Refused()
+            {
+                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: false);
+                return VreeService.AnswerSignature(702, 0).Refusal;
+            }
+            Assert.Equal("", Refused());
+            var one = Above(root, 20);
+            var two = Above(one, 10);
+            TurnOf(8);
+            await Turn(new() { [8] = new(702, two.Hash) }, new[] { one, two });
+            Assert.Equal((702, two.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal("", Refused());
         }
 
         /// <summary>
@@ -612,9 +734,9 @@ namespace VerifiedXCore.Tests
         {
             private readonly List<Seat> _seats;
             private readonly SemaphoreSlim _one = new(1);
-            private readonly Func<int, int, string, string?> _instead;
+            private readonly Func<int, int, string, string, string?> _instead;
             public readonly Dictionary<int, object?> Surveys = new();
-            public OwnSurveys(List<Seat> seats, HttpMessageHandler host, Func<int, int, string, string?> instead) : base(host) => (_seats, _instead) = (seats, instead);
+            public OwnSurveys(List<Seat> seats, HttpMessageHandler host, Func<int, int, string, string, string?> instead) : base(host) => (_seats, _instead) = (seats, instead);
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
@@ -623,7 +745,7 @@ namespace VerifiedXCore.Tests
                 var (key, address, survey) = (VreeService.LocalKey, Globals.ValidatorAddress, VreeField("_survey").GetValue(null));
                 try
                 {
-                    if (_instead(_seats.FindIndex(s => s.Address == address), seat, request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", "")) is { } answer)
+                    if (_instead(_seats.FindIndex(s => s.Address == address), seat, request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", ""), request.RequestUri.Query) is { } answer)
                         return answer.Length == 0 ? throw new HttpRequestException("no answer") : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer) };
                     var s = _seats[seat];
                     (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
@@ -648,9 +770,9 @@ namespace VerifiedXCore.Tests
         {
             var before = CasterMembershipStore.GetCurrent()!.RecordHash;
             using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
-            using var nodes = new OwnSurveys(_seats, host.CreateHandler(), (asker, seat, path) =>
+            using var nodes = new OwnSurveys(_seats, host.CreateHandler(), (asker, seat, path, query) =>
                 path == "Health" ? (up(asker, seat) ? JsonConvert.SerializeObject(new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 }) : "")
-                : path.StartsWith("GetElectionSignature/") ? (!silent.Contains(seat) ? null : sayDown == null ? "" : JsonConvert.SerializeObject(new VreeSignatureAnswer { SignerAddress = _seats[seat].Address, Refusal = "no", Down = new() { sayDown } })) : "0");
+                : path.StartsWith("GetElectionSignature/") ? (!silent.Contains(seat) ? null : sayDown == null ? "" : ReportsDown(_seats[seat], path, query, sayDown)) : "0");
             var (handler, factory, get, key, address) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet, VreeService.LocalKey, Globals.ValidatorAddress);
             (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
             try
@@ -659,6 +781,7 @@ namespace VerifiedXCore.Tests
                 {
                     Globals.LastBlock.Timestamp = TimeUtil.GetTime() - age;
                     Stands(age);
+                    if (age > from) AskedEarlier(10);
                     foreach (var pass in new[] { "survey", "tick" })
                         foreach (var i in Enumerable.Range(5, _seats.Count - 5).Where(i => !silent.Contains(i)))
                         {
@@ -671,7 +794,6 @@ namespace VerifiedXCore.Tests
                                 nodes.Surveys[i] = VreeField("_survey").GetValue(null);
                                 continue;
                             }
-                            ((System.Collections.IDictionary)VreeField("_electorViews").GetValue(null)!).Clear();
                             await VreeService.TickAsync();
                             if (CasterMembershipStore.GetCurrent()!.RecordHash != before) return age;
                         }
@@ -702,14 +824,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Twelve electors, three of them against the election, one of those in the first five of the ranking. Whomever that one answers, a committee is
-        /// ratified within a minute: a later rung when enough find it down, rung 0 when they do not agree.
+        /// ratified within a minute: a later rung when enough find it down, rung 0 when they do not agree. Either one, whoever is first, when enough find it down only by the word of the three.
         /// </summary>
         [Theory]
         [InlineData("everyone", true)]
         [InlineData("nobody", false)]
         [InlineData("all but the members of rung 0", true)]
-        [InlineData("four honest electors, and all three say it is down", true)]
-        public async Task WhomeverAMemberOfTheFirstRungAnswers_ACommitteeThatStops_IsReplaced(string answers, bool rung0)
+        [InlineData("four honest electors, and all three say it is down", null)]
+        public async Task WhomeverAMemberOfTheFirstRungAnswers_ACommitteeThatStops_IsReplaced(string answers, bool? rung0)
         {
             await NetworkThatEndsTerms(seats: 17);
             Globals.VreeRungReplaceHeight = Start;
@@ -726,7 +848,7 @@ namespace VerifiedXCore.Tests
                 sayDown: answers.StartsWith("four") ? ranked[2] : null);
             _output.WriteLine($"answers {answers}: ratified at {at}, rung {CasterMembershipStore.GetCurrent()!.Rung}");
             Assert.InRange(at ?? -1, 610, 660);
-            Assert.Equal((VreeElection.EmergencyElectionChangeType, rung0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung == 0));
+            Assert.Equal((VreeElection.EmergencyElectionChangeType, rung0 ?? CasterMembershipStore.GetCurrent()!.Rung == 0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung == 0));
         }
     }
 }

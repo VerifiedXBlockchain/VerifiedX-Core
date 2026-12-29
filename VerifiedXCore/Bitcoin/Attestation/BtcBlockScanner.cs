@@ -107,6 +107,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var overlay = new Dictionary<string, VaultCoinStatus>(StringComparer.Ordinal);
             var effects = new List<BtcCoinEffect>();
             var events = new List<BtcReportEvent>();
+            var coins = new List<int>(); // the vault coins each of them writes
 
             // Transactions at or before afterPosition belong to parts already mined. They are skipped whole, as the
             // verifier does: anything of theirs that is still unrecorded (a vault created since) is a backfill later.
@@ -126,14 +127,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         Position = position, Txid = txids[position], Spends = effects.Skip(first).Select(e => e.Outpoint).ToList(),
                         Branch = levels == null ? null : BtcMerkle.BranchFrom(levels, position),
                     });
+                    coins.Add(effects.Count - first);
                     continue;
                 }
                 var isCoinbase = position == 0 && tx.IsCoinBase;
                 var spends = isCoinbase ? new List<string>() : tx.Inputs.Select(i => BtcAttestStore.OutpointKey(i.PrevOut.Hash.ToString(), i.PrevOut.N)).ToList();
                 var outputs = tx.Outputs.Select((o, i) => ((long)i, o.ScriptPubKey.ToHex().ToLowerInvariant(), o.Value.Satoshi)).ToList();
 
-                if (BtcReportVerifier.DeriveEffects(txids[position], isCoinbase, spends, outputs, blockHeight, scopedVault, overlay, effects, db) == 0)
-                    continue;
+                var written = BtcReportVerifier.DeriveEffects(txids[position], isCoinbase, spends, outputs, blockHeight, scopedVault, overlay, effects, db);
+                if (written == 0) continue;
+                coins.Add(written);
                 events.Add(new BtcReportEvent { Position = position, TxHex = BtcTxInclusion.ToStrippedHex(tx), Branch = levels == null ? null : BtcMerkle.BranchFrom(levels, position) });
             }
             if (events.Count == 0)
@@ -164,19 +167,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return part;
             }
 
-            // Greedy split in block order: a part takes events until the next one would pass the budget. The part's length
-            // is kept as a running sum (its text without events, each event's text, a comma between two): the whole part
+            // Greedy split in block order: a part takes events until the next one would pass a budget, of text or of vault coins.
+            // The part's length is kept as a running sum (its text without events, each event's text, a comma between two): the whole part
             // was serialised again after every event, about 40 MB of text for one full part (fourth review, round 9).
             // Only the first maxParts parts are built: the planner signs the first, and the rest wait for it to be mined.
             var current = NewPart(first: true);
             var length = current.ToCanonicalJson().Length;
             var lengths = new List<int>();
             var stoppedEarly = false;
-            foreach (var ev in events)
+            var coinsHeld = 0;
+            foreach (var (ev, written) in events.Zip(coins))
             {
                 var eventLength = BtcReport.CanonicalLength(ev);
                 var withIt = length + eventLength + (current.Events.Count > 0 ? 1 : 0);
-                if (current.Events.Count > 0 && (withIt > BtcAttestRules.PartTextBudget || current.Events.Count + 1 > BtcAttestRules.MaxEventsPerReport))
+                if (current.Events.Count > 0 && (withIt > BtcAttestRules.PartTextBudget || coinsHeld + written > BtcAttestRules.PartCoinBudget || current.Events.Count + 1 > BtcAttestRules.MaxEventsPerReport))
                 {
                     result.Add(current);
                     lengths.Add(length);
@@ -184,9 +188,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     current = NewPart(first: false);
                     length = current.ToCanonicalJson().Length;
                     withIt = length + eventLength;
+                    coinsHeld = 0;
                 }
                 current.Events.Add(ev);
                 length = withIt;
+                coinsHeld += written;
             }
             if (!stoppedEarly) { result.Add(current); lengths.Add(length); }
             // The running sum is the text's length exactly; checked once a part. Should it ever not be, the parts are made
@@ -194,7 +200,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (result.Where((part, i) => part.ToCanonicalJson().Length != lengths[i]).Any())
             {
                 VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Report parts of block {blockHeight}: the running length was not exact; split the slow way.", "BtcBlockScanner.Build");
-                result = SplitSlowly(events, NewPart);
+                result = SplitSlowly(events, NewPart, coins);
                 stoppedEarly = result.Count > maxParts;
                 if (stoppedEarly) result = result.Take(maxParts).ToList();
             }
@@ -207,16 +213,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return result;
         }
 
-        /// <summary>The greedy split as it was first written: the part serialised again after every event.</summary>
-        internal static List<BtcReport> SplitSlowly(List<BtcReportEvent> events, Func<bool, BtcReport> newPart)
+        /// <summary>The greedy split as it was first written: the part serialised again after every event. Without <paramref name="coins"/>, by text and events alone.</summary>
+        internal static List<BtcReport> SplitSlowly(List<BtcReportEvent> events, Func<bool, BtcReport> newPart, IReadOnlyList<int>? coins = null)
         {
             var result = new List<BtcReport>();
             var current = newPart(true);
-            foreach (var ev in events)
+            var coinsHeld = 0;
+            for (var i = 0; i < events.Count; i++)
             {
+                var ev = events[i];
                 current.Events.Add(ev);
-                if (current.Events.Count > 1 && (current.ToCanonicalJson().Length > BtcAttestRules.PartTextBudget || current.Events.Count > BtcAttestRules.MaxEventsPerReport))
+                coinsHeld += coins?[i] ?? 0;
+                if (current.Events.Count > 1 && (current.ToCanonicalJson().Length > BtcAttestRules.PartTextBudget || coinsHeld > BtcAttestRules.PartCoinBudget || current.Events.Count > BtcAttestRules.MaxEventsPerReport))
                 {
+                    coinsHeld = coins?[i] ?? 0;
                     current.Events.RemoveAt(current.Events.Count - 1);
                     result.Add(current);
                     current = newPart(false);

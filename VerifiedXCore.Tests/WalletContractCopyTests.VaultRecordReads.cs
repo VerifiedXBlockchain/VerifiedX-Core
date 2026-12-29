@@ -1,0 +1,232 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// What the passes and look-ups over the wallet's vault records hold of the store at once: some of its pages, however many records there are
+    /// and however many withdrawals each keeps.
+    /// </summary>
+    public partial class WalletContractCopyTests
+    {
+        /// <summary>As many past withdrawals as a record keeps, with texts of the usual length.</summary>
+        private static List<VBTCWithdrawalHistory> FullHistory(string uid) => Enumerable.Range(0, VBTCContractV2.MaxWithdrawalHistory).Select(n => new VBTCWithdrawalHistory
+        {
+            RequestHash = $"{n:x8}" + new string('a', 56), CompletionHash = $"{n:x8}" + new string('b', 56), BTCTransactionHash = $"{n:x8}" + new string('c', 56),
+            BTCDestination = "tb1p" + new string('d', 58), Amount = 0.0001M * n, RequestTime = 1_700_000_000 + n, CompletionTime = 1_700_000_600 + n, FeeRate = 5,
+        }).ToList();
+
+        private static string RecordKey(int n) => $"{n:x8}" + new string('5', 56);
+
+        /// <summary>Vaults of this wallet as the chain has them, each with its record and a full history of withdrawals.</summary>
+        private void VaultsWithFullHistories(List<string> uids, int count)
+        {
+            while (uids.Count < count)
+            {
+                var uid = NewUid();
+                var body = VbtcTestContracts.VaultContractData(uid, _owner, "tb1qfixture", snapshot: Holders);
+                State(uid, body);
+                var scMain = SmartContractMain.GenerateSmartContractInMemory(body);
+                SmartContractMain.SmartContractData.SaveSmartContract(scMain, null);
+                var record = SavedByAnEarlierBuild(uid, scMain, _owner);
+                (record.WithdrawalHistory, record.DKGProof, record.FrostGroupPublicKey) = (FullHistory(uid), null!, RecordKey(uids.Count));
+                VBTCContractV2.GetDb().Update(record);
+                uids.Add(uid);
+            }
+        }
+
+        /// <summary>The memory pages a store has had to make since it was opened: as many as it held at once, in steps of up to 1,000.</summary>
+        private static int PagesMade(LiteDatabase store) => store.GetCollection("$database").FindAll().Single()["cache"]["extendPages"].AsInt32;
+
+        [Theory]
+        [InlineData("a record that is there")]
+        [InlineData("no record")]
+        [InlineData("a change of a record")]
+        [InlineData("the backfill")]
+        [InlineData("the catch-up")]
+        [InlineData("the clean-up of key shares")]
+        [InlineData("a restore")]
+        public async Task ReadsOfTheVaultRecords_HoldNoMoreOfTheStore_WhenThereAreFourTimesAsMany(string pass)
+        {
+            var (synced, most) = (Globals.IsChainSynced, WalletContractWork.MostWaiting);
+            try
+            {
+                LocalOwner();
+                Globals.IsChainSynced = true;
+                Globals.LastBlock = new Block { Height = 100, Timestamp = TimeUtil.GetTime() };
+                var uids = new List<string>();
+                async Task<int> Held(int records)
+                {
+                    VaultsWithFullHistories(uids, records);
+                    if (pass == "a restore") await StateSnapshotService.UpdateCycleAsync(100 + records, "tip" + records);
+                    OpenStoresAgain();
+                    for (var run = 0; run < 2; run++) await Run(records);
+                    Assert.Equal(records, VBTCContractV2.GetDb().Count());
+                    return PagesMade(DbContext.DB_vBTC) + (pass == "a restore" ? PagesMade(DbContext.DB_Snapshot) : 0);
+                }
+                async Task Run(int records)
+                {
+                    switch (pass)
+                    {
+                        case "a record that is there":
+                            Assert.Equal(VBTCContractV2.MaxWithdrawalHistory, VBTCContractV2.GetContract(uids[^1])!.WithdrawalHistory.Count);
+                            break;
+                        case "no record":
+                            Assert.Null(VBTCContractV2.GetContract(NewUid()));
+                            break;
+                        case "a change of a record":
+                            Assert.True(VBTCContractV2.SetVaultFieldsFrom(uids[^1], new TokenizationV2Feature { DepositAddress = "tb1qother", ValidatorAddressesSnapshot = Holders.ToList() }));
+                            Assert.False(VBTCContractV2.DeleteContractIfItHoldsNoNodeData(uids[^1])); // its withdrawals are this node's own
+                            VBTCContractV2.DeleteContract(NewUid());
+                            break;
+                        case "the backfill":
+                            await VBTCService.BackfillLocalVBTCContracts();
+                            break;
+                        case "the catch-up":
+                            await CatchUp(uids);
+                            break;
+                        case "the clean-up of key shares":
+                            var shares = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+                            shares.DeleteAll();
+                            void File(string uid, string key) => shares.Insert(new FrostValidatorKeyStore
+                            {
+                                SmartContractUID = uid, ValidatorAddress = _owner, KeyPackage = "share", GroupPublicKey = "02" + key,
+                                CreatedTimestamp = TimeUtil.GetTime() - (FrostKeyBackupService.AbandonedShareDays + 1) * 24L * 3600,
+                            });
+                            File("abandoned:1", new string('9', 64));
+                            File("of-the-last-record:1", RecordKey(records - 1)); // that key is in the wallet's last record only
+                            Assert.Equal(1, await FrostKeyBackupService.DeleteAbandonedKeyPackagesAsync(TimeUtil.GetTime(), askAgainMs: 20));
+                            Assert.Equal("of-the-last-record:1", Assert.Single(shares.FindAll()).SmartContractUID);
+                            break;
+                        default:
+                            BlockRollbackUtility.WipeChainDerivedState();
+                            Assert.Equal(0, VBTCContractV2.GetDb().Count());
+                            Assert.True(StateSnapshotService.RestoreSlotToLive(StateSnapshotService.GetSlots().Single(s => s.Height == 100 + records).SlotId));
+                            break;
+                    }
+                }
+
+                var (few, many) = (await Held(24), await Held(96));
+
+                _out.WriteLine($"{pass}: {few} pages over 24 records, {many} over 96");
+                // The same for both: a pass over one record at a time settles below 2,000 in a store, and 96 of the records take 5,000.
+                Assert.All(new[] { few, many }, held => Assert.True(held <= 2_000 * (pass == "a restore" ? 2 : 1), $"{few} pages over 24 records, {many} over 96"));
+            }
+            finally { (Globals.IsChainSynced, WalletContractWork.MostWaiting) = (synced, most); }
+        }
+
+        /// <summary>The wallet brought in line with the state for contracts whose own work found no room: each is sent here in a block while the queue is full.</summary>
+        private async Task CatchUp(IEnumerable<string> uids)
+        {
+            var hold = new SemaphoreSlim(0);
+            var prior = WalletContractWork.MostWaiting;
+            try
+            {
+                using (WalletContractWork.BeginBlock()) await WalletContractWork.RunAsync("x", () => hold.WaitAsync(TimeSpan.FromSeconds(60)));
+                WalletContractWork.MostWaiting = 0;
+                foreach (var uid in uids)
+                    await BlockTransactionValidatorService.ProcessIncomingTransactions(Transfer(_owner, uid, SmartContractStateTrei.GetSmartContractState(uid)!.ContractData), new Account { Address = _owner }, 500);
+            }
+            finally
+            {
+                WalletContractWork.MostWaiting = prior;
+                hold.Release();
+                await Task.WhenAny(WalletContractWork.RunAsync("", () => Task.CompletedTask), Task.Delay(TimeSpan.FromMinutes(2)));
+            }
+            for (var i = 0; i < 2_400 && WalletContractWork.RunningForTests; i++) await Task.Delay(50);
+            Assert.False(WalletContractWork.RunningForTests);
+        }
+
+        /// <summary>
+        /// A look-up gives the record the store's own query by the contract's id gives, over more records than one page of ids, also where two have
+        /// the same id (the first), and by the store's comparison. A change or a delete by the contract's id reaches what it did.
+        /// </summary>
+        [Fact]
+        public void ALookUpByContractId_GivesTheStoresFirstRecordOfIt()
+        {
+            var uids = Enumerable.Range(0, 150).Select(n => n % 40 == 7 ? "seven:1" : $"Vault{n:D3}:1").ToList();
+            foreach (var uid in uids) VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, DepositAddress = "tb1qfixture", ValidatorAddressesSnapshot = new() });
+            VBTCContractV2.GetDb().Delete(8L);                               // the first of "seven:1": the next one is the first now
+            foreach (var uid in uids.Distinct().Concat(new[] { "SEVEN:1", "vault149:1", "vault", "none:1", "" }))
+            {
+                var first = VBTCContractV2.GetDb().FindOne(x => x.SmartContractUID == uid);
+                var given = VBTCContractV2.GetContract(uid);
+                Assert.Equal((first?.Id, first?.SmartContractUID), (given?.Id, given?.SmartContractUID));
+            }
+            Assert.Equal(48L, VBTCContractV2.GetContract("seven:1")!.Id);
+            Assert.Equal(150L, VBTCContractV2.GetContract("Vault149:1")!.Id);
+
+            VBTCContractV2.UpdateBalance("seven:1", 2M);
+            VBTCContractV2.SaveContract(new VBTCContractV2 { SmartContractUID = "Vault000:1", Id = 1, Balance = 3M }); // there already: written over
+            Assert.Equal(149, VBTCContractV2.GetDb().Count());
+            Assert.Equal(new[] { (1L, 3M), (48L, 2M) }, VBTCContractV2.GetDb().FindAll().Where(r => r.Balance != 0).Select(r => (r.Id, r.Balance)));
+
+            VBTCContractV2.AddWithdrawalRecord("seven:1", new VBTCWithdrawalHistory { RequestHash = "r" });
+            Assert.True(VBTCContractV2.SetVaultFieldsFrom("seven:1", new TokenizationV2Feature { DepositAddress = "tb1qchain" }));
+            Assert.Equal(new[] { 48L, 88L, 128L }, VBTCContractV2.GetDb().FindAll().Where(r => r.DepositAddress == "tb1qchain").Select(r => r.Id));
+            Assert.True(VBTCContractV2.DeleteContractIfItHoldsNoNodeData("seven:1")); // all but the one with a withdrawal
+            Assert.Equal(48L, Assert.Single(VBTCContractV2.GetDb().FindAll(), r => r.SmartContractUID == "seven:1").Id);
+            VBTCContractV2.DeleteContract("seven:1");
+            Assert.Null(VBTCContractV2.GetContract("seven:1"));
+            Assert.Equal(146, VBTCContractV2.GetDb().Count());
+        }
+
+        /// <summary>A change by contract id is one write over all of its records, also the later ones: where one can't be written, none is, and the next look finds them all as they were.</summary>
+        [Fact]
+        public void AChangeByContractId_IsWrittenToAllOfItsRecords_OrToNone()
+        {
+            foreach (var deposit in new[] { "tb1qone", "tb1qtwo" })
+                VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = "two:1", DepositAddress = deposit, ValidatorAddressesSnapshot = new() });
+            string[] Deposits() => VBTCContractV2.GetDb().FindAll().Select(r => r.DepositAddress).ToArray();
+            var chain = new TokenizationV2Feature { DepositAddress = "tb1qchain" };
+
+            VBTCContractV2.GetDb().EnsureIndex("only_one", "$.DepositAddress", unique: true); // so the second write fails
+            Assert.False(VBTCContractV2.SetVaultFieldsFrom("two:1", chain));
+            Assert.Equal(new[] { "tb1qone", "tb1qtwo" }, Deposits());
+
+            VBTCContractV2.GetDb().DropIndex("only_one");
+            Assert.True(VBTCContractV2.SetVaultFieldsFrom("two:1", chain));
+            Assert.Equal(new[] { "tb1qchain", "tb1qchain" }, Deposits());
+        }
+
+        /// <summary>While two records keep changing their store ids with each other, a look-up gives no other vault's.</summary>
+        [Fact]
+        public async Task ALookUpWhileRecordsAreReplaced_GivesNoOtherVaultsRecord()
+        {
+            var db = VBTCContractV2.GetDb();
+            void Put(bool turned)
+            {
+                Assert.True(DbContext.DB_vBTC.BeginTrans());
+                db.Upsert(new VBTCContractV2 { Id = 1, SmartContractUID = turned ? "b:1" : "a:1" });
+                db.Upsert(new VBTCContractV2 { Id = 2, SmartContractUID = turned ? "a:1" : "b:1" });
+                Assert.True(DbContext.DB_vBTC.Commit());
+            }
+            Put(false);
+            using var stop = new CancellationTokenSource();
+            var turning = Task.Run(() => { for (var n = 1; !stop.IsCancellationRequested; n++) Put(n % 2 == 1); });
+            var found = 0;
+            for (var n = 0; n < 2_000; n++)
+                if (VBTCContractV2.GetContract("a:1") is { } record)
+                {
+                    Assert.Equal("a:1", record.SmartContractUID);
+                    found++;
+                }
+            stop.Cancel();
+            await turning;
+            Assert.True(found > 1_800, $"{found}");
+        }
+    }
+}

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -92,6 +93,67 @@ namespace VerifiedXCore.Tests
 
             Assert.Same(tip, Globals.LastBlock);
             Assert.Equal(0M, Received());
+        }
+
+        private static LiteDB.ILiteCollection<LiteDB.BsonDocument> Rows() => DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS);
+
+        /// <summary>
+        /// The same for a stored block whose hash is empty, missing or no text, and for one with more than a hundred blocks stored
+        /// after it: what counts is that there is a block at the height. The store keeps the rows it had.
+        /// </summary>
+        [Theory]
+        [InlineData("held")]
+        [InlineData("empty")]
+        [InlineData("missing")]
+        [InlineData("number")]
+        [InlineData("under a hundred others")]
+        public async Task ABlockAlreadyStoredAtItsHeight_IsRefused_WhateverItsRowSays_AndTheStoreStaysAsItWas(string how)
+        {
+            await Start();
+            var block = NextBlock(null, null, Transfer());
+            BlockchainData.GetBlocks().Insert(Relayed(block));
+            var row = Rows().FindOne(DbQuery.EQ("Height", block.Height));
+            if (how == "empty") row["Hash"] = "";
+            if (how == "missing") row.Remove("Hash");
+            if (how == "number") row["Hash"] = 610;
+            Assert.True(Rows().Update(row));
+            if (how == "under a hundred others")
+                for (var i = 1; i <= 101; i++) BlockchainData.GetBlocks().Insert(new Block { Height = block.Height + i, Hash = $"above-{i}", Transactions = new List<VfxTx>() });
+            var (tip, stored) = (Globals.LastBlock, Rows().FindAll().Select(r => r.ToString()).ToList());
+
+            var refused = await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => BlockchainData.AddBlock(Relayed(block)));
+            Assert.StartsWith($"block {block.Height} was not stored: ", refused.Message);
+            if (how is "held" or "under a hundred others") Assert.Contains($"the store already holds block {block.Hash} at this height", refused.Message);
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+
+            Assert.Same(tip, Globals.LastBlock);
+            Assert.Equal(stored, Rows().FindAll().Select(r => r.ToString()));
+            Assert.Equal(0M, Received());
+        }
+
+        /// <summary>
+        /// A block after full ones is stored without reading any of them whole: that there is none at its height yet is asked of the index.
+        /// </summary>
+        [Fact]
+        public async Task ABlockAfterFullOnes_IsStoredWithoutReadingAWholeBlock()
+        {
+            await Start();
+            var before = Tip;
+            for (var i = 1; i <= 5; i++)
+                BlockchainData.GetBlocks().Insert(new Block
+                {
+                    Height = before - i, Hash = $"full-{i}", Validator = "v", ChainRefId = "c",
+                    Transactions = Enumerable.Range(0, 1_000).Select(t => new VfxTx { Hash = $"t{t}", FromAddress = "a", ToAddress = "b", Amount = 1, Data = new string('x', 500) }).ToList(),
+                });
+            var reads = BridgeStoreReads.OpenBlocks();
+            var block = NextBlock(null, null, Transfer());
+
+            // Validation stores it with this call; the seats' notices, told beside a block's apply, are not part of it.
+            var made = await reads.DuringAsync(() => BlockchainData.AddBlock(Relayed(block)));
+            Assert.Equal(block.Height, Tip);
+            Assert.Equal(block.Hash, BlockchainData.StoredBlockHashAt(block.Height));
+            Assert.Empty(made.Where(r => r.Records > 0 && r.Fields == "$").Select(r => r.ToString()));
+            Assert.Contains(made, r => r.Mode.StartsWith("INDEX SEEK(Height", StringComparison.Ordinal));
         }
     }
 }

@@ -16,8 +16,8 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A node with no arrival times of its own for a stall (it restarted, or was not following the chain while one peer
     /// reported a height far past it) reads the stall from block times alone, which three producers in a row can stamp short.
-    /// That reading is undecided, never "never opened": a lone text is kept in its elector's share of the store, holding no
-    /// room of its own, and its second text pairs. A node with its own arrival times reads as before. Each elector keeps at
+    /// That reading is undecided, never "never opened": a lone text is kept apart from the decided ones, in its elector's own
+    /// share, and its second text pairs. A node with its own arrival times reads as before. Each elector keeps at
     /// most <see cref="EvidenceWatcher.MaxElectionRungsPerElector"/> rungs of an epoch; past that its texts are compared but
     /// not kept.
     /// </summary>
@@ -201,14 +201,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A restarted node (no arrival times) takes, through casters' probes, lone rung-0 texts of four electors for every
-        /// block the chain moved through: each reading is undecided and kept, but holds no room, so the store stays at its
-        /// least size, each filler giving way to the others. Another elector's two texts for the epoch that did open (the
-        /// blocks read a two-hour stall) still pair. On a node with its own arrival times none of the fillers' texts is kept.
+        /// block the chain moved through: each reading is undecided and kept, in its elector's share and no more, and none among
+        /// the decided texts. Another elector's two texts for the epoch that did open (the blocks read a two-hour stall) still
+        /// pair. On a node with its own arrival times none of the fillers' texts is kept.
         /// </summary>
         [Fact]
         public async Task UndecidedLoneTexts_DoNotGrowTheStore_AndKeepNoPairOut()
         {
-            const int heights = 60, floor = 32;
+            const int share = EvidenceWatcher.MaxUndecidedTextsPerSigner, heights = share + 6, floor = 32;
             EvidenceWatcher.ElectionTextsFloorForTests = floor;
             var restore = SchemeTwo();
             try
@@ -233,11 +233,11 @@ namespace VerifiedXCore.Tests
 
                     VreeElection.ForgetArrivalsFrom(0);   // as at a start
                     await Flood();
-                    Assert.Equal(floor, ElectionTexts().Count);
-                    Assert.All(fillers, f => Assert.Equal(floor / fillers.Length, ElectionTextsOf(f)));
+                    Assert.All(fillers, f => Assert.Equal(share, ElectionTextsOf(f)));
+                    Assert.Equal((0, share * fillers.Length), EvidenceWatcher.ElectionTextsCountedForTests());
 
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
-                    Assert.Equal(1, ElectionTextsOf(culprit));
+                    Assert.Equal((1, share * fillers.Length), EvidenceWatcher.ElectionTextsCountedForTests());
                     await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
                 });
                 var (ok, why) = await Verify(Sent(Signers[0], JObject.Parse(PairOf(culprit, stall, 1).Evidence)), Tip + 1);
@@ -384,21 +384,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// On a node with no arrival times (every reading undecided), an elector keeps a text at the oldest epoch, then fills
-        /// the store's least size with its own lone texts for later blocks: past it they are not kept, so its first stays.
-        /// Honest electors' texts then take the places of the elector's most recently kept, and its first text's conflict pairs.
+        /// On a node with no arrival times (every reading undecided), an elector fills its share: a text at the oldest epoch, then
+        /// one for each later block. Honest electors' texts take none of its places, though it holds the most, and its first text's
+        /// conflict pairs. Its text for a still later block then takes the place of its oldest epoch's.
         /// </summary>
         [Fact]
-        public async Task AnElectorsFloodOfItsOwnUndecidedTexts_NeverPushesOutOneItKeptBefore()
+        public async Task AnElectorsShareOfUndecidedTexts_IsItsOwn_AndItsOldestEpochGivesWay()
         {
-            const int floor = 16;
-            EvidenceWatcher.ElectionTextsFloorForTests = floor;
+            const int share = EvidenceWatcher.MaxUndecidedTextsPerSigner;
+            EvidenceWatcher.ElectionTextsFloorForTests = 16;
             var restore = SchemeTwo();
             try
             {
                 await StartTheChain(3);
                 var start = Tip;
-                await Craft(Ordinary(60));
+                await Craft(Ordinary(share + 30));
                 EvidenceWatcher.ForgetForTests();
                 ElectionsFrom(start + 10);
                 var first = start + 12;
@@ -408,19 +408,20 @@ namespace VerifiedXCore.Tests
                 {
                     VreeElection.ForgetArrivalsFrom(0);   // as at a start
                     await Probe(SignedBy(Passing(first, 1, 0), culprit));
-                    for (var effective = first + 1; effective <= first + 2 * floor; effective++) await Probe(SignedBy(RungOf(effective, 0), culprit));
-                    Assert.Equal(floor, ElectionTextsOf(culprit));
-                    Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == first);
+                    for (var effective = first + 1; effective < first + share; effective++) await Probe(SignedBy(RungOf(effective, 0), culprit));
+                    Assert.Equal(share, ElectionTextsOf(culprit));
 
                     foreach (var h in honest)
                         for (var i = 0; i < 3; i++) await Probe(SignedBy(RungOf(first + 40 + i, 0), h));
                     Assert.Equal(6, honest.Sum(ElectionTextsOf));
-                    Assert.Equal(floor - 6, ElectionTextsOf(culprit));
-                    Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == first);
-                    Assert.Equal(Enumerable.Range(0, floor - 6).Select(i => first + i), ElectionTexts(culprit).Select(x => x.EffectiveFromHeight).OrderBy(x => x));
+                    Assert.Equal(Enumerable.Range(0, share).Select(i => first + i), ElectionTexts(culprit).Select(x => x.EffectiveFromHeight).OrderBy(x => x));
                     await Probe(SignedBy(Passing(first, 1, 1), culprit));
+                    PairOf(culprit, first - 1, 1);
+
+                    await Probe(SignedBy(RungOf(first + share, 0), culprit));
+                    Assert.Equal(Enumerable.Range(1, share).Select(i => first + i), ElectionTexts(culprit).Select(x => x.EffectiveFromHeight).OrderBy(x => x));
+                    Assert.Equal(6, honest.Sum(ElectionTextsOf));
                 });
-                PairOf(culprit, first - 1, 1);
             }
             finally { EvidenceWatcher.ElectionTextsFloorForTests = null; restore(); }
         }
@@ -511,32 +512,31 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A text kept by a version before the arrival sequence has no KeptAt field. The store opens with it after a restart (no
-        /// migration), reads it as null, and counts it as kept earliest: the elector's later texts, though for older epochs, give
-        /// way to honest ones first, and the old text's conflict pairs.
+        /// A decided text kept by a version before the arrival sequence has no KeptAt field. The store opens with it after a restart
+        /// (no migration), reads it as null, and counts it as kept earliest: in a full store the elector's later texts give way to
+        /// honest ones first, and the old text's conflict pairs.
         /// </summary>
         [Fact]
         public async Task ARowKeptBeforeTheArrivalSequence_OpensWithoutAMigration_AndCountsAsKeptEarliest()
         {
-            const int floor = 8;
-            EvidenceWatcher.ElectionTextsFloorForTests = floor;
+            const int total = 8;
+            EvidenceWatcher.MaxElectionTextsForTests = total;
             var restore = SchemeTwo();
             try
             {
                 await StartTheChain(3);
                 var start = Tip;
-                await Craft(Ordinary(40));
+                await Craft(Ordinary(16).Concat(Stall).Concat(Ordinary(4)));
                 EvidenceWatcher.ForgetForTests();
+                var stall = Tip - 6;
                 ElectionsFrom(start + 10);
-                var old = start + 12;
                 var (culprit, honest) = (Signers[1], Signers[2]);
                 await AsValidator(Signers[0], async () =>
                 {
-                    VreeElection.ForgetArrivalsFrom(0);
-                    await Probe(SignedBy(Passing(old, 1, 0), culprit));
+                    await Probe(SignedBy(Passing(stall + 1, 30, 0), culprit));
                     var raw = DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection);
                     var doc = Assert.Single(raw.FindAll().ToList());
-                    Assert.True(doc.Remove("KeptAt"));   // as an earlier version wrote it
+                    foreach (var field in new[] { "KeptAt", "RecordSeq", "Rotation", "Electors" }) Assert.True(doc.Remove(field));   // as an earlier version wrote it
                     Assert.True(raw.Update(doc));
                 });
                 EvidenceWatcher.ForgetForTests();
@@ -544,32 +544,30 @@ namespace VerifiedXCore.Tests
                 DbContext.Initialize();
                 await AsValidator(Signers[0], async () =>
                 {
-                    VreeElection.ForgetArrivalsFrom(0);   // as at a start
                     Assert.Null(Assert.Single(ElectionTexts(culprit)).KeptAt);
-                    for (var e = old + 1; e < old + floor; e++) await Probe(SignedBy(RungOf(e, 0), culprit));
-                    Assert.Equal(floor, ElectionTextsOf(culprit));
-                    for (var i = 0; i < 3; i++) await Probe(SignedBy(RungOf(old + 20 + i, 0), honest));
+                    for (var rung = 1; rung < total; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), culprit));
+                    Assert.Equal(total, ElectionTextsOf(culprit));
+                    for (var rung = 1; rung < 4; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), honest));
                     Assert.Equal(3, ElectionTextsOf(honest));
-                    Assert.Equal(floor - 3, ElectionTextsOf(culprit));
-                    Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == old && x.KeptAt == null);
-                    await Probe(SignedBy(Passing(old, 1, 1), culprit));
+                    Assert.Equal(total - 3, ElectionTextsOf(culprit));
+                    Assert.Contains(ElectionTexts(culprit), x => x.Rung == 30 && x.KeptAt == null);
+                    await Probe(SignedBy(Passing(stall + 1, 30, 1), culprit));
                 });
-                PairOf(culprit, old - 1, 1);
+                PairOf(culprit, stall, 30);
             }
-            finally { EvidenceWatcher.ElectionTextsFloorForTests = null; restore(); }
+            finally { EvidenceWatcher.MaxElectionTextsForTests = null; restore(); }
         }
+
         /// <summary>
-        /// A restarted node (arrival times cleared as startup clears them). An elector fills the store's least size with lone
-        /// texts for blocks the chain moved through, each undecided and holding no room, then double-signs in an election whose
-        /// stall the blocks read as opened (a six-and-a-half-minute stall, whose room is below the least size, so the store stays
-        /// full). Its decided first text takes the place of its own newest undecided text; an honest elector's text and a
-        /// colluder's then come between its two texts, and the second still pairs. A further undecided text of its own takes
-        /// nothing's place.
+        /// A restarted node (arrival times cleared as startup clears them). An elector sends as many lone texts for blocks the
+        /// chain moved through as the store's least size, each undecided: its share is kept. It then double-signs in an election
+        /// whose stall the blocks read as opened (six and a half minutes). Its decided first text is kept apart from them, taking
+        /// no place of theirs; an honest elector's text and a colluder's then come between its two texts, and the second pairs.
         /// </summary>
         [Fact]
         public async Task AFillerThatThenDoubleSignsInAnOpenedElection_IsPairedOnARestartedNode()
         {
-            const int floor = 256, blocks = 64, rungs = floor / blocks;
+            const int floor = 256, blocks = 64, rungs = floor / blocks, share = EvidenceWatcher.MaxUndecidedTextsPerSigner;
             EvidenceWatcher.ElectionTextsFloorForTests = floor;
             var restore = SchemeTwo();
             try
@@ -588,21 +586,16 @@ namespace VerifiedXCore.Tests
                 {
                     for (var effective = start + 12; effective < start + 12 + blocks; effective++)
                         for (var rung = 0; rung < rungs; rung++) await Probe(SignedBy(Passing(effective, rung, 0), culprit));
-                    Assert.Equal(floor, ElectionTextsOf(culprit));
-                    Assert.Equal(floor, ElectionTexts().Count);
-
-                    // Its roomless text takes no place of its own.
-                    await Probe(SignedBy(RungOf(start + 12 + blocks, 0), culprit));
-                    Assert.DoesNotContain(ElectionTexts(culprit), x => x.EffectiveFromHeight == start + 12 + blocks);
+                    Assert.Equal((0, share), EvidenceWatcher.ElectionTextsCountedForTests());
+                    Assert.Equal(start + 12 + blocks - share / rungs, ElectionTexts(culprit).Min(x => x.EffectiveFromHeight));   // its newest epochs
 
                     Assert.Null(VreeElection.NeverOpenedRefusal(Passing(stall + 1, 1, 0), out _, out var undecided));
                     Assert.False(undecided);
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == stall + 1);
-                    Assert.Equal(floor, ElectionTexts().Count);
+                    Assert.Equal((1, share), EvidenceWatcher.ElectionTextsCountedForTests());
 
-                    // Traffic between its two texts: an honest elector's text in the same election, and a colluder's undecided
-                    // one. The culprit, holding the most, gives up undecided texts of its own, never its decided first.
+                    // Traffic between its two texts: an honest elector's text in the same election, and a colluder's undecided one.
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), Signers[2]));
                     await Probe(SignedBy(RungOf(start + 13 + blocks, 0), Signers[3]));
                     Assert.Equal(1, ElectionTextsOf(Signers[2]));
@@ -661,10 +654,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The cost of an elector's text at its cap: the rung that gives way is found in the store's count (by signer and
-        /// epoch), not by reading the signer's rows. With 4,032 rows of one elector held, one text at its cap reads none of them whole.
+        /// epoch), not by reading the signer's rows. With 4,032 more decided rows of one elector held, or every elector's share of
+        /// undecided ones full, one text at its cap reads none of them whole.
         /// </summary>
-        [Fact]
-        public async Task AnElectorsTextAtItsCap_ReadsNoneOfItsRowsWhole()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnElectorsTextAtItsCap_ReadsNoneOfItsRowsWhole(bool undecided)
         {
             const int cap = EvidenceWatcher.MaxElectionRungsPerElector, otherEpochs = 62;
             var restore = SchemeTwo();
@@ -679,35 +675,37 @@ namespace VerifiedXCore.Tests
                 var elector = Signers[1];
                 await AsValidator(Signers[0], async () =>
                 {
-                    for (var rung = 1; rung <= cap; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), elector));
+                    var effective = undecided ? stall - 3 : stall + 1;
+                    if (undecided) StartupService.SetLastBlock();   // as at a start: a text for a block the chain moved through is undecided
+                    for (var rung = 1; rung <= cap; rung++) await Probe(SignedBy(Passing(effective, rung, 0), elector));
                     var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
                     var held = ElectionTexts(elector).First();
                     for (var i = 0; i < otherEpochs * cap; i++)
                         store.Insert(new EvidenceWatcher.WatchedElection
                         {
-                            Key = $"cost|{i}", Signer = elector.Address, EffectiveFromHeight = held.EffectiveFromHeight, Record = held.Record, Signature = held.Signature,
-                            Payload = held.Payload, Rung = i % cap, Judged = true, Epoch = Hash(900 + i / cap), EpochCap = 0, KeptAt = i,
+                            Key = $"cost|{i}", Signer = undecided ? $"xOther{i / cap}" : elector.Address, EffectiveFromHeight = held.EffectiveFromHeight, Record = held.Record, Signature = held.Signature,
+                            Payload = held.Payload, Rung = i % cap, Judged = true, Epoch = Hash(900 + i / cap), EpochCap = 0, KeptAt = i, Undecided = undecided, RecordSeq = held.RecordSeq,
                         });
                     EvidenceWatcher.ForgetForTests();
                     EvidenceWatcher.ElectionEpochRoomForTests(held.Epoch);   // the store counted again, as once a process
-                    var rows = ElectionTextsOf(elector);
-                    Assert.Equal((otherEpochs + 1) * cap, rows);
+                    var rows = (otherEpochs + 1) * cap;
+                    Assert.Equal(undecided ? (0, rows) : (rows, 0), EvidenceWatcher.ElectionTextsCountedForTests());
 
                     var before = EvidenceWatcher.ElectionRowsReadForTests;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
-                    await Probe(SignedBy(Passing(stall + 1, 0, 0), elector));
+                    await Probe(SignedBy(Passing(effective, 0, 0), elector));
                     clock.Stop();
-                    Assert.Contains(ElectionTexts(elector), x => x.Rung == 0 && x.EffectiveFromHeight == stall + 1);
+                    Assert.Contains(ElectionTexts(elector), x => x.Rung == 0 && x.EffectiveFromHeight == effective);
+                    Assert.DoesNotContain(ElectionTexts(elector), x => x.Rung == cap);
                     Assert.Equal(0, EvidenceWatcher.ElectionRowsReadForTests - before);
-                    Console.WriteLine($"[cost] one text at its cap with {rows} rows of its elector held: {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, {clock.ElapsedMilliseconds} ms for the probe");
+                    Console.WriteLine($"[cost] one text at its cap with {rows} {(undecided ? "undecided" : "decided")} rows held: {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, {clock.ElapsedMilliseconds} ms for the probe");
                 });
             }
             finally { restore(); }
         }
         /// <summary>
         /// As the filler above, its first text in a ratified record: the ratified record's other signers' texts and a colluder's
-        /// undecided one come before its second text. The culprit gives up undecided texts of its own, never the ratified one,
-        /// and the second pairs.
+        /// undecided one come before its second text. None of its texts gives way, and the second pairs.
         /// </summary>
         [Fact]
         public async Task AFillersRatifiedFirstText_SurvivesTrafficBeforeItsSecond()
@@ -730,7 +728,7 @@ namespace VerifiedXCore.Tests
                 {
                     for (var effective = start + 12; effective < start + 12 + blocks; effective++)
                         for (var rung = 0; rung < rungs; rung++) await Probe(SignedBy(Passing(effective, rung, 0), culprit));
-                    Assert.Equal(floor, ElectionTexts().Count);
+                    Assert.Equal(EvidenceWatcher.MaxUndecidedTextsPerSigner, ElectionTexts().Count);
 
                     await Probe(RatifiedBy(stall + 1, 1, signers));
                     await Probe(SignedBy(RungOf(start + 12 + blocks, 0), Casters[4]));
@@ -747,11 +745,11 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A short real stall (six and a half minutes: rungs up to 2 open by block times) on a restarted node. Two colluders
         /// fill one epoch of it with 64 rungs each above the open ones, and the double-signer as many in the next epoch: every
-        /// such reading is undecided, though its epoch holds room, and the store is full at its least size. The double-signer's
-        /// decided first text then takes the place of one of its own undecided texts, and its second pairs.
+        /// such reading is undecided, though its epoch opened, and holds no room. The double-signer's decided first text is kept
+        /// apart from its own undecided ones, and its second pairs.
         /// </summary>
         [Fact]
-        public async Task UndecidedTextsAboveAShortStallsOpenRungs_GiveWayToTheSignersDecidedText()
+        public async Task UndecidedTextsAboveAShortStallsOpenRungs_TakeNoPlaceOfTheSignersDecidedText()
         {
             const int cap = EvidenceWatcher.MaxElectionRungsPerElector, floor = 3 * cap;
             EvidenceWatcher.ElectionTextsFloorForTests = floor;
@@ -776,11 +774,11 @@ namespace VerifiedXCore.Tests
                         for (var rung = 3; rung < 3 + cap; rung++) await Probe(SignedBy(Passing(stall + 1, rung, 0), c));
                     for (var rung = 3; rung < 3 + cap; rung++) await Probe(SignedBy(Passing(stall, rung, 0), culprit));
                     Assert.Equal(floor, ElectionTexts().Count);
-                    Assert.All(ElectionTexts(), x => Assert.True(x.IsUndecided));
+                    Assert.All(ElectionTexts(), x => Assert.True(x.IsUndecided && x.EpochCap == 0));
 
                     await Probe(SignedBy(Passing(stall + 1, 1, 0), culprit));
                     Assert.Contains(ElectionTexts(culprit), x => x.EffectiveFromHeight == stall + 1 && !x.IsUndecided);
-                    Assert.Equal(cap, ElectionTextsOf(culprit));
+                    Assert.Equal((1, floor), EvidenceWatcher.ElectionTextsCountedForTests());
                     await Probe(SignedBy(Passing(stall + 1, 1, 1), culprit));
                 });
                 var (ok, why) = await Verify(Sent(Signers[0], JObject.Parse(PairOf(culprit, stall, 1).Evidence)), Tip + 1);
@@ -824,13 +822,16 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Room raised as a held text ratifies is written on every text of its epoch, so the room counted after a restart is
-        /// the room held before, whichever of them remain: on a restarted node an elector's lone text and four others' for an
-        /// epoch the blocks read no stall at hold no room; the four then ratify. With the four removed and the node restarted,
-        /// the epoch still holds that room.
+        /// Room raised as a record ratifies is written on every decided text of its epoch, so the room counted after a restart is
+        /// the room held before, whichever of them remain: on a restarted node four electors ratify rung 1 of an epoch the blocks
+        /// read no stall at, then rung 20, which raises the epoch's room. With the rung-20 texts removed and the node restarted
+        /// the epoch still holds that room. The same when rung 20 ratifies before anything reads the store's count after a
+        /// restart. Another elector's undecided text for the epoch holds no room throughout.
         /// </summary>
-        [Fact]
-        public async Task RoomRaisedWhenATextRatifies_IsTheSameAfterARestart()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RoomRaisedWhenARecordRatifies_IsTheSameAfterARestart(bool restartedBefore)
         {
             var restore = SchemeTwo();
             try
@@ -847,58 +848,22 @@ namespace VerifiedXCore.Tests
                 {
                     StartupService.SetLastBlock();   // as at a start
                     await Probe(SignedBy(Passing(effective, 2, 0), other));
-                    foreach (var v in signers) await Probe(SignedBy(Passing(effective, 1, 0), v));
                     var epoch = Assert.Single(ElectionTexts(other)).Epoch;
-                    Assert.Equal(0, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
+                    Assert.Equal(-1, EvidenceWatcher.ElectionEpochRoomForTests(epoch));   // no decided text of it
 
                     await Probe(RatifiedBy(effective, 1, signers));
+                    var before = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
+                    if (restartedBefore) EvidenceWatcher.ForgetForTests();   // a restart: the next text read counts the store again
+                    await Probe(RatifiedBy(effective, 20, signers));
                     var room = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
-                    Assert.True(room > 0);
-                    Assert.All(ElectionTexts(), x => Assert.Equal(room, x.EpochCap));
+                    Assert.True(room > before && before > 0);
+                    Assert.All(ElectionTexts().Where(x => !x.IsUndecided), x => Assert.Equal(room, x.EpochCap));
+                    Assert.Equal(0, Assert.Single(ElectionTexts(), x => x.IsUndecided).EpochCap);
 
                     EvidenceWatcher.ForgetForTests();   // as a restart
                     Assert.Equal(room, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
                     var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
-                    foreach (var v in signers) store.DeleteMany(x => x.Signer == v.Address);   // as when the window or a full store takes them
-                    EvidenceWatcher.ForgetForTests();
-                    Assert.Equal(room, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
-                });
-            }
-            finally { restore(); }
-        }
-        /// <summary>
-        /// As above, with the held texts ratifying before anything reads the store's count after a restart: the room raised
-        /// still reaches every text of the epoch, so it is intact after another restart with the ratified texts gone.
-        /// </summary>
-        [Fact]
-        public async Task RoomRaisedWhenATextRatifiesFirstAfterARestart_ReachesEveryRow()
-        {
-            var restore = SchemeTwo();
-            try
-            {
-                await StartTheChain(3);
-                var start = Tip;
-                await Craft(Ordinary(40));
-                EvidenceWatcher.ForgetForTests();
-                ElectionsFrom(start + 10);
-                var effective = start + 15;
-                var signers = new[] { Signers[1], Signers[2], Signers[3], Casters[3] };
-                var other = Casters[4];
-                await AsValidator(Signers[0], async () =>
-                {
-                    StartupService.SetLastBlock();   // as at a start
-                    await Probe(SignedBy(Passing(effective, 2, 0), other));
-                    foreach (var v in signers) await Probe(SignedBy(Passing(effective, 1, 0), v));
-                    var epoch = Assert.Single(ElectionTexts(other)).Epoch;
-
-                    EvidenceWatcher.ForgetForTests();   // a restart: the next text read counts the store again
-                    await Probe(RatifiedBy(effective, 1, signers));
-                    var room = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
-                    Assert.True(room > 0);
-                    Assert.All(ElectionTexts(), x => Assert.Equal(room, x.EpochCap));
-
-                    var store = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection);
-                    foreach (var v in signers) store.DeleteMany(x => x.Signer == v.Address);   // as when the window or a full store takes them
+                    Assert.Equal(signers.Length, store.DeleteMany(x => x.Rung == 20));   // as when a full store takes them
                     EvidenceWatcher.ForgetForTests();
                     Assert.Equal(room, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
                 });
@@ -908,11 +873,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A text kept as decided by a version before the undecided flag has no such field. After a restart (the database
-        /// opened again, no migration) it reads as undecided, as the code says: in a full store, its signer, holding the most,
-        /// gives it up before its newer decided texts.
+        /// opened again, no migration) it reads as undecided, as the code says: it is in its signer's share, takes no place among
+        /// the decided texts, and is not pushed out by another signer's.
         /// </summary>
         [Fact]
-        public async Task ARowWithNoUndecidedFlag_ReadsAsUndecided_AndGivesWayFirst()
+        public async Task ARowWithNoUndecidedFlag_ReadsAsUndecided_AndIsInItsSignersShare()
         {
             EvidenceWatcher.MaxElectionTextsForTests = 4;
             var restore = SchemeTwo();
@@ -943,9 +908,19 @@ namespace VerifiedXCore.Tests
                     var old = Assert.Single(ElectionTexts(holder), x => x.Rung == 1);
                     Assert.Null(old.Undecided);
                     Assert.True(old.IsUndecided);
+                    Assert.Equal((3, 1), EvidenceWatcher.ElectionTextsCountedForTests());
                     await Probe(SignedBy(Passing(stall + 1, 2, 0), other));
-                    Assert.Equal(new[] { 2, 3 }, ElectionTexts(holder).Select(x => x.Rung).OrderBy(r => r));
+                    Assert.Equal(new[] { 1, 2, 3 }, ElectionTexts(holder).Select(x => x.Rung).OrderBy(r => r));
                     Assert.Equal(2, ElectionTextsOf(other));
+                    Assert.Equal((4, 1), EvidenceWatcher.ElectionTextsCountedForTests());
+
+                    // Seen again, its rung read as opened: a decided text again, for which the full store has a place only of the one holding more.
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), holder));
+                    Assert.Equal((4, 1), EvidenceWatcher.ElectionTextsCountedForTests());
+                    EvidenceWatcher.MaxElectionTextsForTests = 5;
+                    VreeElection.ClearCachesForTests();
+                    await Probe(SignedBy(Passing(stall + 1, 1, 0), holder));
+                    Assert.Equal((5, 0), EvidenceWatcher.ElectionTextsCountedForTests());
                 });
             }
             finally { EvidenceWatcher.MaxElectionTextsForTests = null; restore(); }
@@ -1036,6 +1011,7 @@ namespace VerifiedXCore.Tests
                 Key = $"cmp|{n}", Signer = signers[random.Next(signers.Length)], EffectiveFromHeight = 100 + random.Next(5), Record = "{}", Signature = "x", Payload = "x",
                 Rung = random.Next(cap + 20), Ratified = random.Next(4) == 0, Judged = true, Epoch = epochs[random.Next(epochs.Length)], EpochCap = random.Next(3) * 8,
                 KeptAt = random.Next(5) == 0 ? null : random.Next(1_000), Undecided = random.Next(3) switch { 0 => null, 1 => true, _ => false },
+                RecordSeq = random.Next(5) == 0 ? null : random.Next(4), Rotation = random.Next(4) == 0,
             };
             void Compare()
             {
@@ -1044,12 +1020,14 @@ namespace VerifiedXCore.Tests
                     {
                         var byTally = EvidenceWatcher.PicksByTallyForTests(signer, epoch);
                         Assert.Equal(EvidenceWatcher.GivingWayByReadingForTests(signer), byTally.GivingWay);
-                        Assert.Equal(EvidenceWatcher.NewestUndecidedByReadingForTests(signer), byTally.NewestUndecided);
                         Assert.Equal(EvidenceWatcher.CapSwapByReadingForTests(signer, epoch), byTally.CapSwap);
+                        var (seq, rotation, height, rung) = (random.Next(4), random.Next(2) == 0, 100 + random.Next(5), random.Next(cap + 20));
+                        Assert.Equal(EvidenceWatcher.GivesWayToByReadingForTests(signer, epoch, seq, rotation, height, rung),
+                            EvidenceWatcher.GivesWayToByTallyForTests(signer, epoch, seq, rotation, height, rung));
                     }
             }
             for (var n = 0; n < 300; n++) store.Insert(Row(n));
-            foreach (var doc in raw.FindAll().Where((_, i) => i % 7 == 0).ToList()) { doc.Remove("KeptAt"); doc.Remove("Undecided"); raw.Update(doc); }
+            foreach (var doc in raw.FindAll().Where((_, i) => i % 7 == 0).ToList()) { doc.Remove("KeptAt"); doc.Remove("Undecided"); doc.Remove("RecordSeq"); doc.Remove("Rotation"); doc.Remove("Electors"); raw.Update(doc); }
             EvidenceWatcher.ForgetForTests();
             Compare();
 
@@ -1078,11 +1056,11 @@ namespace VerifiedXCore.Tests
         }
         /// <summary>
         /// A ratifying record arrives first as a copy stripped of one signature, so its other signers' texts are kept as lone
-        /// undecided ones, holding no room, in an epoch that holds 29 more. When the real record comes, each of those texts
-        /// ratifies, and the epoch's room rises once: its rows are read once, not once for each signer.
+        /// undecided ones, holding no room, in an epoch another elector holds 29 more of. When the real record comes, each of those
+        /// texts ratifies and is a decided one, holding the epoch's room; the other elector's are not read for it.
         /// </summary>
         [Fact]
-        public async Task AStrippedCopyThenTheRealRecord_ReadsTheEpochOnceAtMost()
+        public async Task AStrippedCopyThenTheRealRecord_ReadsNoUndecidedTextOfTheEpoch()
         {
             var restore = SchemeTwo();
             try
@@ -1105,16 +1083,16 @@ namespace VerifiedXCore.Tests
                     await Probe(stripped);
                     Assert.Equal(signers.Length - 1, signers.Count(v => ElectionTextsOf(v) == 1));
                     var epoch = ElectionTexts(filler).First().Epoch;
-                    var epochRows = ElectionTexts().Count(x => x.Epoch == epoch);
-                    Assert.Equal(0, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
+                    Assert.Equal(-1, EvidenceWatcher.ElectionEpochRoomForTests(epoch));
 
                     var before = EvidenceWatcher.ElectionRowsReadForTests;
                     await Probe(real);
                     var read = EvidenceWatcher.ElectionRowsReadForTests - before;
-                    Assert.InRange(read, 1, epochRows + 1);
+                    Assert.InRange(read, 0, signers.Length);
                     var room = EvidenceWatcher.ElectionEpochRoomForTests(epoch);
                     Assert.True(room > 0);
-                    Assert.All(ElectionTexts().Where(x => x.Epoch == epoch), x => Assert.Equal(room, x.EpochCap));
+                    Assert.All(ElectionTexts().Where(x => x.Epoch == epoch), x => Assert.Equal(x.IsUndecided ? 0 : room, x.EpochCap));
+                    Assert.Equal((signers.Length, 29), EvidenceWatcher.ElectionTextsCountedForTests());
                     Assert.All(signers, v => Assert.True(Assert.Single(ElectionTexts(v)).Ratified));
                 });
             }
@@ -1144,7 +1122,7 @@ namespace VerifiedXCore.Tests
                     store.Insert(new EvidenceWatcher.WatchedElection
                     {
                         Key = $"prune|{i}", Signer = i % 2 == 0 ? old : kept, EffectiveFromHeight = i % 2 == 0 ? 1 : stall + 1, Record = "{}", Signature = "x", Payload = "x",
-                        Rung = i % 64, Judged = true, Epoch = Hash(80_000 + i / 64), EpochCap = 8, KeptAt = i, Undecided = true,
+                        Rung = i % 64, Judged = true, Epoch = Hash(80_000 + i / 64), EpochCap = 8, KeptAt = i, Undecided = i % 8 < 2,
                     });
                 EvidenceWatcher.ForgetForTests();
                 EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000));   // counted, as once a process
@@ -1161,7 +1139,10 @@ namespace VerifiedXCore.Tests
 
                 var held = Enumerable.Range(0, 7).Select(e => EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000 + e))).ToList();
                 var picks = EvidenceWatcher.PicksByTallyForTests(kept, Hash(80_000));
+                var counted = EvidenceWatcher.ElectionTextsCountedForTests();
+                Assert.Equal((151, 50), counted);
                 EvidenceWatcher.ForgetForTests();
+                Assert.Equal(counted, EvidenceWatcher.ElectionTextsCountedForTests());
                 Assert.Equal(held, Enumerable.Range(0, 7).Select(e => EvidenceWatcher.ElectionEpochRoomForTests(Hash(80_000 + e))).ToList());
                 Assert.Equal(picks, EvidenceWatcher.PicksByTallyForTests(kept, Hash(80_000)));
             }

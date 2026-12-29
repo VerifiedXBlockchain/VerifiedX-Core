@@ -578,7 +578,7 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var removedTimes = blocksToRemove.Select(b => b.Timestamp).ToList();
-                var targetTime = BlockchainData.GetBlockByHeight(targetHeight)?.Timestamp;
+                var targetTime = BlockchainData.StoredBlockTimeAt(targetHeight);
                 if (removedTimes.Count > 0)
                 {
                     var latest = removedTimes.Max();
@@ -768,7 +768,7 @@ namespace VerifiedXCore.Utilities
             {
                 if (DbContext.DB_vBTC != null)
                 {
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).DeleteAll();
+                    StateSnapshotService.EmptyInPages(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), static () => false); // they can be long
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll();
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll();
                 }

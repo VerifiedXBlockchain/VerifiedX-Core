@@ -28,7 +28,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// recorded vault coin), allowing the dust top-up the builder takes out of the payout, and never above the amount.
         /// Every attribution of a payment to a row asks here, and an output to the row's own vault is never its payment
         /// (<see cref="PaysOwnVault"/>). <paramref name="atLeastItsOwn"/> false: a payout below the row's own transactions'
-        /// (<see cref="PaysAtLeastItsOwn"/>) is its payment too, for a payment whose fee is judged by what the requester signed.
+        /// (<see cref="PaysAtLeastItsOwn"/>) is its payment too, for a payment whose fee is judged by what the requester signed; an
+        /// exit part's is still at least its share of the holder's least payout.
         /// </summary>
         internal static BtcTxOutput? PaidOutput(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db, bool atLeastItsOwn = true)
         {
@@ -41,7 +42,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var amount = output.Sats + feeSats;
                 if (amount > OwedSats(row) || amount < PayableSats(row) - BtcCanonicalWithdrawal.DustSats) continue; // first: it reads nothing
                 if (PaysOwnVault(row, output.ScriptHex, vfxHeight, db)) continue;
-                if (!atLeastItsOwn || PaysAtLeastItsOwn(row, output.Sats, vfxHeight)) return output;
+                if (atLeastItsOwn ? PaysAtLeastItsOwn(row, output.Sats, vfxHeight) : output.Sats >= row.MinPayoutShareSats) return output;
             }
             return null;
         }
@@ -243,15 +244,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The payment that settled the withdrawal <paramref name="txid"/> was fixed for, where that is another, one the chain never fixed: taken
         /// for it by what it pays, it may have been signed for an equal withdrawal, and <paramref name="txid"/> is then
-        /// owed to that one. Followed on through a withdrawal that one was fixed for in turn. Null for any other transaction.
+        /// owed to that one. Followed on through a withdrawal that one was fixed for in turn. Null for any other transaction. An exit's
+        /// part is such a withdrawal from Globals.SignedExitPaymentSettlesHeight.
         /// </summary>
-        private static VaultPin? SettledInstead(string vault, string txid, LiteDatabase? db)
+        private static VaultPin? SettledInstead(string vault, string txid, long vfxHeight, LiteDatabase? db)
         {
             VaultPin? instead = null;
             for (var seen = new HashSet<string>(StringComparer.Ordinal); seen.Add(txid); txid = instead!.Txid)
             {
                 var by = RowsPinnedBy(vault, txid, db).Where(r => r.Fixed && r.State == VaultWithdrawalState.Settled && r.SettledTxid != txid)
-                    .Select(r => BtcAttestStore.Withdrawal(r.Ref, db)).Where(r => r is { IsBridgeExit: false, IsSweep: false })
+                    .Select(r => BtcAttestStore.Withdrawal(r.Ref, db)).Where(r => r is { IsSweep: false } && (!r.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)))
                     .SelectMany(r => r!.Pins.Where(p => p.Txid == r.SettledTxid && p.ByUnfixedPayment == true)).FirstOrDefault();
                 if (by == null) break;
                 instead = by;
@@ -266,8 +268,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static BtcTxOutput? PaidInPlaceOfAnother(VaultWithdrawalRow row, string txid, IReadOnlyList<BtcTxOutput>? outputs, long inputSats, long vfxHeight, LiteDatabase? db, ref bool? inPlaceOfAnother)
         {
-            if (vfxHeight < Globals.SignedPaymentSettlesHeight || row.IsBridgeExit || PaidOutput(row, outputs, inputSats, vfxHeight, db, atLeastItsOwn: false) is not { } paid) return null;
-            return (inPlaceOfAnother ??= SettledInstead(row.SmartContractUID, txid, db) != null) ? paid : null;
+            if (vfxHeight < Globals.SignedPaymentSettlesHeight || row.IsBridgeExit && !ExitsSettleBySignedPayment(vfxHeight)
+                || PaidOutput(row, outputs, inputSats, vfxHeight, db, atLeastItsOwn: false) is not { } paid) return null;
+            return (inPlaceOfAnother ??= SettledInstead(row.SmartContractUID, txid, vfxHeight, db) != null) ? paid : null;
         }
 
         /// <summary>
@@ -276,7 +279,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and its fee is the one that requester signed for.
         /// </summary>
         internal static VaultPaymentRow AsSigned(VaultPaymentRow payment, long vfxHeight, LiteDatabase? db = null) =>
-            vfxHeight < Globals.SignedPaymentSettlesHeight || SettledInstead(payment.SmartContractUID, payment.Txid, db) is not { } by ? payment
+            vfxHeight < Globals.SignedPaymentSettlesHeight || SettledInstead(payment.SmartContractUID, payment.Txid, vfxHeight, db) is not { } by ? payment
             : new VaultPaymentRow
             {
                 Txid = by.Txid, SmartContractUID = payment.SmartContractUID, Inputs = by.Inputs, InputSats = by.DestinationSats + by.ChangeSats + by.FeeSats,

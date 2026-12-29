@@ -97,7 +97,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/VBTCChainView.cs|contract-state"] = 1,
             ["Bitcoin/Services/VBTCChainView.cs|json-parse"] = 1,
             ["Bitcoin/Services/VBTCService.cs|contract-state"] = 9,
-            ["Bitcoin/Services/VBTCService.cs|json-parse"] = 6,
+            ["Bitcoin/Services/VBTCService.cs|json-parse"] = 4,
             ["Bitcoin/Services/VBTCService.cs|mempool-add"] = 8,
             ["Bitcoin/Services/VBTCValidatorRegistry.cs|json-parse"] = 3,
             ["Bitcoin/Services/VBTCWithdrawalStoreRebuildService.cs|contract-state"] = 1,
@@ -225,7 +225,7 @@ namespace VerifiedXCore.Tests
             ["Services/KeystoreCrypto.cs|base64"] = 1,
             ["Services/LedgerIntegrityRules.cs|base64"] = 3,
             ["Services/LedgerIntegrityRules.cs|contract-state"] = 9,
-            ["Services/LedgerIntegrityRules.cs|json-parse"] = 15,
+            ["Services/LedgerIntegrityRules.cs|json-parse"] = 12,
             ["Services/MonitoringService.cs|log-write"] = 1,
             ["Services/NetworkStallSurvey.cs|peer-client"] = 1,
             ["Services/PasswordKeyWrap.cs|base64"] = 2,
@@ -236,7 +236,6 @@ namespace VerifiedXCore.Tests
             ["Services/SeedNodeService.cs|peer-client"] = 3,
             ["Services/SignatureService.cs|base58"] = 2,
             ["Services/SignatureService.cs|hex"] = 3,
-            ["Services/SmartContractDeployBinding.cs|json-parse"] = 2,
             ["Services/SmartContractService.cs|contract-state"] = 13,
             ["Services/SmartContractService.cs|mempool-add"] = 21,
             ["Services/SmartContractWriterService.cs|json-parse"] = 6,
@@ -276,7 +275,7 @@ namespace VerifiedXCore.Tests
             ["Utilities/NFTAssetFileUtility.cs|json-parse"] = 2,
             ["Utilities/ProofUtility.cs|json-parse"] = 1,
             ["Utilities/ProofUtility.cs|peer-client"] = 4,
-            ["Utilities/TransactionUtility.cs|json-parse"] = 3,
+            ["Utilities/TransactionUtility.cs|json-parse"] = 1,
         };
     }
 }

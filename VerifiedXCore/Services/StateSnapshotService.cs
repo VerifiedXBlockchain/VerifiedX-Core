@@ -630,7 +630,7 @@ namespace VerifiedXCore.Services
         /// <summary>Moved by every replacement of the state outside a block's apply (InvalidateAbove): a copy that overlapped one is discarded.</summary>
         private static int _stateGeneration;
 
-        /// <summary>The most rows, and about the most bytes, a background copy reads and writes at a time, each in its own short transaction.</summary>
+        /// <summary>The most rows, and about the most bytes, a copy in pages (<see cref="Page"/>) reads and writes at a time, each in its own short transaction.</summary>
         private const int RebuildPageRows = 500;
         private const int RebuildPageBytes = 4 * 1024 * 1024;
 
@@ -713,14 +713,19 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null) return true; // as FullCopy: a store that is not open has nothing to copy
             var source = sourceDb.GetCollection(spec.SourceColl);
-            if (!EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag)), rebuild)) return false;
-            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), rebuild)) return false;
-
+            bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
+            if (!EmptyInPages(dest, Stopped)) return false;
+            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+            return FillInPages(source, dest, Stopped);
+        }
+
+        private static bool FillInPages(ILiteCollection<BsonDocument> source, ILiteCollection<BsonDocument> dest, Func<bool> stopped)
+        {
             BsonValue? after = null;
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 dest.Insert(page);
@@ -728,11 +733,12 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, SlotRebuild rebuild)
+        /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
+        internal static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
                 col.DeleteMany(DbQuery.In("_id", ids));
@@ -808,6 +814,14 @@ namespace VerifiedXCore.Services
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
+
+            // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
+            if (spec.Tag == VaultRecordsTag)
+            {
+                EmptyInPages(dest, static () => false);
+                FillInPages(source, dest, static () => false);
+                return;
+            }
 
             dest.DeleteAll();
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
@@ -980,11 +994,11 @@ namespace VerifiedXCore.Services
         {
             _smallVaultRecords = null;
             var putBack = new HashSet<BsonValue>();
-            foreach (var record in snap.FindAll())
+            foreach (var id in WalletRecordPage.AllIds(snap))
             {
-                if (!VBTCContractV2.CutStored(record)) continue;
+                if (snap.FindById(id) is not { } record || !VBTCContractV2.CutStored(record)) continue;
                 live.Upsert(record);
-                putBack.Add(record["_id"]);
+                putBack.Add(id);
             }
             VBTCContractV2.DropMadeBeside(putBack);
         }

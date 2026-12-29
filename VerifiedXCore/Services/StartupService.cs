@@ -928,6 +928,7 @@ namespace VerifiedXCore.Services
             if(pool.Count() > 0)
             {
                 var poolList = pool.FindAll().ToList();
+                var leftThePool = new List<string?>();
                 poolList.ForEach(MempoolSizeUtility.ReadAhead);
                 foreach(var tx in poolList)
                 {
@@ -936,20 +937,39 @@ namespace VerifiedXCore.Services
                     var timeDiff = currentTime - time;
                     var minuteDiff = timeDiff / 60M;
 
+                    var removed = false;
                     if(minuteDiff > 60.0M)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
+                    }
+
+                    // A reserve's Recover() whose recovery signature is past its ten minutes, or a CallBack() of a payment that
+                    // has settled: this node takes neither into a pool or a proposal. (A block may still carry such a Recover()
+                    // for a while: from Globals.PathAuditRulesHeight a block judges its age with a 300-second margin.)
+                    if (MempoolEvictionUtility.PastItsDeadline(tx, currentTime))
+                    {
+                        // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is
+                        // worked out again below (TransactionData.ReconcileReserveWallets), as an ordinary account's is.
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
+                    }
+
+                    if (removed)
+                    {
+                        MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total, only for a row this pass deleted
+                        leftThePool.Add(tx.FromAddress);
                     }
                 }
 
                 DbContext.DB.Checkpoint();
+                // A reserve of this wallet among the senders of what left: its balances worked out again, once each.
+                await TransactionData.ReconcileReserveWallets(leftThePool);
             }
 
             if(memTxDeleted == true)
@@ -1138,7 +1158,7 @@ namespace VerifiedXCore.Services
         internal static void StartupMemBlocks()
         {
             var blockChain = BlockchainData.GetBlocks();
-            TxHashGuard.Load(blockChain.Find(LiteDB.Query.All(LiteDB.Query.Descending)));
+            TxHashGuard.Load(blockChain.Find(LiteDB.Query.All("Height", LiteDB.Query.Descending)));
         }
 
         internal static void StartupMemMultiTransfer()
@@ -1220,7 +1240,7 @@ namespace VerifiedXCore.Services
         {
             var blockChain = BlockchainData.GetBlocks();
             Globals.BlockHashes = new ConcurrentDictionary<long, string>(
-                blockChain.Find(LiteDB.Query.All(LiteDB.Query.Descending)).Take(400)
+                blockChain.Find(LiteDB.Query.All("Height", LiteDB.Query.Descending)).Take(400)
                     .Select(x => new { x.Hash, x.Height })
                     .ToDictionary(x => x.Height, x => x.Hash)
                 );
@@ -1335,6 +1355,7 @@ namespace VerifiedXCore.Services
                     {
                         ConsoleWriterService.Output("No peers reporting a height after bounded wait — treating local tip as synced (cold start).");
                         LogUtility.Log($"DownloadBlocksOnStart: no peers after {noPeerIterations} checks — exiting sync loop at local height {Globals.LastBlock.Height}.", "DownloadBlocksOnStart()-noPeers");
+                        VreeElection.StartedUnsure();
                         download = false;
                         continue;
                     }
@@ -1390,6 +1411,7 @@ namespace VerifiedXCore.Services
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
                     LogUtility.Log("Block downloads finished.", "DownloadBlocksOnStart()-else");
+                    if (!tipIsFresh) VreeElection.StartedUnsure();
                     download = false; //exit the while.                
                     var accounts = AccountData.GetAccounts();
                     var accountList = accounts.FindAll().ToList();
@@ -1776,23 +1798,27 @@ namespace VerifiedXCore.Services
                 return false;
             });
             foreach (var (id, source) in tooLong) SmartContractMain.SmartContractData.DeleteCopyById(id, source);
-            var tooLongV1 = new List<long>();
-            var unboundedV1 = new List<long>();
+            var tooLongV1 = 0;
             List<TokenizedBitcoin>? vBTCList = null;
             if (TokenizedBitcoin.GetDb() is { } v1Records)
             {
                 vBTCList = new List<TokenizedBitcoin>();
-                foreach (var r in v1Records.FindAll())
+                // Each in a read of its own, and brought to its size before the next: a pass that ends early leaves less for the one after it.
+                foreach (var id in WalletRecordPage.ScanIds(v1Records))
                 {
-                    if (SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID)) vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
-                    else tooLongV1.Add(r.Id);
-                    if (!TokenizedBitcoin.IsBounded(r)) unboundedV1.Add(r.Id);
+                    if (v1Records.FindById(id) is not { } r) continue;
+                    if (!SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID))
+                    {
+                        TokenizedBitcoin.DeleteRecordsById(new[] { id });
+                        tooLongV1++;
+                        continue;
+                    }
+                    vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
+                    TokenizedBitcoin.KeepBounded(r); // an earlier build's texts, cut once
                 }
             }
-            TokenizedBitcoin.DeleteRecordsById(tooLongV1);
-            foreach (var id in unboundedV1.Except(tooLongV1)) TokenizedBitcoin.KeepBounded(id); // an earlier build's texts, cut once
-            if (tooLong.Count + tooLongV1.Count > 0)
-                SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1.Count} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
+            if (tooLong.Count + tooLongV1 > 0)
+                SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
             if(scList != null)
             {
                 foreach(var sc in scList)

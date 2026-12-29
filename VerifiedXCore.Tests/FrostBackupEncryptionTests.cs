@@ -146,9 +146,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void A_backup_for_an_id_with_no_key_on_chain_is_not_judged_by_one()
+        public void An_id_with_no_key_on_chain_has_none_to_judge_a_backup_by()
         {
-            Assert.Null(FrostKeyBackupService.GroupKeyRefusal("made-up-session", "02" + new string('a', 64)));
+            VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.ResetForTests();
+            Assert.Null(VerifiedXCore.Bitcoin.FROST.FrostShareCheck.KeyFiledUnder("made-up-session", "02" + new string('a', 64)));
         }
     }
 }

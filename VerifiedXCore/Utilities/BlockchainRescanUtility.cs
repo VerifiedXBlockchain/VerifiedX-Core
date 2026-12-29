@@ -116,7 +116,28 @@ namespace VerifiedXCore.Utilities
 
         }
 
+        /// <summary>The scans that run or wait, by what they look for.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Address, string? Reserve), byte> Asked = new();
+        /// <summary>How many scans run at a time: each holds four look-ups of the blocks open, outside what requests may take of the store.</summary>
+        private static readonly SemaphoreSlim Turns = new(2);
+
+        /// <summary>
+        /// Looks through every block for an address's transactions. One scan at a time for an address, whoever asks: a second one would read
+        /// the same blocks. Those of other addresses wait for their turn.
+        /// </summary>
         public static async Task RescanForTransactions(string address, string? rAddress = null)
+        {
+            if (!Asked.TryAdd((address, rAddress), 0)) return;
+            try
+            {
+                await Turns.WaitAsync();
+                try { Rescan(address, rAddress); }
+                finally { Turns.Release(); }
+            }
+            finally { Asked.TryRemove((address, rAddress), out _); }
+        }
+
+        private static void Rescan(string address, string? rAddress)
         {
             var blocks = BlockchainData.GetBlocks();
             var height = Convert.ToInt32(Globals.LastBlock.Height);

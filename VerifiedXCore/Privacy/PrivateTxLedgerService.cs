@@ -250,14 +250,14 @@ namespace VerifiedXCore.Privacy
                 && payload.VbtcTransparentAmount is > 0
                 && !string.IsNullOrWhiteSpace(payload.VbtcContractUid))
             {
-                CreditVbtcTransparent(tx.ToAddress, payload.VbtcContractUid, payload.VbtcTransparentAmount.Value);
+                CreditVbtcTransparent(tx.ToAddress, payload.VbtcContractUid, payload.VbtcTransparentAmount.Value, block.Height);
             }
 
             if (tx.TransactionType == TransactionType.VBTC_V2_SHIELD
                 && payload.VbtcTransparentAmount is > 0
                 && !string.IsNullOrWhiteSpace(payload.VbtcContractUid))
             {
-                DebitVbtcTransparent(tx.FromAddress, payload.VbtcContractUid, payload.VbtcTransparentAmount.Value);
+                DebitVbtcTransparent(tx.FromAddress, payload.VbtcContractUid, payload.VbtcTransparentAmount.Value, block.Height);
             }
         }
 
@@ -293,7 +293,7 @@ namespace VerifiedXCore.Privacy
             }
         }
 
-        private static void CreditVbtcTransparent(string toAddress, string scUid, decimal amount)
+        private static void CreditVbtcTransparent(string toAddress, string scUid, decimal amount, long height)
         {
             try
             {
@@ -317,11 +317,12 @@ namespace VerifiedXCore.Privacy
             }
             catch (Exception ex)
             {
+                StateData.NoteApplyStepFailed(height, ex); // the ledger is state: a write lost to this node's storage leaves the block applied in part
                 ErrorLogUtility.LogError($"PrivateTxLedgerService CreditVbtcTransparent: {ex}", "PrivateTxLedgerService.CreditVbtcTransparent()");
             }
         }
 
-        private static void DebitVbtcTransparent(string fromAddress, string scUid, decimal amount)
+        private static void DebitVbtcTransparent(string fromAddress, string scUid, decimal amount, long height)
         {
             try
             {
@@ -345,6 +346,7 @@ namespace VerifiedXCore.Privacy
             }
             catch (Exception ex)
             {
+                StateData.NoteApplyStepFailed(height, ex);
                 ErrorLogUtility.LogError($"PrivateTxLedgerService DebitVbtcTransparent: {ex}", "PrivateTxLedgerService.DebitVbtcTransparent()");
             }
         }

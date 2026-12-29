@@ -102,6 +102,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                    ?? new List<string>();
         }
 
+        /// <summary>
+        /// Those of a key's holders that a list kept in memory names, for whoever asks it for an address. The key's row holds every name the
+        /// vault's code gave, however many and however long: a name longer than an address can be is left out, and of more names than any
+        /// key ceremony has every one that is no address. Nobody asks for those, so it answers as the row does.
+        /// </summary>
+        internal static IEnumerable<string> HoldersToKeep(IReadOnlyCollection<string> holders)
+        {
+            var asACeremonyHas = holders.Count <= FrostDkgAttestation.MaxParticipants;
+            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || AddressValidateUtility.IsAddressAmongNames(h)));
+        }
+
         /// <summary>How many of a key's holders sign together.</summary>
         public static int MinSigners(VaultDepositScriptRow key)
         {
@@ -638,30 +649,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long FirstBlockNotListing(string address, long from, long until, LiteDatabase? db = null)
         {
             if (from >= until) return from;
-            var index = KeyHolderIndex.Of(db ?? BtcAttestStore.Db);
-            var spans = new List<KeyHolderIndex.Span>();
-            if (address != null && index.Listing.TryGetValue(address, out var listing))
-                foreach (var span in listing)
-                    if (span.Last >= from) spans.Add(span);
-            // A key recorded without its holders lists those of its contract, read as it stands.
-            foreach (var (key, span) in index.HoldersFromContract)
-                if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal)) spans.Add(span);
-            spans.Sort(KeyHolderIndex.Span.ByFirst);
-            var at = from;
-            foreach (var span in spans)
-            {
-                if (span.First > at) break;                       // a gap at `at`: the spans after this one start later still
-                if (span.Last == long.MaxValue) return long.MaxValue;
-                at = Math.Max(at, span.Last + 1);
-                if (at >= until) return until;
-            }
-            return at;
+            return KeyHolderIndex.Of(db ?? BtcAttestStore.Db).FirstGap(address, from, until);
         }
 
         /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
-        /// database and kept until they change (<see cref="BtcAttestStore.ScriptsVersion"/>, with the rows' count and newest
-        /// stamp read on each use as well), so <see cref="FirstBlockNotListing"/> does not read every key for every exited
+        /// database and kept until the store reports a key change, so <see cref="FirstBlockNotListing"/> does not read every key for every exited
         /// bond. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
@@ -672,60 +665,240 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 internal static readonly Comparison<Span> ByFirst = (a, b) => a.First != b.First ? a.First.CompareTo(b.First) : a.Order.CompareTo(b.Order);
             }
 
-            /// <summary>Per address, the spans of the keys whose recorded holders list it (spans of no block left out).</summary>
-            internal Dictionary<string, Span[]> Listing { get; private init; } = new(StringComparer.Ordinal);
-            /// <summary>Keys recorded without holders: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
-            internal (VaultDepositScriptRow Key, Span Span)[] HoldersFromContract { get; private init; } = Array.Empty<(VaultDepositScriptRow, Span)>();
+            /// <summary>
+            /// A continuous listing, starting at First. End is exclusive and covers the finite spans
+            /// before the first current key. A scan reaching its limit by then returns that limit, even
+            /// if a later span in the same range would have kept the address listed indefinitely.
+            /// </summary>
+            internal readonly record struct ListingRange(long First, long End, bool Open);
 
-            private long _version;
-            private int _rows;
-            private long _newestStamp;
+            /// <summary>Per address, when a key lists it, of the names <see cref="HoldersToKeep"/> gives.</summary>
+            internal Dictionary<string, ListingRange[]> Listing { get; private init; } = new(StringComparer.Ordinal);
 
-            private sealed class Slot { public KeyHolderIndex? Index; }
-            private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
+            // A first key can take its holders from a contract which changes independently of the
+            // key rows. For these reads keep the furthest recorded end at each step of the scan.
+            private Dictionary<string, List<Span>>? _prefix;
+            private (VaultDepositScriptRow Key, Span Span)[] _fromContract = Array.Empty<(VaultDepositScriptRow, Span)>();
+            private int[] _contractOrder = Array.Empty<int>();
 
-            /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
-            internal static KeyHolderIndex Of(LiteDatabase db)
+            private static ListingRange[] Merge(List<Span> spans, bool keepPrefix)
             {
-                // The version is read before the rows: a write after this read moves it on, and the next use builds again.
-                var version = BtcAttestStore.ScriptsVersion;
-                var scripts = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
-                var rows = scripts.Count();
-                var newestStamp = rows == 0 ? 0 : scripts.Max(x => x.LastModifiedHeight);
-                var slot = Slots.GetValue(db, _ => new Slot());
-                var index = Volatile.Read(ref slot.Index);
-                if (index != null && index._version == version && index._rows == rows && index._newestStamp == newestStamp) return index;
-                index = Build(scripts.FindAll(), version, rows, newestStamp);
-                Volatile.Write(ref slot.Index, index);
-                return index;
+                if (keepPrefix)
+                {
+                    for (var i = 1; i < spans.Count; i++)
+                        if (spans[i].Last < spans[i - 1].Last)
+                            spans[i] = spans[i] with { Last = spans[i - 1].Last };
+                }
+                var ranges = new List<ListingRange>();
+                foreach (var span in spans)
+                {
+                    var open = span.Last == long.MaxValue;
+                    var end = open ? span.First : span.Last + 1;
+                    if (ranges.Count == 0 || span.First > ranges[^1].End)
+                        ranges.Add(new ListingRange(span.First, end, open));
+                    else
+                    {
+                        var last = ranges[^1];
+                        ranges[^1] = new ListingRange(last.First, Math.Max(last.End, end), open);
+                    }
+                    if (open) break;
+                }
+                return ranges.ToArray();
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, long version, int rows, long newestStamp)
+            internal long FirstGap(string address, long from, long until)
             {
+                if (address == null) return from;
+                Listing.TryGetValue(address, out var ranges);
+
+                // Read the live contracts in the same order as the rows. Apply the matches in
+                // first-block order, without copying or sorting the recorded spans again.
+                bool[]? matches = null;
+                for (var i = 0; i < _fromContract.Length; i++)
+                {
+                    var (key, span) = _fromContract[i];
+                    if (span.Last >= from && Holders(key).Contains(address, StringComparer.Ordinal))
+                        (matches ??= new bool[_fromContract.Length])[i] = true;
+                }
+                var at = from;
+                if (matches != null)
+                {
+                    _prefix!.TryGetValue(address, out var prefix);
+                    foreach (var i in _contractOrder)
+                    {
+                        if (!matches[i]) continue;
+                        var span = _fromContract[i].Span;
+                        at = RecordedGap(ranges, at, until, prefix, span);
+                        if (at >= until || span.First > at) return at;
+                        if (span.Last == long.MaxValue) return long.MaxValue;
+                        at = Math.Max(at, span.Last + 1);
+                        if (at >= until) return until;
+                    }
+                }
+                return RecordedGap(ranges, at, until);
+            }
+
+            private static long RecordedGap(ListingRange[]? ranges, long from, long until,
+                List<Span>? prefix = null, Span before = default)
+            {
+                if (ranges == null) return from;
+                // Only the last range starting at or before 'from' can contain it.
+                int lo = 0, hi = ranges.Length;
+                while (lo < hi)
+                {
+                    var mid = lo + (hi - lo) / 2;
+                    if (ranges[mid].First <= from) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == 0) return from;
+                var range = ranges[lo - 1];
+                if (prefix != null)
+                {
+                    // Stop before the contract key, even at equal first heights. An earlier
+                    // open key already ends the scan, so the merged answer applies as is.
+                    lo = 0;
+                    hi = prefix.Count;
+                    while (lo < hi)
+                    {
+                        var mid = lo + (hi - lo) / 2;
+                        if (Span.ByFirst(prefix[mid], before) < 0) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo == 0) return from;
+                    var last = prefix[lo - 1].Last;
+                    if (last != long.MaxValue)
+                        range = new ListingRange(range.First, Math.Min(range.End, last + 1), false);
+                }
+                if (until <= range.End) return until;
+                return range.Open ? long.MaxValue : Math.Max(from, range.End);
+            }
+
+            // The watched collection covers direct writes, wipes, restores and transactions that
+            // rolled back a key change. A rollback without a key write leaves that revision alone.
+            // NextKeyHex also depends on the configured spelling change for successor keys.
+            private (long Writes, long ReplacedHeight) _version;
+            private Dictionary<string, string> _due = new(StringComparer.Ordinal);
+
+            internal static string? DueVault(string hex, LiteDatabase db)
+            {
+                if (Shared(db) is { } index) return index._due.GetValueOrDefault(hex);
+                // A private view only needs the due rows. Avoid building every holder's ranges for a single read.
+                foreach (var key in db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                             .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0))
+                    if (NextKeyHex(key) == hex) return key.SmartContractUID;
+                return null;
+            }
+
+            private sealed class Slot
+            {
+                public KeyHolderIndex? Index;
+                public bool Building;
+                public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
+            }
+            private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
+
+            internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision writes) =>
+                Slots.GetValue(db, _ => new Slot()).Writes = writes;
+
+            /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
+            internal static KeyHolderIndex Of(LiteDatabase db) =>
+                Shared(db) ?? Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
+
+            private static KeyHolderIndex? Shared(LiteDatabase db)
+            {
+                // The version is read before the rows: a write after this read moves it on, and the next use builds again.
+                // A caller can supply an independent database without the node's store wrapper.
+                // Its direct writes cannot invalidate an index, so never share one on that handle.
+                // An explicit transaction sees its own snapshot. Neither consume nor publish a shared answer there.
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes
+                    || writes.TransactionWrite.Value.HasValue || writes.Pending) return null;
+                var version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
+                var index = Volatile.Read(ref slot.Index);
+                if (index != null && index._version == version && !writes.Pending) return index;
+                // Only readers join a build. Store writes and explicit transactions never
+                // wait here. Do not hold the monitor while asking LiteDB for the rows.
+                lock (slot)
+                {
+                    // A slow builder keeps its slot. After ten seconds the caller uses its own
+                    // view without publishing it. A wake-up cannot extend the same wait.
+                    var deadline = Environment.TickCount64 + 10_000;
+                    while (slot.Building)
+                    {
+                        var remaining = deadline - Environment.TickCount64;
+                        if (remaining <= 0 || !Monitor.Wait(slot, (int)remaining)) return null;
+                    }
+                    if (writes.Pending) return null;
+                    version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
+                    index = slot.Index;
+                    if (index != null && index._version == version && !writes.Pending) return index;
+                    slot.Building = true;
+                }
+                try
+                {
+                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                    if (!writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight))
+                        Volatile.Write(ref slot.Index, index);
+                    return index;
+                }
+                finally
+                {
+                    lock (slot)
+                    {
+                        slot.Building = false;
+                        Monitor.PulseAll(slot);
+                    }
+                }
+            }
+
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version)
+            {
+                var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
-                var fromContract = new List<(VaultDepositScriptRow, Span)>();
+                var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
+                // Sort each recorded key once, regardless of how many holders it lists. Keep
+                // references to their lists so the script rows can be released as they are read.
+                var recorded = new List<(Span Span, int Start, int End)>();
+                var holders = new List<List<Span>>();
                 var order = 0;
                 foreach (var key in keys)
                 {
+                    if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0)
+                        due.TryAdd(NextKeyHex(key), key.SmartContractUID);
                     var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
                     if (key.Holders is not { Count: > 0 })
                     {
-                        fromContract.Add((key, span));
+                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
                         continue;
                     }
-                    foreach (var holder in key.Holders.Distinct(StringComparer.Ordinal))
+                    var start = holders.Count;
+                    foreach (var holder in HoldersToKeep(key.Holders))
                     {
-                        if (holder == null) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
-                        spans.Add(span);
+                        holders.Add(spans);
+                    }
+                    recorded.Add((span, start, holders.Count));
+                }
+
+                recorded.Sort(static (a, b) => Span.ByFirst(a.Span, b.Span));
+                foreach (var (span, start, end) in recorded)
+                {
+                    for (var i = start; i < end; i++)
+                    {
+                        var spans = holders[i];
+                        // A repeated holder in this key already has this row at the end.
+                        if (spans.Count == 0 || spans[^1].Order != span.Order) spans.Add(span);
                     }
                 }
                 return new KeyHolderIndex
                 {
-                    Listing = listing.ToDictionary(e => e.Key, e => e.Value.ToArray(), StringComparer.Ordinal),
-                    HoldersFromContract = fromContract.ToArray(),
-                    _version = version, _rows = rows, _newestStamp = newestStamp,
+                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value, fromContract.Count != 0), StringComparer.Ordinal),
+                    _prefix = fromContract.Count == 0 ? null : listing,
+                    _fromContract = fromContract.ToArray(),
+                    _contractOrder = Enumerable.Range(0, fromContract.Count)
+                        .OrderBy(i => fromContract[i].Span.First).ToArray(),
+                    _due = due,
+                    _version = version,
                 };
             }
         }
@@ -1016,7 +1189,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // judges it alike; a key that fell due before the height has none kept and is not held to one. Before the
             // height it was read from this node's block store, and skipped where the node does not hold that block.
             var dueTime = vfxHeight >= Globals.RekeyDueTimeHeight ? replaced.RekeyDueSinceTimestamp
-                : VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight)?.Timestamp ?? 0;
+                : VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(replaced.RekeyDueSinceVfxHeight) ?? 0;
             // The block at RekeyDueTimeBackfillHeight gives a key that fell due before RekeyDueTimeHeight its time as the block
             // starts, after its re-keys were judged against the key as the block before left it (no time). It judges its own
             // re-keys that way in its apply too, so one it carries is applied, not passed over; the time binds from the next block.
@@ -1333,10 +1506,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(uid) || uid.IndexOf(':') != 32) return null;
             var hex = uid.Substring(0, 32).ToLowerInvariant();
-            foreach (var key in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
-                         .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0))
-                if (NextKeyHex(key) == hex) return key.SmartContractUID;
-            return null;
+            return KeyHolderIndex.DueVault(hex, db ?? BtcAttestStore.Db);
         }
 
         private static bool LooksLikeContractUid(string uid)

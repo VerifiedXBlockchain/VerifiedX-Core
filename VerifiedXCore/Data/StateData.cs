@@ -362,6 +362,13 @@ namespace VerifiedXCore.Data
             e.GetType() == typeof(Exception) && e.Message.StartsWith(LiteDbEnsurePrefix, StringComparison.Ordinal);
 
         /// <summary>
+        /// Whether a stored row cannot be read, now or later, by the store's engine or by its mapper: it is damaged, or holds what does not
+        /// fit its class. Not a store that is full, closed or locked, nor a disk that fails or a lack of memory: it may answer the next time.
+        /// </summary>
+        internal static bool IsRowUnreadable(Exception e) =>
+            e is not (LiteDB.LiteException or System.IO.IOException or ObjectDisposedException or OutOfMemoryException) && (IsStoreEngineFailure(e) || IsStoreDecodeFailure(e));
+
+        /// <summary>
         /// The collections the chain's state lives in, apart from the withdrawal store's (its own scope reports those): what
         /// a state rebuild wipes and replays (BlockRollbackUtility.WipeChainDerivedState), and nothing it keeps (wallet,
         /// keystore, local transactions, mempool, DST, beacons, peers, FROST keys, bridge mint tracking).
@@ -5240,7 +5247,7 @@ namespace VerifiedXCore.Data
 
                 // Also update contract-level tracking for backward compatibility (local DB only — informational)
                 // Remote nodes won't have VBTCContractV2 locally, so this is conditional.
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.Requested;
@@ -5348,7 +5355,7 @@ namespace VerifiedXCore.Data
                     VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.OnRequestApplied(input.SCUID, tx.Hash, tx.Height);
 
                     // Local-only informational contract tracking (remote nodes have no local record).
-                    var contract = VBTCContractV2.GetContract(input.SCUID);
+                    var contract = VBTCContractV2.GetContractToNote(input.SCUID);
                     if (contract != null)
                     {
                         contract.WithdrawalStatus = VBTCWithdrawalStatus.Requested;
@@ -5446,7 +5453,7 @@ namespace VerifiedXCore.Data
 
                 // Update local contract tracking if available (informational — only on nodes with local contract)
                 // Remote nodes won't have VBTCContractV2 locally, so this is conditional.
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     var historyEntry = new VBTCWithdrawalHistory
@@ -5582,7 +5589,7 @@ namespace VerifiedXCore.Data
                 VBTCWithdrawalCancellation.SaveCancellation(cancellation);
 
                 // Update contract status to Cancellation_Requested
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.Cancellation_Requested;
@@ -5603,7 +5610,7 @@ namespace VerifiedXCore.Data
         /// <summary>Local display only (the owner's node): the contract shows a cancellation in progress.</summary>
         private static void MarkLocalContractCancellationRequested(string scUID)
         {
-            var contract = VBTCContractV2.GetContract(scUID);
+            var contract = VBTCContractV2.GetContractToNote(scUID);
             if (contract != null)
             {
                 contract.WithdrawalStatus = VBTCWithdrawalStatus.Cancellation_Requested;
@@ -5626,7 +5633,7 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"VoteOnVBTCV2Cancellation: refund of {refund.Amount} to {refund.RequestorAddress} on {refund.SmartContractUID} could not be written (contract state missing). Vote: {tx.Hash}", "StateData.VoteOnVBTCV2Cancellation()");
 
                 // Local display only: the contract no longer shows this withdrawal as active.
-                var contract = VBTCContractV2.GetContract(refund.SmartContractUID);
+                var contract = VBTCContractV2.GetContractToNote(refund.SmartContractUID);
                 if (contract != null && contract.ActiveWithdrawalRequestHash == refund.TransactionHash)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.None;
@@ -5758,7 +5765,7 @@ namespace VerifiedXCore.Data
                             }
 
                             // Reset contract withdrawal status back to None (funds unlocked)
-                            var contract = VBTCContractV2.GetContract(cancellation.SmartContractUID);
+                            var contract = VBTCContractV2.GetContractToNote(cancellation.SmartContractUID);
                             if (contract != null)
                             {
                                 contract.WithdrawalStatus = VBTCWithdrawalStatus.None;

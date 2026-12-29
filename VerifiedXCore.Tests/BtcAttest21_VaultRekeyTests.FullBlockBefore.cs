@@ -97,6 +97,38 @@ namespace VerifiedXCore.Tests
             finally { (Globals.S3CVaultMoveHeight, Globals.RekeyDueTimeHeight) = prior; }
         }
 
+        /// <summary>
+        /// Below RekeyDueTimeHeight a re-key is held to the time of the block its key fell due in, read from this node's own store: that time
+        /// alone is read, and the answer is the one the whole block gave.
+        /// </summary>
+        [Fact]
+        public async Task BelowTheDueTimeHeight_AReKeyAfterFullBlocks_IsHeldToTheDueBlocksTime_AndReadsNoWholeBlock()
+        {
+            var prior = Globals.RekeyDueTimeHeight;
+            try
+            {
+                Globals.RekeyDueTimeHeight = long.MaxValue;
+                var (vault, here) = await DueVault();
+                var (due, dueTime) = (BtcAttestStore.ScriptRowForVault(vault)!.RekeyDueSinceVfxHeight, TimeUtil.GetTime());
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == due);
+                BlockchainData.GetBlocks().Insert(new VfxBlock
+                {
+                    Height = due, Hash = $"due{due}", Timestamp = dueTime, Validator = "v", ChainRefId = "c", Transactions = Enumerable.Range(0, 2_000)
+                        .Select(i => new VfxTx { Hash = $"t{i}", FromAddress = "a", ToAddress = "b", Amount = 1, Data = new string('x', 500) }).ToList(),
+                });
+                if (due != Tip) TheTipIsAFullBlock(); else VBTCValidatorRegistry.GetActiveValidatorsAt(Tip);
+                var (early, after) = (RekeyWithUidTail(vault, here, Tail(BeforeDue(dueTime))), RekeyWithUidTail(vault, here, Tail(dueTime + 60)));
+
+                Assert.Equal(0, await WholeBlocksRead(async () =>
+                {
+                    await Refused(early, BeforeDueReason);
+                    var (ok, why) = await Verify(after, Tip + 1);
+                    Assert.True(ok, why);
+                }));
+            }
+            finally { Globals.RekeyDueTimeHeight = prior; }
+        }
+
         [Fact]
         public async Task ANewTopicAfterAFullBlock_ReadsNoWholeBlock_AndCountsTheValidatorsActiveBeforeIt()
         {

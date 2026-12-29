@@ -24,10 +24,11 @@ namespace VerifiedXCore.Utilities
         public WaitingDataReads(Func<string, string> read) => _read = read;
 
         /// <summary>The answer for a Data; none when this node could not read it just now (it is out of memory), which is not kept: it is read again when it is next asked.</summary>
-        public string Of(string data)
+        // A caller keeping the answer across proposals must abandon that read on a local fault.
+        public string Of(string data, bool forCache = false)
         {
             try { return _inMemory.GetValue(data, Kept); }
-            catch (Exception ex) when (Data.StateData.IsNodeLocalFault(ex)) { return ""; }
+            catch (Exception ex) when (!forCache && Data.StateData.IsNodeLocalFault(ex)) { return ""; }
         }
 
         private string Kept(string data)

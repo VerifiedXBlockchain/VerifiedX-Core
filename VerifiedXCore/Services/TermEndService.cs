@@ -250,7 +250,11 @@ namespace VerifiedXCore.Services
         {
             if (block?.MembershipRecord == null || block.Height <= order.Checkpoint || block.Height > order.EndsAt || block.GetBlockHash() != block.Hash) return false;
             if (Globals.LastBlock.Height < block.Height - 1 || BlockchainData.GetBlockHashByHeight(block.Height - 1) != block.PrevHash)
+            {
                 if (!await TakeBranchBelowAsync(order, block, ip)) return false;
+                // Another way may have brought the elected block too meanwhile: this node does not go back for the one it has.
+                if (Holds(block.Height, block.Hash) && BlockchainData.GetBlockByHeight(block.Height)?.MembershipRecord?.RecordHash == block.MembershipRecord.RecordHash) return true;
+            }
             if (VreeElection.JudgeCarried(block) != VreeElection.CarriedVerdict.Valid || !ConsensusCertificateVerifier.VerifyOrNotRequired(block)) return false;
             if (Globals.LastBlock.Height == block.Height - 1)
             {

@@ -104,6 +104,57 @@ namespace VerifiedXCore.Tests
             return at.Value;
         }
 
+        // ── A lock this node missed the block of ──────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The note that a lock is in a VFX block is written once, as the block is applied. Where that write failed, the pass asks the
+        /// chain's own record of the lock, and the mint is taken up. Not without one, and not by another's.
+        /// </summary>
+        [Theory]
+        [InlineData("the chain has it", true)]
+        [InlineData("the chain has none", false)]
+        [InlineData("the chain has another owner's", false)]
+        [InlineData("the chain has another transaction's", false)]
+        public async Task ALockWhoseBlockWasNotNoted_IsNotedFromTheChain_AndItsMintIsTakenUp(string which, bool noted)
+        {
+            var record = NewLock(await Holder(), BridgeLockStatus.Locked, inAVfxBlock: false);
+            BridgeLockRecord.Change(record.LockId, r => r.VfxLockBlockHeight = 0);
+            if (which != "the chain has none")
+                VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState
+                {
+                    LockId = record.LockId, SmartContractUID = record.SmartContractUID, Amount = record.Amount, AmountSats = record.AmountSats, EvmDestination = record.EvmDestination,
+                    OwnerAddress = which == "the chain has another owner's" ? "xAnother" : record.OwnerAddress,
+                    LockTxHash = which == "the chain has another transaction's" ? "vfx-other" : record.VfxLockTxHash, LockBlockHeight = 123,
+                });
+            CollectForTests = _ => Signed("signer");
+            var sent = 0;
+            SendMintForTests = _ => { sent++; return Task.FromResult("0xminted"); };
+            MintReceiptForTests = _ => Task.FromResult<bool?>(true);
+
+            var now = TimeUtil.GetTime();
+            Assert.Equal(0, await RecheckStoppedMintsAsync(now));
+            Assert.Equal((noted, noted ? 123L : 0L), (Stored(record).VfxLockConfirmedOnChain, Stored(record).VfxLockBlockHeight));
+            Assert.Equal(noted, Stored(record).NextAutoRetryAtUtc != null);
+            Assert.Equal(noted ? 1 : 0, await RecheckStoppedMintsAsync(Stored(record).NextAutoRetryAtUtc ?? now + 100_000));
+            Assert.Equal(noted ? (1, BridgeLockStatus.Minted) : (0, BridgeLockStatus.Locked), (sent, Stored(record).Status));
+        }
+
+        /// <summary>One record of a lock this node cannot read keeps none of the others waiting.</summary>
+        [Fact]
+        public async Task ALockWhoseRecordCannotBeRead_KeepsNoOtherWaiting()
+        {
+            var holder = await Holder();
+            var unreadable = NewLock(holder, BridgeLockStatus.Locked, inAVfxBlock: false);
+            StoreBufferPoolTests.Misshape(DbContext.DB_vBTC, BridgeLockRecord.GetCollection().Name, DbContext.DB_vBTC.GetCollection(BridgeLockRecord.GetCollection().Name).FindAll().Single()["_id"], nameof(BridgeLockRecord.MintNonce));
+            Assert.ThrowsAny<Exception>(() => BridgeLockRecord.GetByLockId(unreadable.LockId));
+            var missed = NewLock(holder, BridgeLockStatus.Locked, inAVfxBlock: false);
+            VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState { LockId = missed.LockId, SmartContractUID = missed.SmartContractUID, OwnerAddress = holder, LockTxHash = missed.VfxLockTxHash, LockBlockHeight = 123 });
+            var failed = NewLock(holder, BridgeLockStatus.Failed);
+
+            Assert.Equal(0, await RecheckStoppedMintsAsync(TimeUtil.GetTime()));
+            Assert.All(new[] { missed, failed }, l => Assert.NotNull(Stored(l).NextAutoRetryAtUtc)); // each has its look planned
+        }
+
         // ── A send whose answer was lost ──────────────────────────────────────────────────────────────────────
 
         [Fact]

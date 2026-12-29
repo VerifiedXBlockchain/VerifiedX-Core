@@ -10,9 +10,11 @@ using System.Threading;
 using Microsoft.AspNetCore.SignalR.Client;
 using Newtonsoft.Json;
 using VerifiedXCore.Beacon;
+using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
 using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -182,6 +184,47 @@ namespace VerifiedXCore.Tests
 
             Assert.True(sent);
             Assert.Equal(1, _beacon.CallsOf("ReceiveDownloadRequest"));
+        }
+
+        /// <summary>
+        /// A reserve account's download waits for more room than its file takes. Its owner asks for it again: the wait is over, and the next pass
+        /// of the asset timer gets the file.
+        /// </summary>
+        [Fact]
+        public async Task AReservesDownloadThatWaitsForRoom_ArrivesOnceItsOwnerAsksForItAgain()
+        {
+            var prior = (BeaconClient.AssetDownloadClient, BeaconClient.MaxStoredAssetBytes, BeaconClient.MinFreeDiskBytes, ClientCallService.BeaconFileReady);
+            (BeaconClient.AssetDownloadClient, BeaconClient.MaxStoredAssetBytes, BeaconClient.MinFreeDiskBytes) = (new HttpClient(new Files()), long.MaxValue / 4, 0);
+            ClientCallService.BeaconFileReady = (_, _, _) => Task.FromResult(true);
+            AssetStorage.ForgetCount();
+            try
+            {
+                var reserve = ReserveAccount.CreateNewReserveAccount("password");
+                SmartContractMain.SmartContractData.GetSCs().Insert(new SmartContractMain { SmartContractUID = _contract });
+                var queue = AssetQueue.GetAssetQueue()!;
+                var row = new AssetQueue
+                {
+                    SmartContractUID = _contract, AssetTransferType = AssetQueue.TransferType.Download, FromAddress = "", ToAddress = reserve.Address,
+                    Locator = FakeBeacon.LocatorOf("127.0.0.1"), MD5List = "art.png::1", MediaListJson = JsonConvert.SerializeObject(new List<string> { "art.png" }),
+                    IsComplete = true, SubmitDate = DateTime.UtcNow, LastAttempt = DateTime.UtcNow, NextAttempt = DateTime.UtcNow, RoomNeeded = long.MaxValue / 2,
+                };
+                queue.Insert(row);
+                await ClientCallService.DownloadAcceptedAssetsAsync(queue, DateTime.UtcNow);
+                Assert.False(queue.FindById(row.Id).IsDownloaded);
+
+                var answer = await new RSV1Controller().GetReserveAccountNFTAssets(_contract, reserve.Address, "password");
+
+                Assert.True((bool)Newtonsoft.Json.Linq.JObject.Parse(answer)["Success"]!, answer);
+                await ClientCallService.DownloadAcceptedAssetsAsync(queue, DateTime.UtcNow);
+                Assert.True(queue.FindById(row.Id).IsDownloaded);
+            }
+            finally
+            {
+                (BeaconClient.AssetDownloadClient, BeaconClient.MaxStoredAssetBytes, BeaconClient.MinFreeDiskBytes, ClientCallService.BeaconFileReady) = prior;
+                AssetStorage.ForgetCount();
+                if (NFTAssetFileUtility.TryResolveAssetPath("x", _contract, false, out var path))
+                    try { Directory.Delete(Path.GetDirectoryName(path)!, recursive: true); } catch { }
+            }
         }
     }
 }

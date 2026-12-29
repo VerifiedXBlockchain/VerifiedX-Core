@@ -1380,7 +1380,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     FrostGroupPublicKey = (VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID) is { } currentKey
                         ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.GroupKey(currentKey) : vault.Feature.FrostGroupPublicKey) ?? string.Empty,
                     RequiredThreshold = vault.Feature.RequiredThreshold,
-                    DKGProof = vault.Feature.DKGProof ?? string.Empty,
+                    DKGProof = Services.VBTCChainView.ProofOnChain(vault) ?? string.Empty,
                     // Who the vault belongs to, and whether this answer compared it: true only when the caller named the
                     // owner it expects or this wallet created a vault under the UID (a holder's record checks only the key).
                     // A caller depositing for a given owner compares OwnerAddress when it is false.
@@ -2875,14 +2875,25 @@ namespace VerifiedXCore.Bitcoin.Controllers
             JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.WasSubmitted(hash) ? AlreadySubmitted(hash) : otherwise });
 
         /// <summary>Records a raw vBTC transaction that waits in this node's mempool in its wallet, and sends it.</summary>
-        private static Task SendRawVbtc(Transaction tx, bool keepsReserveBalance = false) => TransactionData.SendSubmitted(tx, async () =>
+        internal static Task SendRawVbtc(Transaction tx, bool keepsReserveBalance = false) => TransactionData.SendSubmitted(tx, async () =>
         {
+            // A reserve of this wallet: recorded and its balance written as this node's own reserve sends are (OwnReserveSend), so a
+            // reconcile between the two, which counted the recorded row already, is worked out again after the write.
+            if (tx.FromAddress.StartsWith("xRBX") && keepsReserveBalance && ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
+            {
+                await TransactionData.OwnReserveSend(tx.FromAddress, async () =>
+                {
+                    await TransactionData.AddTxToWallet(tx, true);
+                    if (TransactionData.BeforeOwnBalanceWriteForTests is { } beforeWrite) await beforeWrite();
+                    ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
+                    return true;
+                });
+                return;
+            }
             await TransactionData.AddTxToWallet(tx, true);
             // Externally-keyed xRBX senders have neither an Account nor a local ReserveAccount row: no local balance to keep.
             if (!tx.FromAddress.StartsWith("xRBX"))
                 await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
-            else if (keepsReserveBalance && ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
-                ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
         });
 
         /// <summary>
@@ -5132,8 +5143,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 // ... and the address to deposit to is its newest key's (round 16; not saved).
                 contract.DepositAddress = Services.VBTCService.CurrentDepositAddress(scUID, contract.DepositAddress);
                 // The record keeps no key ceremony proof (VBTCContractV2.RecordedValidators): it is the chain's vault's.
-                if (string.IsNullOrEmpty(contract.DKGProof))
-                    contract.DKGProof = Services.VBTCChainView.GetVault(scUID)?.Feature?.DKGProof;
+                if (string.IsNullOrEmpty(contract.DKGProof) && Services.VBTCChainView.GetVault(scUID) is { } onChain)
+                    contract.DKGProof = Services.VBTCChainView.ProofOnChain(onChain);
 
                 return JsonConvert.SerializeObject(new
                 {
@@ -5521,7 +5532,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                         v.Feature.FrostGroupPublicKey,
                         FrostPubkeyPackage = c?.FrostPubkeyPackage,
                         v.Feature.RequiredThreshold,
-                        v.Feature.DKGProof,
+                        v.Feature.DKGProof, // as the node keeps it (VBTCChainView.ForMemory); GetContractDetails gives the contract's own text
                         v.Feature.ProofBlockHeight,
                         LastValidatorActivityBlock = c?.LastValidatorActivityBlock ?? 0,
                         TotalRegisteredValidators = c?.TotalRegisteredValidators ?? VBTCContractV2.RecordedValidators(v.Feature.ValidatorAddressesSnapshot).Count,

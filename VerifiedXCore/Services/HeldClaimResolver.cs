@@ -213,7 +213,8 @@ namespace VerifiedXCore.Services
         /// another node is written again for that, and its producer wrote it at will: a text as long as a reader takes can be
         /// three times as long, and a whole number is spelled another way. A caster takes and signs no other copy: the block it
         /// signed could be had from nobody. Its size is measured without what the casters fill in or add to a block, so every
-        /// caster's copy measures the same; that goes in the room a reader leaves beside the largest block.
+        /// caster's copy measures the same; that goes in the room a reader leaves beside the largest block. It is measured as it
+        /// is stored too (<see cref="Block.SetTextsOutsideTheHash"/>): a caster that is behind is given the copy that was committed.
         /// </summary>
         internal static bool CanBeOffered(Block block)
         {
@@ -224,6 +225,8 @@ namespace VerifiedXCore.Services
                 if (read == null || ProofUtility.CopyFingerprint(read) != ProofUtility.CopyFingerprint(block)) return false;
                 read.Transactions = read.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
                 (read.MembershipRecord, read.ConsensusCertificate) = (null, null);
+                if (BlockStaging.LocalSize(read) > PeerReplyLimits.MaxBlockBytes) return false;
+                read.SetTextsOutsideTheHash();
                 return BlockStaging.LocalSize(read) <= PeerReplyLimits.MaxBlockBytes;
             }
             catch { return false; }   // one that cannot be written, or read again
@@ -259,12 +262,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// This caster's own answer at the height: what it signed there, the block when it kept it, and its signature over it.
-        /// Without a certificate its producer put on the block: whoever finishes the block makes that.
+        /// Without a certificate its producer put on the block: whoever finishes the block makes that. With
+        /// <paramref name="asKept"/>, for this caster itself, the block is as it was kept: one whose certificate is complete is
+        /// committed with it again, when the chain lost the block, and no caster has to sign it a second time.
         /// </summary>
-        public static Answer Own(long height)
+        public static Answer Own(long height, bool asKept = false)
         {
             var block = AttestationGuard.SignedBlockAt(height);
-            if (block != null) block.ConsensusCertificate = null;
+            if (block != null && !asKept) block.ConsensusCertificate = null;
             return WithSignature(new Answer { Height = height, Hash = AttestationGuard.SignedAt(height), Block = block });
         }
 
@@ -485,7 +490,7 @@ namespace VerifiedXCore.Services
             var self = Globals.ValidatorAddress;
             if (committee.Count == 0 || required <= 0 || required == int.MaxValue || !committee.Contains(self)) return false;
 
-            var answers = new Dictionary<string, Answer?>(StringComparer.Ordinal) { [self] = Own(height) };
+            var answers = new Dictionary<string, Answer?>(StringComparer.Ordinal) { [self] = Own(height, asKept: true) };
             var peers = Globals.BlockCasters.ToList().Where(p => p.ValidatorAddress != null && p.ValidatorAddress != self && committee.Contains(p.ValidatorAddress))
                 .GroupBy(p => p.ValidatorAddress!, StringComparer.Ordinal).Select(g => g.First()).ToList();
             foreach (var (address, answer) in await Task.WhenAll(peers.Select(async p => (p.ValidatorAddress!, await AskPeer(p, height, TimeSpan.FromSeconds(3))))))

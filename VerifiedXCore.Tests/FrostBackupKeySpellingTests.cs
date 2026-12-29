@@ -93,17 +93,15 @@ namespace VerifiedXCore.Tests
             accounts.UpdateSafe(account);
         }
 
-        private static FrostValidatorKeyStore Share(string contract, string me) => new()
-        {
-            SmartContractUID = contract, ValidatorAddress = me, KeyPackage = "kp-" + contract, PubkeyPackage = "pkp-" + contract, GroupPublicKey = "g-" + contract,
-        };
+        private readonly Dictionary<string, TestVaultKey> _keys = new();
+        private FrostValidatorKeyStore Share(string contract, string me) => TestVaultKey.ShareOnChain(_keys, contract, me);
 
         /// <summary>
         /// A backup as builds before this one wrote it: the key derived from the stored hex as it was spelled, read two
         /// digits at a time (an odd last digit dropped). <paramref name="markedForm"/> false writes the form before the
         /// "v2:" marker, whose nonce is derived from the key and the contract.
         /// </summary>
-        private static FrostKeyBackupService.BackupRecoveryItem WrittenBeforeThisBuild(string storedSpelling, string contract, FrostValidatorKeyStore share, bool markedForm = true)
+        internal static FrostKeyBackupService.BackupRecoveryItem WrittenBeforeThisBuild(string storedSpelling, string contract, FrostValidatorKeyStore share, bool markedForm = true)
         {
             var spelled = Enumerable.Range(0, storedSpelling.Length / 2).Select(i => Convert.ToByte(storedSpelling.Substring(i * 2, 2), 16)).ToArray();
             byte[] key;
@@ -172,9 +170,9 @@ namespace VerifiedXCore.Tests
             var result = await RecoverFromPeersHolding(before, beforeMarker, now);
 
             Assert.Equal(3, result.Restored);
-            Assert.Equal("kp-vault-old:1", FrostValidatorKeyStore.GetKeyPackage("vault-old:1", _me)!.KeyPackage);
-            Assert.Equal("kp-vault-older:2", FrostValidatorKeyStore.GetKeyPackage("vault-older:2", _me)!.KeyPackage);
-            Assert.Equal("kp-vault-new:3", FrostValidatorKeyStore.GetKeyPackage("vault-new:3", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-old:1", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-old:1", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-older:2", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-older:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-new:3", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-new:3", _me)!.KeyPackage);
         }
 
         [Theory]
@@ -194,7 +192,7 @@ namespace VerifiedXCore.Tests
             var result = await RecoverFromPeersHolding(hdNow, importedNow);
 
             Assert.Equal(2, result.Restored);
-            Assert.Equal("kp-vault-imported:2", FrostValidatorKeyStore.GetKeyPackage("vault-imported:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-imported:2", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-imported:2", _me)!.KeyPackage);
         }
 
         [Fact]
@@ -219,8 +217,8 @@ namespace VerifiedXCore.Tests
             var result = await RecoverFromPeersHolding(before, now);
 
             Assert.Equal(2, result.Restored);
-            Assert.Equal("kp-vault-old:1", FrostValidatorKeyStore.GetKeyPackage("vault-old:1", _me)!.KeyPackage);
-            Assert.Equal("kp-vault-new:2", FrostValidatorKeyStore.GetKeyPackage("vault-new:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-old:1", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-old:1", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-new:2", _me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-new:2", _me)!.KeyPackage);
         }
 
         [Fact]
