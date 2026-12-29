@@ -399,5 +399,144 @@ namespace VerifiedXCore.Tests
         {
             public System.Net.Http.HttpClient CreateClient(string name) => new();
         }
+
+        [Fact]
+        public async Task MembershipWaitsForItsMarkBeforeSigning()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            Assert.NotNull(await NodeShutdownTests.WaitForCommit(DbContext.DB_Config, () => Sign(next)));
+            Assert.NotNull(await Sign(next));
+        }
+
+        [Fact]
+        public async Task AFailedMembershipInsertReportsStorageAndReturnsNoSignature()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            var attempts = 0;
+            DbContext.DB_Config = WatchedStore.InPlaceOf(DbContext.DB_Config, DbContext.RSRV_DB_CONFIG, (method, collection) =>
+            {
+                if (method == "Insert" && collection == "rsrv_membership_signed" && ++attempts == 1)
+                    throw new IOException("The marker insert did not reach the file.");
+            });
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "insert.log");
+            try
+            {
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
+                Assert.Null(await Sign(next));
+                Assert.Equal(1, attempts);
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.DoesNotContain("already signed", message);
+                Assert.Contains("could not persist the signing record", message);
+            }
+            finally
+            {
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+            }
+            Assert.NotNull(await Sign(next));
+            Assert.Equal(2, attempts);
+        }
+
+        [Fact]
+        public void DifferentGenesisBoundariesConflictEvenWithTheSameCasters()
+        {
+            var casters = _head.Casters.ToArray();
+            var first = Record(0, 2_000, "", "Genesis", "", casters);
+            var later = Record(0, 2_100, "", "Genesis", "", casters);
+            Assert.NotEqual(first.RecordHash, later.RecordHash);
+            string? Refusal(CasterMembershipRecord r) =>
+                CasterMembershipStore.SigningRefusal(0, r.RecordHash, r.RecordHash, r.EffectiveFromHeight);
+            Assert.Null(Refusal(first));
+            Assert.Equal("already signed a different genesis record", Refusal(later));
+            Assert.Null(Refusal(first));
+        }
+
+        [Fact]
+        public async Task AGenesisRequestWithAnotherBoundaryReportsTheRecordConflict()
+        {
+            Assert.True(DbContext.DB_Config.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(_head.RecordSeq));
+            CasterMembershipStore.InvalidateCache();
+            Assert.Null(CasterMembershipStore.GetCurrent());
+            Globals.LastBlock = new Block { Height = 1_900, Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime() };
+
+            var bootstrap = typeof(BootstrapCoordinationService);
+            var state = bootstrap.GetField("_state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var agreed = bootstrap.GetProperty(nameof(BootstrapCoordinationService.AgreedHeight))!;
+            var priorState = BootstrapCoordinationService.State;
+            var priorHeight = BootstrapCoordinationService.AgreedHeight;
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "genesis.log");
+
+            // Each request matches its own agreement. Neither boundary has passed the tip.
+            async Task<RecordSignature?> AtAgreement(long height)
+            {
+                agreed.SetValue(null, height);
+                var record = CasterMembershipStore.BuildGenesisRecord(height + CasterMembershipStore.GenesisBoundaryMargin);
+                return await SignAsIs(record);
+            }
+
+            var added = Globals.BootstrapCasterAddresses.Add(_a.Address);
+            try
+            {
+                state.SetValue(null, BootstrapCoordinationService.BootstrapState.Agreed);
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
+                Assert.NotNull(await AtAgreement(1_900));
+                Assert.Null(await AtAgreement(1_901));
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.Contains("refused genesis at seq 0 — already signed a different genesis record", message);
+                Assert.DoesNotContain("different caster set", message);
+                Assert.NotNull(await AtAgreement(1_900));
+            }
+            finally
+            {
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+                if (added) Globals.BootstrapCasterAddresses.Remove(_a.Address);
+                agreed.SetValue(null, priorHeight);
+                state.SetValue(null, priorState);
+            }
+        }
+
+        [Fact]
+        public async Task MembershipRetriesRequireADurableMarkEvenIfTheRowAlreadyExists()
+        {
+            var next = PromoteD(Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            Assert.NotNull(await Sign(next));
+            var previous = SigningRecord.DurableForTests;
+            var enabled = Globals.CasterLogEnabled;
+            var path = typeof(VerifiedXCore.Utilities.CasterLogUtility).GetField("_cachedPath",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            var priorPath = path.GetValue(null);
+            var log = Path.Combine(_tempRoot, "repeat.log");
+            try
+            {
+                path.SetValue(null, log);
+                Globals.CasterLogEnabled = true;
+                SigningRecord.DurableForTests = () => false;
+                Assert.Null(await Sign(next));
+                VerifiedXCore.Utilities.CasterLogUtility.Flush();
+                var message = File.ReadAllText(log);
+                Assert.DoesNotContain("double-sign", message);
+                Assert.Contains("could not persist the signing record", message);
+            }
+            finally
+            {
+                SigningRecord.DurableForTests = previous;
+                Globals.CasterLogEnabled = enabled;
+                path.SetValue(null, priorPath);
+            }
+            Assert.NotNull(await Sign(next));
+        }
     }
 }

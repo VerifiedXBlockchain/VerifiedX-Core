@@ -65,7 +65,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var signatures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (var attempt = 0; attempt < 3 && !UserBridgeMintService.Enough(view, view.RequiredMintSignatures, signatures.Keys); attempt++)
             {
-                if (attempt > 0) await Task.Delay(15_000);
+                if (attempt > 0 && !await VerifiedXCore.Services.NodeShutdown.WaitAsync(TimeSpan.FromSeconds(15))) return (null, "The node is closing.");
                 await UserBridgeMintService.AskSignersAsync(signers, body, digest, typed: true, signatures,
                     signed => UserBridgeMintService.Enough(view, view.RequiredMintSignatures, signed), refund.RefundId, route: "SignRefundAttestation");
             }

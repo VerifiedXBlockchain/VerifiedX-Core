@@ -333,6 +333,8 @@ namespace VerifiedXCore.Controllers
         [HttpGet("api/stream")]
         public async Task Stream(CancellationToken cancellationToken)
         {
+            // Only the in-memory tip and the response are used for the lifetime of this stream.
+            VerifiedXCore.Services.RequestGate.NotWaitedFor();
             Response.Headers["Content-Type"] = "text/event-stream";
             Response.Headers["Cache-Control"] = "no-cache";
             Response.Headers["Connection"] = "keep-alive";
