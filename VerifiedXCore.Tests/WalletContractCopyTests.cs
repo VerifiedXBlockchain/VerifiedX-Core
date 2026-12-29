@@ -188,7 +188,7 @@ namespace VerifiedXCore.Tests
         /// for a transaction naming <paramref name="uid"/> finds no place while another runs, so it is left out, and once the
         /// queue is done the address is brought in line with the state.
         /// </summary>
-        private static async Task BringInLine(string address, string uid)
+        internal static async Task BringInLine(string address, string uid)
         {
             var prior = WalletContractWork.MostWaiting;
             var hold = new SemaphoreSlim(0);
