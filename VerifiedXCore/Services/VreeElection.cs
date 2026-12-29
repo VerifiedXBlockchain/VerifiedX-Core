@@ -1778,12 +1778,14 @@ namespace VerifiedXCore.Services
             : (Globals.LastBlock?.Timestamp ?? 0) + ElectSeconds + RungSeconds * (election.Rung - (election.ChangeType == ScheduledRotationChangeType ? 1L : 0L));
 
         /// <summary>
-        /// Whether this election has its time to begin still: from when its rung opened, or from when this node saw it first if that was later (<see cref="CountsFromSeen"/>).
+        /// Whether this election has its time to begin still: from when its rung opened, or from when this node saw it first if that was later (<see cref="CountsFromSeen"/>), or
+        /// took it again in place of the reset where there is no other (<see cref="MayTakeResetsPlace"/>).
         /// </summary>
         private static bool HasItsTime(CasterMembershipRecord election)
         {
             var from = OpenedAt(election);
             if (_ratifiedNoted.TryGetValue(ConsensusMessageFormatter.NormalizeHash(election.RecordHash), out var seen) && CountsFromSeen(election, seen.At)) from = Math.Max(from, seen.At);
+            if (_resetTaken?.Again is { } again && again.RecordHash == ConsensusMessageFormatter.NormalizeHash(election.RecordHash)) from = Math.Max(from, again.At);
             return TimeUtil.GetTime() - from < BeginSeconds;
         }
 
@@ -1806,8 +1808,9 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// When this node took the seeds' reset of a stall: the first time and the last. The time before <see cref="ResetAfterElectionSeconds"/> does not count, as any election
         /// outranks it then. <paramref name="Holds"/>: it was taken after that, and the electors leave the seeds the time after the first to produce (<see cref="WithinRatifiedHold"/>).
+        /// <paramref name="Again"/>: the election from before it that took its place since, and when, with five electors at most.
         /// </summary>
-        private sealed record ResetTaken(string RecordHash, long First, long Last, bool Holds);
+        private sealed record ResetTaken(string RecordHash, long First, long Last, bool Holds, (string RecordHash, long At)? Again = null);
         private static volatile ResetTaken? _resetTaken;
         private static ResetTaken? TakenAt(CasterMembershipRecord reset) => _resetTaken is { } taken && taken.RecordHash == ConsensusMessageFormatter.NormalizeHash(reset.RecordHash) ? taken : null;
 
@@ -1826,15 +1829,21 @@ namespace VerifiedXCore.Services
         /// the reset is there because the elections so far led to nothing, and whoever holds one of those can announce it again at any time: it must not undo the reset.
         /// An election takes the place that has its time to begin still (<see cref="HasItsTime"/>) and can (<see cref="CanBegin"/>). For five minutes from the first time this node
         /// took the reset it must have been made since, too, and its rung says when that was: it was still collected when the reset came. Not for longer, however often the reset
-        /// is taken again: its seeds may not answer either. Any other election takes it once the reset had five minutes since it was taken last: with five electors there
-        /// is no other. A reset held from before a restart counts from the first time an election asks for its place.
+        /// is taken again: its seeds may not answer either. Any other election takes it once the reset had five minutes since it was taken last. With five electors at most there
+        /// is no other, so it has five minutes too then, or whoever shows the reset again at once would keep the five from ever beginning. With more another rung is elected.
+        /// A reset held from before a restart counts from the first time an election asks for its place.
         /// </summary>
         internal static bool MayTakeResetsPlace(CasterMembershipRecord election, CasterMembershipRecord reset, long tipAgeSeconds)
         {
             if (tipAgeSeconds < ResetAfterElectionSeconds) return true;
             var now = TimeUtil.GetTime();
             var taken = TakenAt(reset) ?? (_resetTaken = new ResetTaken(ConsensusMessageFormatter.NormalizeHash(reset.RecordHash), now, now, false));
-            if (!HasItsTime(election) || !CanBegin(election)) return now - taken.Last >= BeginSeconds;
+            if (!HasItsTime(election) || !CanBegin(election))
+            {
+                if (now - taken.Last < BeginSeconds) return false;
+                if (VreeService.CurrentView()?.Epoch.Ranked.Count <= RungSize) _resetTaken = taken with { Again = (ConsensusMessageFormatter.NormalizeHash(election.RecordHash), now) };
+                return true;
+            }
             return now - taken.First >= BeginSeconds || OpenedAt(election) + RungsOpen * RungSeconds > taken.First;
         }
 

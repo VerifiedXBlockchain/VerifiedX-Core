@@ -165,6 +165,41 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// Five electors elected themselves and three were off, so nothing began. All are back after the seeds' reset, which its seeds do not follow up. After every turn of the loop somebody
+        /// shows each that election, where it holds the reset, and the reset, where it holds the election. With five nobody else can be elected: once the reset had its five minutes they all
+        /// hold their election, for the time a committee has to begin. With six the next rung is elected.
+        /// </summary>
+        [Theory]
+        [InlineData(5)]
+        [InlineData(6)]
+        public async Task ElectorsThatAreBack_HoldAnElection_HoweverOftenTheResetIsShown(int electors)
+        {
+            await StoppedCommittee(electors, 610);
+            var (below, all) = (_own[5].Records[^1], Enumerable.Range(5, electors).ToList());
+            var elected = (await NextElected(610, 610))!.Value.Record;
+            await NextElected(630, 630);
+            await WithSeeds(async () =>
+            {
+                StoodFor(1_300);
+                var reset = SeedsReset(below);
+                foreach (var seat in Enumerable.Range(0, electors + 5)) Assert.Equal("the reset", await Announced(seat, reset));
+                CasterMembershipRecord? Held(int seat) => _own[seat].Records.FirstOrDefault(r => r.RecordSeq == reset.RecordSeq && VreeElection.IsElectionRecord(r));
+                var (since, looks) = (0L, 0);
+                for (var stood = 1_320L; looks < 12; stood += 20)
+                {
+                    Assert.True(stood <= 1_900, $"{electors} electors: no election is held for long, last since {since}");
+                    StoodFor(stood);
+                    await NextElected(stood, stood);
+                    var held = all.Select(seat => (Seat: seat, Record: Held(seat))).Where(h => h.Record != null).ToList();
+                    if (held.GroupBy(h => h.Record!.RecordHash).Any(g => g.Count(h => h.Record!.Casters.Any(c => c.Address == _seats[h.Seat].Address)) >= 3)) { if (looks++ == 0) since = stood; }
+                    else looks = 0;
+                    foreach (var seat in all) await Announced(seat, Held(seat) == null ? elected : reset);
+                }
+                Assert.InRange(since, 1_480, 1_640);
+            });
+        }
+
         /// <summary>This seat's node restarts, and knows of nothing but the records it holds and what it has on disk. Its own clock begins again.</summary>
         private void Restarted(int seat)
         {
