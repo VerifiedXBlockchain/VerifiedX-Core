@@ -730,10 +730,14 @@ namespace VerifiedXCore.Data
             var block = blocks.Query().Where(x => x.Hash == hash).FirstOrDefault();
             return block;
         }
+        /// <summary>
+        /// The stored block with the highest height. Never the one stored last by its id: the store makes an id from the clock,
+        /// so after the clock was set back a newer block has a lower one, and a restart took an old block for the tip.
+        /// </summary>
         public static Block GetLastBlock()
         {
             var blockchain = GetBlocks();
-            var block = blockchain.FindOne(LiteDB.Query.All(LiteDB.Query.Descending));
+            var block = blockchain.FindOne(LiteDB.Query.All("Height", LiteDB.Query.Descending));
             return block;
         }
         public static long GetHeight()
