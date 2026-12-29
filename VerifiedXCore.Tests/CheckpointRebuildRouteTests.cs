@@ -722,6 +722,128 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before.LastSyncTime, after.LastSyncTime);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StartupRestore_TakesTheSameStateWithOrWithoutALongApply(bool longApply)
+        {
+            await StartTheChain();
+            await BlocksThrough(DueAt - 1);
+            StateSnapshotService.InvalidateAbove(-1);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var block = Made();
+            await Take(block);
+            var rows = Rows();
+            var later = await BlocksThrough(117);
+            var commitments = Commitments(Tip);
+            Assert.Contains(commitments, c => c.StartsWith("115 ", StringComparison.Ordinal));
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(DueAt - 1));
+            if (!longApply) await Take(block);
+
+            var before = Globals.IsResyncing;
+            using var release = new System.Threading.ManualResetEventSlim();
+            var applying = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replays = 0;
+            Task? validation = null;
+            Task? startup = null;
+            try
+            {
+                StateTreiStatusService.SetFailed("Improper shutdown");
+                StateData.ApplyStepForTests = height =>
+                {
+                    if (height != DueAt) return;
+                    if (longApply && applying.TrySetResult(true))
+                    {
+                        if (!release.Wait(TimeSpan.FromSeconds(90))) throw new TimeoutException("Block was never released.");
+                    }
+                    else replays++;
+                };
+                if (longApply)
+                {
+                    validation = Task.Run(() => Take(block));
+                    await applying.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                }
+                Globals.IsResyncing = true; // skip peer downloads
+                startup = StartupService.DownloadBlocksOnStart();
+                if (longApply)
+                {
+                    Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                    await Task.Delay(TimeSpan.FromSeconds(31));
+                    Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                    Assert.False(startup.IsCompleted);
+                    Assert.Equal(0, replays);
+                }
+            }
+            finally
+            {
+                release.Set();
+                try
+                {
+                    if (validation != null) await validation;
+                    if (startup != null) await startup.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                finally
+                {
+                    StateData.ApplyStepForTests = null;
+                    Globals.IsResyncing = before;
+                }
+            }
+            Assert.Equal(1, replays);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.Equal(DueAt, Tip);
+            AssertSettled();
+            AssertSame(rows, Rows());
+            foreach (var next in later) await Take(next);
+            Assert.Equal(commitments, Commitments(Tip));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StartupRestore_RereadsStatusAndTipAfterAnotherRecovery(bool repaired)
+        {
+            await StartTheChain();
+            await BlocksThrough(109);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await BlocksThrough(115);
+            var original = Rows();
+            await BlocksThrough(117);
+            StateSnapshotService.InvalidateAbove(109);
+            StateTreiStatusService.SetFailed("Improper shutdown");
+            var before = Globals.IsResyncing;
+            var replays = new List<long>();
+            try
+            {
+                Globals.IsResyncing = true;
+                Assert.True(ForkRecoveryUtility.TryEnterRecovery());
+                Task startup;
+                try
+                {
+                    startup = StartupService.DownloadBlocksOnStart();
+                    Assert.False(startup.IsCompleted);
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(115));
+                    if (!repaired) StateTreiStatusService.SetFailed("Still awaiting restore");
+                    StateData.ApplyStepForTests = replays.Add;
+                }
+                finally { ForkRecoveryUtility.ExitRecovery(); }
+                await startup.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                Globals.IsResyncing = before;
+            }
+            Assert.Equal(!repaired, replays.Contains(115));
+            if (repaired) Assert.Empty(replays);
+            Assert.Equal(115, Tip);
+            AssertSame(original, Rows());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+        }
+
         [Fact]
         public async Task DelayedRecoveryDefersWhenAnotherOperationIsRunning()
         {

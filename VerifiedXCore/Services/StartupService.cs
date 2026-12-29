@@ -1448,6 +1448,43 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // Startup gets one chance to restore. A long validation can still be applying a
+        // stored block, so keep the interlock across every wait and the restore itself.
+        private static async Task<(long Target, bool Restored)?> RestoreAtStartAsync()
+        {
+            const string caller = "StartupService.DownloadBlocksOnStart";
+            var lastLog = Environment.TickCount64;
+            while (!ForkRecoveryUtility.TryEnterRecovery())
+            {
+                await Task.Delay(100);
+                if (Environment.TickCount64 - lastLog < 30_000) continue;
+                LogUtility.Log("[STARTUP] Waiting for recovery to finish before checking the state again.", caller);
+                lastLog = Environment.TickCount64;
+            }
+            try
+            {
+                while (!await ForkRecoveryUtility.DrainValidationAsync())
+                    LogUtility.Log("[STARTUP] Waiting for block validation to finish before restoring state.", caller);
+
+                // A competing recovery or the last block may have fixed the state or moved
+                // the tip. Respect a stop that now requires the operator, too.
+                if (StateTreiStatusService.CannotBeRead()) return null;
+                var status = StateTreiStatusService.GetStatus();
+                var target = BlockchainData.GetLastBlock()?.Height;
+                if (target == null || status?.IsSynced == true || status?.SlashDigestOutvoted != null) return null;
+                if (status == null && StateData.GetAccountStateTrei().Count() > 0) return null;
+
+                var reason = status == null
+                    ? "no StateTreiStatus record found and state trie is EMPTY (wiped or never built)"
+                    : $"IsSynced=false (last failure: {status.LastFailureReason ?? "unknown"})";
+                ConsoleWriterService.Output($"[STARTUP] State trie integrity check FAILED: {reason}");
+                LogUtility.Log($"[STARTUP] State trie not synced: {reason}. Attempting snapshot restore at height {target}.", caller);
+                SnapshotRestoreUtility.RecallStateDestroyed();
+                return (target.Value, await SnapshotRestoreUtility.TryRestoreAsync(target.Value));
+            }
+            finally { ForkRecoveryUtility.ExitRecovery(); }
+        }
+
         internal static async Task DownloadBlocksOnStart()
         {
             // ═══════════════════════════════════════════════════════════════
@@ -1571,23 +1608,9 @@ namespace VerifiedXCore.Services
                                 }
                             }
 
-                            if (!trustedExistingState)
+                            if (!trustedExistingState && await RestoreAtStartAsync() is { } attempt)
                             {
-                                var reason = treiStatus == null
-                                    ? "no StateTreiStatus record found and state trie is EMPTY (wiped or never built)"
-                                    : $"IsSynced=false (last failure: {treiStatus.LastFailureReason ?? "unknown"})";
-
-                                ConsoleWriterService.Output($"[STARTUP] State trie integrity check FAILED: {reason}");
-                                LogUtility.Log(
-                                    $"[STARTUP] State trie not synced: {reason}. Attempting snapshot restore before falling back to ResetTreis.",
-                                    "StartupService.DownloadBlocksOnStart");
-
-                                // FAST PATH: restore from a snapshot slot + replay the tail (seconds)
-                                // instead of a full genesis replay (~45 min). Crash-recovery case, so
-                                // the target is the current local tip.
-                                var restoreTarget = BlockchainData.GetLastBlock()?.Height ?? Globals.LastBlock.Height;
-                                SnapshotRestoreUtility.RecallStateDestroyed(); // a stop from before the restart holds unless this restore succeeds
-                                var restored = await SnapshotRestoreUtility.TryRestoreAsync(restoreTarget);
+                                var (restoreTarget, restored) = attempt;
                                 if (restored)
                                 {
                                     ConsoleWriterService.Output($"[STARTUP] Snapshot restore complete at height {restoreTarget}. Proceeding with block downloads.");
