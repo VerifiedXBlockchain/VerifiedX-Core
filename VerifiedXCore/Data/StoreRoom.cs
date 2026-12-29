@@ -19,7 +19,8 @@ namespace VerifiedXCore.Data
     /// route there is and each that comes:
     /// What a request to this node asks for (<see cref="UseStoreRoom"/>: its API, its validator port, its peers) has <see cref="MostOfRequests"/>
     /// rooms. A look-up inside another, which holds a room already, and a write, which holds its collection against all others, find up to
-    /// <see cref="MostOfRequestsInAll"/>. The next look-up waits for a room, those of the caller with the fewest first; a write never waits.
+    /// <see cref="MostOfRequestsInAll"/>, and a caller that holds no room in the store finds one up to half way there: whoever asks for a
+    /// lot has taken the share, and leaves the others some. The next look-up waits for a room, those of the caller with the fewest first; a write never waits.
     /// A request may hold a lock while it waits, one this node needs to sign or to take a block, with others behind it that wait with it next.
     /// So requests wait no longer than <see cref="RequestWaitMs"/> from when the first found no room, all of them together, and are refused
     /// from then on as a full store refuses them, until there was room for all for a while.
@@ -229,7 +230,9 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private int Most(bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more ? MostOfRequestsInAll : MostOfRequests;
+        /// <summary>How many rooms may be taken for <paramref name="caller"/> to have one, which holds others here or none. (Under the gate.)</summary>
+        private int Most(string caller, bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more ? MostOfRequestsInAll
+            : _callers.ContainsKey(caller) ? MostOfRequests : (MostOfRequests + MostOfRequestsInAll + 1) / 2;
 
         /// <summary>A room for a request's query or write. Throws what a full store throws when there is none for it, in time.</summary>
         private Room Enter(string caller, bool write)
@@ -239,7 +242,7 @@ namespace VerifiedXCore.Data
             lock (_gate)
             {
                 var inner = here.Rooms > 0;
-                if (_ofRequests < Most(inner || write)) Take(caller);
+                if (_ofRequests < Most(caller, inner || write)) Take(caller);
                 else if (write || here.Writes > 0 || !RequestsMayWait() || !HasPlaceInLine(caller)) throw new NoRoom();
                 else _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
             }
@@ -297,7 +300,7 @@ namespace VerifiedXCore.Data
             while (_line.Count > 0)
             {
                 var next = _line.MinBy(w => (!w.Inner, _callers.GetValueOrDefault(w.Caller)))!;
-                if (_ofRequests >= Most(next.Inner)) return;
+                if (_ofRequests >= Most(next.Caller, next.Inner)) return;
                 Leave(next);
                 Take(next.Caller);
                 next.Turn.SetResult(true);

@@ -1367,6 +1367,7 @@ namespace VerifiedXCore.Services
                     {
                         ConsoleWriterService.Output("No peers reporting a height after bounded wait — treating local tip as synced (cold start).");
                         LogUtility.Log($"DownloadBlocksOnStart: no peers after {noPeerIterations} checks — exiting sync loop at local height {Globals.LastBlock.Height}.", "DownloadBlocksOnStart()-noPeers");
+                        VreeElection.StartedUnsure();
                         download = false;
                         continue;
                     }
@@ -1422,6 +1423,7 @@ namespace VerifiedXCore.Services
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
                     LogUtility.Log("Block downloads finished.", "DownloadBlocksOnStart()-else");
+                    if (!tipIsFresh) VreeElection.StartedUnsure();
                     download = false; //exit the while.                
                     var accounts = AccountData.GetAccounts();
                     var accountList = accounts.FindAll().ToList();

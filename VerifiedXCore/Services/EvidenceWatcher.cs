@@ -103,6 +103,11 @@ namespace VerifiedXCore.Services
             public long? RecordSeq { get; set; }
             /// <summary>The record is of a rotation, not of an emergency election.</summary>
             public bool Rotation { get; set; }
+            /// <summary>
+            /// The block the epoch's hash is made from, of which this chain may since have another (<see cref="OfABranchLeft"/>). A row kept before
+            /// this field has none: an emergency election's is the block before its effective height, a rotation's is not known.
+            /// </summary>
+            public long? EpochBlock { get; set; }
             /// <summary>The epoch's electors, for the room it holds once an undecided text's rung reads as opened (the most there can be in a row kept before this field).</summary>
             public int Electors { get; set; }
 
@@ -335,9 +340,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>One of a signer's undecided rows, as its share is judged by (<see cref="ElectionTally.UndecidedInOrder"/>).</summary>
-        internal readonly record struct UndecidedPlace(string Key, string Epoch, EpochAge Age, int Rung)
+        internal readonly record struct UndecidedPlace(string Key, string Epoch, EpochAge Age, int Rung, long? EpochBlock = null)
         {
-            public static UndecidedPlace Of(WatchedElection r) => new(r.Key, r.Epoch ?? "", EpochAge.Of(r), r.Rung);
+            public static UndecidedPlace Of(WatchedElection r) => new(r.Key, r.Epoch ?? "", EpochAge.Of(r), r.Rung, r.EpochBlock ?? (r.Rotation ? null : r.EffectiveFromHeight - 1));
         }
 
         private sealed class GiveWayOrder : IComparer<GiveWayPlace>
@@ -532,7 +537,7 @@ namespace VerifiedXCore.Services
         private static readonly BsonExpression CountedFields = BsonExpression.Create("{" + string.Join(", ", new[]
         {
             nameof(WatchedElection.Signer), nameof(WatchedElection.EffectiveFromHeight), nameof(WatchedElection.Rung), nameof(WatchedElection.Ratified), nameof(WatchedElection.Epoch),
-            nameof(WatchedElection.EpochCap), nameof(WatchedElection.KeptAt), nameof(WatchedElection.Undecided), nameof(WatchedElection.RecordSeq), nameof(WatchedElection.Rotation), nameof(WatchedElection.Judged),
+            nameof(WatchedElection.EpochCap), nameof(WatchedElection.KeptAt), nameof(WatchedElection.Undecided), nameof(WatchedElection.RecordSeq), nameof(WatchedElection.Rotation), nameof(WatchedElection.Judged), nameof(WatchedElection.EpochBlock),
         }.Select(f => $"{f}: $.{f}").Prepend("_id: $._id")) + "}");
 
         private static WatchedElection CountedRow(BsonDocument d)
@@ -546,6 +551,7 @@ namespace VerifiedXCore.Services
                 Rung = (int)(Number(d[nameof(WatchedElection.Rung)]) ?? 0), Ratified = Flag(d[nameof(WatchedElection.Ratified)]) == true, Epoch = Name(d[nameof(WatchedElection.Epoch)]),
                 EpochCap = Number(d[nameof(WatchedElection.EpochCap)]) ?? 0, KeptAt = Number(d[nameof(WatchedElection.KeptAt)]), Undecided = Flag(d[nameof(WatchedElection.Undecided)]),
                 RecordSeq = Number(d[nameof(WatchedElection.RecordSeq)]), Rotation = Flag(d[nameof(WatchedElection.Rotation)]) == true, Judged = Flag(d[nameof(WatchedElection.Judged)]) == true,
+                EpochBlock = Number(d[nameof(WatchedElection.EpochBlock)]),
             };
         }
 
@@ -635,10 +641,12 @@ namespace VerifiedXCore.Services
                 _tally = null;
             }
             if (!ReferenceEquals(_electionsReconciledIn, db) && Globals.LastBlock is { Height: >= 0 })
-            {
-                _electionsReconciledIn = db;
-                BringToThisVersion(elections);
-            }
+                lock (ElectionLock) // whoever finds it done counts the rows only after it
+                    if (!ReferenceEquals(_electionsReconciledIn, db))
+                    {
+                        _electionsReconciledIn = db;
+                        BringToThisVersion(elections);
+                    }
             return elections;
         }
 
@@ -917,6 +925,12 @@ namespace VerifiedXCore.Services
                 undecided &= !ratified;
                 // A record that ratifies opened its own rung, whatever this node reads: its room covers that rung too.
                 var roomFor = undecided ? 0 : EpochRoom(epoch.Electors.Count, ratified ? Math.Max(openRung, record.Rung) : openRung);
+                // The first count brings every signer over its share down to it: the texts these may pair with are read before it.
+                var beforeTheCount = new Dictionary<string, WatchedElection>(StringComparer.Ordinal);
+                lock (ElectionLock)
+                    if (_tally == null)
+                        foreach (var sig in verified.Take(epoch.RatifyNeeded).Where(s => !string.IsNullOrEmpty(s?.SignerAddress)))
+                            if (elections.FindById(SlashingEvidence.OffenceKey(sig.SignerAddress, SlashingEvidence.ElectionKind, epochHash, record.Rung)) is { } row) beforeTheCount[row.Key] = row;
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -928,7 +942,7 @@ namespace VerifiedXCore.Services
                         // Counted before the row is looked up: after a restart the count brings a signer over its share down to it, and
                         // the row held may be one that goes. And before a row is written, or it would already count the row as it became.
                         var tally = Tally(elections);
-                        first = elections.FindById(key);
+                        first = elections.FindById(key) ?? (beforeTheCount.TryGetValue(key, out var gone) && !string.Equals(gone.Payload, payload, StringComparison.Ordinal) ? gone : null);
                         if (first != null && ((ratified && !first.Ratified) || (opened && !undecided && first.IsUndecided)) && string.Equals(first.Payload, payload, StringComparison.Ordinal))
                         {
                             // The text kept alone is the one this record ratified with, or its rung reads as opened now: it is a
@@ -943,7 +957,7 @@ namespace VerifiedXCore.Services
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
                                 Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
                                 Judged = true, Epoch = epochHash, Undecided = undecided, RecordSeq = record.RecordSeq,
-                                Rotation = record.ChangeType == VreeElection.ScheduledRotationChangeType, Electors = epoch.Electors.Count,
+                                Rotation = record.ChangeType == VreeElection.ScheduledRotationChangeType, EpochBlock = epoch.BondHeight, Electors = epoch.Electors.Count,
                             };
                             if (!(undecided ? PlaceAmongUndecided(elections, tally, kept) : PlaceAmongDecided(elections, tally, sig.SignerAddress, epochHash, record.Rung, roomFor))) continue;
                             kept.Record = JsonConvert.SerializeObject(bare);
@@ -1023,15 +1037,26 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The first of <paramref name="signer"/>'s undecided rows, in the order they give way to <paramref name="coming"/>, of an
-        /// emergency election for a block that is not on this chain, or null. Such a row is left until its place is asked for:
-        /// after a rollback the same blocks may come again. A rotation's epoch names no height here, so its rows are not judged.
+        /// election for a block that is not on this chain, or null. Such a row is left until its place is asked for:
+        /// after a rollback the same blocks may come again. An epoch of which no row says its block (<see cref="WatchedElection.EpochBlock"/>) is not judged,
+        /// and one whose block cannot be read gives way (<see cref="MoveIfOpened"/>).
         /// </summary>
         private static UndecidedPlace? OfABranchLeft(ElectionTally tally, string signer, UndecidedPlace coming)
         {
             foreach (var epoch in tally.UndecidedInOrder(signer, coming, out _).GroupBy(r => r.Epoch))
-                if (epoch.Key != coming.Epoch && epoch.First() is { Age.Rotation: false } first
-                    && ConsensusMessageFormatter.NormalizeHash(VreeElection.HashAt(first.Age.Height - 1)) != epoch.Key) return first;
+                if (epoch.Key != coming.Epoch && epoch.Select(r => r.EpochBlock).FirstOrDefault(b => b != null) is { } block
+                    && !OnThisChain(epoch.Key, block)) return epoch.First();
             return null;
+
+            static bool OnThisChain(string epochHash, long block)
+            {
+                try { return VreeElection.IsForThisChainsBlock(epochHash, block); }
+                catch (Exception ex) when (!StateData.IsStoreFull(ex))
+                {
+                    ErrorLogUtility.LogError($"Block {block} cannot be read, so the texts for its election give way: {ex.Message}", "EvidenceWatcher.OfABranchLeft()");
+                    return false;
+                }
+            }
         }
 
         /// <summary>An undecided text of <paramref name="signer"/> leaves its share: to the decided ones (<see cref="MoveIfOpened"/>), or it is deleted.</summary>
@@ -1045,7 +1070,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// An undecided text about to give way, read once more: the blocks that came since may show the stall that opened its
         /// rung (a node that restarted during it reads none until the block after the next is there). It is then a decided
-        /// text. False when it still is not, or the decided ones have no place for it.
+        /// text. False when it still is not, when a block it names cannot be read, or when the decided ones have no place for it.
         /// </summary>
         private static bool MoveIfOpened(ILiteCollection<WatchedElection> elections, ElectionTally tally, string key)
         {
@@ -1057,7 +1082,14 @@ namespace VerifiedXCore.Services
                 ChangeType = row.Rotation ? VreeElection.ScheduledRotationChangeType : VreeElection.EmergencyElectionChangeType,
                 EffectiveFromHeight = row.EffectiveFromHeight, Rung = row.Rung, RecordSeq = -1,
             };
-            if (VreeElection.NeverOpenedRefusal(read, out var openRung, out var undecided) != null || undecided) return false;
+            int openRung;
+            try { if (VreeElection.NeverOpenedRefusal(read, out openRung, out var undecided) != null || undecided) return false; }
+            catch (Exception ex) when (!StateData.IsStoreFull(ex)) // (there is room again in a moment)
+            {
+                // Left to go on, a damaged block would keep this signer's texts out for as long as it is in the window, and everybody's when it is met at the first count.
+                ErrorLogUtility.LogError($"The stall at block {row.EffectiveFromHeight - 1} cannot be read, so {row.Signer}'s text for rung {row.Rung} there gives way: {ex.Message}", "EvidenceWatcher.MoveIfOpened()");
+                return false;
+            }
             return Decide(elections, tally, row, EpochRoom(row.Electors, openRung), ratified: false);
         }
 

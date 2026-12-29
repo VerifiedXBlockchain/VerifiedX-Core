@@ -87,6 +87,44 @@ namespace VerifiedXCore.Tests
             Assert.Empty(Globals.ClientMessageDict);
         }
 
+        /// <summary>
+        /// What a message to the shop asks of this node's stores is asked for its sender, as what comes by HTTP or a hub is, and has a
+        /// request's share of the room there: also what the answer to an asset request looks up. With that share taken it is refused, and
+        /// the node's own look-up is not.
+        /// </summary>
+        [Theory]
+        [InlineData(MessageType.DecShop, MessageComType.Request, "Collections", DbContext.RSRV_COLLECTION)]
+        [InlineData(MessageType.AssetReq, MessageComType.Info, "a-contract:1", DbContext.RSRV_LISTING)]
+        public async Task WhatAMessageAsksOfTheStores_IsItsSendersRequest(MessageType type, MessageComType kind, string data, string looksUp)
+        {
+            using var shop = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            var from = (IPEndPoint)client.Client.LocalEndPoint!;
+            Task Send(Message message) => MessageService.ProcessMessage(JsonConvert.SerializeObject(message), from, shop);
+            await Send(new Message { Type = MessageType.ShopConnect, Data = "helo", IPAddress = from.ToString(), Auth = DstSessionAuth.Cookie(from.ToString(), TimeUtil.GetTime()) });
+            Assert.True(Globals.ConnectedClients.ContainsKey(from.ToString()));
+
+            var asked = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var room = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs);
+            StoreRoom.OpenForTests = asked.Enqueue;
+            try
+            {
+                await Send(new Message { Id = Guid.NewGuid().ToString(), Type = type, ComType = kind, Data = data });
+                Assert.Contains(looksUp, asked);
+
+                asked.Clear();
+                (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs) = (0, 0, 0);
+                await Send(new Message { Id = Guid.NewGuid().ToString(), Type = type, ComType = kind, Data = data });
+                Assert.Empty(asked);
+                Assert.Empty(Listing.GetListingDb()!.FindAll().ToList());
+            }
+            finally
+            {
+                StoreRoom.OpenForTests = null;
+                (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs) = room;
+            }
+        }
+
         [Fact]
         public void BidsReply_CarriesOnlyTheNewestBids()
         {

@@ -41,7 +41,6 @@ namespace VerifiedXCore.Tests
             ["DST/DSTClient.cs"] = 8,
             ["DST/DSTMultiClient.cs"] = 5,
             ["DST/DSTServer.cs"] = 1,
-            ["DST/MessageService.cs"] = 1,
             ["Data/AccountData.cs"] = 2,
             ["Models/ConnectionHistory.cs"] = 1,
             ["Models/NodeInfo.cs"] = 1,
