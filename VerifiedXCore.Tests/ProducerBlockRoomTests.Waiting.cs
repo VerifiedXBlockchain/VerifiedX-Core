@@ -12,6 +12,34 @@ namespace VerifiedXCore.Tests
 {
     public partial class ProducerBlockRoomTests
     {
+        [Theory]
+        [InlineData(32)]
+        [InlineData(128)]
+        public async Task SenderRoom_AProposalNeverReloadsTheSendersWaitingRowsForEachPayment(int count)
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var sender = Funded();
+                var start = Now - count;
+                for (var nonce = 0; nonce < count; nonce++)
+                    Pooled(Pay(sender, nonce, start + nonce));
+
+                var checkedInFull = 0;
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    if (tx.FromAddress == sender.Address) checkedInFull++;
+                };
+                var before = TransactionData.WaitingRowsReadForTests;
+                var proposal = await TransactionData.ProcessTxPool();
+                Assert.Equal(count, checkedInFull);
+                Assert.Equal(count, proposal.Count(tx => tx.FromAddress == sender.Address));
+                Assert.Equal(before, TransactionData.WaitingRowsReadForTests);
+            }
+            finally { RestoreLanes(); }
+        }
+
         [Fact]
         public async Task SenderRoom_APeerWithAFullSenderStillTakesTheBlockAndFreesItsPlaces()
         {
