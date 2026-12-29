@@ -62,6 +62,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A block rule that answers for whatever fails as it reads a text notes a lack of memory first, also one met after the parse: the rule would
+        /// pass here what it refuses on every other node. Not where contract code runs: what that code takes is the same on every node.
+        /// </summary>
+        [Theory]
+        [Trait("Category", "CodeRules")]
+        [InlineData("Services/LedgerIntegrityRules.cs", 14)]
+        [InlineData("Services/SmartContractDeployBinding.cs", 2)]
+        [InlineData("Bitcoin/Attestation/BtcWithdrawals.ExitControl.cs", 2)]
+        [InlineData("Bitcoin/Attestation/BtcWithdrawals.FeeBump.cs", 2)]
+        [InlineData("Bitcoin/Attestation/BtcLegacyFreeze.cs", 1)]
+        public void A_block_rule_that_answers_for_a_failed_read_notes_a_lack_of_memory(string file, int least)
+        {
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", Path.Combine(file.Split('/')))));
+            var answers = tree.GetRoot().DescendantNodes().OfType<TryStatementSyntax>()
+                .Where(t => t.Block.DescendantNodes().OfType<MemberAccessExpressionSyntax>().Any(m => m.Expression.ToString().Split('.').Last() is "ConsensusData" or "TextReads" or "BoundedJson"))
+                .SelectMany(t => t.Catches).Where(c => c.Filter == null && c.Declaration?.Type.ToString() is null or "Exception")
+                .Select(c => (Catch: c, Method: c.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault()?.Identifier.Text ?? "?"))
+                .Where(x => x.Method != nameof(VerifiedXCore.Services.LedgerIntegrityRules.StoredReadUnitsAsJudged)).ToList();
+            Assert.True(answers.Count >= least, $"{answers.Count} found");
+            var silent = answers.Where(x => !x.Catch.Block.ToString().Contains("StateData.IsOutOfMemory(ex);")).Select(x => x.Method).ToList();
+            Assert.True(silent.Count == 0, "A failed read is answered for without a look at this node's memory (StateData.IsOutOfMemory(ex);): " + string.Join(", ", silent));
+        }
+
+        /// <summary>
         /// These answer for whatever fails in more than the parse, and what is applied is left out by their answer: each such catch notes a lack of
         /// memory first, so the block does not count as applied in full.
         /// </summary>

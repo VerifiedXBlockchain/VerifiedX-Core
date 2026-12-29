@@ -233,7 +233,7 @@ namespace VerifiedXCore.Services
                 var root = ConsensusData.IsStrict(height) ? ConsensusData.Read(txData) : TextReads.TokenParse(txData);
                 return root is JArray arr ? (arr.Count > 0 ? arr[0] as JObject : null) : root as JObject;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>
@@ -265,9 +265,9 @@ namespace VerifiedXCore.Services
                 return null;
             JToken root;
             try { root = TextReads.TokenParse(tx.Data); }
-            catch { return null; } // not JSON: the type's own rules judge it
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not JSON: the type's own rules judge it
             try { TextReads.Parsed(tx.Data, text => JToken.Parse(text, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error })); }
-            catch { return "This vBTC transaction's Data names a key twice."; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return "This vBTC transaction's Data names a key twice."; }
             // Values too: lock ids, burn hashes and other identifiers are looked up through LiteDB's case-insensitive
             // collation and lowercased by consensus, both of which follow the same platform tables for other characters.
             static bool Ascii(string s) => s.All(c => c >= 0x20 && c <= 0x7E);
@@ -309,7 +309,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(tx.Data)) return null;
             JObject j;
             try { j = TextReads.ObjectParse(tx.Data); }
-            catch { return null; } // not an object: the type's own rules judge it
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
             // Each field on its own: one that cannot be read (a typed object given as a string) left the rest unchecked
             // when the whole switch shared one catch (fifth review, round 28).
             static string? Read(Func<string?> field) { try { return field(); } catch { return null; } }
@@ -429,7 +429,7 @@ namespace VerifiedXCore.Services
                 return null;
             JObject j;
             try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
-            catch { return null; } // not an object: the type's own rules judge it
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
             static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
             // An object or a list where a text belongs names no function, contract or address: it is written out no
             // further than the Data it was read from is long.
@@ -650,7 +650,7 @@ namespace VerifiedXCore.Services
             {
                 if (ConsensusData.ParseArray(tx.Data, height)[0] is JObject) return null;
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return $"{function} carries its call as an array whose first element is the call.";
         }
 
@@ -769,7 +769,7 @@ namespace VerifiedXCore.Services
                     read = true;
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             try
             {
                 if (!read)
@@ -779,7 +779,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             if (function == null || (function != "Burn()" && !ContractRewritingFunctions.Contains(function))) return null;
             if (function == "Burn()" && tx.FromAddress.StartsWith("xRBX")) return "A reserve account may not burn a smart contract.";
             var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
@@ -2583,7 +2583,7 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(txData) || !txData.Contains("\"Data\"")) yield break;
             JToken root;
-            try { root = TextReads.TokenParse(txData); } catch { yield break; }
+            try { root = TextReads.TokenParse(txData); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); yield break; }
             var items = root is JArray arr ? arr.ToList() : new List<JToken> { root };
             foreach (var item in items)
                 if (item is JObject obj && obj["Data"] is JValue v && v.Type == JTokenType.String && !string.IsNullOrEmpty((string?)v))
@@ -2794,7 +2794,7 @@ namespace VerifiedXCore.Services
                     if (p.Amount <= 0M || p.Fee < 0M)
                         return "Every sale payment must have a positive amount and a non-negative fee.";
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return null;
         }
 
@@ -2810,7 +2810,7 @@ namespace VerifiedXCore.Services
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             if (blockHeight != null && blockHeight.Value < Globals.SaleCompleteContractRulesHeight) return null;
             List<Transaction>? entries = null;
-            try { entries = TextReads.ObjectParse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch { }
+            try { entries = TextReads.ObjectParse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             if (entries == null) return null;
             foreach (var e in entries)
                 if (e == null || e.Amount < 0M || e.Fee < 0M)
@@ -2836,7 +2836,7 @@ namespace VerifiedXCore.Services
                 var function = ConsensusData.ParseObjectNoDates(entry.Data)["Function"];
                 return function?.Type == JTokenType.String && SaleCompletionFunctions.Contains((string?)function);
             }
-            catch { return false; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return false; }
         }
 
         /// <summary>
@@ -2932,7 +2932,7 @@ namespace VerifiedXCore.Services
                 if (token is JArray arr) token = arr.Count > 0 ? arr[0] : null;
                 return token is JObject obj ? obj["Function"]?.ToObject<string?>() : null;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         // ── NEW-16: a coinbase transaction is a plain reward/fee record ─────────────────────────────────────────
@@ -3083,7 +3083,7 @@ namespace VerifiedXCore.Services
                         uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
                 if (key.Kind != SameBlockDebitGuard.LedgerKind.Native)
                     uids.Add(key.ContractUid);

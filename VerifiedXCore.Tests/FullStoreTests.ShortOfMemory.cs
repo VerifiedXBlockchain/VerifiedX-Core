@@ -2,6 +2,7 @@ using System;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Data;
+using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -36,6 +37,26 @@ namespace VerifiedXCore.Tests
             NobodyIsBlamed(block, counted);
             Assert.True(await Judge(block, forTask: false));
             Assert.Equal(block.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>
+        /// Nor does a rule pass a sale whose entries this node had no memory to turn into transactions, its text read by then: the block is left
+        /// for later here, where the other nodes refuse it.
+        /// </summary>
+        [Fact]
+        public async Task ASalesEntries_NotReadForWantOfMemory_PassNoBlock()
+        {
+            await Start();
+            var block = MintBlock(7);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            var sale = new Transaction { TransactionType = TransactionType.NFT_SALE, Data = JObject.FromObject(new { Function = "Sale_Complete()", Transactions = new[] { new { Amount = -1M } } }).ToString() };
+            Assert.NotNull(LedgerIntegrityRules.SaleEntriesNonNegative(sale, null));
+            BlockValidatorService.BlockGuardForTests = _ => LedgerIntegrityRules.SaleEntriesNonNegative(sale, null);
+            var taken = true;
+            try { Assert.True(await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(LedgerIntegrityRules.SaleEntriesNonNegative), async () => taken = await Judge(block, forTask: false)) > 0); }
+            finally { BlockValidatorService.BlockGuardForTests = null; }
+            Assert.False(taken);
+            NobodyIsBlamed(block, counted);
         }
 
         /// <summary>The rule that a block creates a contract once does not take a mint it had no memory to read for one that creates nothing.</summary>

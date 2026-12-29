@@ -1098,7 +1098,7 @@ namespace VerifiedXCore.Services
                                     skip = true;
                                 }
                             }
-                            catch{ }
+                            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
                             try
                             {
@@ -1109,7 +1109,7 @@ namespace VerifiedXCore.Services
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                             
 
                             if (!string.IsNullOrWhiteSpace(function))
@@ -5391,6 +5391,7 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
                 // No refusal here: the transaction's own rules read the same data the same way further down and answer for it.
                 ErrorLogUtility.LogError($"Failed to read the entry limit of a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.EntryLimitRefusal()");
             }

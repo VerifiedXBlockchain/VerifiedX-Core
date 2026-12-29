@@ -65,7 +65,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var hash = data["WithdrawalRequestHash"]?.ToObject<string?>();
                 return string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(hash) ? null : RefOf(hash, scUID);
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>
@@ -81,7 +81,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return data["WithdrawalRequestHash"]?.ToObject<string?>() is { Length: > 0 } hash && data["FeeRate"]?.ToObject<long?>() is { } rate
                     ? (hash, rate, data["Function"]?.ToObject<string?>() == ReleaseFunction) : null;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>
