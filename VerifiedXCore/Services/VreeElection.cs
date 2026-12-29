@@ -259,12 +259,13 @@ namespace VerifiedXCore.Services
         /// for all rungs could leave in the same members that are down each time.
         /// The same answers give the same list on every collector of the rung. In rank order; empty when none is backed.
         /// </summary>
-        public static List<string> AgreedReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need)
+        /// <param name="turn">Begins this many places after the one of the first five the rung begins with.</param>
+        public static List<string> AgreedReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need, int turn = 0)
         {
             var replaced = new List<string>();
             if (rung <= 0) return replaced;
             IReadOnlyList<HashSet<string>> backers = views;
-            var first = ranked.ElementAtOrDefault((rung - 1) % RungSize);
+            var first = ranked.ElementAtOrDefault((int)((rung - 1L + turn) % RungSize));
             while (replaced.Count < (long)RungSize * rung && ranked.Count - replaced.Count - 1 >= Math.Min(RungSize, ranked.Count))
             {
                 string? next = null;
@@ -282,6 +283,13 @@ namespace VerifiedXCore.Services
             for (var i = 0; i < ranked.Count; i++) place[ranked[i]] = i;
             return replaced.OrderBy(a => place[a]).ToList();
         }
+
+        /// <summary>
+        /// The replacements a collector proposes that found <paramref name="own"/> down itself: begun with each of the first five, the list that leaves the fewest of those seated, and the
+        /// rung's own among equals. A dishonest member that is passed over first has a say in who backs the list from then on: the others that are down could all stay in.
+        /// </summary>
+        public static List<string> BestReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need, IReadOnlySet<string>? own) =>
+            Enumerable.Range(0, RungSize).Select(turn => AgreedReplacements(ranked, rung, views, need, turn)).MinBy(list => own == null ? 0 : Composition(ranked, list).Count(own.Contains))!;
 
         /// <summary>
         /// The one candidate that asks the electors for their signatures on later rung <paramref name="rung"/> of scheme 2, null for rung 0. A later rung can be any of
@@ -1047,11 +1055,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether a validator reports for a rung whom its probe found down (VreeService.OwnReport): with a probe of the moment, also while its own clock or the committee's word keep it from
-        /// signing. That is for each elector that signs, and one that started late would be missing among the reports. Not in a hold, nor while a ratified five has its time to begin: what
-        /// happens in there is not to count right after it.
+        /// signing. That is for each elector that signs, and one that started late would be missing among the reports. So would one that waits for a ratified five to begin, and whom that five
+        /// answers, its members choose. Not in a hold: what happens in there is not to count right after it.
         /// </summary>
         public static bool MayReport(ElectionView view, int rung, SignFacts facts) =>
-            view.ReplacesUnreachable(rung) && Active(view.EffectiveFor(rung)) && !view.Epoch.Dark && facts.IsElector && facts.SurveyFresh && !facts.HoldActive && !facts.RatifiedHold
+            view.ReplacesUnreachable(rung) && Active(view.EffectiveFor(rung)) && !view.Epoch.Dark && facts.IsElector && facts.SurveyFresh && !facts.HoldActive
             && rung <= view.TimestampRung + 1;
 
         /// <summary>

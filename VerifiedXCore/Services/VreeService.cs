@@ -184,10 +184,12 @@ namespace VerifiedXCore.Services
         /// The election open at this node's tip, on the record an election made now extends (CasterMembershipStore.HeadToExtend):
         /// from the membership chain's start the chain's record, not a newer one this node holds that no block carries yet.
         /// </summary>
-        internal static VreeElection.ElectionView? CurrentView()
+        internal static VreeElection.ElectionView? CurrentView() => ViewAfter(VreeElection.StallSeconds());
+
+        private static VreeElection.ElectionView? ViewAfter(long stood)
         {
             var tip = Globals.LastBlock;
-            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.HeadToExtend(), tip.Height, tip.Hash, VreeElection.StallSeconds(), CasterMembershipStore.BySeqToExtend(), VreeElection.TipTimestampAgeSeconds());
+            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.HeadToExtend(), tip.Height, tip.Hash, stood, CasterMembershipStore.BySeqToExtend(), VreeElection.TipTimestampAgeSeconds());
         }
 
         // ── Survey: rules 2, 3 and 8 ────────────────────────────────────────────────────────────
@@ -563,18 +565,27 @@ namespace VerifiedXCore.Services
         /// <param name="shown">The electors' reports, for a signature.</param>
         public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null, string? asked = null, string? round = null, VreeSignatureRequest? shown = null)
         {
-            var view = CurrentView();
-            if (view == null || view.TipHeight != height)
-                return new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
+            var none = new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
+            var open = CurrentView();
+            // A node that started again after the chain stopped knows of no election by its own clock, and signs none, for five minutes more. The rung's collector goes by the reports of all
+            // that will sign, so it is given this node's by how long the tip has stood.
+            var view = open ?? (string.IsNullOrEmpty(replaced) && shown == null ? ViewAfter(VreeElection.TipTimestampAgeSeconds()) : null);
+            if (view == null || view.TipHeight != height) return none;
+            if (open == null)
+            {
+                none.SignerAddress = LocalKey().Address;
+                if (!IsCollectors(view, rung, ReportsFor(view, rung, none.SignerAddress), asked)) return none;
+            }
             StartSurveyIfDue(view);
             var list = string.IsNullOrEmpty(replaced) ? new List<string>() : replaced.Split(',').Take(view.Epoch.Ranked.Count + 1).ToList();
-            var answer = SignRung(view, rung, list, asked, shown);
+            var answer = open == null ? none : SignRung(view, rung, list, asked, shown);
             if (!view.ReplacesUnreachable(rung) || LocalKey().Address is not { Length: > 0 } self) return answer;
             var facts = FactsFor(view, self);
             answer.Down = facts.Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
             if (list.Count == 0 && VreeElection.MayReport(view, rung, facts) && IsCollectors(view, rung, ReportsFor(view, rung, self), asked))
             {
-                if (string.IsNullOrEmpty(round)) answer.Mark = NewMark(view, rung, self);
+                // While it waits for a ratified five to begin it gives its report, but no mark: with one made in there, what happened in there would count for this node right after it.
+                if (string.IsNullOrEmpty(round)) answer.Mark = facts.RatifiedHold ? null : NewMark(view, rung, self);
                 else if (round.Length == 64 && round.All(Uri.IsHexDigit)) answer.Report = OwnReport(view, rung, facts.Down, round);
             }
             return answer;
@@ -730,10 +741,10 @@ namespace VerifiedXCore.Services
         {
             var views = await ElectorViewsAsync(view, rung, self);
             var (ranked, need, reports) = (view.Epoch.Ranked, view.Epoch.RatifyNeeded, views.Reports.Values.ToList());
-            var reported = VreeElection.AgreedReplacements(ranked, rung, reports.Select(r => r.Down.ToHashSet(StringComparer.Ordinal)).ToList(), need);
+            var own = views.Found.GetValueOrDefault(self);
+            var reported = VreeElection.BestReplacements(ranked, rung, reports.Select(r => r.Down.ToHashSet(StringComparer.Ordinal)).ToList(), need, own);
             var replaced = views.Proposed ?? (reported.Count > 0 ? reported : VreeElection.AgreedReplacements(ranked, rung, views.Found.Values.ToList(), need));
             if (replaced.Count == 0) return;
-            var own = views.Found.GetValueOrDefault(self);
             if (views.Proposed == null && views.Turns < AskedAtOnce && (reported.Count == 0 || own == null || VreeElection.Composition(ranked, replaced).Any(own.Contains))
                 && view.Epoch.Electors.Keys.Any(a => !views.Reports.ContainsKey(a) && own?.Contains(a) != true)) return;
             var backing = reports.Where(r => replaced.All(r.Down.Contains)).ToList();
