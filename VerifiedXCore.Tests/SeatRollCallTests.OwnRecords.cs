@@ -186,7 +186,10 @@ namespace VerifiedXCore.Tests
                 foreach (var rung in seen["_ratifiedNoted"].Select(e => e.Value!)) rung.GetType().GetProperty("At")!.SetValue(rung, (long)rung.GetType().GetProperty("At")!.GetValue(rung)! - later);
             }
             foreach (var taken in _own.Values.Select(n => n.Reset).Where(t => t != null).Distinct())
+            {
                 foreach (var at in new[] { "First", "Last" }.Select(name => taken!.GetType().GetProperty(name)!)) at.SetValue(taken, (long)at.GetValue(taken)! - later);
+                if (taken!.GetType().GetProperty("Again") is { } again && again.GetValue(taken) is ValueTuple<string, long> since) again.SetValue(taken, (since.Item1, since.Item2 - later));
+            }
             foreach (var signed in _own.Values.Select(n => n.Signed).Where(s => s != null).Distinct()) signed!.GetType().GetProperty("At")!.SetValue(signed, (long)signed.GetType().GetProperty("At")!.GetValue(signed)! - later);
             Globals.LastBlock.Timestamp = TimeUtil.GetTime() - seconds;
             Stands(seconds);

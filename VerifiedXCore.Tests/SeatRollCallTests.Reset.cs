@@ -168,7 +168,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Five electors elected themselves and three were off, so nothing began. All are back after the seeds' reset, which its seeds do not follow up. After every turn of the loop somebody
         /// shows each that election, where it holds the reset, and the reset, where it holds the election. With five nobody else can be elected: once the reset had its five minutes they all
-        /// hold their election, for the time a committee has to begin. With six the next rung is elected.
+        /// hold their election, for the time a committee has to begin. The reset has its five minutes again then, and the election after it. With six the next rung is elected.
         /// </summary>
         [Theory]
         [InlineData(5)]
@@ -197,6 +197,18 @@ namespace VerifiedXCore.Tests
                     foreach (var seat in all) await Announced(seat, Held(seat) == null ? elected : reset);
                 }
                 Assert.InRange(since, 1_480, 1_640);
+                if (electors > 5) return;
+                var (turns, held5) = (new List<long>(), true);
+                for (var stood = since + 240; stood <= since + 700; stood += 20)
+                {
+                    StoodFor(stood);
+                    await NextElected(stood, stood);
+                    if (all.All(seat => Held(seat) != null) != held5 && all.All(seat => Held(seat) == null) == held5) { held5 = !held5; turns.Add(stood - since); }
+                    foreach (var seat in all) await Announced(seat, Held(seat) == null ? elected : reset);
+                }
+                Assert.Equal(2, turns.Count);
+                Assert.InRange(turns[0], 300, 340);
+                Assert.InRange(turns[1] - turns[0], 280, 340);
             });
         }
 
