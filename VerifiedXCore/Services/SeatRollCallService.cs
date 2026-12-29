@@ -56,7 +56,7 @@ namespace VerifiedXCore.Services
         /// heard are not, as a node names nobody before it heard those for enough checkpoints itself (<see cref="TryJudge"/>).
         /// </summary>
         private static readonly ConcurrentDictionary<string, long> LifeArrived = new(StringComparer.Ordinal);
-        /// <summary>The validators whose <see cref="LifeArrived"/> changed since it was last written.</summary>
+        /// <summary>The validators whose <see cref="LifeArrived"/> changed, or was forgotten, since it was last written.</summary>
         private static readonly ConcurrentDictionary<string, bool> LifeToWrite = new(StringComparer.Ordinal);
         private static bool _lifeRead;
 
@@ -175,7 +175,9 @@ namespace VerifiedXCore.Services
                     _lifeRead = true;
                 }
                 writing.AddRange(LifeToWrite.Keys.Where(address => LifeToWrite.TryRemove(address, out _)));
-                if (writing.Count > 0) rows.Upsert(writing.Where(LifeArrived.ContainsKey).Select(address => new ArrivedLife { Id = address, At = LifeArrived[address] }).ToList());
+                foreach (var address in writing)
+                    if (LifeArrived.TryGetValue(address, out var at)) rows.Upsert(new ArrivedLife { Id = address, At = at });
+                    else rows.Delete(address);
             }
             catch (Exception ex)
             {
@@ -229,7 +231,8 @@ namespace VerifiedXCore.Services
             foreach (var key in Offered.Keys.Where(k => k.Target < epoch - Finality.RegularVoteTargets - 3).ToList()) Offered.TryRemove(key, out _);
             foreach (var seen in new[] { VoteSeen, LifeSeen, SentSeen })
                 foreach (var old in seen.Where(l => l.Value < tip - SilentForKeysBlocks).ToList()) seen.TryRemove(old);
-            foreach (var old in LifeArrived.Where(l => l.Value < ForgottenBelow(tip)).ToList()) LifeArrived.TryRemove(old);
+            foreach (var old in LifeArrived.Where(l => l.Value < ForgottenBelow(tip)).ToList())
+                if (LifeArrived.TryRemove(old)) LifeToWrite[old.Key] = true;                      // its row goes at the next look
         }
 
         /// <summary>Whether <paramref name="seen"/> has something of <paramref name="seat"/> from the block at <paramref name="height"/> or a later one.</summary>

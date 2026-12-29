@@ -185,6 +185,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(gone, Said(SeatRollCallService.StatementFor(1_640)?.Silent));
         }
 
+        /// <summary>A node that runs on keeps no row of a validator whose heartbeats stopped, once the last one counts for nothing any more. Those of the others stay.</summary>
+        [Fact]
+        public async Task AHeartbeatThatCountsForNothingAnyMore_LeavesNoRow()
+        {
+            await Network(10, Start);
+            var voting = _seats.Take(9).ToList();
+            await RunTerm(voting, new List<Seat> { _seats[9] }, Voting.Regular, 61, 1_110);
+            var rows = DbContext.DB_Config!.GetCollection<SeatRollCallService.ArrivedLife>(SeatRollCallService.LifeCollection);
+            Assert.Equal(_seats.Select(s => s.Address).ToHashSet(), rows.FindAll().Select(r => r.Id).ToHashSet());
+            await RunTerm(voting, new List<Seat>(), Voting.Regular, 61, 1_800);
+            Assert.Equal(voting.Select(s => s.Address).ToHashSet(), rows.FindAll().Select(r => r.Id).ToHashSet());
+        }
+
         /// <summary>
         /// Seats leave after others were suspended. Eleven seats: three dishonest, two honest voters, one that has no vote yet, five gone. An honest
         /// voter's request to leave is served at the change point that suspends the five. Three votes would be two thirds of the four voters
