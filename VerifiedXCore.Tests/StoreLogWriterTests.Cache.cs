@@ -127,6 +127,49 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ACachedCopyForAWriterLooksAgainIfItsSourceWasRecycled()
+        {
+            var type = typeof(LiteDatabase).Assembly.GetType("LiteDB.Engine.MemoryCache")!;
+            using var cache = (IDisposable)Activator.CreateInstance(type, new object[] { new[] { 3, 1 } })!;
+            var parameters = type.GetMethod("GetWritablePage")!.GetParameters();
+            var data = Enum.Parse(parameters[1].ParameterType, "Data");
+            int loads = 0;
+            Action<long, object> fill = (position, page) =>
+            {
+                if (position == 0)
+                    ((byte[])ValueOf(page, "Array"))[(int)ValueOf(page, "Offset")] = (byte)Interlocked.Increment(ref loads);
+            };
+            var factory = Delegate.CreateDelegate(parameters[2].ParameterType, fill.Target, fill.Method);
+            var source = Invoke(cache, "GetReadablePage", 0L, data, factory);
+            Invoke(source, "Release");
+            Invoke(Invoke(cache, "GetReadablePage", 8192L, data, factory), "Release");
+            source.GetType().GetField("Timestamp")!.SetValue(source, 0L);
+            var result = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writer = new Thread(() =>
+            {
+                try { result.SetResult(Invoke(cache, "GetWritablePage", 0L, data, factory)); }
+                catch (Exception error) { result.SetException(error); }
+            });
+            lock (source)
+            {
+                writer.Start();
+                // The writer has allocated its destination and is waiting to take the source lock.
+                Assert.True(SpinWait.SpinUntil(() => result.Task.IsCompleted ||
+                    ((int)ValueOf(cache, "FreePages") == 0 && writer.ThreadState.HasFlag(ThreadState.WaitSleepJoin)), TimeSpan.FromSeconds(5)));
+                lock (Field(cache, "_free"))
+                    type.GetMethod("Extend", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(cache, null);
+            }
+            Assert.True(writer.Join(TimeSpan.FromSeconds(5)));
+            var copy = result.Task.GetAwaiter().GetResult();
+            try
+            {
+                Assert.Equal(2, loads);
+                Assert.Equal(2, BytesOf(copy)[0]);
+            }
+            finally { Invoke(cache, "DiscardPage", copy); }
+        }
+
+        [Fact]
         public void ACheckpointDetachesAPageStillInUseAndTheNextReaderGetsTheNewHeader()
         {
             using var log = new Log();

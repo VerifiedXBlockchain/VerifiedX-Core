@@ -4,25 +4,30 @@ using static Mono.Cecil.Cil.OpCodes;
 
 internal static class PageReads
 {
-    // Keep stream reads outside the page lock. Then confirm the mapping and increment
-    // the reader count while Extend cannot recycle that particular buffer.
+    // Keep stream reads outside the page lock. Confirm the mapping and either take
+    // a share or copy the bytes while Extend cannot recycle that particular buffer.
     internal static void Protect(MethodDefinition read, FieldDefinition readable,
         MethodReference tryGet, MethodReference enter, MethodReference exit)
     {
         var body = read.Body;
         var il = body.GetILProcessor();
-        var page = new VariableDefinition(read.ReturnType);
+        // GetReadablePage gets the source on the stack from GetOrAdd. GetWritablePage
+        // has already allocated its destination and looks up the source in local 2.
+        // On a retry keep the destination. On a miss leave the original factory alone.
+        bool copy = read.Name == "GetWritablePage";
+        var page = copy ? body.Variables[2] : new VariableDefinition(read.ReturnType);
         var current = new VariableDefinition(read.ReturnType);
         var taken = new VariableDefinition(read.Module.TypeSystem.Boolean);
-        body.Variables.Add(page);
+        if (!copy) body.Variables.Add(page);
         body.Variables.Add(current);
         body.Variables.Add(taken);
 
-        // Local 1 is the key. Keep GetOrAdd and its factory, the timestamp and Interlocked.Increment.
         var retry = body.Instructions.Single(i => i.OpCode == Stloc_1).Next;
-        var timestamp = body.Instructions.Single(i => i.Operand is MethodReference { Name: "GetOrAdd" }).Next;
-        void Before(Instruction instruction) => il.InsertBefore(timestamp, instruction);
-        Before(Instruction.Create(Stloc, page));
+        var use = copy ? body.Instructions.Single(i => i.Operand == tryGet).Next.Next
+            : body.Instructions.Single(i => i.Operand is MethodReference { Name: "GetOrAdd" }).Next;
+        void Before(Instruction instruction) => il.InsertBefore(use, instruction);
+        if (copy) use.Previous.OpCode = Brfalse;
+        else Before(Instruction.Create(Stloc, page));
         Before(Instruction.Create(Ldc_I4_0));
         Before(Instruction.Create(Stloc, taken));
         var start = Instruction.Create(Ldloc, page);
@@ -31,30 +36,42 @@ internal static class PageReads
         Before(Instruction.Create(OpCodes.Call, enter));
         Before(Instruction.Create(Ldarg_0));
         Before(Instruction.Create(Ldfld, readable));
-        Before(Instruction.Create(Ldloc_1));
+        Before(Instruction.Create(copy ? Ldloc_0 : Ldloc_1));
         Before(Instruction.Create(Ldloca, current));
         Before(Instruction.Create(Callvirt, tryGet));
         var again = Instruction.Create(Leave, retry);
         Before(Instruction.Create(Brfalse, again));
         Before(Instruction.Create(Ldloc, current));
         Before(Instruction.Create(Ldloc, page));
-        var same = Instruction.Create(Ldloc, page);
+        var same = copy ? use : Instruction.Create(Ldloc, page);
         Before(Instruction.Create(Beq, same));
         Before(again);
-        Before(same);
+        if (!copy) Before(same);
 
-        var end = Instruction.Create(Ldloc, page);
-        il.Replace(body.Instructions.Single(i => i.OpCode == Ret), Instruction.Create(Pop));
-        il.Emit(Leave, end);
+        // The reader takes its share or the writer copies the bytes under the lock.
+        // Both exit the monitor before returning a result or looking up another page.
+        Instruction end;
+        if (copy)
+        {
+            var skipFactory = body.Instructions.Single(i => i.Operand is MethodReference { Name: "BlockCopy" }).Next;
+            skipFactory.OpCode = Leave;
+            end = skipFactory.Next;
+        }
+        else
+        {
+            body.Instructions.Last().OpCode = Pop;
+            end = Instruction.Create(Ldloc, page);
+            il.Emit(Leave, end);
+            il.Append(end);
+            il.Emit(Ret);
+        }
         var release = Instruction.Create(Ldloc, taken);
-        il.Append(release);
         var done = Instruction.Create(Endfinally);
-        il.Emit(Brfalse, done);
-        il.Emit(Ldloc, page);
-        il.Emit(OpCodes.Call, exit);
-        il.Append(done);
-        il.Append(end);
-        il.Emit(Ret);
+        il.InsertBefore(end, release);
+        il.InsertBefore(end, Instruction.Create(Brfalse, done));
+        il.InsertBefore(end, Instruction.Create(Ldloc, page));
+        il.InsertBefore(end, Instruction.Create(OpCodes.Call, exit));
+        il.InsertBefore(end, done);
         body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Finally)
         {
             TryStart = start, TryEnd = release, HandlerStart = release, HandlerEnd = end
