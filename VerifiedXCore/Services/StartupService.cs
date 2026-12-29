@@ -1918,8 +1918,9 @@ namespace VerifiedXCore.Services
             {
                 if (VBTCContractV2.GetDb()?.Count() > 0)
                 {
-                    // Taken before the accounts and the pending sends below: a record made after they are read is not judged by them.
-                    var vaultRecords = VBTCContractV2.RecordIds();
+                    // Taken before the accounts and the pending sends below, each with its contract's id: a record made after they are read is not
+                    // judged by them, nor is one a restore puts under the store id of another that was there.
+                    var vaultRecords = VBTCContractV2.RecordIds().ToList();
                     // Pending recipients can keep a record which the owner and ledger backfill will never visit.
                     VBTCContractV2.KeepAllBounded();
                     var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
