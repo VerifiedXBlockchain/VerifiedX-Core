@@ -146,5 +146,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 total += early;
             return total;
         }
+
+        // Only the first sweep can decide whether any sweep is possible. Merge the heads
+        // of at most four ranges, closing each query before reading the next one.
+        internal static VaultDepositScriptRow? BlockingKey(string vault, IReadOnlyList<VaultDepositScriptRow> keys,
+            bool backedOnly, bool sweep, LiteDatabase? db)
+        {
+            if (keys.Count == 0) return null;
+            var d = db ?? Db;
+            var rows = d.GetCollection<HeldRow>(HeldByKey);
+            var early = HeldId(vault, null);
+            var first = rows.FindById(early) == null ? null : FirstScriptRowForVault(vault, d)?.ScriptHex;
+            foreach (var key in keys)
+            {
+                var heads = new List<(string Prefix, HeldRow Row)>(4);
+                void Seek(string prefix, long largest)
+                {
+                    var range = DbQuery.Between("_id", prefix + ValueDigits(largest), prefix + "g");
+                    var row = rows.Query().Where(range).OrderBy("_id").Limit(1).FirstOrDefault();
+                    if (row == null || ((backedOnly || sweep) && !BtcCanonicalWithdrawal.WorthItsInput(row.Sats, BtcWithdrawals.SweepFeeRate))) return;
+                    heads.Add((prefix, row));
+                }
+                void Include(string id)
+                {
+                    Seek(ValuePrefix(id, false), long.MaxValue);
+                    if (!backedOnly) Seek(ValuePrefix(id, true), long.MaxValue);
+                }
+                Include(HeldId(vault, key.ScriptHex));
+                if (key.ScriptHex == first) Include(early);
+                // Before the sweep rule any qualifying coin names the first stranded key.
+                if (heads.Count == 0) continue;
+                if (!sweep) return keys[0];
+                const int limit = BtcCanonicalWithdrawal.MaxInputs;
+                var values = new List<long>(limit);
+                while (heads.Count != 0)
+                {
+                    var next = heads.MaxBy(h => h.Row.Sats);
+                    heads.Remove(next);
+                    var take = (int)Math.Min(next.Row.Count, limit - values.Count);
+                    for (int i = 0; i < take; i++) values.Add(next.Row.Sats);
+                    if (values.Count == limit) break;
+                    Seek(next.Prefix, next.Row.Sats - 1);
+                }
+                if (BtcCanonicalWithdrawal.MovableSweeps(values, BtcWithdrawals.SweepFeeRate).Any()) return key;
+            }
+            return null;
+        }
     }
 }
