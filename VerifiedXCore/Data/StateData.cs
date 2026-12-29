@@ -227,13 +227,18 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// Whether this node was out of memory: the one fault of its own (<see cref="IsNodeLocalFault"/>) there is in reading a text it
-        /// already has. For a reader of Data, which answers for what the Data says and lets this through. Looks at no stack, as such a
-        /// reader is asked for every transaction.
+        /// already has. For a reader of Data, which answers for what the Data says and lets this through: it is noted
+        /// (<see cref="NodeStateFaultException.Watch"/>), so what a catch on the way makes of it is known to be no verdict. Looks at no
+        /// stack, as such a reader is asked for every transaction.
         /// </summary>
         internal static bool IsOutOfMemory(Exception? ex)
         {
             for (var e = ex; e != null; e = e.InnerException)
-                if (e is OutOfMemoryException) return true;
+            {
+                if (e is not OutOfMemoryException) continue;
+                _ = new NodeStateFaultException($"this node was out of memory: {e.Message}", e);
+                return true;
+            }
             return false;
         }
 

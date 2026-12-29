@@ -22,11 +22,11 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class RawSendWaitingOverspendTests
     {
-        /// <summary>Runs with every read that <paramref name="reader"/> makes failing for lack of memory; how many did.</summary>
-        private static async Task<int> OutOfMemoryIn(string reader, Func<Task> run)
+        /// <summary>Runs with every read that <paramref name="reader"/> makes failing for lack of memory, or only its <paramref name="only"/>th; how many did.</summary>
+        internal static async Task<int> OutOfMemoryIn(string reader, Func<Task> run, int only = 0)
         {
-            var (prior, failed) = (JsonConvert.DefaultSettings, 0);
-            JsonConvert.DefaultSettings = () => !new StackTrace().ToString().Contains("." + reader + "(") ? prior?.Invoke() ?? new JsonSerializerSettings()
+            var (prior, reads, failed) = (JsonConvert.DefaultSettings, 0, 0);
+            JsonConvert.DefaultSettings = () => !new StackTrace().ToString().Contains("." + reader + "(") || (++reads != only && only > 0) ? prior?.Invoke() ?? new JsonSerializerSettings()
                 : throw new OutOfMemoryException($"this node's own {++failed}");
             try { await run(); }
             finally { JsonConvert.DefaultSettings = prior; }
@@ -57,22 +57,40 @@ namespace VerifiedXCore.Tests
             Hash = t.Hash, FromAddress = t.FromAddress, ToAddress = t.ToAddress, Amount = t.Amount, Fee = t.Fee, Nonce = t.Nonce, TransactionType = t.TransactionType, Signature = t.Signature,
         };
 
-        /// <summary>Every reader of what a waiting transaction takes: a call by the reader before and from the strict one, and a private transaction's payload.</summary>
+        /// <summary>
+        /// Every reader of what a waiting transaction takes: a call by the reader before and from the strict one, a private transaction's payload,
+        /// a vault transfer and a withdrawal request, and what a reserve calls.
+        /// </summary>
         [Theory]
         [InlineData("ReadDebits", false)]
         [InlineData("DispatchedCall", false)]
         [InlineData("CallOf", true)]
         [InlineData("TryDecode", false)]
-        public async Task WhatWaits_IsNotKeptAsReadWithoutMemory(string reader, bool strict)
+        [InlineData("ReadVbtcV2TransferOutflows", false)]
+        [InlineData("ReadVbtcV2TransferOutflows", true)]
+        [InlineData("GetVbtcV2WithdrawalOutflows", false)]
+        [InlineData("ReadReserveFunction", false)]
+        public Task WhatWaits_IsNotKeptAsReadWithoutMemory(string reader, bool strict) => WithRequests(1, async () =>
         {
-            var prior = Globals.StrictDataReaderHeight;
-            Globals.StrictDataReaderHeight = strict ? 1 : long.MaxValue;
+            const string reserve = "xRBXreserveThatRegistersTwice0000000";
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 10M, Nonce = 0 });
+            var prior = (Globals.StrictDataReaderHeight, Globals.PathAuditRulesHeight);
+            (Globals.StrictDataReaderHeight, Globals.PathAuditRulesHeight) = (strict ? 1 : long.MaxValue, 0);
             try
             {
-                Transaction Sent(decimal amount, long nonce) => reader == "TryDecode"
-                    ? Signed(TransactionType.VBTC_V2_SHIELD, 0M, nonce, PrivateTxPayloadCodec.SerializeToJson(new PrivateTxPayload { Asset = "VBTC:" + Vault, VbtcContractUid = Vault, VbtcTransparentAmount = amount }))
-                    : Signed(TransactionType.FTKN_TX, 0M, nonce, new { Function = "TokenTransfer()", ContractUID = Token, FromAddress = _sender.Address, ToAddress = _other.Address, Amount = amount });
-                var (waiting, next) = reader == "TryDecode" ? (Sent(0.7M, 0), Sent(0.6M, 1)) : (Sent(70M, 0), Sent(60M, 1));   // of 1.2 vBTC, and of 100 tokens
+                Transaction Sent(decimal amount, long nonce) => reader switch     // of 1.2 vBTC, and of 100 tokens
+                {
+                    "TryDecode" => Signed(TransactionType.VBTC_V2_SHIELD, 0M, nonce, PrivateTxPayloadCodec.SerializeToJson(new PrivateTxPayload { Asset = "VBTC:" + Vault, VbtcContractUid = Vault, VbtcTransparentAmount = amount })),
+                    "ReadVbtcV2TransferOutflows" => SendVbtc(amount, nonce),
+                    "GetVbtcV2WithdrawalOutflows" => Request(amount, (int)nonce),
+                    "ReadReserveFunction" => new Transaction    // a reserve registers once
+                    {
+                        Hash = Guid.NewGuid().ToString("N"), FromAddress = reserve, ToAddress = "Reserve_Base", Fee = 0.00001M, Nonce = nonce, TransactionType = TransactionType.RESERVE, Timestamp = TimeUtil.GetTime(), Signature = "s",
+                        Data = JsonConvert.SerializeObject(new { Function = "Register()", RecoveryAddress = _other.Address }),
+                    },
+                    _ => Signed(TransactionType.FTKN_TX, 0M, nonce, new { Function = "TokenTransfer()", ContractUID = Token, FromAddress = _sender.Address, ToAddress = _other.Address, Amount = amount * 100 }),
+                };
+                var (waiting, next) = (Sent(0.7M, 0), Sent(0.6M, 1));
                 bool Fits() => SameBlockDebitGuard.CheckAgainstPending(next, new[] { Bare(waiting) }, _ => waiting).Ok;
 
                 // Only the waiting one is read without memory: the other is judged first.
@@ -90,8 +108,8 @@ namespace VerifiedXCore.Tests
                     NextBlock();
                 }
             }
-            finally { Globals.StrictDataReaderHeight = prior; }
-        }
+            finally { (Globals.StrictDataReaderHeight, Globals.PathAuditRulesHeight) = prior; }
+        });
 
         [Fact]
         public Task ABlockTakenBackWhileAWaitingRequestIsRead_LeavesNothingKeptUnderTheRulesBeforeIt() => WithRequests(Globals.LastBlock.Height + 1, () =>

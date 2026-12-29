@@ -244,7 +244,7 @@ namespace VerifiedXCore.Services
                     }
                 }
             }
-            catch (Exception ex) when (!asJudged || StateData.IsTransactionDataFault(ex)) { return !asJudged; }
+            catch (Exception ex) when (asJudged ? StateData.IsTransactionDataFault(ex) : !StateData.IsOutOfMemory(ex)) { return !asJudged; }
             return true;
         }
 
@@ -821,7 +821,7 @@ namespace VerifiedXCore.Services
                 function = data["Function"]?.ToObject<string?>();
                 return true;
             }
-            catch { return false; }
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return false; }
         }
 
         /// <summary>

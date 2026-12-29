@@ -1561,7 +1561,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
@@ -2133,7 +2133,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
