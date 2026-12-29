@@ -22,6 +22,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The key ceremony starts from before could not be restored: {ex.Message}", "FrostServer.RestoreKeyCeremonyStarts"); }
         }
 
+        /// <summary>
+        /// The look through all that this validator signed (<see cref="SignedRequestCarry.NoteSignedBeforeMarks"/>), on a thread of its own: with
+        /// many records it takes seconds, and the validator's start does not wait for it. Whoever goes by the marks before it is done waits for it.
+        /// </summary>
+        internal static Task LookThroughSigningRecords() => Task.Run(() => VerifiedXCore.Data.DbBackgroundWork.Run(() =>
+        {
+            try { SignedRequestCarry.NoteSignedBeforeMarks(); }
+            catch (Exception ex) { VerifiedXCore.Utilities.LogUtility.Log($"The signing records from before a rewind marked them are looked through later: {ex.Message}", "FrostServer.Start()"); }
+        }));
+
         public static async Task Start()
         {
             try
@@ -39,7 +49,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Signing records from here on are under exact spellings only (older ones may hide an overwritten one):
                     // stamped before the server takes a request.
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.EnsureExactSpellingSince();
-                    // So are the starts used before known again, and the places kept for creations that paid taken again, before anybody else's start is.
+                    // And what was signed on a chain an earlier version left is marked: from here on, so that few signings have to wait for it.
+                    _ = LookThroughSigningRecords();
+                    // The starts used before are known again, and the places kept for creations that paid taken again, before anybody else's start is.
                     RestoreKeyCeremonyStarts(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     _ = builder.RunConsoleAsync();
 

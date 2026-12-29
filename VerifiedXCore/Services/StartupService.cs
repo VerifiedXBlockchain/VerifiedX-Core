@@ -1138,7 +1138,7 @@ namespace VerifiedXCore.Services
         internal static void StartupMemBlocks()
         {
             var blockChain = BlockchainData.GetBlocks();
-            TxHashGuard.Load(blockChain.Find(LiteDB.Query.All(LiteDB.Query.Descending)));
+            TxHashGuard.Load(blockChain.Find(LiteDB.Query.All("Height", LiteDB.Query.Descending)));
         }
 
         internal static void StartupMemMultiTransfer()
@@ -1220,7 +1220,7 @@ namespace VerifiedXCore.Services
         {
             var blockChain = BlockchainData.GetBlocks();
             Globals.BlockHashes = new ConcurrentDictionary<long, string>(
-                blockChain.Find(LiteDB.Query.All(LiteDB.Query.Descending)).Take(400)
+                blockChain.Find(LiteDB.Query.All("Height", LiteDB.Query.Descending)).Take(400)
                     .Select(x => new { x.Hash, x.Height })
                     .ToDictionary(x => x.Height, x => x.Hash)
                 );

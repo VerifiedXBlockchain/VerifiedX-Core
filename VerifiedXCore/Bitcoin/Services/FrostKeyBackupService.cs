@@ -499,6 +499,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             try
             {
+                if (FrostValidatorKeyStore.IsBesideTheRightOne(keyStore)) return (0, 0); // the right one is sent
                 // S3C §8: residency — broadcast a contract's backup ONLY to its DKG snapshot
                 // members. Public contracts have public-only snapshots (behavior-preserving);
                 // legacy no-snapshot → leave as-is.
@@ -694,6 +695,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             try
             {
+                if (FrostValidatorKeyStore.IsBesideTheRightOne(keyStore)) return (0, 0, 0); // the right one is sent
                 // S3C §8: residency — broadcast a contract's backup ONLY to its DKG snapshot members.
                 var snapAddrs = VBTCService.ResolveContractSnapshot(smartContractUID);
                 if (snapAddrs.Count > 0)
@@ -888,7 +890,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 result.Unconfirmed.ExceptWith(result.RestoredContracts);
                 if (result.Unconfirmed.Count > 0)
-                    LogUtility.Log($"[FROST Backup] {result.Unconfirmed.Count} key package(s) not restored yet: the chain does not record their key, or too few of its other holders answered to check them by. The peers keep the copies.",
+                    LogUtility.Log($"[FROST Backup] {result.Unconfirmed.Count} key package(s) not restored yet: the chain does not record their key, too few of its other holders answered to check them by, or they could not be saved (see the error log). The peers keep the copies.",
                         "FrostKeyBackupService.RecoverKeysFromPeers");
 
                 LogUtility.Log($"[FROST Backup] Recovery complete: {result.RestoredContracts.Count}/{blobsByContract.Count} key packages restored from {result.PeersAsked - result.PeersFailed} of {result.PeersAsked} peers",
@@ -999,7 +1001,8 @@ namespace VerifiedXCore.Bitcoin.Services
             };
             if (!FrostValidatorKeyStore.SaveKeyPackage(keyStoreRecord, isTheHoldersShare: true))
             {
-                ErrorLogUtility.LogError($"[FROST Backup] Restore of {contract} was refused by the key store (different group key already present).", "FrostKeyBackupService.RecoverKeysFromPeers");
+                ErrorLogUtility.LogError($"[FROST Backup] Restore of {contract}: the key store did not take the checked share (its reason is above).", "FrostKeyBackupService.RecoverKeysFromPeers");
+                result.Unconfirmed.Add(contract); // not restored, and the peers still have it
                 return;
             }
             result.RestoredContracts.Add(contract);
@@ -1317,7 +1320,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public int Restored => RestoredContracts.Count;
             /// <summary>
             /// Ids whose copies could not be checked now, and are not restored: the chain does not record their key (yet), or it
-            /// has no hash of the key's public package and too few of the key's other holders answered.
+            /// has no hash of the key's public package and too few of the key's other holders answered. And those whose checked share
+            /// the key store did not take.
             /// </summary>
             public HashSet<string> Unconfirmed { get; } = new(StringComparer.Ordinal);
             public int PeersAsked { get; set; }

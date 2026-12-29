@@ -16,7 +16,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/ElectrumX/Subscriber.cs"] = 1,
             ["Bitcoin/FROST/FrostConnectionLimits.cs"] = 1,
             ["Bitcoin/FROST/FrostHolderEndpoints.cs"] = 2,
-            ["Bitcoin/FROST/FrostServer.cs"] = 6,
+            ["Bitcoin/FROST/FrostServer.cs"] = 7,
             ["Bitcoin/FROST/FrostStartup.cs"] = 1,
             ["Bitcoin/FROST/Models/FrostValidatorKeyStore.cs"] = 2,
             ["Bitcoin/Models/TokenizedBitcoin.cs"] = 1,

@@ -6,6 +6,7 @@ using NBitcoin;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -14,6 +15,7 @@ using VerifiedXCore.Utilities;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
 using VfxTx = VerifiedXCore.Models.Transaction;
+using static VerifiedXCore.Bitcoin.Services.BurnExitConsensusService;
 
 namespace VerifiedXCore.Tests
 {
@@ -145,6 +147,97 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A rate of its holder's waits in the mempool, and a higher one is sent whenever it is mined: the held cancellation goes in
+        /// beside it all the same, and no further rate does. It is mined next, or after the one rate that waited.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACancellationHeld_GoesInBesideARateThatWaits(bool theRateIsMinedFirst)
+        {
+            var prior = Globals.ExitHolderControlHeight;
+            try
+            {
+                using var node = new Carrying(this);
+                var (vault, lockId, burn) = await AHoldersBurn();
+                VfxTx? cancellation = null;
+                await ARestoreRemoves(async () => cancellation = await Mine(Control(burn, BtcWithdrawals.CancelAction)));
+                Assert.False(BtcWithdrawals.ExitCancelledByHolder(burn, Tip));
+                var pool = TransactionData.GetPool();
+                async Task<string?> Sent(VfxTx tx)
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                    if (!ok) return why;
+                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out why) ? null : why;
+                }
+                var rate = Control(burn, BtcWithdrawals.RateAction, 50);
+                Assert.Null(await Sent(rate));
+
+                var back = Assert.Single(await SignedRequestCarry.ResubmitDueAsync());
+                Assert.Equal(cancellation!.Data, pool.FindOne(x => x.Hash == back)!.Data);
+                Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
+                foreach (var another in new[] { Control(burn, BtcWithdrawals.RateAction, 60), Control(burn, BtcWithdrawals.CancelAction) })
+                {
+                    another.Timestamp++;
+                    another.Build();
+                    Assert.Contains("already in the mempool", await Sent(another));
+                    Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(another, pool, out _));     // arriving together, past the first check
+                }
+                if (theRateIsMinedFirst)
+                {
+                    await Mine(rate);
+                    pool.DeleteManySafe(x => x.Hash == rate.Hash);                          // as applying its block does
+                }
+                await Mine(Assert.Single(await TransactionData.ProcessTxPool()));           // one control of a burn a block
+                Assert.True(BtcWithdrawals.ExitCancelledByHolder(burn, Tip));
+                var (taken, why) = await Verify(HoldersExit(burn, (lockId, vault, 0.004M)), Tip + 1);
+                Assert.False(taken);
+                Assert.Contains("cancelled", why);
+            }
+            finally { Globals.ExitHolderControlHeight = prior; }
+        }
+
+        /// <summary>
+        /// The validators may have given the burn back on Base for the cancellation a rewind removed. A caster that holds it proposes,
+        /// votes for and sends no payout of the burn, whatever keeps it from going back in.
+        /// </summary>
+        [Fact]
+        public async Task ACancellationHeld_KeepsTheCastersFromPayingItsBurn()
+        {
+            var prior = (Globals.ExitHolderControlHeight, Globals.IsBlockCaster);
+            var burn = "";
+            try
+            {
+                using var node = new Carrying(this);
+                (_, _, burn) = await AHoldersBurn();
+                await ARestoreRemoves(async () => await Mine(Control(burn, BtcWithdrawals.CancelAction)));
+                Assert.Single(SignedRequestCarry.Held());
+                await AsTheHandler(async () =>
+                {
+                    Globals.IsBlockCaster = true;
+                    BaseBridgeService.BurnEventsForTests = (hash, vfxExit) => hash == burn && !vfxExit
+                        ? (true, new BaseBridgeService.BurnEventInfo { AmountSats = 400_000, Destination = BtcDest, Burner = HolderAddress }, "")
+                        : (false, null, "No matching burn event emitted by the bridge contract");
+                    var record = BtcExitRecord(burn, 400_000, BtcDest);
+                    record.BurnerAddress = HolderAddress;
+                    TrackedBurns[burn] = record;
+                    Assert.Null(RefundReasonFor(record, Tip + 1));                          // a payout is what is due
+                    await ARoundOf(burn);
+                    Assert.Equal("", record.HandlerCasterAddress);
+                    HoldVotesForTheRoundNow(record);
+                    await ExecuteExitTransaction(record);
+                    Assert.Empty(PooledFor(burn));
+                    return true;
+                });
+            }
+            finally
+            {
+                TrackedBurns.TryRemove(burn, out _);
+                (Globals.ExitHolderControlHeight, Globals.IsBlockCaster) = prior;
+            }
+        }
+
         /// <summary>What a test changes of how held controls go back; <see cref="Pass"/> mines what one pass puts back and returns its rates.</summary>
         private sealed class Carrying : IDisposable
         {
@@ -163,6 +256,7 @@ namespace VerifiedXCore.Tests
                 foreach (var hash in await SignedRequestCarry.ResubmitDueAsync())
                 {
                     var tx = TransactionData.GetPool().FindOne(x => x.Hash == hash)!;
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC) continue;     // the exit is held and goes back too: these mine it themselves
                     rates.Add(BtcWithdrawals.ParseExitControl(tx.Data, Tip)!.FeeRate);
                     await _test.Mine(tx);
                 }
@@ -215,12 +309,12 @@ namespace VerifiedXCore.Tests
                 foreach (var tx in ratesFirst ? controls.Append(exit) : controls.Prepend(exit)) await Mine(tx);
                 signed = Part(burn, vault).Pins.Last();
             });
-            Assert.Equal(rates.Length, SignedRequestCarry.Held().Count);
+            Assert.Equal(rates.Length, HeldRates().Count);
             return (vault, burn, exit, signed!);
         }
 
-        private static SignedRequestCarry.Carried HeldAt(long rate) => SignedRequestCarry.Held().Single(h =>
-            BtcWithdrawals.ParseExitControl(Newtonsoft.Json.JsonConvert.DeserializeObject<VfxTx>(h.TxJson)!.Data, h.RemovedAtHeight)!.FeeRate == rate);
+        private static SignedRequestCarry.Carried HeldAt(long rate) => HeldRates().Single(h =>
+            BtcWithdrawals.ParseExitControl(HeldTransaction(h).Data, h.RemovedAtHeight)!.FeeRate == rate);
 
         /// <summary>
         /// The exit had transactions at 50 and 70 sat/vB, and could not bear 5,000. The highest it had one at goes in before the exit is
@@ -260,7 +354,7 @@ namespace VerifiedXCore.Tests
             await Mine(exit);
             Assert.Equal(new long[] { 90 }, await node.Pass());
             Assert.Empty(await node.Pass());
-            Assert.Empty(SignedRequestCarry.Held());
+            Assert.Empty(HeldRates());
             Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 90 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
             await SignAndConfirm(signed);
             Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
@@ -286,7 +380,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new long[] { 2_200 }, await node.Pass());
             Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, lower }, Part(burn, vault).Pins.Select(p => p.FeeRate));
             Assert.Empty(await node.Pass());
-            Assert.Empty(SignedRequestCarry.Held());
+            Assert.Empty(HeldRates());
             if (!ratesFirst) return;
             await SignAndConfirm(signed);
             Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
@@ -392,10 +486,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A holder's burn whose exit draws on two vaults with a coin each, 0.004 BTC on the first.</summary>
-        private async Task<(string Vault, (string Uid, string Address, NBitcoin.Script Script) Second, string Burn, VfxTx Exit)> AHoldersBurnOnTwoVaults(decimal onTheSecond)
+        private async Task<(string Vault, (string Uid, string Address, NBitcoin.Script Script) Second, string Burn, VfxTx Exit)> AHoldersBurnOnTwoVaults(decimal onTheSecond, IEnumerable<V>? keyHolders = null)
         {
-            var (vault, lockId, _) = await AHoldersBurn();
-            var second = await CreateVault(Tip + 1);
+            var (vault, lockId, _) = await AHoldersBurn(keyHolders: keyHolders);
+            var second = await CreateVault(Tip + 1, keyHolders: keyHolders);
             await Deposit(second.Script, 1_000_000);
             var secondLock = await Lock(second.Uid, onTheSecond);
             var burn = NewBurn();

@@ -167,7 +167,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (string.IsNullOrEmpty(scUID) || !BtcAttestRules.Recording(vfxHeight)) return;
             try
             {
-                var vault = VBTCChainView.GetVault(scUID);
+                var vault = VBTCChainView.GetVaultAsWritten(scUID); // the key's row holds what the code names, not what a node keeps of it
                 if (vault == null) return;
                 var address = vault.Feature.DepositAddress;
                 if (string.IsNullOrWhiteSpace(address)) return;

@@ -99,6 +99,38 @@ namespace VerifiedXCore.Tests
             Assert.False(plan.ContainsKey("filters")); // nothing left to check row by row: only the rows under the key are read
         }
 
+        /// <summary>The rows to one address that a transaction the chain never fixed for them settled: the rows a full read keeps, and none of the vault's other settled ones loaded.</summary>
+        [Fact]
+        public void WhatAnUnfixedPaymentSettled_IsReadThroughItsIndex()
+        {
+            var longVault = new string('v', 300) + ":1";
+            var n = 0;
+            foreach (var vault in new[] { "vault:1", "vault:1|aa", "vault:2", longVault })
+                foreach (var script in new[] { "aa", "aabb", "aa", "", "aa" }) // several of one address and amount
+                    foreach (var (unfixed, inItsBlock, gaveUp) in new (bool?, bool, bool)[] { (null, false, false), (false, false, false), (true, false, false), (null, true, false), (null, false, true) }) // marked, written as it settled the row, or seen by what the row gave up
+                        foreach (var state in new[] { VaultWithdrawalState.Settled, VaultWithdrawalState.Waiting })
+                        {
+                            var row = Row($"r{n++}", vault, state);
+                            (row.DestinationScriptHex, row.SettledTxid, row.ClosedAtVfxHeight) = (script, "t2", state == VaultWithdrawalState.Settled ? 120 : 0);
+                            row.Pins = new() { new VaultPin { Txid = "t1", PinnedAtVfxHeight = 101, Dead = gaveUp }, new VaultPin { Txid = "t2", PinnedAtVfxHeight = inItsBlock ? 120 : 102, ByUnfixedPayment = unfixed } };
+                            BtcAttestStore.SaveWithdrawal(row);
+                        }
+            var found = 0;
+            foreach (var vault in new[] { "vault:1", "vault:1|aa", "vault:2", "vault", longVault })
+                foreach (var script in new[] { "aa", "aabb", "bb" })
+                {
+                    var expected = Rows.FindAll().ToList().Where(r => r.State == VaultWithdrawalState.Settled && r.SmartContractUID == vault
+                        && r.DestinationScriptHex == script && (r.Pins[1].ByUnfixedPayment == true || r.Pins[1].PinnedAtVfxHeight == 120 || r.Pins[0].Dead)).Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal).ToList();
+                    Assert.Equal(expected, BtcAttestStore.SettledByUnfixedTo(vault, script).Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal));
+                    found += expected.Count;
+                }
+            Assert.Equal(48, found);
+
+            var plan = BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).Query().Where(DbQuery.EQ(BtcAttestStore.SettledByUnfixedIndexExpression, "vault:1|aa")).GetPlan();
+            Assert.Equal(BtcAttestStore.SettledByUnfixedIndexName, plan["index"]["name"].AsString);
+            Assert.False(plan.ContainsKey("filters"));
+        }
+
         [Fact]
         public void ADatabaseWrittenWithoutTheIndex_GetsItWhenItIsOpened()
         {

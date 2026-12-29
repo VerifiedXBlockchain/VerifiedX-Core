@@ -5,8 +5,10 @@ using NBitcoin.Secp256k1;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Utilities;
+using KeystoreCrypto = VerifiedXCore.Services.KeystoreCrypto;
 
 namespace VerifiedXCore.Bitcoin.FROST
 {
@@ -137,6 +139,44 @@ namespace VerifiedXCore.Bitcoin.FROST
                 return SignsWith((int?)share["min_signers"] ?? 0, shares, key.GroupKey) ? null : "it names another number of signers than the key signs with";
             }
             catch (Exception ex) when (ex is JsonException or FormatException or OverflowException or ArgumentException or InvalidCastException or InvalidOperationException) { return "it cannot be read"; }
+        }
+
+        /// <summary>
+        /// Of one validator's records under an id, the first that holds its share of the id's key together with that key's own public
+        /// key package. Null when none does, or that cannot be told now: the chain has no hash of the package, or cannot be read,
+        /// or the shares are sealed.
+        /// </summary>
+        internal static FrostValidatorKeyStore? TheHoldersOwn(string id, IEnumerable<FrostValidatorKeyStore> records)
+        {
+            try
+            {
+                return records.FirstOrDefault(r => !KeystoreCrypto.IsSealed(r.KeyPackage) && KeyFiledUnder(id, r.GroupPublicKey) is { } key && key.IsTheHashOf(r.PubkeyPackage)
+                    && Refusal(key, r.ValidatorAddress, r.KeyPackage, r.PubkeyPackage) == null);
+            }
+            catch (Exception ex)
+            {
+                LogUtility.Log($"[FROST KeyStore] The key shares held for {id} cannot be checked now: {ex.Message}", "FrostShareCheck.TheHoldersOwn");
+                return null;
+            }
+        }
+
+        /// <summary>Why the chain shows that a held record is not its validator's share of the key of <paramref name="id"/>; null when it is, or that cannot be told now.</summary>
+        internal static string? ShownWrong(string id, FrostValidatorKeyStore record)
+        {
+            if (!FrostLibraryGate.Ready || KeystoreCrypto.IsSealed(record.KeyPackage)) return null; // without the library every share would seem wrong
+            try
+            {
+                if (KeyFiledUnder(id, record.GroupPublicKey) is not { } key) return null;
+                if (!key.IsTheHashOf(record.PubkeyPackage)) return key.HashAttested ? "its public key package is not the one the key's holders attested" : null;
+                // A vault that names another number of holders than its key has does not say which place is whose.
+                var places = (BoundedJson.Parse(record.PubkeyPackage, FrostRequestBodyLimits.PackageShape)["verifying_shares"] as JObject)?.Count;
+                return places == key.Holders.Count ? Refusal(key, record.ValidatorAddress, record.KeyPackage, record.PubkeyPackage) : null;
+            }
+            catch (Exception ex)
+            {
+                LogUtility.Log($"[FROST KeyStore] A key share for {id} cannot be checked now: {ex.Message}", "FrostShareCheck.ShownWrong");
+                return null;
+            }
         }
 
         private static readonly BigInteger Order = BigInteger.Parse("0FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", System.Globalization.NumberStyles.HexNumber);

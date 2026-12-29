@@ -218,8 +218,9 @@ namespace VerifiedXCore.Controllers
         /// transfer left without its features, or one kept without texts. What the wallet already holds answers first (its
         /// vault record or V1 record, or the chain's watch of the vault). Only for a copy kept without texts is the chain's contract
         /// asked, once for each change of the contract: the answer is noted on the copy, so a wallet that was sent any number of them does not
-        /// run their code at each request. Below Globals.PathAuditRulesHeight, where more code counts as a vault's than from it on, no answer is
-        /// noted or taken from a note: it would outlast the rule.
+        /// run their code at each request. Code that fails is no vault's, and that is noted for a while; not where the fault may be this node's
+        /// own. Below Globals.PathAuditRulesHeight, where more code counts as a vault's than from it on, no answer is noted or taken from a
+        /// note: it would outlast the rule. (Asked again before it is noted: the tip can fall below that height while the code is asked.)
         /// </summary>
         internal static bool NamesNoFeatureButIsAVault(SmartContractMain copy, SmartContractHolding scState, Lazy<HashSet<string>> recordIds)
         {
@@ -229,12 +230,16 @@ namespace VerifiedXCore.Controllers
             if (recordIds.Value.Contains(uid) || VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(uid))
                 return true;
             if (!copy.TextsOnChain) return false;
-            var ruleStands = VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
-            if (ruleStands && copy.VaultAskedAt == scState.LastModifiedHeight && copy.OfAVault is { } known) return known;
+            static bool RuleStands() => VerifiedXCore.Bitcoin.Services.VBTCService.RuleHeight >= Globals.PathAuditRulesHeight;
+            var ruleStands = RuleStands();
+            if (ruleStands && SmartContractMain.SmartContractData.NotedVault(copy, scState) is { } known) return known;
             var code = SmartContractStateTrei.GetSmartContractHeader(uid)?.CodeOnly();
-            var failedV1 = false;
-            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failedV2) || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code, out failedV1);
-            if (ruleStands && code != null && !failedV2 && !failedV1) SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault); // a read that failed is asked again
+            bool failedV1 = false, mayPassV1 = false;
+            var vault = VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV2Contract(code, out var failedV2, out var mayPassV2)
+                || VerifiedXCore.Bitcoin.Services.VBTCService.IsVbtcV1Contract(code, out failedV1, out mayPassV1);
+            if (ruleStands && code != null && !mayPassV2 && !mayPassV1 && RuleStands())
+                SmartContractMain.SmartContractData.NoteVault(copy.Id, scState, vault,
+                    forAWhile: failedV2 || failedV1 || VerifiedXCore.Services.LedgerIntegrityRules.CanAnswerOtherwiseLater(code.ContractData));
             return vault;
         }
 
