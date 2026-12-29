@@ -168,6 +168,7 @@ namespace VerifiedXCore.Tests
             var vaults = VBTCContractV2.GetDb();
             var now = ReadAfterWrite();
             now.SmartContractUID = "replacement:1778560001";
+            now.OwnerAddress = read.OwnerAddress; // the UID alone tells the two apart
             Assert.True(vaults.Update(now));
             read.TakenByAnotherVault = true;
             VBTCContractV2.SaveCompanionTaken(read);

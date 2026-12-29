@@ -387,7 +387,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (obj["NotTheExpectedVault"]?.ToObject<bool>() == true)
                     {
                         var local = VBTCContractV2.GetContract(companionScUID);
-                        if (local != null) MarkTaken(local);
+                        // Judged by the record as it is now: a vault transferred meanwhile is its new owner's, in the record too.
+                        if (local != null) { if (StateOf(local, TimeUtil.GetTime()) == CompanionState.Taken) MarkTaken(local); }
                         else ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {companionScUID} is not owned by {requester}; no Bitcoin is sent to it.", "S3CAutoBridgeService.WaitForCompanionOnChain");
                         return null;
                     }
