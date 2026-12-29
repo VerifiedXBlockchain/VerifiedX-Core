@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
@@ -246,6 +247,109 @@ namespace VerifiedXCore.Tests
             Assert.Empty(_sent);
             Assert.Empty(SignedRequestCarry.Held());
             Assert.Null(TransactionData.GetPool().FindOne(x => x.Hash == old.Hash));
+        }
+
+        /// <summary>Holds what a rewind removed, as if it had done so <see cref="SignedRequestCarry.ReportAfterSeconds"/> ago.</summary>
+        private static void HoldLongAgo(params VfxTx[] removed)
+        {
+            Assert.Equal(removed.Length, SignedRequestCarry.Hold(new[] { new Block { Height = Tip + 20, Transactions = removed.ToList() } }));
+            var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
+            foreach (var row in rows.FindAll().ToList())
+            {
+                row.HeldAt -= SignedRequestCarry.ReportAfterSeconds + 60;
+                rows.Update(row);
+            }
+        }
+
+        /// <summary>What the operator is shown while <paramref name="run"/> runs.</summary>
+        private static async Task<string> Shown(Func<Task> run)
+        {
+            var (prior, stop, shown) = (Console.Out, Globals.StopConsoleOutput, new System.IO.StringWriter());
+            try
+            {
+                Console.SetOut(shown);
+                Globals.StopConsoleOutput = false;
+                await run();
+            }
+            finally { Console.SetOut(prior); Globals.StopConsoleOutput = stop; }
+            lock (shown) return shown.ToString();
+        }
+
+        /// <summary>
+        /// Once payments are booked a request too old for any block stays held, because its payment may still be reported. Never on a
+        /// vault whose payments the chain does not record: there it is let go, and the operator told. Not while a block may take it, not
+        /// while one of its vaults is watched or not on this chain (its creation may come back), and not from a state that is not whole.
+        /// </summary>
+        [Fact]
+        public async Task ARequestNoPaymentIsEverBookedFor_IsLetGo_OnceNoBlockTakesIt()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                Globals.OrphanedPaymentBookingHeight = 1;
+                SignedRequestCarry.SignedFor = _ => true;
+                var unwatched = (await CreateVault(H1 - 50, keyHolders: Signers)).Uid;
+                await Start();
+                var watched = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                Assert.Equal((false, true), (BtcAttestStore.ScriptRowForVault(unwatched) != null, BtcAttestStore.ScriptRowForVault(watched) != null));
+                const long tooOld = LedgerIntegrityRules.AgedRequestMaxAgeSeconds + 60;
+                var over = RequestOf(Minter, unwatched, 0.0003M, tooOld);
+                var ofBoth = RequestOf(Minter, unwatched, 0.0003M, tooOld);
+                ofBoth.Data = JsonConvert.SerializeObject(new { Function = VerifiedXCore.Bitcoin.Services.VBTCService.MultiWithdrawalFunction, BTCAddress = BtcDest, FeeRate = 10, UniqueId = "both",
+                    Inputs = new[] { new { SCUID = unwatched, Amount = 0.0001M }, new { SCUID = watched, Amount = 0.0001M } } });
+                ofBoth.Build();
+                var kept = new[]
+                {
+                    RequestOf(Minter, unwatched, 0.0003M, tooOld - 3_600), RequestOf(Minter, watched, 0.0003M, tooOld), ofBoth,
+                    RequestOf(Minter, Guid.NewGuid().ToString("N") + ":1", 0.0003M, tooOld),
+                };
+                HoldLongAgo(kept.Append(over).ToArray());
+
+                foreach (var notWhole in new[] { () => Globals.TreisUpdating = true, new Action(SnapshotRestoreUtility.SetStateDestroyedForTests) })
+                {
+                    try { notWhole(); Assert.Empty(await SignedRequestCarry.ResubmitDueAsync()); }
+                    finally { Globals.TreisUpdating = false; SnapshotRestoreUtility.ClearStateDestroyed(); }
+                    Assert.Equal(5, SignedRequestCarry.Held().Count);
+                }
+
+                var shown = await Shown(async () => { for (var pass = 0; pass < 2; pass++) Assert.Empty(await SignedRequestCarry.ResubmitDueAsync()); });
+                Assert.Equal(kept.Select(k => k.Hash).OrderBy(h => h, StringComparer.Ordinal), SignedRequestCarry.Held().Select(h => h.TxHash).OrderBy(h => h, StringComparer.Ordinal));
+                Assert.Single(shown.Split('\n'), line => line.Contains(over.Hash) && line.Contains("could not be put back on this chain"));
+                Assert.Empty(_sent);
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
+        }
+
+        /// <summary>That a held transaction is not back and that it cannot be read are two things to tell: each is told once, whichever came first.</summary>
+        [Fact]
+        public async Task AHeldTransactionThatCannotBeRead_IsToldOnce_AfterItWasToldNotToBeBack()
+        {
+            var prior = Globals.OrphanedPaymentBookingHeight;
+            try
+            {
+                Globals.OrphanedPaymentBookingHeight = 1;
+                SignedRequestCarry.SignedFor = _ => true;
+                await Start();
+                var watched = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                var request = RequestOf(Minter, watched, 0.0003M);
+                HoldLongAgo(request);
+                async Task<int> Told(string what) => (await Shown(async () => await SignedRequestCarry.ResubmitDueAsync())).Split('\n').Count(line => line.Contains(request.Hash) && line.Contains(what));
+
+                Assert.Equal(1, await Told("is not back on this chain"));
+                var rows = DbContext.DB_vBTC.GetCollection<SignedRequestCarry.Carried>(SignedRequestCarry.CollectionName);
+                var row = rows.FindAll().Single();
+                var readable = row.TxJson;
+                row.TxJson = "{";
+                rows.Update(row);
+                Assert.Equal(1, await Told("cannot be read back"));
+                Assert.Equal(0, await Told("cannot be read back"));
+
+                row = rows.FindAll().Single();
+                row.TxJson = readable;
+                rows.Update(row);
+                Assert.Equal(0, await Told("is not back on this chain"));                 // told before
+            }
+            finally { Globals.OrphanedPaymentBookingHeight = prior; }
         }
 
         // ── From the activation height: a request past the age limit, in a key holder's block ─────────────────────────

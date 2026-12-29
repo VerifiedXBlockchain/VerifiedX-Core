@@ -55,6 +55,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             public string LastRefusal { get; set; } = string.Empty;
             /// <summary>Whether the operator was told that this is not back on the chain after <see cref="ReportAfterSeconds"/>; it stays held.</summary>
             public bool Reported { get; set; }
+            /// <summary>Whether the operator was told that this cannot be read back.</summary>
+            public bool ReportedUnreadable { get; set; }
             /// <summary>
             /// Of a held release: the Bitcoin transactions the chain fixed for it, one for each time it was removed. Empty when the state
             /// could not say: it is then held until the withdrawal is paid or released.
@@ -383,7 +385,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                             row.TxJson = JsonConvert.SerializeObject(keep.Kept);
                             row.RemovedAtHeight = block.Height;
                             row.HeldAt = TimeUtil.GetTime();
-                            row.Reported = false;
+                            (row.Reported, row.ReportedUnreadable) = (false, false);
                             if (ReleaseTxidOf(keep.Kept, block.Height) is { } txid && !row.ReleaseTxids.Contains(txid)) row.ReleaseTxids.Add(txid);
                             var (rateFixed, rateBorne) = RateFixedOf(keep.Kept, block.Height);
                             (row.RateFixed, row.RateBorne) = (row.RateFixed || rateFixed, row.RateBorne || rateBorne);
@@ -580,7 +582,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// mempool and sent on; null when there is none to make (before the booking height, no such payment yet, or it is
         /// booked already).
         /// </summary>
-        internal static async Task<List<Transaction>> BookAsync(Transaction request)
+        /// <param name="unclaimed">The payments of the vaults this pass has read (<see cref="Attestation.BtcPaymentBooking.UnclaimedPaymentsOf"/>).</param>
+        private static async Task<List<Transaction>> BookAsync(Transaction request, Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>> unclaimed)
         {
             var sent = new List<Transaction>();
             var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
@@ -590,7 +593,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // A booking of this part already waiting: nothing more to send for it now.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(request.Hash, scUID)) continue;
                 // Each payment that would pay it, the one this validator signed for it first, until its holders vouch for one.
-                foreach (var payment in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayments(request, scUID, height))
+                if (!unclaimed.TryGetValue(scUID, out var kept)) unclaimed[scUID] = kept = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.UnclaimedPaymentsOf(scUID, height);
+                foreach (var payment in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayments(request, scUID, height, kept))
                 {
                     if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) continue; // another request's booking of it waits
                     var (booking, why) = await SendBookingAsync(payment, request.Hash, attestations =>
@@ -628,12 +632,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (c == null || !AtNetworkHeight()) return put;
             if (!ownOnly) await BookSignedPaymentsAsync(put);
             var held = c.FindAll().Select(row => (Row: row, Tx: ReadBack(row))).ToList();
+            var unclaimed = new Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>>(StringComparer.Ordinal);
             foreach (var (row, tx) in held.OrderBy(h => Turn(h.Row, h.Tx)))
             {
                 try
                 {
                     var own = tx != null && IsOwn(tx, row.RemovedAtHeight);
-                    if (!ownOnly || own || tx != null && HeldOnEveryNode(tx)) await ResubmitAsync(c, row, tx, put, letGoOnly: ownOnly && !own);
+                    if (!ownOnly || own || tx != null && HeldOnEveryNode(tx)) await ResubmitAsync(c, row, tx, put, letGoOnly: ownOnly && !own, unclaimed);
                 }
                 catch (Exception ex)
                 {
@@ -696,6 +701,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static bool HeldTooLong(Carried row) => TimeUtil.GetTime() - row.HeldAt > ReportAfterSeconds;
 
         /// <summary>
+        /// Whether <paramref name="scUID"/> is on this chain as a vault whose payments it does not record. What is watched is so from the
+        /// block that made it, so this never changes: no payment of the vault is ever reported or booked. Not while a block is applied,
+        /// which writes the contract first, and not from a state that is not whole.
+        /// </summary>
+        private static bool IsUnwatched(string scUID) =>
+            SmartContractStateTrei.GetSmartContractHeader(scUID) != null && !Globals.TreisUpdating
+            && VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID) == null
+            && !StateIsNotWhole() && StateTreiStatusService.GetStatus()?.IncompleteApply != true;
+
+        /// <summary>Whether a request is too old for any block, a key holder's too.</summary>
+        private static bool NoBlockTakesIt(Transaction request) => TimeUtil.GetTime() - request.Timestamp > LedgerIntegrityRules.AgedRequestMaxAgeSeconds;
+
+        /// <summary>
         /// Writes down a try that did not put <paramref name="name"/> back. The operator is told once, when it is
         /// <paramref name="overdue"/>; from then on only a new reason is logged, as it may be held for months.
         /// </summary>
@@ -719,14 +737,16 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <param name="tx">What the row holds (<see cref="ReadBack"/>).</param>
         /// <param name="letGoOnly">On a node that sends only its wallet's own, for what is not: the row goes once this chain has it, and nothing is sent.</param>
-        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, bool letGoOnly)
+        /// <param name="unclaimed">The vaults' kept payments this pass has read.</param>
+        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, bool letGoOnly,
+            Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>> unclaimed)
         {
             if (tx == null)
             {
                 // Dropped, nothing would say any more that a key's shares are held for it (HeldKeys). Another rewind that holds
                 // it again writes it anew.
-                if (row.Reported) return;
-                row.Reported = true;
+                if (row.ReportedUnreadable) return;
+                row.ReportedUnreadable = true;
                 lock (Gate) if (AsRead(c, row)) c.Update(row);
                 var unread = $"Held transaction {row.TxHash} (removed with block {row.RemovedAtHeight}) cannot be read back. It stays held, and no key share is cleaned up while it does. Operator attention required.";
                 ErrorLogUtility.LogError(unread, "SignedRequestCarry.ResubmitDueAsync()");
@@ -764,7 +784,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
             var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
-            bool Stands() => vaults.Count > 0 && vaults.All(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)?.RequestBlockHeight > 0);
+            bool StandsOn(string v) => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)?.RequestBlockHeight > 0;
+            bool Stands() => vaults.Count > 0 && vaults.All(StandsOn);
+            bool NeverBooked() => vaults.Count > 0 && vaults.All(v => StandsOn(v) || IsUnwatched(v));
             if (Stands())
             {
                 if (LetGo(c, row, Stands))
@@ -789,7 +811,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
             // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
             // The request stays held until every part stands, so a part whose payment is reported later is booked then.
-            if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
+            if (!ok && await BookAsync(tx, unclaimed) is { Count: > 0 } booked)
             {
                 put.AddRange(booked.Select(b => b.Hash));
                 row.Attempts++;
@@ -808,9 +830,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
             var atStake = $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain.";
             // Neither its age nor the time it was held ends the hold once payments are booked: a request no block takes is booked
-            // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would.
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
-                && (heldTooLong || await TransactionData.IsTxTimestampStale(tx)))
+            // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would, and
+            // nothing ever does on a vault whose payments the chain does not record.
+            if (VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                ? heldTooLong && NoBlockTakesIt(tx) && NeverBooked()
+                : heldTooLong || await TransactionData.IsTxTimestampStale(tx))
             {
                 if (!LetGo(c, row, () => !Stands())) return;
                 var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). {atStake} Operator attention required.";
