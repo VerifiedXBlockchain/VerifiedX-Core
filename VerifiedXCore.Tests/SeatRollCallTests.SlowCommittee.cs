@@ -259,6 +259,42 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The loops of the peers and of the validators connect to one address each on their own. A peer in both counts once: two that claim to be far ahead there do
+        /// not outweigh three that are at this node's height, neither while those are connected nor once they were dropped or are asked anew.
+        /// </summary>
+        [Theory]
+        [InlineData(2, 3, "signed")]
+        [InlineData(3, 3, NoProof)]
+        public async Task APeerConnectedInBothWays_CountsOnce(int ahead, int here, string answer)
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Honest, seconds: _ => 290);
+            var tip = Globals.LastBlock.Height;
+            PeerConnectionBackoff.ResetForTests();
+            try
+            {
+                foreach (var pool in new[] { Globals.Nodes, Globals.ValidatorNodes })
+                    for (var i = 1; i <= ahead; i++) pool[$"198.51.100.{i}"] = new NodeInfo { NodeIP = (pool == Globals.Nodes ? "" : "::ffff:") + $"198.51.100.{i}", NodeHeight = tip + 26 };
+                for (var i = 11; i < 11 + here; i++) Globals.Nodes[$"198.51.100.{i}"] = new NodeInfo { NodeIP = $"198.51.100.{i}", NodeHeight = tip };
+                Assert.Equal(answer, Answer());
+                for (var i = 11; i < 11 + here; i++)
+                {
+                    PeerConnectionBackoff.MarkLagEvicted($"198.51.100.{i}", probeFailed: false, tip);
+                    Globals.Nodes[$"198.51.100.{i}"].NodeHeight = 0;                              // connected again, and not asked yet
+                }
+                Assert.Equal(answer, Answer());
+                for (var i = 11; i < 11 + here; i++) Globals.Nodes.TryRemove($"198.51.100.{i}", out _);
+                Assert.Equal(answer, Answer());
+            }
+            finally
+            {
+                Globals.Nodes.Clear();
+                Globals.ValidatorNodes.Clear();
+                PeerConnectionBackoff.ResetForTests();
+            }
+        }
+
         /// <summary>What the height loops of Program and ValidatorService do with a pool (PeerHeightTrustTests looks at their text).</summary>
         private static async Task DropsThoseBehind(System.Collections.Concurrent.ConcurrentDictionary<string, NodeInfo> pool, Func<NodeInfo, Task> remove)
         {
