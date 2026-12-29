@@ -132,6 +132,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A transaction that names more inputs, outputs, script or witness than it carries is refused for what it says, the same on every node. It
+        /// never has a node take memory without a bound for them: a lack of it would count as the node's own fault, and no node would reach a verdict.
+        /// </summary>
+        [Fact]
+        public void ATransactionThatNamesHugeSizes_IsRefused_AndIsNoLackOfMemory()
+        {
+            var p = _proofs[2];
+            var header = Header(p);
+            Assert.Null(BtcTxInclusion.VerifyCoinbase(header, Stripped(p.CoinbaseHex), p.CoinbaseBranch, out var depth, out _, out _));
+            string input = new string('a', 72) + "00ffffffff", output = "e803000000000000";
+            foreach (var size in new[] { "fdffff", "feffff0f00", "fe00001000", "feffff3f00", "fe00004000", "fe01004000", "fe00000010", "feffffff7f", "feffffffff", "ff0000000001000000", "ffffffffffffffff7f", "ffffffffffffffffff" })
+                foreach (var hex in new[]
+                {
+                    "01000000" + size,                                                           // inputs
+                    "01000000" + "01" + new string('a', 72) + size,                              // an input's script
+                    "01000000" + "01" + input + size,                                            // outputs
+                    "01000000" + "01" + input + "01" + output + size,                            // an output's script
+                    "01000000" + "0001" + "01" + input + "01" + output + "00" + size,            // an input's witness
+                    "01000000" + "0001" + "01" + input + "01" + output + "00" + "01" + size,     // a part of it
+                })
+                {
+                    using var watch = VerifiedXCore.Data.NodeStateFaultException.Watching();
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    Assert.NotNull(BtcTxInclusion.Verify(header, hex, p.Position, p.Branch, depth, out _, out _));
+                    Assert.Null(watch.Seen);
+                    Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < 64_000_000, hex);
+                }
+        }
+
+        /// <summary>
         /// The 64-byte weakness. An inner node of the tree is 64 bytes (two hashes); a checker that takes proofs of any
         /// length can be shown an inner node as if it were a transaction, or a made-up transaction one level below a
         /// real 64-byte one. Fixing the depth from the coinbase, and refusing 64-byte transactions, closes both.

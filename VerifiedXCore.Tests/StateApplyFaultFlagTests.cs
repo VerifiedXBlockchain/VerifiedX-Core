@@ -60,5 +60,23 @@ namespace VerifiedXCore.Tests
             var taken = reads.Where(c => !LetsLackOfMemoryThrough(c)).Select(c => c.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault()?.Identifier.Text ?? "?").ToList();
             Assert.True(taken.Count == 0, "A failed read of Data is taken for what it says (use when (!IsOutOfMemory(ex))): " + string.Join(", ", taken));
         }
+
+        /// <summary>
+        /// These answer for whatever fails in more than the parse, and what is applied is left out by their answer: each such catch notes a lack of
+        /// memory first, so the block does not count as applied in full.
+        /// </summary>
+        [Theory]
+        [Trait("Category", "CodeRules")]
+        [InlineData("BtcVaultKeys.S3CMove.cs", "MoveRequestOf", 1)]
+        [InlineData("BtcPaymentBooking.cs", "OneVaultRequest", 1)]
+        [InlineData("BtcMerkle.cs", "Check", 3)]
+        public void A_reader_that_answers_for_whatever_fails_notes_a_lack_of_memory(string file, string method, int catches)
+        {
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", "Bitcoin", "Attestation", file)));
+            var found = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => m.Identifier.Text == method)
+                .SelectMany(m => m.DescendantNodes().OfType<CatchClauseSyntax>()).ToList();
+            Assert.Equal(catches, found.Count);
+            Assert.All(found, c => Assert.Contains("StateData.IsOutOfMemory(ex);", c.Block.ToString()));
+        }
     }
 }

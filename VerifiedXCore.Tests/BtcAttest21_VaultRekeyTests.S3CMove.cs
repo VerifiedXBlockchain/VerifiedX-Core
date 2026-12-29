@@ -255,7 +255,6 @@ namespace VerifiedXCore.Tests
                 keyPackageHash, round1));
         }
 
-        /// <summary><see cref="CeremonyFor"/> for the vault's key now.</summary>
         /// <summary>
         /// The proof of a moved vault's new key, read while this node was out of memory for a moment, was taken for none: the vault kept its old
         /// key on this node alone, and the block counted as applied in full.
@@ -283,6 +282,7 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        /// <summary><see cref="CeremonyFor"/> for the vault's key now.</summary>
         private static (string KeyUid, string Proof) S3C(string vault, IEnumerable<V> participants, int threshold, string leader, bool possession = true, string? possessionUid = null, long ago = 0) =>
             CeremonyFor(BtcAttestStore.ScriptRowForVault(vault)!, vault, participants, threshold, leader, possession, possessionUid, ago);
 
