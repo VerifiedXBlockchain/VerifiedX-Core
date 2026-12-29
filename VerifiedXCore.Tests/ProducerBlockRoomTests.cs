@@ -236,8 +236,25 @@ namespace VerifiedXCore.Tests
             var now = Now;
             var reserve = AReserve(1M);
             var rows = FillSizes.Select((size, i) => ReserveRow(reserve, 1_000 + i, now - 3000 + i, size)).ToList();
-            foreach (var row in rows) Assert.True(await PeerTakes(row));
+            // Admission stops at one sender's byte limit. A pool carried across an upgrade can
+            // already have more than a block of this reserve's rows when the recovery arrives.
+            var pool = TransactionData.GetPool();
+            long bytes = 0;
+            foreach (var row in rows)
+            {
+                bytes += SenderWaitingLimit.Measure(row);
+                if (bytes <= SenderWaitingLimit.MaximumBytes) Assert.True(await PeerTakes(row));
+                else
+                {
+                    Assert.False(await PeerTakes(row));
+                    Assert.Contains("bytes waiting", SenderWaitingLimit.Refusal(row, pool));
+                    row.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(pool.InsertSafe(row));
+                }
+            }
+            Assert.True(PoolBytes() > MempoolSizeUtility.PriorityLaneBytes);
             Assert.True(await PeerTakes(Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400)));
+            Assert.Equal(rows.Count + 1, pool.Count());
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
