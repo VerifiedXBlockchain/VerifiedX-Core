@@ -477,6 +477,7 @@ namespace VerifiedXCore.Services
             _electionsBegun.Clear();
             _toPassOn.Clear();
             _resetTaken = null;
+            _startedUnsure = false;
             _firstRungSigned = null;
         }
 
@@ -1307,7 +1308,7 @@ namespace VerifiedXCore.Services
         /// Whether enough seats signed the emergency election a block carries, for the block's own parent, which this chain need not
         /// hold. What a node judges before it goes over to the branch below such a block (TermEndService). Who exactly the electors are
         /// there that branch's own blocks say: whom its committee took out or let in, and who was slashed. So nothing is read
-        /// from this node's chain above <paramref name="shared"/>, a block both branches have, and only <see cref="NeededBelow"/> of the seats
+        /// from this node's chain above <paramref name="shared"/>, a block both branches have and which may itself have changed the seats, and only <see cref="NeededBelow"/> of the seats
         /// there are asked for. The electors, the two thirds, whom the record seats and who certified the block are judged with its parent
         /// in place, as for every block (<see cref="JudgeCarried"/>).
         /// </summary>
@@ -1317,7 +1318,7 @@ namespace VerifiedXCore.Services
             if (r?.ChangeType != EmergencyElectionChangeType || !Active(block.Height) || r.EffectiveFromHeight != block.Height || r.Casters == null || r.Signatures == null) return false;
             if (!string.Equals(r.EpochHash, block.PrevHash, StringComparison.OrdinalIgnoreCase)) return false;
             if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return false;
-            var seats = ValidatorSeats.SetInForceAt(shared)?.Members.Where(a => !SlashedBy(a, shared)).ToHashSet(StringComparer.Ordinal);
+            var seats = ValidatorSeats.SetInForceAt(shared + 1)?.Members.Where(a => !SlashedBy(a, shared)).ToHashSet(StringComparer.Ordinal);
             if (seats == null || r.Signatures.Count > seats.Count) return false;
             var needed = NeededBelow(seats.Count);
             // One that is no seat here may be an elector there, by a later set: it is not counted.
@@ -1495,9 +1496,15 @@ namespace VerifiedXCore.Services
         /// that took it while catching up reads the stall as undecided, and a peer reporting a height far past this node cannot
         /// make it so. At most the evidence window is kept.
         /// </summary>
-        internal static void NoteArrival(long height, long at)
+        /// <param name="made">The block's own time. Read only while this node may be behind since its start (<see cref="StartedUnsure"/>).</param>
+        internal static void NoteArrival(long height, long at, long? made = null)
         {
             if (height < 0 || !FollowingTheChain(height)) return;
+            if (_startedUnsure)
+            {
+                if (at - made > FreshSeconds) return;
+                _startedUnsure = false;
+            }
             try
             {
                 var arrivals = Arrivals();
@@ -1513,6 +1520,16 @@ namespace VerifiedXCore.Services
         /// believed is decided where it is read, against the block's own time (<see cref="StandRefusal"/>).
         /// </summary>
         private static bool FollowingTheChain(long height) => Globals.IsChainSynced && !Globals.IsResyncing;
+
+        /// <summary>The age of a tip that says a node has caught up, as at its start (StartupService.CatchUpAtStart).</summary>
+        private const long FreshSeconds = 90;
+        private static volatile bool _startedUnsure;
+        /// <summary>
+        /// This node counts as synced since its start though its tip is old: no peer gave a height, it waits at the end of a term, or its few peers are no
+        /// further. It may be days behind, and what it takes then comes faster than any committee makes blocks. So it notes no times before a block as
+        /// fresh as a synced node's: with a chain that stopped as a whole that is the first one.
+        /// </summary>
+        internal static void StartedUnsure() => _startedUnsure = true;
 
         /// <summary>
         /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the
