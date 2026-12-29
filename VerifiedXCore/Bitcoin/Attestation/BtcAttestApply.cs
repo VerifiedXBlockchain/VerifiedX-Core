@@ -309,6 +309,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Coins confirmed again in another block: the row of a withdrawal fixed on many of them is read once, and their new heights
             // are written on it once, after the last of them.
             using var rowReads = BtcWithdrawals.RowReadsOnce(db);
+            // Group the spends once, but look up their backing only at the first output.
+            // An earlier transaction in this report can have created one of the inputs.
+            ILookup<(string Txid, string Vault), BtcCoinEffect>? inputs = null;
+            var fromBacking = new Dictionary<(string Txid, string Vault), bool>();
+            bool MadeFromBacking(BtcCoinEffect output)
+            {
+                var key = (output.Txid, output.SmartContractUID);
+                if (!fromBacking.TryGetValue(key, out var backed))
+                {
+                    inputs ??= outcome.Effects.Where(e => e.IsSpend).ToLookup(e => (e.Txid, e.SmartContractUID));
+                    backed = inputs[key].All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
+                    fromBacking.Add(key, backed);
+                }
+                CheckBackingForTests?.Invoke(backed, outcome.Effects
+                    .Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
+                    .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true));
+                return backed;
+            }
+
             var newHeights = new List<VaultCoinRow>();
             foreach (var effect in outcome.Effects)
             {
@@ -355,7 +374,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         created.RequiredDepthAtCredit = BtcAttestRules.Depth;
                     }
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
-                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(effect), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db, newHeights);
                 }
@@ -473,10 +492,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return output => made.Contains(output.Outpoint);
         }
 
-        /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
-        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>
-            effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
-                .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
+        /// <summary>Tests compare the saved answer with an independent read for every output.</summary>
+        internal static Action<bool, bool>? CheckBackingForTests;
 
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
         {

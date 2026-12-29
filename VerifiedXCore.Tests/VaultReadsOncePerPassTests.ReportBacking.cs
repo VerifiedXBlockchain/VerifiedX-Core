@@ -67,7 +67,12 @@ namespace VerifiedXCore.Tests
                 var both = Pay(new[] { Input(0), Input(1) }, (first.Script, 119_000), (old, 59_000), (old, 59_000));
                 var other = Pay(new[] { Input(2) }, (old, 119_000));
                 var next = Pay(new[] { new OutPoint(both.GetHash(), 1) }, (old, 58_000));
-                await MineAndReport(both, other, next);
+                var results = new System.Collections.Generic.List<(bool Kept, bool Fresh)>();
+                BtcAttestApply.CheckBackingForTests = (kept, fresh) => results.Add((kept, fresh));
+                try { await MineAndReport(both, other, next); }
+                finally { BtcAttestApply.CheckBackingForTests = null; }
+                Assert.Equal(5, results.Count);
+                Assert.All(results, result => Assert.Equal(result.Fresh, result.Kept));
                 Assert.False(Coin(both, 0).BacksNothing);
                 Assert.True(Coin(both, 1).BacksNothing);
                 Assert.True(Coin(both, 2).BacksNothing);
