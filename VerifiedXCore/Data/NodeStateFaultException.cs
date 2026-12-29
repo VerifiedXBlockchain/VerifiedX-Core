@@ -38,6 +38,12 @@ namespace VerifiedXCore.Data
             /// </summary>
             public bool StoreFailed { get; private set; }
 
+            /// <summary>
+            /// Whether this node was out of memory as it read a text (<see cref="StateData.IsOutOfMemory"/>). It passes by itself, as
+            /// <see cref="StoreWasFull"/> does, and is taken the same way: a rule that read nothing passed what it did not read.
+            /// </summary>
+            public bool LackedMemory { get; private set; }
+
             internal void NoteStoreFailed()
             {
                 if (_disposed) return;
@@ -50,6 +56,7 @@ namespace VerifiedXCore.Data
                 if (_disposed) return;
                 Seen ??= fault;
                 StoreWasFull |= StateData.IsStoreFull(fault.InnerException);
+                LackedMemory |= fault.InnerException is OutOfMemoryException;
                 _outer?.Note(fault);
             }
 

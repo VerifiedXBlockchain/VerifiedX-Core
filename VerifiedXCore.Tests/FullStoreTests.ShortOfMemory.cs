@@ -1,0 +1,84 @@
+using System;
+using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
+using VerifiedXCore.Data;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>A node that is out of memory for a moment is at fault itself, as one whose store is full is: what it could not read then says nothing.</summary>
+    public partial class FullStoreTests
+    {
+        /// <summary>
+        /// A rule of the block that read nothing of a transaction for want of memory, and answered for it, let the block pass. It is no verdict
+        /// now, and nobody is blamed; the block is taken once there is memory again.
+        /// </summary>
+        [Fact]
+        public async Task ARuleThatReadNothingForWantOfMemory_PassesNoBlock_AndTheSameBlockIsTakenAfterwards()
+        {
+            await Start();
+            var block = MintBlock(7);
+            var counted = BlockValidatorService.ConsecutiveTxFailures;
+            BlockValidatorService.BlockGuardForTests = tx =>
+            {
+                try { return TextReads.Of(tx.Data!, TextReads.Mode.TokenParse, string? (_) => throw new OutOfMemoryException("this node's own")); }
+                catch (Exception) { return null; }
+            };
+            try { Assert.False(await Judge(block, forTask: false)); }
+            finally { BlockValidatorService.BlockGuardForTests = null; }
+            NobodyIsBlamed(block, counted);
+            Assert.True(await Judge(block, forTask: false));
+            Assert.Equal(block.Hash, Globals.LastBlock.Hash);
+        }
+
+        /// <summary>The rule that a block creates a contract once does not take a mint it had no memory to read for one that creates nothing.</summary>
+        [Fact]
+        public async Task ACreationReadWithoutMemory_IsNotTakenForNone()
+        {
+            var mint = Mint($"9e{9:x30}:1", Casters[0]);
+            var created = new System.Collections.Generic.HashSet<string>();
+            Assert.True(await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(LedgerIntegrityRules.RegisterCreationInBlock), () =>
+            {
+                Assert.True(StateData.IsNodeLocalFault(Xunit.Record.Exception(() => LedgerIntegrityRules.RegisterCreationInBlock(mint, created, 1))));
+                return Task.CompletedTask;
+            }) > 0);
+            Assert.Null(LedgerIntegrityRules.RegisterCreationInBlock(mint, created, 1));
+            Assert.NotNull(LedgerIntegrityRules.RegisterCreationInBlock(mint, created, 1)); // a second one of the same contract
+        }
+
+        /// <summary>
+        /// Wherever a transaction's text is read, the lack of memory is noted before a catch answers for it, and what is kept of the text for
+        /// the rest of its check is not that failure.
+        /// </summary>
+        [Fact]
+        public async Task ATextReadWithoutMemory_IsNoted_AndReadAgain()
+        {
+            var mint = Mint($"9e{8:x30}:1", Casters[0]);
+            using (TextReads.Holding(mint.Data))
+            {
+                using (var watch = NodeStateFaultException.Watching())
+                {
+                    foreach (var read in new Action[] { () => TextReads.DeserializeArray(mint.Data!), () => ConsensusData.ParseArrayNoDates(mint.Data, 1), () => ConsensusData.ParseArray(mint.Data, 1) })
+                        Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(ATextReadWithoutMemory_IsNoted_AndReadAgain), () =>
+                        {
+                            using var one = NodeStateFaultException.Watching();
+                            try { read(); } catch (Exception) { } // one that answers for whatever fails
+                            Assert.True(one.LackedMemory);
+                            return Task.CompletedTask;
+                        }));
+                    Assert.True(watch.LackedMemory);
+                }
+                Assert.Equal($"9e{8:x30}:1", LedgerIntegrityRules.CreationNamedInText(mint));
+            }
+
+            // Data that does not read is as before: the transaction's own fault, kept, and noted nowhere.
+            using var calm = NodeStateFaultException.Watching();
+            mint.Data = "no call";
+            Assert.False(TransactionUtility.GetSCTXFunctionAndUID(mint).Item1);
+            Assert.Throws<Newtonsoft.Json.JsonReaderException>(() => ConsensusData.ParseArrayNoDates(mint.Data, 1));
+            Assert.Null(calm.Seen);
+        }
+    }
+}

@@ -147,6 +147,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// As above for what a contract call names and for a stalled Bitcoin report: the producer kept "names no contract" and "no report" for as
+        /// long as the transaction waited, and never proposed it.
+        /// </summary>
+        [Theory]
+        [InlineData(nameof(TransactionUtility.GetSCTXFunctionAndUID))]
+        [InlineData("TryParse")]
+        public async Task WhatAContractCallOrAReportSays_IsNotReadWithoutMemory(string reader)
+        {
+            CandidateFacts.ForgetAllForTests();
+            try
+            {
+                var tx = reader == "TryParse"
+                    ? Signed(TransactionType.VBTC_V2_BTC_STALLED_REPORT, 0M, 0, new { Scope = "main" })
+                    : Signed(TransactionType.NFT_TX, 0M, 0, new[] { new { Function = "Transfer()", ContractUID = Nft, ToAddress = _other.Address } });
+                var unread = new HashSet<string>();
+                HashSet<string> Read() => CandidateFacts.ReadMissing(new[] { tx }, 60_000, () => 0);
+
+                Assert.True(await OutOfMemoryIn(reader, () => { unread = Read(); return Task.CompletedTask; }) > 0);
+                Assert.Equal(new[] { tx.Hash }, unread);
+
+                Assert.Empty(Read());
+                if (reader != "TryParse") Assert.Equal((null, "Transfer()"), (CandidateFacts.Of(tx).FormRefusal, CandidateFacts.Of(tx).ScFunction));
+            }
+            finally { CandidateFacts.ForgetAllForTests(); }
+        }
+
+        /// <summary>
         /// The rule that keeps a vault's move apart from a change of its owner, and one request from its booking, does not take such a failure for
         /// "changes nothing": a block is not judged by it, and a producer leaves only that transaction for a later block.
         /// </summary>

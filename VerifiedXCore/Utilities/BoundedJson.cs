@@ -260,7 +260,7 @@ namespace VerifiedXCore.Utilities
         public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape, Type? model)
         {
             if (Refusal(text, shape, model) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
-            return Newtonsoft.Json.Linq.JToken.Parse(text);
+            return TextReads.Parsed(text, Newtonsoft.Json.Linq.JToken.Parse);
         }
 
         /// <summary>

@@ -113,7 +113,7 @@ namespace VerifiedXCore.Services
                 if (tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE || function == "Mint()" || function == "TokenDeploy()")
                     return string.IsNullOrEmpty(uid) ? null : uid;
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return null;
         }
 

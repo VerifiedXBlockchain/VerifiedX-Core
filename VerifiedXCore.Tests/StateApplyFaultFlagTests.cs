@@ -13,7 +13,8 @@ namespace VerifiedXCore.Tests
     /// the block is then reported as applied incompletely and the node repairs its state, where a silent catch left it holding
     /// other state than its peers after an earlier write of the same apply had landed. Every catch in StateData that neither
     /// rethrows nor flags fails here. A catch with no exception (a data format tried before another) writes nothing and is
-    /// not checked; nor are the methods that only list or read.
+    /// not checked; nor are the methods that only list or read, nor a catch that lets this node's lack of memory through, the one
+    /// fault of its own there is in reading a text. Around a read of a transaction's Data a catch must let that through.
     /// </summary>
     public class StateApplyFaultFlagTests
     {
@@ -31,6 +32,7 @@ namespace VerifiedXCore.Tests
             var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file));
             var silent = tree.GetRoot().DescendantNodes().OfType<CatchClauseSyntax>()
                 .Where(c => c.Declaration?.Identifier.Text is { Length: > 0 })
+                .Where(c => !LetsLackOfMemoryThrough(c))
                 .Where(c => !c.Block.DescendantNodes().OfType<ThrowStatementSyntax>().Any())
                 .Where(c => !c.Block.DescendantNodes().OfType<IdentifierNameSyntax>()
                     .Any(n => n.Identifier.Text is "NoteApplyStepFailed" or "NoteWithdrawalStoreStepFailed" or "IsNodeLocalFault"))
@@ -38,6 +40,25 @@ namespace VerifiedXCore.Tests
                 .Where(m => !ReadOnlyMethods.Contains(m))
                 .ToList();
             Assert.True(silent.Count == 0, "A catch that neither rethrows nor flags a node-local fault (NoteApplyStepFailed): " + string.Join(", ", silent));
+        }
+
+        private static bool LetsLackOfMemoryThrough(CatchClauseSyntax c) => c.Filter?.FilterExpression.ToString() == "!IsOutOfMemory(ex)";
+
+        /// <summary>
+        /// A read of Data that failed for want of memory was taken for what the Data says: the transaction was applied as another call, or not
+        /// at all, and a delayed transfer was called back on this node alone.
+        /// </summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void Every_read_of_Data_in_the_state_apply_lets_a_lack_of_memory_through()
+        {
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", "Data", "StateData.cs")));
+            var reads = tree.GetRoot().DescendantNodes().OfType<TryStatementSyntax>()
+                .Where(t => t.Block.DescendantNodes().OfType<MemberAccessExpressionSyntax>().Any(m => m.Expression.ToString() is "ConsensusData" or "TextReads"))
+                .SelectMany(t => t.Catches).Where(c => c.Block.Statements.Count == 0).ToList();
+            Assert.True(reads.Count >= 11, $"{reads.Count} found");
+            var taken = reads.Where(c => !LetsLackOfMemoryThrough(c)).Select(c => c.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault()?.Identifier.Text ?? "?").ToList();
+            Assert.True(taken.Count == 0, "A failed read of Data is taken for what it says (use when (!IsOutOfMemory(ex))): " + string.Join(", ", taken));
         }
     }
 }

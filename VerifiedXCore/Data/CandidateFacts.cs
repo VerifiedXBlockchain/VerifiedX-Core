@@ -221,7 +221,7 @@ namespace VerifiedXCore.Data
                     ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx)));
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
-                && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
+                ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null, null) : null;
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
             {
                 BridgeData = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.ReadOf(tx, height), null); // plain values, not the document

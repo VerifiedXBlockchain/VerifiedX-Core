@@ -206,10 +206,13 @@ namespace VerifiedXCore.Utilities
         public static JArray? ParseArrayNoDates(string? data, long height)
         {
             if (height < Globals.DataDatesAsTextHeight)
-                return JsonConvert.DeserializeObject<JArray>(data!);
-            var settings = JsonConvert.DefaultSettings?.Invoke() ?? new JsonSerializerSettings();
-            settings.DateParseHandling = DateParseHandling.None;
-            return JsonConvert.DeserializeObject<JArray>(data!, settings);
+                return TextReads.Parsed(data!, text => JsonConvert.DeserializeObject<JArray>(text));
+            return TextReads.Parsed(data!, text =>
+            {
+                var settings = JsonConvert.DefaultSettings?.Invoke() ?? new JsonSerializerSettings();
+                settings.DateParseHandling = DateParseHandling.None;
+                return JsonConvert.DeserializeObject<JArray>(text, settings);
+            });
         }
 
         /// <summary>Reads Data with the strict rules; throws a <see cref="JsonReaderException"/> when it is refused.</summary>
@@ -231,7 +234,7 @@ namespace VerifiedXCore.Utilities
         public static JArray ParseArray(string? data, long height)
         {
             if (!IsStrict(height))
-                return JsonConvert.DeserializeObject<JArray>(data!)!;
+                return TextReads.Parsed(data!, text => JsonConvert.DeserializeObject<JArray>(text))!;
             return Read(data) as JArray ?? throw new JsonReaderException("Data is not a JSON array.");
         }
 
@@ -549,7 +552,7 @@ namespace VerifiedXCore.Utilities
         {
             var memo = _memo;
             System.Threading.Interlocked.Increment(ref _askedForTests);
-            if (memo == null || !ReferenceEquals(memo.Text, text)) { System.Threading.Interlocked.Increment(ref _parsesForTests); return parse(text); }
+            if (memo == null || !ReferenceEquals(memo.Text, text)) { System.Threading.Interlocked.Increment(ref _parsesForTests); return Parsed(text, parse); }
             lock (memo)
             {
                 if (memo.Reads.TryGetValue(mode, out var read))
@@ -564,12 +567,22 @@ namespace VerifiedXCore.Utilities
                     memo.Reads[mode] = (value, null);
                     return value;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) // that one says nothing of the text: the next to ask reads it again
                 {
                     memo.Reads[mode] = (null, ex);
                     throw;
                 }
             }
+        }
+
+        /// <summary>
+        /// <paramref name="parse"/> of <paramref name="text"/>. That this node was out of memory for it is noted as it is thrown
+        /// (<see cref="Data.StateData.IsOutOfMemory"/>), so a verdict reached through a catch that answered for it is known to be none.
+        /// </summary>
+        internal static T Parsed<T>(string text, Func<string, T> parse)
+        {
+            try { return parse(text); }
+            catch (Exception ex) when (Data.StateData.IsOutOfMemory(ex)) { throw; }
         }
 
         /// <summary>How many times a text was read through here, and asked for (tests).</summary>
