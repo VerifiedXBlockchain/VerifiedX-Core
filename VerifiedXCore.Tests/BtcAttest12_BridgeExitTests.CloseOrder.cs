@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using Xunit;
@@ -31,6 +32,14 @@ namespace VerifiedXCore.Tests
                 var request = await Mine(Request(other.Uid, 0.002M));
                 VfxTx WithdrawalCancel() => SignedBy(Minter, Minter.Address, VerifiedXCore.Models.TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
                     new { Function = "VBTCWithdrawalCancel()", ContractUID = other.Uid, WithdrawalRequestHash = request.Hash });
+                // Both cancels must wait for a match. Without a payment in the window the
+                // ordinary withdrawal now gets its refund as soon as the cancel is mined.
+                BtcAttestStore.SavePayment(new VaultPaymentRow
+                {
+                    Txid = Hash64(), SmartContractUID = vault, TxHex = "00", BitcoinHeight = 1, SeenAtVfxHeight = Tip,
+                    Inputs = new List<string> { Hash64() + ":0" }, InputSats = 2_000,
+                    Outputs = new List<BtcTxOutput> { new() { ScriptHex = "51", Sats = 1_000 } },
+                });
                 // The second cancel's block closes nothing at its start (its allowance spent): both wait, the first cancel the longer.
                 var (cancelFirst, cancelSecond) = withdrawalCancelledFirst ? (WithdrawalCancel(), Control(burn, BtcWithdrawals.CancelAction)) : (Control(burn, BtcWithdrawals.CancelAction), WithdrawalCancel());
                 await Mine(cancelFirst);

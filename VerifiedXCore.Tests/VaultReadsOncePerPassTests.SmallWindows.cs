@@ -11,6 +11,47 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ADrawUsesTheNextLiveRow_AndLeavesExitsAheadOfOrdinaryRequests(bool alreadyClosed)
+        {
+            const long height = 900;
+            var names = new[] { "a", "b" }.OrderBy(v => BtcWithdrawals.TurnOf($"{height}|{v}"), StringComparer.Ordinal).ToArray();
+            VaultWithdrawalRow Held(string tag, string vault) => new()
+            {
+                Ref = tag + "|" + vault, SmartContractUID = vault, RequestVfxHeight = height - 2,
+                State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason,
+                DestinationScriptHex = "51",
+            };
+            var exit = Held("exit", "exit");
+            exit.IsBridgeExit = true;
+            var older = Held("first", names[1]);
+            var closing = Held("second", names[0]);
+            var live = Held("third", names[0]);
+            var done = new HashSet<string>(StringComparer.Ordinal);
+            if (alreadyClosed) done.Add(closing.Ref);
+            else closing.CancelRequestedAtVfxHeight = height - 1;
+            var rows = new List<VaultWithdrawalRow> { exit, older, closing, live };
+            var (first, order) = BtcWithdrawals.DrawHeldTry(rows, done, false, height, null);
+            Assert.Same(live, first);
+            Assert.Equal(new[] { exit, live, older, closing }, order);
+            Assert.Equal(new[] { exit, older, closing, live }, rows);
+        }
+
+        [Fact]
+        public void APartialVaultRangeNeverChoosesTheWinnerByStoreOrder()
+        {
+            const long height = 900;
+            var names = new[] { "a", "b", "c", "d" }.OrderBy(v => BtcWithdrawals.TurnOf($"{height}|{v}"), StringComparer.Ordinal).ToArray();
+            var page = names.Skip(2).ToArray();
+            foreach (var ranges in new[] { names, names.Reverse().ToArray() })
+            {
+                Assert.Equal(names[0], BtcWithdrawals.DrawVault(page, ranges, 4, height));
+                Assert.Equal(names[2], BtcWithdrawals.DrawVault(page, ranges, 3, height));
+            }
+        }
+
+        [Theory]
         [InlineData(3)]
         [InlineData(85)]
         public async Task ADrawnVaultGetsTheFirstTry_EvenOutsideThePageOfOlderRequests(int earlier)
