@@ -234,6 +234,35 @@ namespace VerifiedXCore.Services
             return status?.IsSynced == true;
         }
 
+        // An operator can restore even when another field cannot be decoded. Read
+        // just this flag in that case, without replacing the unread status.
+        internal static bool? PendingSnapshotReset()
+        {
+            var db = DbContext.DB_AccountStateTrei;
+            if (db == null) return null;
+            var held = Held(db);
+            if (held != null && (!held.Unread || held.Status?.SnapshotResetRequired == true))
+                return held.Status?.SnapshotResetRequired;
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            var stored = db.GetCollection(COLLECTION_NAME).FindById(1);
+            var field = stored?[nameof(StateTreiStatus.SnapshotResetRequired)];
+            return field == null || field.IsNull ? null : field.AsBoolean;
+        }
+
+        // A failed snapshot write says nothing about the live state. Preserve its sync
+        // record and use the same in-memory hold and retry as the other durable marks.
+        internal static void SetSnapshotReset(bool required)
+        {
+            var db = DbContext.DB_AccountStateTrei ?? throw new InvalidOperationException("Account state is unavailable.");
+            lock (_marking)
+            {
+                var (held, unread) = (Held(db), false);
+                var status = held != null ? held.Status : Stored(db, out unread);
+                var next = (status ?? new StateTreiStatus { Id = 1 }).WithSnapshotReset(required);
+                HoldAndWrite(new Known(db, next, held?.Unread ?? unread));
+            }
+        }
+
         /// <summary>
         /// Marks the state trie as fully synced after a successful rebuild.
         /// Called at the END of ResetTreis() after all blocks have been replayed.
@@ -251,7 +280,11 @@ namespace VerifiedXCore.Services
                 try
                 {
                     lock (_marking)
-                        HoldAndWrite(new Known(db, new StateTreiStatus { Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow }));
+                        HoldAndWrite(new Known(db, new StateTreiStatus
+                        {
+                            Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow,
+                            SnapshotResetRequired = PendingSnapshotReset(),
+                        }));
                 }
                 finally { StateData.RaiseStateAppliedThroughOnRepair(height); }
 
@@ -280,6 +313,7 @@ namespace VerifiedXCore.Services
             {
                 var now = GetStatus() ?? new StateTreiStatus { IsSynced = false };
                 var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = preserveSyncTime ? now.LastSyncTime : DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
+                status.SnapshotResetRequired = PendingSnapshotReset();
                 status.RestoreDestroyed = destroyed;
                 ReplaceRecord(db, db.GetCollection<StateTreiStatus>(COLLECTION_NAME), status);
                 Written(db, status);
@@ -307,6 +341,7 @@ namespace VerifiedXCore.Services
                     LastFailureReason = "A state rebuild started and did not complete.",
                     RestoreDestroyed = CannotBeRead() ? true : GetStatus()?.RestoreDestroyed,
                     RebuildInProgress = true,
+                    SnapshotResetRequired = PendingSnapshotReset(),
                 };
                 ReplaceRecord(db, col, status);
                 Written(db, status); // a rebuild starts a new record: the marks held in this process go with the old one
@@ -362,6 +397,7 @@ namespace VerifiedXCore.Services
             if (status.SlashDigestOutvoted == null) // nor make this node's slashing state the chain's
                 (status.SlashDigestOutvoted, status.SlashDigestOutvotedAt) = (existing?.SlashDigestOutvoted, existing?.SlashDigestOutvotedAt);
             status.BurnCutOff ??= existing?.BurnCutOff;
+            status.SnapshotResetRequired ??= existing?.SnapshotResetRequired;
             return status;
         }
 

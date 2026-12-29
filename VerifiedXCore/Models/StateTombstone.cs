@@ -50,8 +50,7 @@ namespace VerifiedXCore.Models
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to record tombstone {sourceColl}/{key}: {ex.Message}", "StateTombstone.Record");
-                try { Services.StateSnapshotService.InvalidateAbove(-1); }
-                catch (Exception invalidateEx) { ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "StateTombstone.Record"); }
+                Services.StateSnapshotService.RetakeAfterMissedChange();
             }
         }
     }

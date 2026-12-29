@@ -95,9 +95,102 @@ namespace VerifiedXCore.Tests
             using (StateWriteContext.WritingAt(61))
                 StateTombstone.Record(StateTombstone.COLL_SCSTATE, "removed");
             Assert.Equal(1, writes);
+            Assert.Null(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
             Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Invalid, slot.Status));
             Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(61));
             Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, true, true)]
+        public async Task AFailedDeletionAndSlotWriteRequireFreshCopiesEvenAfterReopening(bool reopen, bool reserve, bool statusFails)
+        {
+            for (long h = 1; h <= 60; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(60);
+            foreach (var height in new[] { 40, 50, 60 })
+                await StateSnapshotService.UpdateCycleAsync(height, $"hash-{height}");
+            await StateSnapshotService.UpdateAnchorCycleAsync(60, "hash-60", SnapshotManifest.AnchorSlot100);
+            var slots = StateSnapshotService.GetSlots();
+            Assert.Equal(4, slots.Count);
+            Assert.All(slots, slot => Assert.Equal(SnapshotSlotStatus.Valid, slot.Status));
+            int deletions = 0, invalidations = 0;
+            bool writable = false;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (writable) return;
+                if (method == "Insert" && name == (reserve ? DbContext.RSRV_RESERVE_STATUS_CHANGES : DbContext.RSRV_STATE_TOMBSTONES))
+                {
+                    deletions++;
+                    throw new IOException("Could not save the deletion.");
+                }
+                if (method == "Upsert" && name == DbContext.RSRV_SNAPSHOT_MANIFEST)
+                {
+                    invalidations++;
+                    throw new IOException("Could not update a snapshot slot.");
+                }
+            });
+            var prior = StateTreiStatusService.BeforeMarkWriteForTests;
+            var failedWrites = 0;
+            try
+            {
+                if (statusFails)
+                    StateTreiStatusService.BeforeMarkWriteForTests = status =>
+                    {
+                        if (status.SnapshotResetRequired != true) return;
+                        failedWrites++;
+                        throw new IOException("Could not write the local mark.");
+                    };
+                using (StateWriteContext.WritingAt(61))
+                {
+                    if (reserve) ReserveStatusChange.Record(new ReserveTransactions { Id = Guid.NewGuid() });
+                    else StateTombstone.Record(StateTombstone.COLL_SCSTATE, "removed");
+                }
+                Assert.True(deletions > 0);
+                Assert.True(invalidations > 0);
+                if (statusFails) Assert.True(failedWrites > 0);
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+                Assert.False(StateSnapshotService.HasValidSlot());
+                Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(61));
+                Assert.False(StateSnapshotService.RestoreSlotToLive(slots[0].SlotId));
+                await StateSnapshotService.UpdateCycleAsync(62, "hash-62");
+                await StateSnapshotService.UpdateAnchorCycleAsync(63, "hash-63", SnapshotManifest.AnchorSlot100);
+                Assert.All(SnapshotManifest.GetManifest()!.FindAll(), slot => Assert.True(slot.Height <= 60));
+                Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            }
+            finally { StateTreiStatusService.BeforeMarkWriteForTests = prior; }
+
+            if (reserve)
+            {
+                StateTreiStatusService.SetFailed("A separate failed operation.");
+                Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+                StateTreiStatusService.SetRebuildStarted();
+                Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+                StateTreiStatusService.SetSynced(61);
+                Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            }
+            if (reopen)
+            {
+                DbContext.CloseDB();
+                DbContext.Initialize();
+            }
+            else
+            {
+                Assert.False(StateSnapshotService.HasValidSlot());
+                writable = true;
+            }
+            Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            Assert.Null(StateSnapshotService.PickSlotForRestore(61));
+            Assert.Null(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Invalid, slot.Status));
+            Assert.False(StateSnapshotService.HasValidSlot());
+            await StateSnapshotService.UpdateCycleAsync(70, "hash-70");
+            var fresh = Assert.Single(StateSnapshotService.GetSlots(), s => s.Status == SnapshotSlotStatus.Valid);
+            Assert.Equal(70, fresh.Height);
+            Assert.Null(StateSnapshotService.PickSlotForRestore(61));
         }
 
         [Fact]

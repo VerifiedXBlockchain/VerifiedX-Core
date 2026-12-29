@@ -179,8 +179,62 @@ namespace VerifiedXCore.Services
 
         // ── Manifest ────────────────────────────────────────────────────────────────────────
 
+        // Serialize the reset with publishing a slot. A copy already under way also
+        // loses its generation, even if the snapshot store refuses the very first write.
+        private static readonly object _slotReset = new();
+
+        internal static void RetakeAfterMissedChange()
+        {
+            lock (_slotReset)
+            {
+                try { ResetSlots(); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Could not invalidate snapshots: {ex.Message}", nameof(RetakeAfterMissedChange));
+                    try { StateTreiStatusService.SetSnapshotReset(true); }
+                    catch (Exception mark)
+                    {
+                        ErrorLogUtility.LogError($"Could not save the snapshot reset requirement: {mark.Message}", nameof(RetakeAfterMissedChange));
+                    }
+                }
+            }
+        }
+
+        private static void ResetSlots()
+        {
+            InvalidateAbove(-1);
+            var db = DbContext.DB_Snapshot ?? throw new InvalidOperationException("Snapshot store is unavailable.");
+            var slots = db.GetCollection<SnapshotManifest>(DbContext.RSRV_SNAPSHOT_MANIFEST);
+            if (slots.FindAll().Any(slot => slot.Status == SnapshotSlotStatus.Valid))
+                throw new InvalidOperationException("A snapshot slot still needs invalidation.");
+            db.Checkpoint(); // persist the invalidations before clearing the separate account-store mark
+        }
+
+        private static bool SlotsAvailable(out int generation)
+        {
+            lock (_slotReset)
+            {
+                generation = Volatile.Read(ref _stateGeneration);
+                try
+                {
+                    if (StateTreiStatusService.PendingSnapshotReset() != true) return true;
+                    ResetSlots();
+                    StateTreiStatusService.SetSnapshotReset(false);
+                    generation = Volatile.Read(ref _stateGeneration);
+                    return StateTreiStatusService.PendingSnapshotReset() != true;
+                }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Snapshot reset still pending: {ex.Message}", nameof(SlotsAvailable));
+                    return false;
+                }
+            }
+        }
+
         /// <summary>Returns all slot manifests, creating Empty entries on first use.</summary>
-        public static List<SnapshotManifest> GetSlots()
+        public static List<SnapshotManifest> GetSlots() => SlotsAvailable(out _) ? ReadSlots() : new List<SnapshotManifest>();
+
+        private static List<SnapshotManifest> ReadSlots()
         {
             var col = SnapshotManifest.GetManifest();
             if (col == null) return new List<SnapshotManifest>();
@@ -270,7 +324,7 @@ namespace VerifiedXCore.Services
             Interlocked.Increment(ref _stateGeneration); // a slot being rebuilt read state this call is replacing
             var col = SnapshotManifest.GetManifest();
             if (col == null) return;
-            foreach (var slot in GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid && x.Height > height))
+            foreach (var slot in ReadSlots().Where(x => x.Status == SnapshotSlotStatus.Valid && x.Height > height))
             {
                 slot.Status = SnapshotSlotStatus.Invalid;
                 slot.UpdatedUtc = DateTime.UtcNow;
@@ -367,6 +421,7 @@ namespace VerifiedXCore.Services
             // running node can only mean the state was built by full block validation from
             // genesis (fresh sync) — as trustworthy as a replay. Only an explicit
             // IsSynced=false (improper shutdown, incomplete state apply, failed rebuild) blocks.
+            if (!SlotsAvailable(out var generation)) return Task.CompletedTask;
             var treiStatus = StateTreiStatusService.GetStatus();
             if (treiStatus != null && !treiStatus.IsSynced)
             {
@@ -431,7 +486,7 @@ namespace VerifiedXCore.Services
                 {
                     try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
-                MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
+                FinishSlot(slot, height, anchorHash, generation, rebuildsBefore);
                 PruneTombstones();
 
                 sw.Stop();
@@ -519,6 +574,7 @@ namespace VerifiedXCore.Services
             var rebuildsBefore = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted;
             if (WithdrawalStoreBeingRebuilt(height)) return Task.CompletedTask;
 
+            if (!SlotsAvailable(out var generation)) return Task.CompletedTask;
             var treiStatus = StateTreiStatusService.GetStatus();
             if (treiStatus != null && !treiStatus.IsSynced)
                 return Task.CompletedTask;
@@ -567,7 +623,7 @@ namespace VerifiedXCore.Services
                 {
                     try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
-                MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
+                FinishSlot(slot, height, anchorHash, generation, rebuildsBefore);
 
                 sw.Stop();
                 LogUtility.Log(
@@ -781,7 +837,7 @@ namespace VerifiedXCore.Services
             {
                 try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
             }
-            MarkSlot(slot, RebuildOverlapped(height, rebuild.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
+            FinishSlot(slot, height, anchorHash, rebuild.Generation, rebuild.WithdrawalRebuildsBefore);
             PruneTombstones();
             LogUtility.Log($"[Snapshot] Slot {slot.SlotId} retaken from height {rebuild.BaseHeight} and finished at {height} in {sw.ElapsedMilliseconds} ms.", "StateSnapshotService");
             return true;
@@ -859,6 +915,15 @@ namespace VerifiedXCore.Services
                 statuses.Upsert(new BsonDocument { ["_id"] = change["RowId"], ["Status"] = change["Status"] });
         }
 
+        private static void FinishSlot(SnapshotManifest slot, long height, string? hash, int generation, long rebuildsBefore)
+        {
+            lock (_slotReset)
+            {
+                if (generation != Volatile.Read(ref _stateGeneration)) return;
+                MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, hash);
+            }
+        }
+
         private static void MarkSlot(SnapshotManifest slot, SnapshotSlotStatus status, long height, string? blockHash)
         {
             var col = SnapshotManifest.GetManifest();
@@ -906,7 +971,7 @@ namespace VerifiedXCore.Services
         /// all guard flags. Returns false if any source DB handle is unavailable.</summary>
         public static bool RestoreSlotToLive(int slotId)
         {
-            if (DbContext.DB_Snapshot == null) return false;
+            if (DbContext.DB_Snapshot == null || !GetSlots().Any(slot => slot.SlotId == slotId && IsUsable(slot))) return false;
             try
             {
                 if (!CopySlotToLive(slotId)) return false;

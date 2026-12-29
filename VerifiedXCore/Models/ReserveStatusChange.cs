@@ -48,8 +48,7 @@ namespace VerifiedXCore.Models
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to record the status of reserve row {row.Id}: {ex.Message}; every snapshot slot is retaken.", "ReserveStatusChange.Record");
-                try { Services.StateSnapshotService.InvalidateAbove(-1); }
-                catch (Exception invalidateEx) { ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "ReserveStatusChange.Record"); }
+                Services.StateSnapshotService.RetakeAfterMissedChange();
             }
         }
     }
