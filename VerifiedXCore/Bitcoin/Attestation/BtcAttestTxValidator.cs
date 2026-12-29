@@ -458,7 +458,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// asked at, also by copies asking at the same moment: every re-key of the vault that arrives while it is held asks.
         /// The verdicts are dropped when the tip changes (a new block, or one taken back), as the state they were read from
         /// does; while the tip's state is not applied in full (the tip moves before its block's state is applied) the
-        /// held re-key is judged afresh and nothing is kept.
+        /// held re-key is judged afresh and nothing is kept. Nor is a verdict met with a fault of this node (a store that had no
+        /// room, a read that failed): that one is asked again.
         /// </summary>
         private static bool HeldRekeyStands(Transaction held, BtcRekey rekey, long height)
         {
@@ -479,7 +480,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _heldRekeyVerdicts = verdicts = new HeldRekeyVerdicts(tip);
                 }
             }
-            return verdicts.Stands.GetOrAdd($"{held.Hash}|{height}", _ => new Lazy<bool>(Judge, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+            var key = $"{held.Hash}|{height}";
+            return verdicts.Stands.GetOrAdd(key, _ => new Lazy<bool>(() =>
+            {
+                using var watch = NodeStateFaultException.Watching();
+                var judged = false;
+                try
+                {
+                    var stands = Judge();
+                    judged = watch.Seen == null;
+                    return stands;
+                }
+                finally { if (!judged) verdicts.Stands.TryRemove(key, out var _); }
+            }, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
         }
 
         private sealed record HeldRekeyVerdicts(Block? Tip)
