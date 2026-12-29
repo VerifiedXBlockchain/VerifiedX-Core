@@ -100,6 +100,8 @@ namespace VerifiedXCore.Data
             if (_tip != CandidateFacts.TipNow()) return null;
             if (LedgerIntegrityRules.ReserveBeingRecovered(tx, _height, _openRecovery, facts) is { } recovering)
                 return recovering;
+            if (facts.PoolRoots is { } roots && (RootChanged(roots.Asset, roots.Root) || RootChanged("VFX", roots.FeeRoot)))
+                return "the shielded pool root has changed";
             AccountStateTrei? from = null;
             // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends. The
             // same row of the sender says too whether a reserve's send would leave less than the reserve must keep, which the
@@ -385,6 +387,25 @@ namespace VerifiedXCore.Data
 
         // A controller can change while an already admitted row is in the pool. Read the same
         // oldest contract as VerifyTX and keep only the fields the proposal can decide from.
+        private readonly Dictionary<string, string?> _poolRoots = new(StringComparer.Ordinal);
+
+        private bool RootChanged(string asset, string? supplied)
+        {
+            if (string.IsNullOrWhiteSpace(supplied)) return false;
+            if (!_poolRoots.TryGetValue(asset, out var current))
+            {
+                // A missing or unreadable root leaves the full check in charge for this asset until the next proposal.
+                try { current = ShieldedPoolService.GetCurrentMerkleRootB64(asset)?.Trim(); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"Pool root unavailable during proposal: {ex.Message}", "ProposalPrecheck.RootChanged");
+                    current = null;
+                }
+                _poolRoots[asset] = current;
+            }
+            return current != null && !string.Equals(current, supplied.Trim(), StringComparison.Ordinal);
+        }
+
         private readonly Func<string?, ReserveRecovery?> _openRecovery = ReserveRecovery.OpenByReserve();
         // An account with room needs no list. A full one can still receive a token it already holds.
         private readonly Dictionary<string, HashSet<string>?> _fullTokenAccounts = new(StringComparer.Ordinal);

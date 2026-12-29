@@ -56,6 +56,7 @@ namespace VerifiedXCore.Data
         internal string? CallRecipient { get; }
         internal Bitcoin.Attestation.BtcPaymentBooking.BookingDebit? Booking { get; }
         internal bool IsVaultTransfer { get; }
+        internal (string Asset, string? Root, string? FeeRoot)? PoolRoots { get; }
         internal (string Address, string Uid)? TokenEntry { get; }
         /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize, TransactionData.NoProducerTakes).</summary>
         public string? FormRefusal { get; }
@@ -113,6 +114,10 @@ namespace VerifiedXCore.Data
             if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED && Bitcoin.Attestation.BtcPaymentBooking.Active(height))
                 Booking = Safe(() => Bitcoin.Attestation.BtcPaymentBooking.ReadDebit(tx.Data), null);
             IsVaultTransfer = Safe(() => SameBlockDebitGuard.IsVbtcTransfer(tx), false);
+            // The full private check asks for roots only on spends from the pool, including a separate VFX fee leg.
+            if (Privacy.PrivateTransactionTypes.IsZkAuthorizedPrivate(tx.TransactionType)
+                && Privacy.PrivateTxPayloadCodec.TryDecode(tx.Data, out var payload, out _) && payload?.Asset is { Length: > 0 } asset)
+                PoolRoots = (asset, payload.MerkleRootB64, string.IsNullOrWhiteSpace(payload.FeeInputNullifierB64) ? null : payload.FeeTreeMerkleRoot);
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
                 LockId = Safe(() => ConsensusData.ParseObjectNoDates(tx.Data, height)["LockId"]?.ToObject<string?>(), null);
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)
