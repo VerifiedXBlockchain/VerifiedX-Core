@@ -17,7 +17,7 @@ For a full comparison, run the following command with `ilspycmd` on the path. Th
 python3 scripts/LiteDBWriter/verify.py "$scratch/previous.dll"
 ```
 
-The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the eight changed classes and the two new types. Any other changed file, including the project references, fails the check.
+The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the nine changed classes and the two new types. Any other changed file, including the project references, fails the check.
 
 ## What the writer waits for
 
@@ -33,4 +33,4 @@ The lookup in `MemoryCache.GetReadablePage` can overlap a cache extension while 
 
 `WalIndexService.Clear` clears the read version and WAL entries. It keeps the transaction number because a transaction can have taken a number before entering the transaction lock. Recovery still reads transaction numbers from the log.
 
-A failed page release leaves the first exception with the cleanup operation until it has tried the remaining pages. The transaction releases its reader, the monitor removes the transaction and clears the thread slot, and the caller receives the original exception. Exceptions cannot leave the finalizer. The cache, transaction and restart cases run in `StoreLogWriterTests`.
+A failed page release leaves the first exception with the cleanup operation until it has tried the remaining pages. Rollback finishes the dirty and clean batches, closes each snapshot and marks the transaction aborted before reporting the error. This prevents a second release of the same pages. A read snapshot still releases its collection page and a write snapshot gives up its lock. The transaction releases its reader, the monitor removes the transaction and clears the thread slot, and the caller receives the original exception. Exceptions cannot leave the finalizer. The cache, transaction and restart cases run in `StoreLogWriterTests`.

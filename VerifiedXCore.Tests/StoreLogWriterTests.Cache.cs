@@ -169,6 +169,64 @@ namespace VerifiedXCore.Tests
             finally { Invoke(cache, "DiscardPage", copy); }
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ABadCleanPageIsReportedOnceAndTheCollectionIsReleased(bool rollback)
+        {
+            using var log = new Log();
+            using var db = Open(log, false);
+            var rows = db.GetCollection("another");
+            rows.Insert(new BsonDocument { ["_id"] = 1, ["text"] = "one" });
+            db.WaitForLog();
+            Assert.True(db.BeginTrans());
+            Assert.True(rows.Update(new BsonDocument { ["_id"] = 1, ["text"] = "two" }));
+            var monitor = Field(Engine(db), "_monitor");
+            var tx = Invoke(monitor, "GetThreadTransaction");
+            var snapshot = ((IDictionary)Field(tx, "_snapshots")).Values.Cast<object>().Single();
+            Assert.NotEmpty(((IEnumerable)Invoke(snapshot, "GetWritablePages", true, true)).Cast<object>());
+            var clean = ((IEnumerable)Invoke(snapshot, "GetWritablePages", false, true)).Cast<object>().First();
+            var buffer = ValueOf(clean, "Buffer");
+            // Returning a clean page needs a file position. The dirty pages went back first.
+            buffer.GetType().GetField("Position")!.SetValue(buffer, long.MaxValue);
+            var error = rollback
+                ? Assert.Throws<Exception>(() => db.Rollback())
+                : Assert.Throws<TargetInvocationException>(() => Invoke(monitor, "ReleaseTransaction", tx)).InnerException!;
+            Assert.Contains("page must have a position", error.Message);
+            AssertCollectionReleased(db);
+            Assert.Null(Invoke(monitor, "GetThreadTransaction"));
+            Assert.Empty((IDictionary)Field(monitor, "_transactions"));
+            Assert.False(db.Rollback());
+            Assert.Equal("one", rows.FindById(1)["text"].AsString);
+        }
+
+        [Fact]
+        public void ARollbackWithABadReadPageReleasesTheCollectionPageAndTheNextSnapshot()
+        {
+            using var log = new Log();
+            using var db = Open(log, false);
+            db.GetCollection("first").Insert(new BsonDocument { ["_id"] = 1 });
+            db.GetCollection("another").Insert(new BsonDocument { ["_id"] = 1 });
+            db.WaitForLog();
+            Assert.True(db.BeginTrans());
+            Assert.NotNull(db.GetCollection("first").FindById(1));
+            var monitor = Field(Engine(db), "_monitor");
+            var tx = Invoke(monitor, "GetThreadTransaction");
+            var read = ((IDictionary)Field(tx, "_snapshots")).Values.Cast<object>().Single();
+            var page = ((IEnumerable)ValueOf(read, "LocalPages")).Cast<object>().First();
+            var collection = ValueOf(ValueOf(read, "CollectionPage"), "Buffer");
+            var shares = collection.GetType().GetField("ShareCounter")!;
+            Assert.Equal(1, (int)shares.GetValue(collection)!);
+            db.GetCollection("another").Insert(new BsonDocument { ["_id"] = 2 });
+            Invoke(ValueOf(page, "Buffer"), "Release");
+            var error = Assert.Throws<Exception>(() => db.Rollback());
+            Assert.Contains("share counter must be > 0", error.Message);
+            Assert.Equal(0, (int)shares.GetValue(collection)!);
+            AssertCollectionReleased(db);
+            Assert.Null(Invoke(monitor, "GetThreadTransaction"));
+            Assert.Equal(1, db.GetCollection("another").Count());
+        }
+
         [Fact]
         public void ACheckpointDetachesAPageStillInUseAndTheNextReaderGetsTheNewHeader()
         {

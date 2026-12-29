@@ -239,7 +239,11 @@ il.InsertBefore(resetPage, Instruction.Create(Brtrue, Invocation(clearCache, "Mo
 
 Release.Pages(Method(disk, "DiscardDirtyPages"));
 Release.Pages(Method(disk, "DiscardCleanPages"));
-Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters));
+var snapshot = module.GetType("LiteDB.Engine.Snapshot");
+var disposeSnapshot = Method(snapshot, "Dispose");
+Release.Snapshot(Method(snapshot, "Clear"), disposeSnapshot);
+Release.Rollback(undo);
+Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters), disposeSnapshot);
 Release.Monitor(Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction"));
 Release.Finalizer(Method(transaction, "Finalize"));
 

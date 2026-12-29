@@ -26,6 +26,7 @@ internal sealed class Release
             if (i.OpCode == Br_S) i.OpCode = Br;
             if (i.OpCode == Brtrue_S) i.OpCode = Brtrue;
             if (i.OpCode == Brfalse_S) i.OpCode = Brfalse;
+            if (i.OpCode == Bne_Un_S) i.OpCode = Bne_Un;
             if (i.OpCode == Leave_S) i.OpCode = Leave;
         }
     }
@@ -83,18 +84,55 @@ internal sealed class Release
         pages.Finish();
     }
 
-    public static void Transaction(MethodDefinition dispose)
+    private void DiscardBatches()
+    {
+        foreach (var name in new[] { "DiscardDirtyPages", "DiscardCleanPages" })
+        {
+            var discard = Calls(name);
+            var start = discard;
+            while (start.OpCode != Ldarg_0) start = start.Previous;
+            Guard(start, discard);
+        }
+    }
+
+    public static void Snapshot(MethodDefinition clear, MethodDefinition dispose)
+    {
+        // Clear releases each local read. Dispose still owes the collection page even
+        // if one of those releases failed. Keep the first failure across both steps.
+        var local = new Release(clear);
+        local.Guard(local.Calls("get_Current").Previous, local.Calls("Release"));
+        local.Finish();
+        var snapshot = new Release(dispose);
+        snapshot.Guard(dispose.Body.Instructions.First(), snapshot.Calls("Clear"));
+        var collection = snapshot.Calls("Release");
+        snapshot.Guard(collection.Previous.Previous.Previous, collection);
+        snapshot.Finish();
+    }
+
+    public static void Rollback(MethodDefinition rollback)
+    {
+        // The existing finally must reach Aborted. Otherwise releasing the transaction
+        // repeats the dirty batch and can replace the original error.
+        var tx = new Release(rollback);
+        tx.DiscardBatches();
+        var close = rollback.Body.Instructions.Single(i => i.Operand is MethodReference { Name: "Dispose", DeclaringType.Name: "Snapshot" });
+        tx.Guard(close.Previous, close);
+        tx.Finish();
+    }
+
+    public static void Transaction(MethodDefinition dispose, MethodDefinition disposeSnapshot)
     {
         var tx = new Release(dispose);
         var body = dispose.Body;
-        // Keep going across dirty and clean batches, then across snapshots.
-        foreach (var name in new[] { "DiscardDirtyPages", "DiscardCleanPages" })
-        {
-            var discard = tx.Calls(name);
-            var start = discard;
-            while (start.OpCode != Ldarg_0) start = start.Previous;
-            tx.Guard(start, discard);
-        }
+        // An active transaction released directly still owns its collection locks.
+        // Close each write snapshot after both batches, just as Rollback does.
+        var next = tx.Calls("DiscardCleanPages").Next;
+        tx.DiscardBatches();
+        var write = Instruction.Create(Ldloc_1);
+        var close = Instruction.Create(Callvirt, disposeSnapshot);
+        tx._il.InsertBefore(next, write);
+        tx._il.InsertBefore(next, close);
+        tx.Guard(write, close);
         // Each buffer, including the collection page, has its own release.
         foreach (var call in body.Instructions.Where(i => i.Operand is MethodReference { Name: "Release" }).ToArray())
         {

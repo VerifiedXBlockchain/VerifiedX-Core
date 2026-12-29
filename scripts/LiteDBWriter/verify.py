@@ -16,6 +16,7 @@ CHANGED = {
     "LiteDB.Engine/DiskService.cs",
     "LiteDB.Engine/DiskWriterQueue.cs",
     "LiteDB.Engine/LiteEngine.cs",
+    "LiteDB.Engine/Snapshot.cs",
     "LiteDB.Engine/TransactionService.cs",
     "LiteDB.Engine/TransactionMonitor.cs",
     "LiteDB.Engine/MemoryCache.cs",
