@@ -1281,9 +1281,7 @@ namespace VerifiedXCore.Services
         {
             var block = BlockAt(c.EffectiveFromHeight);
             if (block == null) return false;
-            // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
-            if (block.MembershipRecord?.RecordHash == c.RecordHash && (!ElectionTextV2.AppliesTo(c)
-                || CasterMembershipStore.ComputeCasterEntriesHash(block.MembershipRecord) == CasterMembershipStore.ComputeCasterEntriesHash(c))) return true;
+            if (CopyOn(block, c) != null) return true;
             var withRecord = new Block
             {
                 Height = block.Height, Hash = block.Hash, PrevHash = block.PrevHash, Validator = block.Validator, Version = block.Version,
@@ -1291,6 +1289,18 @@ namespace VerifiedXCore.Services
             };
             return JudgeCarried(withRecord) == CarriedVerdict.Valid && withRecord.ConsensusCertificate != null && ConsensusCertificateVerifier.VerifyOrNotRequired(withRecord);
         }
+
+        /// <summary>
+        /// The copy of a record on this node's own block at its effective height, or null. A record past that height is taken by the
+        /// block (<see cref="OwnChainCarries"/>), and its own signatures are not looked at: the block's are the ones to keep.
+        /// </summary>
+        internal static CasterMembershipRecord? OwnBlocksCopy(CasterMembershipRecord c) =>
+            Globals.LastBlock?.Height >= c.EffectiveFromHeight && BlockAt(c.EffectiveFromHeight) is { } block ? CopyOn(block, c) : null;
+
+        // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
+        private static CasterMembershipRecord? CopyOn(Block block, CasterMembershipRecord c) =>
+            block.MembershipRecord is { } copy && copy.RecordHash == c.RecordHash && (!ElectionTextV2.AppliesTo(c)
+                || CasterMembershipStore.ComputeCasterEntriesHash(copy) == CasterMembershipStore.ComputeCasterEntriesHash(c)) ? copy : null;
 
         private static ElectionEpoch? EpochFor(CasterMembershipRecord prev, CasterMembershipRecord c, Func<long, CasterMembershipRecord?> bySeq) =>
             c.ChangeType == EmergencyElectionChangeType

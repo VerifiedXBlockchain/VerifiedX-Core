@@ -130,7 +130,8 @@ namespace VerifiedXCore.Services
 
         private static RecordSignature InOneSpelling(RecordSignature s) => new() { SignerAddress = s.SignerAddress, Signature = SignatureSpelling.NodeForm(s.Signature) };
 
-        private static CasterMembershipRecord Copy(CasterMembershipRecord r, List<RecordSignature>? signatures)
+        /// <summary><paramref name="r"/> with other signatures.</summary>
+        public static CasterMembershipRecord Copy(CasterMembershipRecord r, List<RecordSignature>? signatures)
         {
             var copy = new CasterMembershipRecord
             {

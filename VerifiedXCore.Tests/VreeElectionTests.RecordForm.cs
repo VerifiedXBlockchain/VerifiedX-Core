@@ -105,5 +105,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal((honest.EpochHash, honest.Rung, honest.LapseHeight, honest.SchemeVersion), (kept.EpochHash, kept.Rung, kept.LapseHeight, kept.SchemeVersion));
             Assert.Equal(honest.Replaced ?? new List<string>(), kept.Replaced ?? new List<string>());
         }
+
+        /// <summary>A node that is past an election takes it from a peer because its own block carries it. It keeps the signatures on the block, whatever the peer's copy came with.</summary>
+        [Fact]
+        public void AnElectionThisNodesChainHasPassed_IsKeptWithTheSignaturesOnItsBlock()
+        {
+            var honest = Ratified(0);
+            StallAt(H + 3, 5);
+            _blocks[H + 1] = new Block { Height = H + 1, Hash = "b", MembershipRecord = honest };
+            var passed = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(honest))!;
+            passed.Signatures.InsertRange(0, Enumerable.Range(0, 300).Select(i => new RecordSignature { SignerAddress = $"xOther{i}", Signature = honest.Signatures[0].Signature }));
+
+            Assert.True(CasterMembershipStore.TryAppend(passed, out var why, fromSync: true), why);
+
+            var kept = CasterMembershipStore.GetSince(_head.RecordSeq).Single();
+            Assert.Equal(honest.RecordHash, CasterMembershipStore.ComputeRecordHash(kept));
+            Assert.Equal(honest.Signatures.Select(s => (s.SignerAddress, s.Signature)), kept.Signatures.Select(s => (s.SignerAddress, s.Signature)));
+        }
     }
 }

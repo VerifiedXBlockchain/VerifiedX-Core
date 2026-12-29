@@ -549,10 +549,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The one way a record goes into the store: as MembershipRecordForm.Stored keeps it, judged against the record stored
-        /// before it. Returns the copy that is stored. Under the store's lock, after <see cref="BeginsToWrite"/>.
+        /// before it, an election this chain has passed with the signatures its own block has. Returns the copy that is stored. Under the store's lock, after <see cref="BeginsToWrite"/>.
         /// </summary>
         private static CasterMembershipRecord Put(LiteDB.ILiteCollection<CasterMembershipRecord> col, CasterMembershipRecord r)
         {
+            if (VreeElection.IsElectionRecord(r) && VreeElection.OwnBlocksCopy(r) is { } own) r = MembershipRecordForm.Copy(r, own.Signatures);
             var stored = MembershipRecordForm.Stored(r, MembershipRecordForm.SignersOf(r, r.RecordSeq > 0 ? col.FindById(r.RecordSeq - 1) : null));
             col.Upsert(stored.RecordSeq, stored);
             return stored;
