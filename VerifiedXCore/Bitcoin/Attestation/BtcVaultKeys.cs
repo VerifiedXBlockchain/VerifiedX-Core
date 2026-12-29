@@ -102,6 +102,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                    ?? new List<string>();
         }
 
+        /// <summary>
+        /// Those of a key's holders that a list kept in memory names, for whoever asks it for an address. The key's row holds every name the
+        /// vault's code gave, however many and however long: a name longer than an address can be is left out, and of more names than any
+        /// key ceremony has every one that is no address. Nobody asks for those, so it answers as the row does.
+        /// </summary>
+        internal static IEnumerable<string> HoldersToKeep(IReadOnlyCollection<string> holders)
+        {
+            var asACeremonyHas = holders.Count <= FrostDkgAttestation.MaxParticipants;
+            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || (AddressValidateUtility.CanBeAddress(h) && AddressValidateUtility.ValidateRBXAddress(h))));
+        }
+
         /// <summary>How many of a key's holders sign together.</summary>
         public static int MinSigners(VaultDepositScriptRow key)
         {
@@ -670,9 +681,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 internal static readonly Comparison<Span> ByFirst = (a, b) => a.First != b.First ? a.First.CompareTo(b.First) : a.Order.CompareTo(b.Order);
             }
 
-            /// <summary>Per address, the spans of the keys whose recorded holders list it (spans of no block left out).</summary>
+            /// <summary>Per address, the spans of the keys whose recorded holders list it (spans of no block left out), of the names <see cref="HoldersToKeep"/> gives.</summary>
             internal Dictionary<string, Span[]> Listing { get; private init; } = new(StringComparer.Ordinal);
-            /// <summary>Keys recorded without holders: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
+            /// <summary>Keys recorded without holders, by their vault alone: <see cref="Holders"/> reads their contract's, which is not in the key rows.</summary>
             internal (VaultDepositScriptRow Key, Span Span)[] HoldersFromContract { get; private init; } = Array.Empty<(VaultDepositScriptRow, Span)>();
 
             private long _version;
@@ -709,12 +720,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
                     if (key.Holders is not { Count: > 0 })
                     {
-                        fromContract.Add((key, span));
+                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
                         continue;
                     }
-                    foreach (var holder in key.Holders.Distinct(StringComparer.Ordinal))
+                    foreach (var holder in HoldersToKeep(key.Holders).Distinct(StringComparer.Ordinal))
                     {
-                        if (holder == null) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         spans.Add(span);
                     }
