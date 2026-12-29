@@ -1,0 +1,109 @@
+using System;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class ProducerBlockRoomTests
+    {
+        private async Task SecondWaitsForAnotherProposal(Transaction first, Transaction second)
+        {
+            Assert.True(await PeerTakes(first));
+            Assert.True(await PeerTakes(second));
+            var proposal = await TransactionData.ProcessTxPool();
+            Assert.Contains(proposal, x => x.Hash == first.Hash);
+            Assert.DoesNotContain(proposal, x => x.Hash == second.Hash);
+            var pool = TransactionData.GetPool();
+            Assert.True(pool.Exists(x => x.Hash == second.Hash));
+
+            // A proposal does not commit either row. Without its sibling, the same transaction
+            // is still eligible at the same tip.
+            Assert.Equal(1, pool.DeleteMany(x => x.Hash == first.Hash));
+            MempoolEvictionUtility.NoteRemoved(first);
+            Assert.Contains(await TransactionData.ProcessTxPool(), x => x.Hash == second.Hash);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AfterAnUpdateTheSameOwnersMoveWaitsInThePool(bool burn)
+        {
+            try
+            {
+                ClockStandsStill();
+                Globals.TypeDefinedFieldsHeight = Globals.OneMovePerContractHeight = Globals.ContractBlockReadBudgetHeight = 1;
+                await Start();
+                var owner = Funded();
+                var now = Now;
+                var uid = Guid.NewGuid().ToString("N") + ":" + (now - 100);
+                var body = VbtcTestContracts.BuildContractData(uid, owner.Address, null);
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, ContractData = body, MinterAddress = owner.Address, OwnerAddress = owner.Address,
+                });
+                var update = Sign(new Transaction
+                {
+                    FromAddress = owner.Address, ToAddress = owner.Address, Nonce = 0, TransactionType = TransactionType.NFT_TX,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Update()", ContractUID = uid, ToAddress = owner.Address, Data = body + " ", MD5List = "NA" } }),
+                }, owner, now - 20);
+                var to = burn ? owner.Address : AKey().Address;
+                var move = Sign(new Transaction
+                {
+                    FromAddress = owner.Address, ToAddress = to, Nonce = 1, TransactionType = burn ? TransactionType.NFT_BURN : TransactionType.NFT_TX,
+                    Data = burn
+                        ? JsonConvert.SerializeObject(new[] { new { Function = "Burn()", ContractUID = uid, ToAddress = to } })
+                        : JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid, ToAddress = to, Data = body, MD5List = "NA" } }),
+                }, owner, now - 10);
+                await SecondWaitsForAnotherProposal(update, move);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASecondVoteOrTopicOfTheSenderWaitsInThePool(bool creating)
+        {
+            var prior = (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight);
+            try
+            {
+                ClockStandsStill();
+                Globals.TopicAddDeterministicHeight = Globals.VoteTopicRulesHeight = 1;
+                await Start();
+                var sender = Funded(ValidatorService.ValidatorRequiredAmount() + 2 * Globals.TopicRequiredRBX + 1000M);
+                var now = Now;
+                Transaction Row(int nonce)
+                {
+                    var uid = Guid.NewGuid().ToString("N");
+                    var topic = new TopicTrei
+                    {
+                        TopicUID = uid, TopicName = "topic", TopicDescription = "description", BlockHeight = Tip,
+                        TopicOwnerAddress = creating ? sender.Address : AKey().Address, VoterType = TopicVoterType.Validator,
+                        VotingEndDate = DateTime.UtcNow.AddDays(1),
+                    };
+                    if (creating) topic.TopicOwnerSignature = SignatureService.CreateSignature(uid, sender.Priv, sender.Pub);
+                    else Assert.True(TopicTrei.SaveTopic(topic));
+                    return Sign(new Transaction
+                    {
+                        FromAddress = sender.Address, ToAddress = creating ? "Topic_Base" : "Vote_Base", Nonce = nonce,
+                        Amount = creating ? Globals.TopicRequiredRBX : 0M, TransactionType = creating ? TransactionType.VOTE_TOPIC : TransactionType.VOTE,
+                        Data = creating
+                            ? JsonConvert.SerializeObject(new { Function = "TopicAdd()", Topic = topic })
+                            : JsonConvert.SerializeObject(new { Function = "TopicVote()", Vote = new Vote { TopicUID = uid, Address = sender.Address, VoteType = VoteType.Yes } }),
+                    }, sender, now - 20 + nonce);
+                }
+                await SecondWaitsForAnotherProposal(Row(0), Row(1));
+            }
+            finally
+            {
+                (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight) = prior;
+                RestoreLanes();
+            }
+        }
+    }
+}
