@@ -183,12 +183,12 @@ namespace VerifiedXCore.Tests
             Chain(300);
             Globals.IsChainSynced = true;
             Final(150);
-            await StateSnapshotService.UpdateCycleAsync(150, "hash-150");
+            foreach (var tip in new[] { 150, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
             await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", SnapshotManifest.AnchorSlot100);
             var reads = FailOneRead(finalMark);
-            Assert.Equal(0, StateSnapshotService.AnchorDue(200, out var wait));
-            Assert.True(wait);
+            await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
             Assert.True(reads() > 0);
+            Assert.Equal(new[] { 150L, 160, 170, 180 }, Slots().OrderBy(h => h));
             Assert.Equal(SnapshotManifest.AnchorSlot100, StateSnapshotService.AnchorDue(300));
         }
 
@@ -229,6 +229,65 @@ namespace VerifiedXCore.Tests
             await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
             Assert.Equal(0, reads());
             Assert.Equal(new[] { 160L, 170, 180 }, Slots().OrderBy(h => h));
+        }
+
+        [Fact]
+        public async Task RotationUsesOneManifestWhenTheProtectedAnchorLeavesItsTurnToAFineSlot()
+        {
+            Chain(200);
+            Globals.IsChainSynced = true;
+            Final(150);
+            await StateSnapshotService.UpdateAnchorCycleAsync(150, "hash-150", SnapshotManifest.AnchorSlot100);
+            foreach (var tip in new[] { 160, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            var reads = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (method == "Query" && name == DbContext.RSRV_SNAPSHOT_MANIFEST && ++reads == 2)
+                    throw new IOException("Another read in the same block failed.");
+            });
+            await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
+            Assert.Equal(1, reads);
+            reads = 0;
+            Assert.Equal(new[] { 150L, 170, 180, 200 }, Slots().OrderBy(h => h));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RotationRechecksADeferredAnchorBeforeAdvancingIt(bool sameAnchor)
+        {
+            Chain(220);
+            Globals.IsChainSynced = true;
+            Final(150);
+            var prior = Finality.AcceptedFinalReadFailsForTests;
+            try
+            {
+                const int anchor = SnapshotManifest.AnchorSlot100;
+                await StateSnapshotService.UpdateCycleAsync(150, "hash-150");
+                if (!sameAnchor) await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", anchor);
+                await StateSnapshotService.UpdateAnchorCycleAsync(170, "hash-170", sameAnchor ? anchor : SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
+                Assert.True(await StateSnapshotService.RebuildCopy!.WaitAsync(TimeSpan.FromSeconds(30)));
+                Finality.AcceptedFinalReadFailsForTests = sameAnchor;
+                await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
+                long HeldAt() => StateSnapshotService.GetSlots().Single(s => s.SlotId == anchor && s.Status == SnapshotSlotStatus.Valid).Height;
+                var held = sameAnchor ? 200L : 160L;
+                Assert.Equal(held, HeldAt());
+                Finality.AcceptedFinalReadFailsForTests = true;
+                await StateSnapshotService.UpdateDueCycleAsync(210, "hash-210");
+                Assert.Equal(held, HeldAt());
+                if (!sameAnchor)
+                {
+                    Finality.AcceptedFinalReadFailsForTests = false;
+                    await StateSnapshotService.UpdateDueCycleAsync(220, "hash-220");
+                    Assert.Equal(220L, HeldAt());
+                }
+            }
+            finally
+            {
+                Finality.AcceptedFinalReadFailsForTests = prior;
+                StateSnapshotService.StopRebuild();
+                StateSnapshotService.ForgetRebuildForTests();
+            }
         }
 
         /// <summary>One fine slot is copied whole in the background, for as long as it takes, and another is the one that stays: the third goes on alone.</summary>

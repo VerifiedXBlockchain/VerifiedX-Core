@@ -2406,11 +2406,7 @@ namespace VerifiedXCore.Services
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
                         // A slot to be retaken whole is copied in the background, never while a synced node's block waits.
-                        var anchor = StateSnapshotService.AnchorDue(block.Height, out var waitForNextCycle);
-                        if (anchor != 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, anchor, rebuildInBackground: Globals.IsChainSynced);
-                        else if (!waitForNextCycle && Globals.IsChainSynced)
-                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
+                        await StateSnapshotService.UpdateDueCycleAsync(block.Height, block.Hash);
                     }
 
                     // Wave 4: publish during bootstrap too — bootstrap blocks carry seed attestations.

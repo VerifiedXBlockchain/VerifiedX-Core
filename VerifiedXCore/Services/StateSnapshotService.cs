@@ -323,6 +323,18 @@ namespace VerifiedXCore.Services
             return true;
         }
 
+        // On anchor heights a fine cycle can take the anchor's turn. Both decisions belong to the same block.
+        private sealed record Rotation(List<SnapshotManifest> Slots, int? Kept);
+
+        internal static Task UpdateDueCycleAsync(long height, string? blockHash)
+        {
+            var anchor = AnchorDue(height, out var rotation);
+            if (!anchor.HasValue) return Task.CompletedTask;
+            if (anchor.Value != 0)
+                return UpdateAnchorCycleAsync(height, blockHash, anchor.Value, Globals.IsChainSynced, rotation);
+            return Globals.IsChainSynced ? UpdateCycleAsync(height, blockHash, true, rotation) : Task.CompletedTask;
+        }
+
         /// <summary>
         /// Per-cadence roll-forward, called synchronously from the block commit path (inside the
         /// block-processing lock, so no UpdateTreis can run concurrently). Rolls the oldest slot
@@ -331,11 +343,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         /// <param name="rebuildInBackground">From the block path: a slot to be retaken whole is copied by a background task
         /// (and finished by a later cycle) instead of here, and the oldest usable slot is rolled forward meanwhile.</param>
-        public static Task UpdateCycleAsync(long height, string? blockHash = null, bool rebuildInBackground = false)
+        public static Task UpdateCycleAsync(long height, string? blockHash = null, bool rebuildInBackground = false) =>
+            UpdateCycleAsync(height, blockHash, rebuildInBackground, null);
+
+        private static Task UpdateCycleAsync(long height, string? blockHash, bool rebuildInBackground, Rotation? rotation)
         {
             // An anchor cycle that went to finishing another slot is this cycle's work instead.
             if (rebuildInBackground && !_isSnapshotting && Interlocked.Exchange(ref _anchorPending, 0) is var pendingAnchor && pendingAnchor != 0)
-                return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, rebuildInBackground: true);
+                return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, true, rotation, deferred: true);
             if (_isSnapshotting) return Task.CompletedTask;
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null)
@@ -380,7 +395,7 @@ namespace VerifiedXCore.Services
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 // A slot copied in the background since an earlier cycle is finished first: that is this cycle's work.
-                var manifests = GetSlots();
+                var manifests = rotation?.Slots ?? GetSlots();
                 if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
                     return Task.CompletedTask;
 
@@ -389,7 +404,7 @@ namespace VerifiedXCore.Services
                 var slots = manifests.Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
 
                 // Prefer rebuilding a broken/stale slot; otherwise roll the oldest forward.
-                var kept = KeptForTheLastFinalBlock(height, manifests);
+                var kept = rotation == null ? KeptForTheLastFinalBlock(height, manifests) : rotation.Kept;
                 var slot = slots.FirstOrDefault(x => !IsUsable(x))
                         ?? slots.Where(x => kept.HasValue && x.SlotId != kept).OrderBy(x => x.Height).FirstOrDefault();
                 if (slot == null) return Task.CompletedTask;
@@ -491,11 +506,11 @@ namespace VerifiedXCore.Services
         /// it could be ahead of that block at every turn, and the kept one would fall further and further behind.</item>
         /// </list>
         /// </summary>
-        public static int AnchorDue(long height) => AnchorDue(height, out _);
+        public static int AnchorDue(long height) => AnchorDue(height, out _) ?? 0;
 
-        internal static int AnchorDue(long height, out bool waitForNextCycle)
+        private static int? AnchorDue(long height, out Rotation? rotation)
         {
-            waitForNextCycle = false;
+            rotation = null;
             if (height % SnapshotManifest.AnchorCadence100 != 0) return 0;
             var turn = height % SnapshotManifest.AnchorCadence1000 == 0;
             if (height < Globals.FinalityEnforceHeight) return !Globals.IsChainSynced ? 0 : turn ? SnapshotManifest.AnchorSlot1000 : SnapshotManifest.AnchorSlot100;
@@ -505,19 +520,18 @@ namespace VerifiedXCore.Services
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[Snapshot] Cannot read slots at {height}: {ex.Message}", "StateSnapshotService.AnchorDue");
-                waitForNextCycle = true;
-                return 0;
+                return null;
             }
+            if (slots.Count == 0) return null;
             // Null for one to be taken whole.
             long? Age(int slotId) => slots.Find(x => x.SlotId == slotId && IsUsable(x)) is { } slot ? height - slot.Height : null;
             var kept = KeptForTheLastFinalBlock(height, slots);
+            rotation = new Rotation(slots, kept);
             if (!kept.HasValue)
             {
-                // Returning zero normally starts a fine cycle in the same block. Do not retry a failed read until the next cycle.
                 if (turn && Age(SnapshotManifest.AnchorSlot1000) == null) return SnapshotManifest.AnchorSlot1000;
                 if (Age(SnapshotManifest.AnchorSlot100) == null) return SnapshotManifest.AnchorSlot100;
-                waitForNextCycle = true;
-                return 0;
+                return 0; // a fine cycle may still fill an empty slot from this same decision
             }
             var deep = turn || Age(SnapshotManifest.AnchorSlot1000) >= SnapshotManifest.AnchorCadence1000;
             if (deep && kept != SnapshotManifest.AnchorSlot1000) return SnapshotManifest.AnchorSlot1000;
@@ -531,7 +545,10 @@ namespace VerifiedXCore.Services
         /// dirty-state guards as the fine cycle; after the first full copy each refresh is a
         /// cheap diff (LastModifiedHeight-tracked collections diff across any gap).
         /// </summary>
-        public static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground = false)
+        public static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground = false) =>
+            UpdateAnchorCycleAsync(height, blockHash, anchorSlotId, rebuildInBackground, null);
+
+        private static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground, Rotation? rotation, bool deferred = false)
         {
             if (_isSnapshotting) return Task.CompletedTask;
             if (height < MinSnapshotHeight) return Task.CompletedTask;
@@ -550,13 +567,26 @@ namespace VerifiedXCore.Services
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var col = SnapshotManifest.GetManifest();
                 if (col == null) return Task.CompletedTask;
-                if (rebuildInBackground && FinishRebuild(height, blockHash))
+                var manifests = rotation?.Slots ?? GetSlots();
+                var finishing = _rebuild?.SlotId;
+                if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
                 {
-                    Volatile.Write(ref _anchorPending, anchorSlotId); // the next cycle takes this anchor
+                    if (finishing != anchorSlotId) Volatile.Write(ref _anchorPending, anchorSlotId);
                     return Task.CompletedTask;
                 }
 
-                var slot = col.FindById(anchorSlotId);
+                var slot = manifests.FirstOrDefault(x => x.SlotId == anchorSlotId);
+                // A deferred turn was chosen in an earlier block. Recheck before replacing a usable copy.
+                if (deferred && slot != null && IsUsable(slot))
+                {
+                    var kept = rotation == null ? KeptForTheLastFinalBlock(height, manifests) : rotation.Kept;
+                    if (!kept.HasValue)
+                    {
+                        Volatile.Write(ref _anchorPending, anchorSlotId);
+                        return Task.CompletedTask;
+                    }
+                    if (kept == anchorSlotId) return Task.CompletedTask;
+                }
                 if (slot == null)
                 {
                     slot = new SnapshotManifest { SlotId = anchorSlotId, Height = 0, Status = SnapshotSlotStatus.Empty, UpdatedUtc = DateTime.UtcNow };
@@ -775,13 +805,12 @@ namespace VerifiedXCore.Services
         /// began, the small collections whole) and marks it valid. A copy that failed or overlapped a replacement of the state
         /// is dropped, and the slot is retaken again. True when a slot was finished.
         /// </summary>
-        private static bool FinishRebuild(long height, string? blockHash, List<SnapshotManifest>? manifests = null)
+        private static bool FinishRebuild(long height, string? blockHash, List<SnapshotManifest> manifests)
         {
             var rebuild = _rebuild;
             if (rebuild == null || !rebuild.Copy.IsCompleted) return false;
             _rebuild = null;
 
-            manifests ??= GetSlots();
             var slot = manifests.FirstOrDefault(x => x.SlotId == rebuild.SlotId);
             var copied = rebuild.Copy.Status == TaskStatus.RanToCompletion && rebuild.Copy.Result;
             if (!copied || RebuildIsStale(rebuild) || slot == null || slot.Status != SnapshotSlotStatus.Updating || height < rebuild.BaseHeight)
