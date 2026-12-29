@@ -1425,11 +1425,21 @@ namespace VerifiedXCore.Tests
         [InlineData(1, false)]
         [InlineData(2, false)]
         [InlineData(1, true)]
-        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count, bool explicitRead)
+        [InlineData(1, false, true)]
+        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count, bool explicitRead, bool heldMark = false)
         {
             await Start();
             StateTreiStatusService.SetSynced(Tip);
-            var stores = new[] { (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME), (DbContext.DB_Config, DbContext.RSRV_DB_CONFIG) }.Take(count).ToArray();
+            if (heldMark)
+            {
+                StateTreiStatusService.SetRebuildStarted();
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("retry the record at exit");
+                try { StateTreiStatusService.SetSynced(Tip); }
+                finally { StateTreiStatusService.BeforeMarkWriteForTests = null; }
+                Assert.False(DbContext.DB_AccountStateTrei.GetCollection<StateTreiStatus>("state_trei_status").FindAll().Single().IsSynced);
+            }
+            var stores = heldMark ? new[] { (DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI) }
+                : new[] { (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME), (DbContext.DB_Config, DbContext.RSRV_DB_CONFIG) }.Take(count).ToArray();
             foreach (var (db, _) in stores)
             {
                 var rows = db.GetCollection("at_exit");
@@ -1474,9 +1484,13 @@ namespace VerifiedXCore.Tests
                 await Ended(12);
                 Assert.False(reader.IsCompleted);
                 Assert.True(_markAtTheEnd);
-                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
-                foreach (var (_, file) in stores)
-                    Assert.Equal(3, FromFiles(_filesAtTheEnd, file, db => db.GetCollection("at_exit").Count()));
+                // Leave the account log in this copy untouched until startup reads it.
+                if (!heldMark)
+                {
+                    Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+                    foreach (var (_, file) in stores)
+                        Assert.Equal(3, FromFiles(_filesAtTheEnd, file, db => db.GetCollection("at_exit").Count()));
+                }
             }
             finally
             {
@@ -1486,6 +1500,11 @@ namespace VerifiedXCore.Tests
                 NodeShutdown.StoresClosedForTests = null;
             }
             await CheckStartFromExitFiles();
+            if (heldMark)
+            {
+                Assert.Equal(7M, DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI).FindOne(x => x.Key == _receiver.Address)?.Balance);
+                Assert.Equal(3, DbContext.DB_AccountStateTrei.GetCollection("at_exit").Count());
+            }
         }
 
         /// <summary>The start read the mark this way before too: this shows that the new way out gives it one it takes, quickly.</summary>

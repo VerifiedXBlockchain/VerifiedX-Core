@@ -159,13 +159,13 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Writes the held record, which is then no longer held. Under <see cref="_marking"/>.</summary>
-        private static void Write(Known held)
+        private static void Write(Known held, bool stopping = false)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
             BeforeMarkWriteForTests?.Invoke(status);
-            ReplaceRecord(held.Db, col, status);
+            ReplaceRecord(held.Db, col, status, stopping);
             Written(held.Db, status);
         }
 
@@ -207,7 +207,7 @@ namespace VerifiedXCore.Services
                 if (Held(db) is not { } held) return true;
                 try
                 {
-                    Write(held);
+                    Write(held, stopping: true);
                     return true;
                 }
                 catch (Exception ex)
@@ -366,14 +366,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// One write replaces the record, made durable before it returns: a delete then an insert left no record (and no
-        /// restore stop) if interrupted between them.
+        /// One write replaces the record. Normally it is made durable here. At exit CloseStores
+        /// waits for this log with every other log before moving any of them. A checkpoint here
+        /// would wait for open readers before the time limit on moving logs could apply.
         /// </summary>
-        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status)
+        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status, bool stopping = false)
         {
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            db.Checkpoint();
+            if (!stopping) db.Checkpoint();
         }
 
         /// <summary>
