@@ -242,6 +242,34 @@ namespace VerifiedXCore.Tests
             Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == _address && x.TransactionType == TransactionType.RESERVE));
         }
 
+        /// <summary>A second CallBack() of a payment, which every peer refuses while the first waits, is not kept, recorded or sent, and the wallet says so.</summary>
+        [Fact]
+        public async Task ASecondCallBackOfOnePayment_IsSaidNotToBeSent()
+        {
+            await ConnectPeer();
+            var payment = new string('a', 64);
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = 1M, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
+            });
+            async Task<JObject> CallBack() => JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+            string[] Recorded() => TransactionData.GetAll().Find(x => x.FromAddress == _address).Select(x => x.Hash).ToArray();
+
+            var first = await CallBack();
+            Assert.True((bool)first["Success"]!, (string?)first["Message"]);
+            var sent = new[] { (string)first["Hash"]! };
+            await Task.Delay(1_100);                                            // a time of its own, and so another hash
+
+            var second = await CallBack();
+            Assert.False((bool)second["Success"]!, (string?)second["Message"]);
+            Assert.Contains("already waiting to be mined", (string)second["Message"]!);
+            Assert.True(await Within(10, () => PeerHub.Got.Count > 0));
+            Assert.Equal(sent, PeerHub.Got.Select(t => t.Hash).ToArray());
+            Assert.Equal(sent, TransactionData.GetPool().FindAll().Select(x => x.Hash).ToArray());
+            Assert.Equal(sent, Recorded());
+        }
+
         [Fact]
         public async Task NoPeerIsConnected_TheEndpointSaysTheRecoverWentNowhere()
         {

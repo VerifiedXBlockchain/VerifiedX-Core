@@ -1145,6 +1145,9 @@ namespace VerifiedXCore.Models
                     var rating = await TransactionRatingService.GetTransactionRating(tx, true);
                     tx.TransactionRating = rating;
                 }
+                // Every peer refuses one rated F: it is neither kept nor reported as sent.
+                if (tx.TransactionRating == TransactionRating.F)
+                    return (null, $"The CallBack() was not sent. {TransactionRatingService.SecondCallBackRefusal(tx) ?? "It was rated F."}");
 
                 var result = await TransactionValidatorService.VerifyTX(tx);
                 if (result.Item1 == true)
