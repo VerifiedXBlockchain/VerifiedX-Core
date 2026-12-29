@@ -221,23 +221,10 @@ namespace VerifiedXCore.Tests
             Assert.Contains(block.Transactions, t => t.FromAddress == payers[0].Address);
         }
 
-        /// <summary>
-        /// A reserve with its Recover() waiting and, beside it, its other RESERVE transactions filling more than the 1 MB (they
-        /// sort first). A block carries the Recover() as the reserve's only transaction; the others are withheld from the cut
-        /// (MempoolSizeUtility.BlockCut) and hold no room of the proposal.
-        /// </summary>
-        [Theory]
-        [InlineData(false)] // mainnet's heights
-        [InlineData(true)]  // with the rules devnet runs
-        public async Task AReservesRowsBesideItsRecover_HoldNoRoom(bool devnetRules)
+        // Admission stops at one sender's byte limit. A pool carried across an upgrade
+        // can already contain more than a block of the reserve's rows.
+        private static async Task FillFromOneReserve(IEnumerable<Transaction> rows)
         {
-            if (devnetRules) Globals.TypeDefinedFieldsHeight = Globals.TokenMintRulesHeight = Globals.OneMovePerContractHeight = 1;
-            await Start();
-            var now = Now;
-            var reserve = AReserve(1M);
-            var rows = FillSizes.Select((size, i) => ReserveRow(reserve, 1_000 + i, now - 3000 + i, size)).ToList();
-            // Admission stops at one sender's byte limit. A pool carried across an upgrade can
-            // already have more than a block of this reserve's rows when the recovery arrives.
             var pool = TransactionData.GetPool();
             long bytes = 0;
             foreach (var row in rows)
@@ -253,8 +240,26 @@ namespace VerifiedXCore.Tests
                 }
             }
             Assert.True(PoolBytes() > MempoolSizeUtility.PriorityLaneBytes);
+        }
+
+        /// <summary>
+        /// A reserve with its Recover() waiting and, beside it, its other RESERVE transactions filling more than the 1 MB (they
+        /// sort first). A block carries the Recover() as the reserve's only transaction; the others are withheld from the cut
+        /// (MempoolSizeUtility.BlockCut) and hold no room of the proposal.
+        /// </summary>
+        [Theory]
+        [InlineData(false)] // mainnet's heights
+        [InlineData(true)]  // with the rules devnet runs
+        public async Task AReservesRowsBesideItsRecover_HoldNoRoom(bool devnetRules)
+        {
+            if (devnetRules) Globals.TypeDefinedFieldsHeight = Globals.TokenMintRulesHeight = Globals.OneMovePerContractHeight = 1;
+            await Start();
+            var now = Now;
+            var reserve = AReserve(1M);
+            var rows = FillSizes.Select((size, i) => ReserveRow(reserve, 1_000 + i, now - 3000 + i, size)).ToList();
+            await FillFromOneReserve(rows);
             Assert.True(await PeerTakes(Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400)));
-            Assert.Equal(rows.Count + 1, pool.Count());
+            Assert.Equal(rows.Count + 1, TransactionData.GetPool().Count());
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
@@ -281,8 +286,7 @@ namespace VerifiedXCore.Tests
             await Start();
             var now = Now;
             var reserve = AReserve(1M);
-            foreach (var (size, i) in FillSizes.Select((size, i) => (size, i)))
-                Assert.True(await PeerTakes(ReserveRow(reserve, i, now - 3000 + i, size, mintOf: "abc:1")));
+            await FillFromOneReserve(FillSizes.Select((size, i) => ReserveRow(reserve, i, now - 3000 + i, size, mintOf: "abc:1")));
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
