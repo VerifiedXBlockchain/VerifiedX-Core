@@ -905,7 +905,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var floor = PayoutFloor(row, height);
             VaultShortfall? withoutBookings = null, exact = null;
             using var decision = new AwaitedScope();
-            foreach (var payment in kept)
+            // A smaller candidate can spend the booking allowance before a direct match.
+            // Visit them in the same order as a claim, regardless of the store's order.
+            IEnumerable<VaultPaymentRow> ordered = PaymentIndexOffForTests
+                ? kept.OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
+                : IndexOf(kept, RetryReadsOf(vault, db)).Ordered;
+            foreach (var payment in ordered)
             {
                 if (payment.Dropped || payment.ClaimedByRef != null || payment.Outputs == null) continue;
                 var figures = PaymentOutputs.Of(payment.Outputs, payment.InputSats);
@@ -1045,6 +1050,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool ResolveCancelTaken(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
         {
+            // A report later in this block is not the next vault turn. Leave the
+            // recorded cancel for that turn even if a few units remain for closes.
+            if (vfxHeight >= Globals.SignedPaymentSettlesHeight && row.CancelRequestedAtVfxHeight == vfxHeight)
+                return false;
             // Within the closes' allowance (CloseAllowance), not the vault's share: closes never hold back the vault's other rows.
             // A large vault's row without a standing mark: closed at its vault's turn, when it has been matched to every payment.
             if (ClosesSpent(vfxHeight, db, row.SmartContractUID) || ChargingCloses(() => HeldForVaultTurn(row, vfxHeight, db)))

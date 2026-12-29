@@ -78,7 +78,9 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ACancelWaitsIfTheBookingReadForItsExactShortfallDoesNotFit(bool room)
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task ACancelWaitsIfTheBookingReadForItsExactShortfallDoesNotFit(bool room, bool? directFirst = null)
         {
             var budget = BudgetHeights();
             var prior = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
@@ -105,8 +107,13 @@ namespace VerifiedXCore.Tests
                 var dest = row.DestinationScriptHex!;
                 using (StateWriteContext.WritingAt(Tip))
                 {
+                    // When present the direct payment follows the smaller one by txid at the same
+                    // Bitcoin height. The order they were saved in must not decide the charge.
+                    var direct = BookingPayment(uid, 12, 1, directFirst == true ? Tip - 1 : Tip, (dest, 14_000));
+                    if (directFirst == true) BtcAttestStore.SavePayment(direct);
                     // The smaller payment fits only until the other booking counts in backing.
-                    BtcAttestStore.SavePayment(BookingPayment(uid, 10, 1, Tip, (dest, 13_453)));
+                    BtcAttestStore.SavePayment(BookingPayment(uid, 10, 1, directFirst == false ? Tip - 1 : Tip, (dest, 13_453)));
+                    if (directFirst == false) BtcAttestStore.SavePayment(direct);
                     BtcAttestStore.SavePayment(BookingPayment(uid, 11, 2, Tip, (dest, 50_000)));
                     for (var i = 0; i < 24; i++)
                     {
@@ -116,15 +123,18 @@ namespace VerifiedXCore.Tests
                     }
                 }
                 var before = await SpendableOf(uid, Signers[0]);
-                var initial = room ? 0 : BtcWithdrawals.CloseAllowance - 92;
+                if (directFirst is bool first)
+                    Assert.Equal((first ? 12 : 10).ToString("x64"), BtcAttestStore.EachPaymentSeenSince(uid, Tip - 1, null).First().Txid);
+                var windowAndWalk = directFirst.HasValue ? 11 : 9;
+                var initial = room ? 0 : BtcWithdrawals.CloseAllowance - (windowAndWalk + 83);
                 BtcWithdrawals.ClosesStartUsedForTests = initial;
                 var reads = BtcWithdrawals.HeldLookupsForTests;
                 await ValidThenApply(Next(retry: false), Cancel(Signers[0], uid, request.Hash));
                 Assert.Equal(reads + 1, BtcWithdrawals.HeldLookupsForTests);
                 var charge = BtcWithdrawals.ClosesUsedForTests - initial;
-                // The two-payment window and walk cost nine. The partial lookup counts
-                // the 24 held rows. The full one also pays for the match and the close.
-                Assert.Equal(9L + (room ? 16 + BtcWithdrawals.CloseCharge : 12), charge);
+                // Each additional payment costs one unit in the window and one on the walk.
+                // The partial lookup counts the 24 held rows. A full one also pays for the match and close.
+                Assert.Equal((long)windowAndWalk + (room ? 16 + BtcWithdrawals.CloseCharge : 12), charge);
                 if (!room)
                 {
                     Assert.Equal(VaultWithdrawalState.Waiting, Row(request, uid).State);
@@ -133,13 +143,71 @@ namespace VerifiedXCore.Tests
                     BtcWithdrawals.ClosesStartUsedForTests = null;
                     await Apply(Next(retry: false));
                 }
-                Assert.Equal(VaultWithdrawalState.Cancelled, Row(request, uid).State);
-                Assert.Equal(before + 0.00015M, await SpendableOf(uid, Signers[0]));
+                if (directFirst.HasValue)
+                {
+                    Assert.Equal(VaultWithdrawalState.Settled, Row(request, uid).State);
+                    Assert.Equal(12.ToString("x64"), Row(request, uid).SettledTxid);
+                    Assert.Equal(before, await SpendableOf(uid, Signers[0]));
+                }
+                else
+                {
+                    Assert.Equal(VaultWithdrawalState.Cancelled, Row(request, uid).State);
+                    Assert.Equal(before + 0.00015M, await SpendableOf(uid, Signers[0]));
+                }
             }
             finally
             {
                 (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                     BtcWithdrawals.ClosesStartUsedForTests) = prior;
+                RestoreBudgetHeights(budget);
+            }
+        }
+
+        [Fact]
+        public async Task AReportAfterACancelWithoutRoomLeavesItForTheNextVaultTurn()
+        {
+            var budget = BudgetHeights();
+            var prior = (Globals.SignedPaymentSettlesHeight, BtcWithdrawals.ClosesStartUsedForTests);
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                Globals.SignedPaymentSettlesHeight = 1;
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var uid = vault.Uid;
+                await OwnerBalanceHeld(uid, vault.Script);
+                await ValidThenApply(Tip + 1, TransferTo(uid, 0.01M, Signers[0]));
+                var request = RequestBy(Signers[0], uid, 15_000, 2);
+                await ValidThenApply(Next(retry: false), request);
+                var row = Row(request, uid);
+                Assert.Equal(VaultWithdrawalState.Waiting, row.State);
+                Assert.Null(BtcWithdrawals.HeldSince(row));
+                using (StateWriteContext.WritingAt(Tip))
+                    BtcAttestStore.SavePayment(BookingPayment(uid, 10, 1, Tip, (row.DestinationScriptHex!, 30_000)));
+
+                var at = Next(retry: false);
+                var height = _btc.Mine(Pay(vault.Script, 8_000));
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, height + BtcAttestRules.Depth);
+                var report = Signed(BtcBlockScanner.BuildForward(_btc.Block(height), height, headers, BtcAttestRules.EpochOf(at)).Single());
+                var before = await SpendableOf(uid, Signers[0]);
+                var used = BtcWithdrawals.CloseAllowance - 1;
+                BtcWithdrawals.ClosesStartUsedForTests = used;
+                await ValidThenApply(at, Cancel(Signers[0], uid, request.Hash), report);
+                row = Row(request, uid);
+                Assert.Equal(VaultWithdrawalState.Waiting, row.State);
+                Assert.Equal(at, row.CancelRequestedAtVfxHeight);
+                Assert.Equal(used, BtcWithdrawals.ClosesUsedForTests);
+                Assert.Equal(before, await SpendableOf(uid, Signers[0]));
+
+                BtcWithdrawals.ClosesStartUsedForTests = null;
+                await Apply(Next(retry: false));
+                Assert.Equal(VaultWithdrawalState.Cancelled, Row(request, uid).State);
+                Assert.Equal(before + 0.00015M, await SpendableOf(uid, Signers[0]));
+            }
+            finally
+            {
+                (Globals.SignedPaymentSettlesHeight, BtcWithdrawals.ClosesStartUsedForTests) = prior;
                 RestoreBudgetHeights(budget);
             }
         }
