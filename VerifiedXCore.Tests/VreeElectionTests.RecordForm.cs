@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Newtonsoft.Json;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -160,6 +161,51 @@ namespace VerifiedXCore.Tests
             CasterMembershipStore.FollowChain(new List<CasterMembershipRecord> { _head, honest }, H + 4);
 
             Assert.Equal((HeadSeq + 1, honest.RecordHash), (CasterMembershipStore.GetCurrent()!.RecordSeq, CasterMembershipStore.GetCurrent()!.RecordHash));
+        }
+
+        /// <summary>
+        /// Two elections in one go, both on this node's blocks: each is judged against the members of the record before it, and keeps the
+        /// signatures on its block, whichever way the records come in. The newest record is the newest stored one afterwards.
+        /// </summary>
+        [Theory]
+        [InlineData("a pull")]
+        [InlineData("another history")]
+        [InlineData("the chain")]
+        public void TwoElectionsInOneGo_AreEachKeptWithTheSignaturesOnTheirBlock(string from)
+        {
+            static CasterMembershipRecord Copied(CasterMembershipRecord r, int others)
+            {
+                var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(r))!;
+                copy.Signatures.InsertRange(0, Enumerable.Range(0, others).Select(i => new RecordSignature { SignerAddress = $"xOther{i}", Signature = r.Signatures[0].Signature }));
+                return copy;
+            }
+            var first = Ratified(0);
+            Store(first);
+            _blocks[H + 1] = new Block { Height = H + 1, Hash = VrfSeed.BlockHashAt(H + 1), PrevHash = VrfSeed.BlockHashAt(H), MembershipRecord = Copied(first, 0) };
+            StallAt(H + 20, 400);
+            var second = Ratified(0);
+            Assert.Equal(first.RecordHash, second.PrevRecordHash);
+            _blocks[H + 21] = new Block { Height = H + 21, Hash = VrfSeed.BlockHashAt(H + 21), PrevHash = VrfSeed.BlockHashAt(H + 20), MembershipRecord = Copied(second, 0) };
+            StallAt(H + 30, 5);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(first.RecordSeq);
+            CasterMembershipStore.InvalidateCache();
+            VreeElection.ClearCachesForTests();
+            var (a, b) = (Copied(first, 300), Copied(second, 300));
+
+            if (from == "a pull") CasterMembershipStore.TryAppendChain(new List<CasterMembershipRecord> { a, b }, out _);
+            else
+            {
+                var other = Signed(Ordinary(HeadSeq + 1, 600, _head.RecordHash, _committee.Take(4), "Demotion"), _committee.Take(3));
+                Store(other);
+                var all = new List<CasterMembershipRecord> { _head, a, b };
+                if (from == "the chain") CasterMembershipStore.FollowChain(all, H + 31);
+                else Assert.True(CasterMembershipStore.ReplaceHistory(all, HeadSeq + 1, other.RecordHash, Globals.LastBlock.Height, Globals.LastBlock.Hash, out var why), why);
+            }
+
+            var kept = CasterMembershipStore.GetSince(_head.RecordSeq);
+            foreach (var (honest, stored) in new[] { first, second }.Zip(kept))
+                Assert.Equal((honest.RecordHash, string.Join(",", honest.Signatures.Select(s => s.SignerAddress + s.Signature))), (stored.RecordHash, string.Join(",", stored.Signatures.Select(s => s.SignerAddress + s.Signature))));
+            Assert.Equal((2, second.RecordHash), (kept.Count, CasterMembershipStore.GetCurrent()!.RecordHash));
         }
     }
 }

@@ -1300,7 +1300,12 @@ namespace VerifiedXCore.Services
             try
             {
                 if (!(Globals.LastBlock?.Height >= c.EffectiveFromHeight) || BlockAt(c.EffectiveFromHeight) is not { } block || CopyOn(block, c) is not { } own || SameSignatures(own, c)) return c;
-                return bySeq(c.RecordSeq - 1) is { } prev && ContentRefusal(EpochFor(prev, c, bySeq), prev, own) == null ? MembershipRecordForm.Copy(c, own.Signatures) : c;
+                if (bySeq(c.RecordSeq - 1) is not { } prev) return c;
+                // An emergency election replaces the members of the record before it. The store's newest record is not asked for them: the records are being written.
+                var epoch = c.ChangeType == EmergencyElectionChangeType
+                    ? EpochForStall(c.EffectiveFromHeight - 1, c.EpochHash, prev.Casters.Select(m => m.Address).ToHashSet(StringComparer.Ordinal))
+                    : EpochFor(prev, c, bySeq);
+                return ContentRefusal(epoch, prev, own) == null ? MembershipRecordForm.Copy(c, own.Signatures) : c;
             }
             catch (Exception ex)
             {
