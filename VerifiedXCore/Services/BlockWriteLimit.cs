@@ -389,6 +389,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>The most text a small call carries: a transfer of a token or of one vault's vBTC does, one over many vaults or of contract code does not.</summary>
         internal const int SmallCall = 500;
+        /// <summary>... and the most units it counts for: a contract's Transfer() does. A payment to an account of many tokens counts for more, and is told by its units when its turn comes (<see cref="Take"/>).</summary>
+        internal const int UnitsOfASmallCall = 12;
 
         internal static Share ShareOf(Transaction tx) =>
             MempoolSizeUtility.ReserveCallOf(tx) == "Recover()" ? Share.Recovery
@@ -453,16 +455,19 @@ namespace VerifiedXCore.Services
             var before = taken.Count;
             var next = new Dictionary<string, int>(StringComparer.Ordinal); // how many of a sender's are taken: only the one after them can be
             var left = room;
+            var aside = new List<(Transaction Tx, string Sender, int Place, int At)>();
 
             // Up to `most` units of a share's, in turn, and its first one even past that where the block has the room: one of
             // more units than its share would wait for good.
-            void TakeOf(Share share, long most)
+            void TakeOf(Share share, long most, bool smallOnly = false)
             {
                 var (spent, passedOver) = (0L, 0);
-                foreach (var (tx, sender, place) in waiting[(int)share])
+                foreach (var (tx, sender, place, at) in waiting[(int)share])
                 {
                     if (next.GetValueOrDefault(sender) != place) continue;
                     var units = unitsOf(tx);
+                    // As many as a block may carry are looked past at most: each is counted from the rows it writes.
+                    if (smallOnly && units > UnitsOfASmallCall && aside.Count < Globals.MaxTransactionsPerBlock) { aside.Add((tx, sender, place, at)); continue; }
                     if (units <= left && (spent + units <= most || spent == 0))
                     {
                         taken.Add(tx);
@@ -473,7 +478,8 @@ namespace VerifiedXCore.Services
                 }
             }
             foreach (var kept in Kept) TakeOf(kept, room / 4);
-            TakeOf(Share.Small, left / 2);
+            TakeOf(Share.Small, left / 2, smallOnly: true);
+            waiting[(int)Share.Other] = waiting[(int)Share.Other].Concat(aside).OrderBy(w => w.At).ToList(); // short, but dear: in turn with the dear ones
             TakeOf(Share.Other, left);
             TakeOf(Share.Small, left);
             foreach (var kept in Kept) TakeOf(kept, left);
@@ -484,11 +490,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Each share's transactions in the order they are taken: one of every sender's after the other, the senders in an order drawn
-        /// for the height, a sender's own in nonce order, each with its place among them. A few that a sender sent before one
+        /// for the height, a sender's own in nonce order, each with its place among them and where it is in the order of all. A few that a sender sent before one
         /// of an earlier share, or before a sign of life, go with it (<see cref="BlockWithdrawalCap.GoAlong"/>); one with more before
         /// it waits with them.
         /// </summary>
-        private static List<(Transaction Tx, string Sender, int Place)>[] InTurn(List<Transaction> given, long height)
+        private static List<(Transaction Tx, string Sender, int Place, int At)>[] InTurn(List<Transaction> given, long height)
         {
             var inTurn = new List<(Transaction Tx, string Sender, Share Share, int Place, string Turn)>(given.Count);
             foreach (var own in given.GroupBy(t => LedgerIntegrityRules.ProposalCutSender(t) ?? "\u001f" + t.Hash, StringComparer.Ordinal))
@@ -511,8 +517,8 @@ namespace VerifiedXCore.Services
                     if (!IsNetworkMade(sent[i])) inTurn.Add((sent[i], own.Key, with[i], place++, turn));
                 }
             }
-            var ordered = inTurn.OrderBy(t => t.Place).ThenBy(t => t.Turn, StringComparer.Ordinal).ToList();
-            return Enum.GetValues<Share>().Select(share => ordered.Where(t => t.Share == share).Select(t => (t.Tx, t.Sender, t.Place)).ToList()).ToArray();
+            var ordered = inTurn.OrderBy(t => t.Place).ThenBy(t => t.Turn, StringComparer.Ordinal).Select((t, at) => (t.Tx, t.Sender, t.Place, At: at, t.Share)).ToList();
+            return Enum.GetValues<Share>().Select(share => ordered.Where(t => t.Share == share).Select(t => (t.Tx, t.Sender, t.Place, t.At)).ToList()).ToArray();
         }
 
         /// <summary><paramref name="given"/> without those that were not <paramref name="taken"/>, nor what their senders sent after them.</summary>
