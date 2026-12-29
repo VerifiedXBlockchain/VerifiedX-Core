@@ -187,6 +187,79 @@ namespace VerifiedXCore.Tests
             Assert.Equal(-1.0M, Held(_reserve.Address));
         }
 
+        /// <summary>
+        /// A delayed vBTC transfer falls due while this node is out of memory for a moment: the row was marked as called back here, for good, and
+        /// moved the vBTC on every other node. Nothing is written for it now: it stays pending, and the state is marked as one that lacks a write.
+        /// </summary>
+        [Theory]
+        [InlineData(1)] // the contract
+        [InlineData(2)] // the amount
+        public async Task ADelayedVbtcTransfer_DueWhileThisNodeIsOutOfMemory_IsNotCalledBack(int read)
+        {
+            var send = SendVbtc(_recipient.Address, 1.0M, 30);
+            await Mine(0, send);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+
+            Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(StateData.UpdateTreiFromReserve), () => Mine(31), only: read));
+
+            Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(send));
+            Assert.Equal((0M, 0M), (Held(_recipient.Address), Held(_reserve.Address)));
+            Assert.True(StateTreiStatusService.NeedsRepair());
+
+            // One whose text does not read is still called back, on every node alike.
+            var row = ReserveTransactions.GetTransactions(send.Hash)!;
+            row.Data = "no transfer";
+            ReserveTransactions.GetReserveTransactionsDb()!.UpdateSafe(row);
+            await Mine(32);
+            Assert.Equal(ReserveTransactionStatus.CalledBack, StatusOf(send));
+        }
+
+        /// <summary>
+        /// Nor does a block count as applied when this node had no memory to read what one of its transactions calls: the transfer of the vault was
+        /// left out, and the block taken as applied in full.
+        /// </summary>
+        [Fact]
+        public async Task ABlockAppliedWhileThisNodeIsOutOfMemory_DoesNotCountAsAppliedInFull()
+        {
+            var transfer = FromOrdinary(TransactionType.TKNZ_TX, _firstBuyer.Address, new[] { new { Function = "Transfer()", ContractUID = _vault, ToAddress = _firstBuyer.Address, Data = Vault.ContractData, MD5List = "NA" } });
+            var block = new Block { Height = _height + 1, Hash = "short", StateRoot = "short", Timestamp = _now, Transactions = new List<Transaction> { transfer } };
+
+            var applied = true;
+            Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(StateData.UpdateTreis), async () => applied = await StateData.UpdateTreis(block), only: 1));
+
+            Assert.False(applied);
+            Assert.Equal(_later.Address, Vault.OwnerAddress);
+        }
+
+        /// <summary>A vault's re-key read without memory was passed over, and its vault kept its old key on this node alone with nothing said of it.</summary>
+        [Fact]
+        public async Task ARekeyAppliedWhileThisNodeIsOutOfMemory_DoesNotCountAsAppliedInFull()
+        {
+            Block Rekeyed(int n) => new() { Height = _height + n, Hash = $"rekey{n}", StateRoot = $"rekey{n}", Timestamp = _now, Transactions = new List<Transaction>
+            {
+                new() { Hash = $"rekey-tx{n}", FromAddress = _later.Address, ToAddress = _later.Address, Timestamp = _now, TransactionType = TransactionType.VBTC_V2_VAULT_REKEY, Data = "{}" },
+            } };
+            Assert.True(await StateData.UpdateTreis(Rekeyed(1)));
+
+            var applied = true;
+            Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(VerifiedXCore.Bitcoin.Attestation.BtcRekey.TryParse), async () => applied = await StateData.UpdateTreis(Rekeyed(2)), only: 1));
+
+            Assert.False(applied);
+        }
+
+        /// <summary>A transfer of the vault by an ordinary owner of it, which takes effect at once.</summary>
+        private Transaction FromOrdinary(TransactionType type, string to, object data)
+        {
+            var vault = Vault;
+            vault.OwnerAddress = _later.Address;
+            SmartContractStateTrei.UpdateSmartContract(vault);
+            var tx = new Transaction { Timestamp = _now, FromAddress = _later.Address, ToAddress = to, Nonce = 0, TransactionType = type, Data = JsonConvert.SerializeObject(data) };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, _later.Key, _later.Pub);
+            return tx;
+        }
+
         [Fact]
         public async Task ADelayedVbtcTransfer_IsNotApplied_OnceItsSenderNoLongerOwnsTheVault()
         {

@@ -2624,7 +2624,7 @@ namespace VerifiedXCore.Data
                 var call = ContractSiblingTypes.Contains(tx.TransactionType) && !string.IsNullOrWhiteSpace(function);
                 return moves || call ? ($"{tx.FromAddress}|{(string?)scInfo.Item5[0]["ContractUID"]}", moves, call) : (null, false, false);
             }
-            catch (Exception) { return (null, false, false); } // the closing pass drops it
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return (null, false, false); } // the closing pass drops it
         }
 
         /// <summary>

@@ -113,7 +113,7 @@ namespace VerifiedXCore.Services
                 return false;
             try
             {
-                var data = Newtonsoft.Json.Linq.JObject.Parse(tx.Data);
+                var data = VerifiedXCore.Utilities.TextReads.ObjectParse(tx.Data);
                 return (string?)data["Function"] == r.Function && (r.CalledBackHash == null || (string?)data["Hash"] == r.CalledBackHash);
             }
             catch { return false; }

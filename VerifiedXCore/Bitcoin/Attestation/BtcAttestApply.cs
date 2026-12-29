@@ -174,7 +174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 string scriptHex;
                 try { scriptHex = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(address.Trim(), FrostDkgAttestation.ConsensusNetwork).ScriptPubKey.ToHex().ToLowerInvariant(); }
-                catch
+                catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) // passed on below: the vault would go unwatched here
                 {
                     ErrorLogUtility.LogError($"Vault {scUID} carries a deposit address that is not valid on this network ({address}); it is not watched.", "BtcAttestApply.RegisterVaultIfAny()");
                     return;

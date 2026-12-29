@@ -86,11 +86,14 @@ namespace VerifiedXCore.Utilities
             // A row of the pool's report is in its facts, read once from its text; the signers' credit is read from the state.
             // The facts' report is held for every proposal (and the operator's API beside it): Hash() sets its signatures aside
             // while it hashes, so a copy is hashed.
-            var report = Data.CandidateFacts.Known(tx) is { } facts ? facts.StalledReport?.Copy()
-                : VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var read, out _) ? read : null;
-            if (report == null) return (0, "");
-            try { return (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.FreshSignerCount(report, height), report.Hash()); }
-            catch (Exception) { return (0, report.Hash()); }
+            VerifiedXCore.Bitcoin.Attestation.BtcReport? report = null;
+            try
+            {
+                report = Data.CandidateFacts.Known(tx) is { } facts ? facts.StalledReport?.Copy()
+                    : VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var read, out _) ? read : null;
+                return report == null ? (0, "") : (VerifiedXCore.Bitcoin.Attestation.BtcReportOutage.FreshSignerCount(report, height), report.Hash());
+            }
+            catch (Exception) { return (0, report?.Hash() ?? ""); }
         }
 
         /// <summary>The calls <see cref="ReserveCallOf"/> tells apart, read once from each reserve transaction.</summary>
