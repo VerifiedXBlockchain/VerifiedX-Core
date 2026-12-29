@@ -142,7 +142,7 @@ namespace VerifiedXCore.Data
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
                 // The sender became a validator since: what it sends may no longer touch the bonded stake.
-                if (ValidatorBond.SpendRefusal(tx, _height) is { } bonded)
+                if (ValidatorBond.SpendRefusal(tx, _height, facts.Debits) is { } bonded)
                     return bonded;
                 // (The full check asks a voter's balance except while this node downloads blocks.)
                 if (tx.TransactionType == TransactionType.VOTE && facts.Dispatched.Function == "TopicVote()"
@@ -180,7 +180,7 @@ namespace VerifiedXCore.Data
             // A reserve has one vBTC transfer of a vault on its way at a time; another was mined since this one came.
             if (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER && tx.FromAddress?.StartsWith("xRBX") == true
                 && facts.Dispatched is (not Bitcoin.Services.VBTCService.MultiTransferFunction, { Length: > 0 } sent)
-                && ReserveTransactions.GetPendingVBTCTransferTotal(tx.FromAddress, sent, tx.Hash) > 0)
+                && TransfersOnTheirWay(tx.FromAddress).Any(x => x.Uid == sent && x.Hash != tx.Hash))
                 return "a transfer of the reserve from this vault is already on its way";
             if (facts.Completion is { Vault: { Length: > 0 } vault, Hash: { Length: > 0 } hash })
             {
@@ -461,6 +461,14 @@ namespace VerifiedXCore.Data
         private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HashSet<string> Used, int Purchases, List<string> Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _codes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<(string Hash, string? Uid, decimal Amount)>> _onTheirWay = new(StringComparer.Ordinal);
+
+        /// <summary>The reserve's vBTC transfers that have not settled, read once a proposal however many more of its transfers wait.</summary>
+        private List<(string Hash, string? Uid, decimal Amount)> TransfersOnTheirWay(string reserve)
+        {
+            if (!_onTheirWay.TryGetValue(reserve, out var transfers)) _onTheirWay[reserve] = transfers = ReserveTransactions.PendingVBTCTransfers(reserve);
+            return transfers;
+        }
 
         /// <summary>
         /// Why the full check refuses <paramref name="tx"/> for the stored code of the contract it names, where an earlier read of that code

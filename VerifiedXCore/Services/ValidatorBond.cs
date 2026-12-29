@@ -816,14 +816,14 @@ namespace VerifiedXCore.Services
         /// Why a transaction mined at <paramref name="height"/> is refused because it would take a bonded validator's
         /// balance below its stake; null when it is not. The VFX a transaction takes from its sender is read the way
         /// its apply takes it (<see cref="SameBlockDebitGuard.GetDebits"/>), so a sale's inner payments and a shield
-        /// count like a plain send.
+        /// count like a plain send. <paramref name="debits"/>: those of <paramref name="tx"/>, where the caller has read them already.
         /// </summary>
-        public static string? SpendRefusal(Transaction tx, long height)
+        public static string? SpendRefusal(Transaction tx, long height, IEnumerable<(SameBlockDebitGuard.DebitKey Key, decimal Amount)>? debits = null)
         {
             if (tx == null || !TransactionRulesActive(height) || string.IsNullOrEmpty(tx.FromAddress)) return null;
             var row = Row(tx.FromAddress);
             if (!Holds(row, height)) return null;
-            var spend = SameBlockDebitGuard.GetDebits(tx, height).Where(d => d.Key.Kind == SameBlockDebitGuard.LedgerKind.Native).Sum(d => d.Amount);
+            var spend = (debits ?? SameBlockDebitGuard.GetDebits(tx, height)).Where(d => d.Key.Kind == SameBlockDebitGuard.LedgerKind.Native).Sum(d => d.Amount);
             if (spend <= 0M) return null;
             var account = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
             if (account == null || account.Balance - Stake >= spend) return null;
