@@ -1146,15 +1146,18 @@ namespace VerifiedXCore.Models
                     tx.TransactionRating = rating;
                 }
                 // Every peer refuses one rated F: it is neither kept nor reported as sent.
+                string NotSent(string otherwise) => $"The CallBack() was not sent. {TransactionRatingService.SecondCallBackRefusal(tx) ?? otherwise}";
                 if (tx.TransactionRating == TransactionRating.F)
-                    return (null, $"The CallBack() was not sent. {TransactionRatingService.SecondCallBackRefusal(tx) ?? "It was rated F."}");
+                    return (null, NotSent("It was rated F."));
 
                 var result = await TransactionValidatorService.VerifyTX(tx);
                 if (result.Item1 == true)
                 {
                     tx.TransactionStatus = TransactionStatus.Pending;
 
-                    await WalletService.SendReserveTransaction(tx, account);
+                    // Of two made at the same moment both were rated with neither waiting: the mempool takes one of them.
+                    if (!await WalletService.SendReserveTransaction(tx, account, onlyIfPooled: true))
+                        return (null, NotSent("This node's mempool did not take it."));
 
                     return (tx, "");
                 }

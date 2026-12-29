@@ -479,11 +479,12 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        /// <param name="onlyIfPooled">One this node's mempool does not take is neither recorded nor sent, and the answer is false.</param>
+        public static async Task<bool> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false, bool onlyIfPooled = false)
         {
+            if (!await TransactionData.AddToPool(txRequest) && onlyIfPooled) return false;
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
                 {
@@ -497,7 +498,6 @@ namespace VerifiedXCore.Services
             }
             else
             {
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 if(txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
                 {
@@ -509,6 +509,7 @@ namespace VerifiedXCore.Services
                 }
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
+            return true;
         }
     }
 }
