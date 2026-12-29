@@ -1448,6 +1448,17 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // Trust a missing status only when a populated account table was actually read.
+        private static long AccountsAtStart()
+        {
+            try { return StateData.GetAccountStateTrei().Count(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[STARTUP] Account count unavailable, trying a snapshot instead: {ex.Message}", "StartupService.DownloadBlocksOnStart");
+                return 0;
+            }
+        }
+
         // Startup gets one chance to restore. A long validation can still be applying a
         // stored block, so keep the interlock across every wait and the restore itself.
         private static async Task<(long Target, bool Restored)?> RestoreAtStartAsync()
@@ -1472,7 +1483,7 @@ namespace VerifiedXCore.Services
                 var status = StateTreiStatusService.GetStatus();
                 var target = BlockchainData.GetLastBlock()?.Height;
                 if (target == null || status?.IsSynced == true || status?.SlashDigestOutvoted != null) return null;
-                if (status == null && StateData.GetAccountStateTrei().Count() > 0) return null;
+                if (status == null && AccountsAtStart() > 0) return null;
 
                 var reason = status == null
                     ? "no StateTreiStatus record found and state trie is EMPTY (wiped or never built)"
@@ -1589,8 +1600,7 @@ namespace VerifiedXCore.Services
                             bool trustedExistingState = false;
                             if (treiStatus == null)
                             {
-                                long stateRecordCount = 0;
-                                try { stateRecordCount = StateData.GetAccountStateTrei().Count(); } catch { }
+                                var stateRecordCount = AccountsAtStart();
 
                                 if (stateRecordCount > 0)
                                 {
