@@ -96,9 +96,10 @@ namespace VerifiedXCore.Tests
         [InlineData(false, false)]
         [InlineData(true, false)]
         [InlineData(false, true)]
-        public async Task ASecondVoteOrTopicOfTheSenderWaitsOnlyIfValidOnItsOwn(bool creating, bool closeSecondTopic)
+        [InlineData(true, true)]
+        public async Task ASecondVoteOrTopicOfTheSenderWaitsOnlyIfValidOnItsOwn(bool creating, bool refusedOnItsOwn)
         {
-            var prior = (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight);
+            var prior = (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight, Globals.ValidatorBondHeight);
             try
             {
                 ClockStandsStill();
@@ -129,7 +130,7 @@ namespace VerifiedXCore.Tests
                 }
                 var first = Row(0);
                 var second = Row(1);
-                if (!closeSecondTopic)
+                if (!refusedOnItsOwn)
                 {
                     await SecondWaitsForAnotherProposal(first, second);
                     return;
@@ -137,24 +138,38 @@ namespace VerifiedXCore.Tests
 
                 Assert.True(await PeerTakes(first));
                 Assert.True(await PeerTakes(second));
-                // End voting after the quick checks. Its sibling cannot keep a closed vote waiting.
-                var topic = TopicTrei.GetSpecificTopic(secondUid)!;
-                var ended = false;
+                // Change state after the quick checks. Neither a closed vote nor a topic that
+                // would spend the validator's bond can wait just because it has a sibling.
+                var changed = false;
                 TransactionData.FullCheckingForTests = tx =>
                 {
                     if (tx.Hash != second.Hash) return;
-                    topic.VotingEndDate = DateTime.UtcNow.AddDays(-1);
-                    ended = TopicTrei.UpdateTopic(topic);
+                    if (creating)
+                    {
+                        Globals.ValidatorBondHeight = 1;
+                        var account = StateData.GetSpecificAccountStateTrei(sender.Address)!;
+                        account.Balance = ValidatorService.ValidatorRequiredAmount();
+                        StateData.GetAccountStateTrei().Update(account);
+                        DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection)
+                            .Upsert(new ValidatorBondRow { Address = sender.Address, BondedAtHeight = 1, FundedSinceHeight = 1 });
+                        changed = ValidatorBond.SpendRefusal(tx, Tip + 1) != null;
+                    }
+                    else
+                    {
+                        var topic = TopicTrei.GetSpecificTopic(secondUid)!;
+                        topic.VotingEndDate = DateTime.UtcNow.AddDays(-1);
+                        changed = TopicTrei.UpdateTopic(topic);
+                    }
                 };
                 var proposal = await TransactionData.ProcessTxPool();
                 Assert.Contains(proposal, x => x.Hash == first.Hash);
                 Assert.DoesNotContain(proposal, x => x.Hash == second.Hash);
-                Assert.True(ended);
+                Assert.True(changed);
                 Assert.False(InPool(second));
             }
             finally
             {
-                (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight) = prior;
+                (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight, Globals.ValidatorBondHeight) = prior;
                 RestoreLanes();
             }
         }

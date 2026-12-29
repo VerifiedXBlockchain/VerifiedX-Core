@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
         [InlineData(TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)]
         [InlineData(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC)]
         [InlineData(TransactionType.VBTC_V2_BTC_REPORT)]
+        [InlineData(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK)]
         public async Task SenderRoom_NoDebitNeedsNoWaitingSumButAReplayStillFails(TransactionType type)
         {
             WaitingForSender(150, kind: TransactionType.TX);

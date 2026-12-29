@@ -2193,8 +2193,11 @@ namespace VerifiedXCore.Data
                                     // Judged beside its sender's transactions this proposal took already, not beside those that
                                     // only wait: the first in the lane's order goes in, and the next waits if both do not fit.
                                     // What the senders hold is read once for the pass (held).
+                                    // A sibling already has to wait. Check it alone so a combined overspend
+                                    // cannot mask its own refusal (for example, a validator's bonded stake).
                                     var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true,
-                                        takenBeside: approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
+                                        takenBeside: siblingTaken ? Array.Empty<Transaction>() :
+                                            approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
                                     // Spending more than the balance beside what the proposal took of its sender (not a replay, nor
                                     // one a block already carries): it is not invalid, and waits for a later proposal, where it is
@@ -2686,7 +2689,7 @@ namespace VerifiedXCore.Data
         // Waiting amounts matter only when this transaction can add a charge. Keep the checks for
         // ledger debits encoded in Data and calls that cannot share a contract with a waiting move.
         private static bool NeedsWaitingSum(Transaction tx) =>
-            tx.Amount != 0M || tx.Fee != 0M || SameBlockDebitGuard.JudgingReadsData(tx.TransactionType) || MayStepContract(tx.TransactionType);
+            tx.Amount != 0M || tx.Fee != 0M || SameBlockDebitGuard.DebitsReadData(tx.TransactionType) || MayStepContract(tx.TransactionType);
 
         /// <summary>
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
