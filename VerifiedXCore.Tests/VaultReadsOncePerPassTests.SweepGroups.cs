@@ -51,10 +51,12 @@ namespace VerifiedXCore.Tests
                 void Check(int expectedReads)
                 {
                     counts.Reset();
-                    Assert.Equal(Fee(single) + Fee(multiple.ToArray()), BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
+                    var actual = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
+                    Assert.Equal(Fee(single) + Fee(multiple.ToArray()), actual);
                     Assert.Equal(expectedReads, counts.Documents(BtcAttestStore.Coins));
                     Assert.Equal(0, counts.OverlappingQueries);
                     Assert.Equal(0, counts.OpenReaders);
+                    Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(vault.Uid, null, Tip + 1, useTotals: false), actual);
                 }
                 Check(0);
                 Put(second, 2_086);
