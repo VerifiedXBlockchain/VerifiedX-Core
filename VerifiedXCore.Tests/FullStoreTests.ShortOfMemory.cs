@@ -40,20 +40,24 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Nor does a rule pass a sale whose entries this node had no memory to turn into transactions, its text read by then: the block is left
-        /// for later here, where the other nodes refuse it.
+        /// Nor does a rule pass a sale's entries or a token's vote topic this node had no memory to turn into objects, the text read by then: the
+        /// block is left for later here, where the other nodes refuse it.
         /// </summary>
-        [Fact]
-        public async Task ASalesEntries_NotReadForWantOfMemory_PassNoBlock()
+        [Theory]
+        [InlineData(nameof(LedgerIntegrityRules.SaleEntriesNonNegative))]
+        [InlineData(nameof(LedgerIntegrityRules.TokenDocumentLimits))]
+        public async Task WhatARuleReads_NotReadForWantOfMemory_PassesNoBlock(string rule)
         {
             await Start();
             var block = MintBlock(7);
             var counted = BlockValidatorService.ConsecutiveTxFailures;
             var sale = new Transaction { TransactionType = TransactionType.NFT_SALE, Data = JObject.FromObject(new { Function = "Sale_Complete()", Transactions = new[] { new { Amount = -1M } } }).ToString() };
-            Assert.NotNull(LedgerIntegrityRules.SaleEntriesNonNegative(sale, null));
-            BlockValidatorService.BlockGuardForTests = _ => LedgerIntegrityRules.SaleEntriesNonNegative(sale, null);
+            var topic = new Transaction { TransactionType = TransactionType.FTKN_TX, Data = JObject.FromObject(new { Function = "TokenVoteTopicCreate()", TokenVoteTopic = new { TopicName = new string('n', LedgerIntegrityRules.MaxTopicNameLength + 1) } }).ToString() };
+            string? Refusal() => rule == nameof(LedgerIntegrityRules.SaleEntriesNonNegative) ? LedgerIntegrityRules.SaleEntriesNonNegative(sale, null) : LedgerIntegrityRules.TokenDocumentLimits(topic, Globals.PathAuditRulesHeight);
+            Assert.NotNull(Refusal());
+            BlockValidatorService.BlockGuardForTests = _ => Refusal();
             var taken = true;
-            try { Assert.True(await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(LedgerIntegrityRules.SaleEntriesNonNegative), async () => taken = await Judge(block, forTask: false)) > 0); }
+            try { Assert.True(await RawSendWaitingOverspendTests.OutOfMemoryIn(rule, async () => taken = await Judge(block, forTask: false)) > 0); }
             finally { BlockValidatorService.BlockGuardForTests = null; }
             Assert.False(taken);
             NobodyIsBlamed(block, counted);

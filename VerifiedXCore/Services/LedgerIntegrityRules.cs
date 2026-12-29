@@ -312,7 +312,7 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
             // Each field on its own: one that cannot be read (a typed object given as a string) left the rest unchecked
             // when the whole switch shared one catch (fifth review, round 28).
-            static string? Read(Func<string?> field) { try { return field(); } catch { return null; } }
+            static string? Read(Func<string?> field) { try { return field(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } }
             // An object or a list where a text belongs is not plain ASCII from its first line break on, which comes
             // before it is as long as the Data it was read from: no more of it is written out than that.
             var fieldChars = tx.Data.Length + 8;
@@ -430,7 +430,7 @@ namespace VerifiedXCore.Services
             JObject j;
             try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
             catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
-            static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
+            static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } }
             // An object or a list where a text belongs names no function, contract or address: it is written out no
             // further than the Data it was read from is long.
             var fieldChars = tx.Data.Length + 8;

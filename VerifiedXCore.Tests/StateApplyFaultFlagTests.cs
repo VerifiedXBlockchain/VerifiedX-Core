@@ -63,7 +63,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A block rule that answers for whatever fails as it reads a text notes a lack of memory first, also one met after the parse: the rule would
-        /// pass here what it refuses on every other node. Not where contract code runs: what that code takes is the same on every node.
+        /// pass here what it refuses on every other node. Not where contract code runs: what that code takes is the same on every node. This looks at
+        /// the catches of a try that names one of the three readers; one that reads through a helper is in the list of the test below.
         /// </summary>
         [Theory]
         [Trait("Category", "CodeRules")]
@@ -86,21 +87,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// These answer for whatever fails in more than the parse, and what is applied is left out by their answer: each such catch notes a lack of
-        /// memory first, so the block does not count as applied in full.
+        /// These answer for whatever fails in more than the parse, and a block is judged or applied by their answer: each such catch notes a lack of
+        /// memory first, so the block is not judged, or does not count as applied in full.
         /// </summary>
         [Theory]
         [Trait("Category", "CodeRules")]
-        [InlineData("BtcVaultKeys.S3CMove.cs", "MoveRequestOf", 1)]
-        [InlineData("BtcPaymentBooking.cs", "OneVaultRequest", 1)]
-        [InlineData("BtcMerkle.cs", "Check", 3)]
+        [InlineData("Bitcoin/Attestation/BtcVaultKeys.S3CMove.cs", "MoveRequestOf", 1)]
+        [InlineData("Bitcoin/Attestation/BtcPaymentBooking.cs", "OneVaultRequest", 1)]
+        [InlineData("Bitcoin/Attestation/BtcMerkle.cs", "Check", 3)]
+        [InlineData("Bitcoin/Attestation/BtcCanonicalWithdrawal.cs", "SignedVSize", 1)]
+        [InlineData("Services/LedgerIntegrityRules.cs", "IdentifiersArePlainAscii", 2)]
+        [InlineData("Services/LedgerIntegrityRules.cs", "TokenDocumentLimits", 2)]
+        [InlineData("Services/TransactionValidatorService.cs", "EntryLimitRefusal", 1)]
+        [InlineData("Services/TransactionValidatorService.cs", "TopicEndDateWrittenWithoutOffset", 1)]
         public void A_reader_that_answers_for_whatever_fails_notes_a_lack_of_memory(string file, string method, int catches)
         {
-            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", "Bitcoin", "Attestation", file)));
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", Path.Combine(file.Split('/')))));
             var found = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => m.Identifier.Text == method)
                 .SelectMany(m => m.DescendantNodes().OfType<CatchClauseSyntax>()).ToList();
             Assert.Equal(catches, found.Count);
-            Assert.All(found, c => Assert.Contains("StateData.IsOutOfMemory(ex);", c.Block.ToString()));
+            Assert.All(found, c => Assert.Contains("StateData.IsOutOfMemory(ex)", (c.Filter?.ToString() ?? "") + c.Block));
         }
     }
 }

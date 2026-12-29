@@ -5268,7 +5268,7 @@ namespace VerifiedXCore.Services
                         return written.VotingEndDate.Kind == DateTimeKind.Unspecified;
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return true;
         }
 
