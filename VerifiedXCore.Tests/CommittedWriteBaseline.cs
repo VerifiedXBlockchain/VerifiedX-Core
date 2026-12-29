@@ -55,6 +55,7 @@ namespace VerifiedXCore.Tests
             ["Services/BlockValidatorService.cs"] = 1,
             ["Services/CheckpointCommitment.cs"] = 1,
             ["Services/Finality.cs"] = 5,
+            ["Services/SeatRollCallService.cs"] = 1,
             ["Services/SlashDigest.cs"] = 2,
             ["Services/SlashingEvidence.Cap.cs"] = 3,
             ["Services/SlashingEvidence.Corrections.cs"] = 6,
@@ -65,7 +66,7 @@ namespace VerifiedXCore.Tests
             ["Services/ValidatorBond.cs"] = 3,
             ["Services/ValidatorSeats.cs"] = 2,
             ["Services/ValidatorService.cs"] = 10,
-            ["Services/WalletService.cs"] = 3,
+            ["Services/WalletService.cs"] = 2,
             ["Utilities/NFTAssetFileUtility.cs"] = 1,
             ["Utilities/StateAuditUtility.cs"] = 2,
         };

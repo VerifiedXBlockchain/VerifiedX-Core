@@ -132,8 +132,8 @@ namespace VerifiedXCore.Services
             CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
             if (StateData.TimesTakenBack == times) return taken || Failed(turn, tipHash);
             if (taken) return true;
-            await PutBackAsync(own);
-            Failed(turn); // not before its own blocks are back: from then on others may take back blocks here
+            try { await PutBackAsync(own); }
+            finally { Failed(turn); } // not before its own blocks are back: from then on others may take back blocks here
             return true;
         }
 
@@ -151,8 +151,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Takes this node's own blocks again, the lowest first. Not over a block with a ratified election that was valid on the elector's
-        /// branch: this node's own blocks carry none that outranks it, or it would not have gone there, so that block is where every
-        /// fork choice leads (VreeElection.CrossingRefusal). It stays there then, and the elected committee's blocks follow.
+        /// branch, when the lowest of this node's own blocks carries none that matches or outranks it: nodes on that block never leave it for
+        /// this branch (VreeElection.CrossingRefusal), so this one stays there, and the elected committee's blocks follow.
         /// </summary>
         private static async Task PutBackAsync(List<Block> own)
         {
