@@ -142,6 +142,12 @@ namespace VerifiedXCore.Bitcoin.Services
             public int Last;
             /// <summary>Which of all that were noticed was the last time it was put back to an earlier state. None: 0.</summary>
             public long PutBack;
+            /// <summary>
+            /// The last blocks it said that are below its highest one, each with the number of that time: nothing it said before is in blocks above. Without those that a later and lower one
+            /// stands for. The lowest and oldest is first.
+            /// </summary>
+            public readonly List<(long Time, int Height)> Lower = new();
+            public bool BackSince(long putBacks, int height) => PutBack > putBacks || Lower.Exists(l => l.Time > putBacks && l.Height < height);
             public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)> Withdrawals = new();
         }
         private static readonly ConcurrentDictionary<string, Blocks> _blocksOf = new(StringComparer.Ordinal);
@@ -365,26 +371,42 @@ namespace VerifiedXCore.Bitcoin.Services
                         foreach (var one in blocks.Withdrawals.Where(w => w.Value.Height > height
                                 || (w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Last || w.Value.Confirmations > 0))))
                             blocks.Withdrawals.TryRemove(one);
+                    if (height < blocks.Highest)
+                    {
+                        blocks.Lower.RemoveAll(l => l.Height >= height);
+                        blocks.Lower.Add((Interlocked.Increment(ref _putBacks), height));
+                        if (blocks.Lower.Count > MostLower)
+                        {
+                            blocks.Lower[1] = (blocks.Lower[1].Time, blocks.Lower[0].Height); // (one for both, that holds for all either does)
+                            blocks.Lower.RemoveAt(0);
+                        }
+                    }
                     (blocks.Highest, blocks.Last) = (Math.Max(blocks.Highest, height), height);
                     return true;
                 }
                 blocks.Withdrawals.Clear();
+                blocks.Lower.Clear();
                 (blocks.Highest, blocks.Last) = (height, height);
-                lock (_blocksOf)
-                {
-                    Volatile.Write(ref blocks.PutBack, _putBacks + 1); // (first: who reads the number from now on finds it there)
-                    Volatile.Write(ref _putBacks, _putBacks + 1);
-                }
+                blocks.PutBack = Interlocked.Increment(ref _putBacks); // (who reads the number from now on finds it there: the server is not looked at meanwhile)
                 return false;
             }
         }
 
+        private const int MostLower = 16;
         private static long _putBacks;
-        /// <summary>How often it was noticed by now that a server was put back to an earlier state. It tells before from after, which a clock that is set does not.</summary>
+        /// <summary>How often it was noticed by now that a server was put back to an earlier state, or said a last block below its highest one. It tells before from after, which a clock that is set does not.</summary>
         internal static long PutBacks => Volatile.Read(ref _putBacks);
 
-        /// <summary>Whether it was noticed that a server was put back since there were so many <see cref="PutBacks"/>. Then nothing it said until then goes with a balance it gives.</summary>
-        internal static bool PutBackSince(string server, long putBacks) => _blocksOf.GetValueOrDefault(server) is { } blocks && Volatile.Read(ref blocks.PutBack) > putBacks;
+        /// <summary>
+        /// Whether it was noticed that a server was put back since there were so many <see cref="PutBacks"/>, or to before a block it had. Then nothing it said until then, or nothing
+        /// of that block, goes with a balance it gives: it can have come up again on other blocks.
+        /// </summary>
+        /// <param name="height">The latest block that counts in what it said; 0 when none does.</param>
+        internal static bool PutBackSince(string server, long putBacks, int height = 0)
+        {
+            if (_blocksOf.GetValueOrDefault(server) is not { } blocks) return false;
+            lock (blocks) return blocks.BackSince(putBacks, height);
+        }
 
         /// <summary>
         /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since the look at the vault began. One that is deep keeps its
@@ -396,7 +418,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var blocks = _blocksOf.GetOrAdd(server, _ => new());
             lock (blocks)
             {
-                if (blocks.PutBack > putBacks) return;
+                if (blocks.BackSince(putBacks, height)) return;
                 if (height > blocks.Last) (blocks.Highest, blocks.Last) = (Math.Max(blocks.Highest, height), 0);
                 blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations, height), (_, known) =>
                     known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations, height));

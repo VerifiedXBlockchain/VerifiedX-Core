@@ -285,7 +285,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var asked = history.BalanceAsync(first, counts ? LookupAllowance.OfACheck(pass, depositAddress) : null);
                 var balance = await (share?.NotCounting(asked) ?? asked);
                 // In that of a server that was put back meanwhile are the coins again that count as gone.
-                var putBack = history.Of != null && balance.Server is { } server && CompletedWithdrawalConfirmation.PutBackSince(server, history.PutBacks) ? server : null;
+                var putBack = history.Of != null && balance.Server is { } server && CompletedWithdrawalConfirmation.PutBackSince(server, history.PutBacks, history.Of.GetValueOrDefault(server).Height) ? server : null;
                 if (putBack != null)
                     balance = DepositBalanceAnswer.NoAnswer();
                 if (anew && balance.Answered && pass?.Looks is { } looks)

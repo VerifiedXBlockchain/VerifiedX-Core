@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.ElectrumX;
 using VerifiedXCore.Bitcoin.Services;
@@ -151,6 +152,64 @@ namespace VerifiedXCore.Tests
                 await Probe(second);
                 Assert.Equal(confirmations > 0 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
             }
+        }
+
+        /// <summary>
+        /// It gives a history with the withdrawal in one of its last blocks, says a last block from before that one, and comes to its old height again on other blocks. That history
+        /// does not go with a balance from then: not when it was kept, and not in the look that has asked for it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 994)]
+        [InlineData(false, 994)]
+        [InlineData(true, 995)]
+        [InlineData(false, 995)]
+        public async Task AHistoryFromBeforeItWentBack_DoesNotGoWithALaterBalance(bool kept, int backTo)
+        {
+            var withdrawal = Withdrawal(10, 6);
+            Completed(withdrawal);
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); // (what it pays is known from now on)
+            using var second = new BitcoinServer(_server, 3, 90_000_000) { NoBalance = kept }; // (at 997, with the withdrawal in block 995)
+            Use(second);
+            await Probe(second);
+            HalfAMinuteLater();
+            if (kept)
+            {
+                Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault)); // its history is kept, and it gave no balance
+                await BackAndUp();
+            }
+            else
+                second.AfterAnswer = method => { if (method == "blockchain.scripthash.get_history") { second.AfterAnswer = null; BackAndUp().GetAwaiter().GetResult(); } };
+            Assert.Equal(backTo < 995 ? NotVerified : Left, await OwnerNeeds(backTo < 995 ? 0.95M : 0.9M, _vault));
+            Assert.Null(second.AfterAnswer);
+            Assert.Equal(kept && backTo < 995 ? 2 : 1, second.Histories); // one that still holds is not asked for again
+
+            Task BackAndUp()
+            {
+                SaidLastBlock(second.Settings.Label, backTo);
+                (second.NoBalance, second.Balance) = (false, backTo < 995 ? 100_000_000 : 90_000_000);
+                second.Confirm(withdrawal.Txid, backTo < 995 ? 0 : 3);
+                SaidLastBlock(second.Settings.Label, 997);
+                return Task.CompletedTask;
+            }
+        }
+
+        /// <summary>However often a server's last block goes up and down, little is kept of it, and it tells what was said before from what was said since.</summary>
+        [Fact]
+        public void WhatIsKeptOfAServerThatGoesUpAndDown_HasAnEnd()
+        {
+            const string server = "up and down";
+            var first = PutBacks;
+            for (var tip = 1_000; tip < 1_200; tip++)
+            {
+                Assert.True(SaidLastBlock(server, tip + 1));
+                var count = PutBacks;
+                Assert.True(SaidLastBlock(server, tip));
+                Assert.Equal((true, false, false), (PutBackSince(server, count, tip + 1), PutBackSince(server, count, tip), PutBackSince(server, PutBacks, tip + 1)));
+                Assert.Equal((true, false), (PutBackSince(server, first, 1_001), PutBackSince(server, first, 1_000)));
+            }
+            var blocks = ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!)[server]!;
+            Assert.InRange(((System.Collections.ICollection)blocks.GetType().GetField("Lower")!.GetValue(blocks)!).Count, 2, 16);
         }
 
         /// <summary>

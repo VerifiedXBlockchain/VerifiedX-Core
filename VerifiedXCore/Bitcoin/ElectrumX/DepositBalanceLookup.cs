@@ -36,6 +36,10 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>Not every server was asked, and none of those that were gave one: it is not known whether one does.</summary>
         public static readonly DepositHistory NoAnswer = new(string.Empty, DateTime.MinValue, null, new Dictionary<string, int>());
 
+        private int? _highest;
+        /// <summary>The latest block that has one of them; 0 when none does.</summary>
+        public int Highest => _highest ??= Heights.Values.Append(0).Max();
+
         private HashSet<ulong>? _short;
 
         /// <summary>Whether a transaction with this <see cref="Short"/> txid is in it.</summary>
@@ -200,7 +204,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (!bypassCache)
                 lock (_histories)
                     if (_histories.TryGetValue(address, out var kept) && IsRecent(kept.AtUtc) && candidates.Any(s => s.Label == kept.Server)
-                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.PutBacks))
+                        && !CompletedWithdrawalConfirmation.PutBackSince(kept.Server, kept.PutBacks, kept.Highest))
                         return kept;
 
             lock (_histories)
