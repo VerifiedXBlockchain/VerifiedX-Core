@@ -591,8 +591,24 @@ namespace VerifiedXCore.Bitcoin.Models
             SaveLocalFields(record, x => new VBTCContractV2 { LastValidatorActivityBlock = height });
         }
 
-        internal static void SaveCompanionTaken(VBTCContractV2 record) =>
-            SaveLocalFields(record, x => new VBTCContractV2 { TakenByAnotherVault = true });
+        /// <summary>
+        /// Marks a companion as another's, while the record still has the owner and the key it was compared with: one that was transferred since is
+        /// its new owner's to use. Whether it was marked.
+        /// </summary>
+        internal static bool SaveCompanionTaken(VBTCContractV2 record)
+        {
+            try
+            {
+                var (id, uid, owner, key) = (record.Id, record.SmartContractUID, record.OwnerAddress, record.FrostGroupPublicKey);
+                return UpdateFields(x => new VBTCContractV2 { TakenByAnotherVault = true },
+                    x => x.Id == id && x.SmartContractUID == uid && x.OwnerAddress == owner && x.FrostGroupPublicKey == key) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.SaveCompanionTaken()");
+                return false;
+            }
+        }
 
         internal static void SavePublicPackage(VBTCContractV2 record)
         {

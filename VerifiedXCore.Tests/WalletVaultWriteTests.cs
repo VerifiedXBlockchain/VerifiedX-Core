@@ -141,7 +141,8 @@ namespace VerifiedXCore.Tests
                     case "companion":
                         Transfer();
                         S3CAutoBridgeService.MarkTaken(read);
-                        Assert.True(ReadAfterWrite().TakenByAnotherVault);
+                        // It was judged by the owner before the transfer, so the new owner's record is not marked.
+                        Assert.False(ReadAfterWrite().TakenByAnotherVault);
                         break;
                     case "package":
                         FrostMPCService.CacheInitialPublicPackage(Vault, "public package");
