@@ -461,13 +461,18 @@ namespace VerifiedXCore.Tests
                             Assert.True(ok, why);
                         }
                     var checking = BtcAttestStore.EndKeyCallsForTests - ends;
+                    var checkedHistories = BtcAttestStore.ScriptRowsForVaultCallsForTests - histories;
                     ends = BtcAttestStore.EndKeyCallsForTests;
+                    histories = BtcAttestStore.ScriptRowsForVaultCallsForTests;
                     await Apply(height, bookings);
                     var applying = BtcAttestStore.EndKeyCallsForTests - ends;
-                    Console.WriteLine($"{retired} retired keys. End reads checking {checking}, applying {applying}");
-                    Assert.InRange(checking, 1, 5);
-                    Assert.InRange(applying, 1, 5);
-                    Assert.Equal(histories, BtcAttestStore.ScriptRowsForVaultCallsForTests);
+                    var appliedHistories = BtcAttestStore.ScriptRowsForVaultCallsForTests - histories;
+                    Console.WriteLine($"{retired} retired keys. Current key reads checking {checking}, applying {applying}. Histories checking {checkedHistories}, applying {appliedHistories}.");
+                    Assert.Equal(1L, checking);
+                    Assert.Equal(1L, applying);
+                    // Matching the held withdrawal needs the vault's own scripts once in each pass.
+                    Assert.Equal(1L, checkedHistories);
+                    Assert.Equal(1L, appliedHistories);
                 }
                 Console.WriteLine($"100 bookings alongside {count} holds: {counts.Queries(BtcAttestStore.Payments)} queries, {counts.Documents(BtcAttestStore.Payments)} rows, {counts.OverlappingQueries} overlaps, {timer.ElapsedMilliseconds} ms");
                 Assert.Equal(0, counts.OverlappingQueries);
