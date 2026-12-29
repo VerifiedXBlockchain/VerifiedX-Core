@@ -202,6 +202,7 @@ namespace VerifiedXCore
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
             Globals.CheckpointFoldHeight = Globals.IsTestNet ? Globals.CheckpointFoldTestnetHeight : Globals.CheckpointFoldHeight;
             Globals.WithdrawalMatchBudgetHeight = Globals.IsTestNet ? Globals.WithdrawalMatchBudgetTestnetHeight : Globals.WithdrawalMatchBudgetHeight;
+            Globals.CoinWaitsCountedHeight = Globals.IsTestNet ? Globals.CoinWaitsCountedTestnetHeight : Globals.CoinWaitsCountedHeight;
             Globals.ContractSendsPerReadHeight = Globals.IsTestNet ? Globals.ContractSendsPerReadTestnetHeight : Globals.ContractSendsPerReadHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
@@ -359,6 +360,7 @@ namespace VerifiedXCore
             // Matching counts for the block's budget, and large vaults are matched in passes, only once there is a budget and coins are
             // read in value order: on any network.
             Globals.WithdrawalMatchBudgetHeight = Math.Max(Globals.WithdrawalMatchBudgetHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
+            Globals.CoinWaitsCountedHeight = Math.Max(Globals.CoinWaitsCountedHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
             // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
             // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
             // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
@@ -633,6 +635,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetBlockWriteLimitHeight = 259_300;
         /// <summary>
+        /// Marigold's height for counting what a block reads to tell how long coins wait (Globals.CoinWaitsCountedHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetCoinWaitsCountedHeight = 259_300;
+        /// <summary>
         /// Marigold's height for signed payments settling their bridge exits (Globals.SignedExitPaymentSettlesHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -889,6 +896,7 @@ namespace VerifiedXCore
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
             Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;
             Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;
+            Globals.CoinWaitsCountedHeight = CustomTestNetCoinWaitsCountedHeight;
             Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

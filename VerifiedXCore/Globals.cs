@@ -2015,6 +2015,14 @@ namespace VerifiedXCore
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) what a block's withdrawals read to tell how long
+        /// their vaults' coins wait counts for the block's budget: once a block for each Bitcoin transaction that made one of them, one for
+        /// the transaction and one for each coin it spent (BtcWithdrawals.ReadingHowLongCoinsWait). Before it only the coins looked at counted, whatever
+        /// their transactions had spent. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CoinWaitsCountedHeight = long.MaxValue;
+        public const long CoinWaitsCountedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
         /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that

@@ -88,65 +88,132 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// block's credits lengthens the wait of change made from that block's deposits too. 0 for a coin credited before
         /// <see cref="Globals.DepositMaturityHeight"/>.
         /// </summary>
-        public static long SpendableFrom(VaultCoinRow coin, LiteDatabase? db = null, Dictionary<long, long>? credits = null) =>
-            SpendableFrom(coin, new Reading(db, credits ?? new Dictionary<long, long>()));
-
-        /// <summary>What one read keeps: each block's credits, each block's spent coins by spender, each coin's answer.</summary>
-        private sealed class Reading
-        {
-            public readonly LiteDatabase? Db;
-            public readonly Dictionary<long, long> Credits;
-            public readonly Dictionary<string, long> Known = new(StringComparer.Ordinal);
-            /// <summary>Each spending transaction's vault inputs, read once: the outputs of one transaction share them.</summary>
-            public readonly Dictionary<string, List<VaultCoinRow>> InputsBySpender = new(StringComparer.Ordinal);
-            public Reading(LiteDatabase? db, Dictionary<long, long> credits) { Db = db; Credits = credits; }
-        }
-
-        private static long SpendableFrom(VaultCoinRow coin, Reading reading)
-        {
-            if (coin.CreditedAtVfxHeight == 0) return 0;
-            if (reading.Known.TryGetValue(coin.Outpoint, out var known)) return known;
-            reading.Known[coin.Outpoint] = 0;                                                  // a coin cannot be its own input
-            var from = coin.CreatedInHeight + RequiredDepth(coin, reading.Db, reading.Credits);
-            // No coin waits past its own block plus MostRequired, so an input whose block is that far below what this coin
-            // waits for already cannot add to it: the walk back through earlier change stops there.
-            // From VaultMadeWithinInputsHeight an output past the value its transaction's vault coins carried is a deposit, not
-            // vault-made (BtcAttestApply.VaultMadeOutputs), and it waits for those coins all the same: Bitcoin from outside
-            // added to a young coin does not shorten its wait. A deposit no vault coin went into has no such inputs.
-            if (coin.VaultMade || coin.CreditedAtVfxHeight >= Globals.VaultMadeWithinInputsHeight)
-                foreach (var input in InputsOf(coin, reading))
-                    if (input.CreatedInHeight + MostRequired > from)
-                        from = Math.Max(from, SpendableFrom(input, reading));
-            reading.Known[coin.Outpoint] = from;
-            return from;
-        }
-
-        /// <summary>
-        /// The coins of the same vault that the transaction which made <paramref name="coin"/> spent, all spent in the coin's
-        /// block. Read through the index on the spending transaction: only that transaction's inputs, not every coin any
-        /// vault spent in the block.
-        /// </summary>
-        private static List<VaultCoinRow> InputsOf(VaultCoinRow coin, Reading reading)
-        {
-            var txid = coin.Outpoint[..coin.Outpoint.LastIndexOf(':')];
-            if (!reading.InputsBySpender.TryGetValue(txid, out var spent))
-                reading.InputsBySpender[txid] = spent = Coins(reading.Db).Find(c => c.SpentByTxid == txid).Where(c => c.SpentByTxid == txid).ToList();
-            return spent.Where(c => c.SpentInHeight == coin.CreatedInHeight && c.SmartContractUID == coin.SmartContractUID).ToList();
-        }
+        public static long SpendableFrom(VaultCoinRow coin, LiteDatabase? db = null) => new Reading(db).SpendableFrom(coin);
 
         /// <summary>
         /// Whether <paramref name="coin"/> is buried as deep as it needs. Depth is read from the events-through height plus
         /// the usual depth (the attested headers bury every reported block that deep): it only moves back in a rewind,
-        /// which takes the coins above it back anyway.
+        /// which takes the coins above it back anyway. A caller that asks about several coins makes one <see cref="Reading"/> for them.
         /// </summary>
-        public static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, LiteDatabase? db = null, Dictionary<long, long>? credits = null) =>
-            Mature(coin, meta, new Reading(db, credits ?? new Dictionary<long, long>()));
+        public static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, LiteDatabase? db = null) => new Reading(db).Mature(coin, meta);
 
-        private static bool Mature(VaultCoinRow coin, AttestationMetaRow? meta, Reading reading) =>
-            coin.CreditedAtVfxHeight == 0 || meta == null
-            // No coin waits past its own block plus MostRequired, so an older one is, whatever its transaction spent (not read then).
-            || meta.EventsThroughHeight + BtcAttestRules.Depth >= coin.CreatedInHeight + MostRequired
-            || meta.EventsThroughHeight + BtcAttestRules.Depth >= SpendableFrom(coin, reading);
+        /// <summary>
+        /// What has been read to tell how long coins wait: each block's credits, and for each transaction how long the coins it spent
+        /// wait. A coin a vault made waits for every coin its transaction spent, and those for the coins theirs spent: the outputs of one
+        /// transaction share that answer, and so do the coins of a search and the searches of a block. Kept as long as no coin is written
+        /// but to hold or free it (<see cref="BtcAttestStore.CoinsVersion"/>), which changes none of it.
+        /// </summary>
+        internal sealed class Reading
+        {
+            private readonly LiteDatabase? _db;
+            /// <summary>Told of each transaction whose spent coins are read, with how many it spent.</summary>
+            private readonly Action<string, int>? _noteRead;
+            private readonly Dictionary<long, long> _credits = new();
+            /// <summary>For the coins of a vault a transaction spent in a block: from when the last of them can be spent.</summary>
+            private readonly Dictionary<SpentCoins, long> _spendableFrom = new();
+            /// <summary>The coins read of a transaction whose answer nobody has asked for yet (it can spend several vaults').</summary>
+            private readonly Dictionary<SpentCoins, List<Spent>> _unasked = new();
+            private readonly HashSet<string> _read = new(StringComparer.Ordinal);
+
+            public Reading(LiteDatabase? db, Action<string, int>? noteRead = null) { _db = db; _noteRead = noteRead; }
+
+            /// <summary>The coins of one vault that a transaction spent, all in the block it is in.</summary>
+            private readonly record struct SpentCoins(string Txid, string Vault, long Height);
+            /// <summary>A spent coin: its block, when it could be spent for its own sake, and the coins its transaction spent when it waits for those too.</summary>
+            private readonly record struct Spent(long CreatedIn, long Own, SpentCoins? WaitsFor);
+
+            private sealed class Walk
+            {
+                public readonly SpentCoins Of;
+                public readonly List<Spent> Coins;
+                public int Next;
+                public long From;
+                public Walk(SpentCoins of, List<Spent> coins) { Of = of; Coins = coins; }
+            }
+
+            /// <summary><see cref="BtcDepositMaturity.SpendableFrom"/>.</summary>
+            public long SpendableFrom(VaultCoinRow coin)
+            {
+                if (coin.CreditedAtVfxHeight == 0) return 0;
+                var own = Own(coin);
+                return WaitsFor(coin) is { } inputs ? Math.Max(own, SpendableFrom(inputs)) : own;
+            }
+
+            /// <summary><see cref="BtcDepositMaturity.Mature"/>.</summary>
+            public bool Mature(VaultCoinRow coin, AttestationMetaRow? meta)
+            {
+                if (coin.CreditedAtVfxHeight == 0 || meta == null) return true;
+                var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
+                // No coin waits past its own block plus MostRequired, so an older one is, whatever its transaction spent; one still too
+                // young for its own sake is not. Neither is read further.
+                return now >= coin.CreatedInHeight + MostRequired || now >= Own(coin) && now >= SpendableFrom(coin);
+            }
+
+            private long Own(VaultCoinRow coin) => coin.CreatedInHeight + RequiredDepth(coin, _db, _credits);
+
+            // From VaultMadeWithinInputsHeight an output past the value its transaction's vault coins carried is a deposit, not
+            // vault-made (BtcAttestApply.VaultMadeOutputs), and it waits for those coins all the same: Bitcoin from outside
+            // added to a young coin does not shorten its wait. A deposit no vault coin went into has no such inputs.
+            private static SpentCoins? WaitsFor(VaultCoinRow coin) =>
+                coin.VaultMade || coin.CreditedAtVfxHeight >= Globals.VaultMadeWithinInputsHeight
+                    ? new SpentCoins(coin.Outpoint[..coin.Outpoint.LastIndexOf(':')], coin.SmartContractUID, coin.CreatedInHeight) : null;
+
+            /// <summary>
+            /// From when the last of <paramref name="asked"/> can be spent. Followed back from transaction to transaction in a loop: a
+            /// vault's change can be spent many times over within the blocks that count.
+            /// </summary>
+            private long SpendableFrom(SpentCoins asked)
+            {
+                if (_spendableFrom.TryGetValue(asked, out var known)) return known;
+                var open = new Stack<Walk>();
+                var within = new HashSet<SpentCoins>();                                                // a transaction cannot spend its own outputs
+                void Open(SpentCoins of) { open.Push(new Walk(of, CoinsOf(of))); within.Add(of); }
+                Open(asked);
+                while (true)
+                {
+                    var at = open.Peek();
+                    if (at.Next == at.Coins.Count)
+                    {
+                        open.Pop();
+                        within.Remove(at.Of);
+                        _spendableFrom[at.Of] = at.From;
+                        _unasked.Remove(at.Of);
+                        if (open.Count == 0) return at.From;
+                        continue;
+                    }
+                    var coin = at.Coins[at.Next];
+                    long inputs = 0;
+                    if (coin.WaitsFor is { } before && !within.Contains(before) && !_spendableFrom.TryGetValue(before, out inputs))
+                    {
+                        Open(before); // and this coin is looked at again with its answer
+                        continue;
+                    }
+                    at.From = Math.Max(at.From, Math.Max(coin.Own, inputs));
+                    at.Next++;
+                }
+            }
+
+            /// <summary>
+            /// The coins of a vault that a transaction spent, all spent in the block it is in, less those no coin of that block can wait
+            /// for: none waits past its own block plus MostRequired, so one whose block is that far below what every coin made here
+            /// waits for anyway adds nothing, and the walk back through earlier change stops there. Read through the index on the spending
+            /// transaction: only that transaction's inputs, not every coin any vault spent in the block.
+            /// </summary>
+            private List<Spent> CoinsOf(SpentCoins of)
+            {
+                if (!_read.Contains(of.Txid))
+                {
+                    var spent = Coins(_db).Find(c => c.SpentByTxid == of.Txid).Where(c => c.SpentByTxid == of.Txid).ToList();
+                    foreach (var group in spent.GroupBy(c => new SpentCoins(of.Txid, c.SmartContractUID, c.SpentInHeight)))
+                        _unasked[group.Key] = group
+                            .Where(c => c.CreditedAtVfxHeight != 0 && c.CreatedInHeight + MostRequired > group.Key.Height + BtcAttestRules.Depth)
+                            .Select(c => new Spent(c.CreatedInHeight, Own(c), WaitsFor(c))).ToList();
+                    _read.Add(of.Txid);
+                    _noteRead?.Invoke(of.Txid, spent.Count);
+                }
+                return _unasked.TryGetValue(of, out var coins) ? coins : new List<Spent>();
+            }
+        }
 
         /// <summary>
         /// Sats of the vault's held coins (unspent or pinned) not yet buried as deep as they need. Only recent coins are
@@ -163,7 +230,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return 0;
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
-            var reading = new Reading(db, new Dictionary<long, long>());                    // each block, each coin, read once
+            var reading = new Reading(db);                                                  // each block, each transaction, read once
             var stranded = new Dictionary<string, bool>(StringComparer.Ordinal);
             long young = 0;
             // Only this vault's recent coins are read (indexed by vault and height), not every vault's.
@@ -172,7 +239,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (coin.CreditedAtVfxHeight == 0) continue;
                 if (coin.Status != VaultCoinStatus.Unspent && coin.Status != VaultCoinStatus.Pinned) continue;
                 if (coin.BacksNothing) continue;                          // not in the backing to begin with
-                if (Mature(coin, meta, reading)) continue;
+                if (reading.Mature(coin, meta)) continue;
                 // Each key's row read once in the call, not once per young coin.
                 if (!stranded.TryGetValue(coin.ScriptHex ?? "", out var underStrandedKey))
                     stranded[coin.ScriptHex ?? ""] = underStrandedKey = BtcAttestStore.ScriptRowOfCoin(coin, db)?.StrandedSinceVfxHeight > 0;

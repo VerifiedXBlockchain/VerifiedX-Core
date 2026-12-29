@@ -181,6 +181,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 // As a node's own rollback or a cache let go does between two rows: everything kept is read again.
                 _retryReads.Clear();
+                _pinBudget?.CoinWaits?.DropForTests();
                 KeptPaymentsCache.ClearForTests();
                 BtcAttestStore.NoteScriptsWritten();
             }
@@ -464,6 +465,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public string? DrawnVault;
             // A payment written later in the block can change even a negative answer.
             public Dictionary<string, (long Version, long Restore, bool Any)>? PaymentWindows;
+            public CoinWaits? CoinWaits;
         }
 
         /// <summary>
@@ -774,9 +776,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public PinWorkApart(PinBudget? block)
             {
                 _block = block;
-                // The block shares its closes and payment window lookups with this pass.
+                // The block shares its closes, payment window lookups and what it read of its coins' waits with this pass.
                 if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height, Closes = block.Closes,
-                    PaymentWindows = block.PaymentWindows ??= new(StringComparer.Ordinal) };
+                    PaymentWindows = block.PaymentWindows ??= new(StringComparer.Ordinal), CoinWaits = block.CoinWaits ??= new CoinWaits() };
             }
             public void Dispose()
             {

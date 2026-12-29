@@ -969,6 +969,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _heldCoinsVersion;
 
         /// <summary>
+        /// Moves with <see cref="HeldCoinsVersion"/>, except for the writes that say nothing of a coin, a key or Bitcoin's height: a
+        /// vault's ledger entries, its totals other than what its coins move, and its kept payments. How long coins wait
+        /// (BtcDepositMaturity) is kept under it: kept under the others, a block read the same coins again after each transfer and each
+        /// withdrawal it fixed. Node-local; never stored.
+        /// </summary>
+        public static long CoinsVersion => Interlocked.Read(ref _coinsVersion);
+        private static long _coinsVersion;
+
+        /// <summary>
         /// How many times this thread has moved <see cref="WritesVersion"/>: a reader that keeps something across writes of its
         /// own tells them from any other writer's (BtcWithdrawals' retry passes, across a fix). Node-local; never stored.
         /// </summary>
@@ -977,8 +986,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void NoteWritten() => NoteWritten(keepsHeldCoins: false);
 
-        private static void NoteWritten(bool keepsHeldCoins)
+        /// <summary>A write that says nothing of a coin, a key or Bitcoin's height (<see cref="CoinsVersion"/>).</summary>
+        internal static void NoteWrittenNotOfCoins() => NoteWritten(keepsHeldCoins: false, ofCoins: false);
+
+        private static void NoteWritten(bool keepsHeldCoins, bool ofCoins = true)
         {
+            if (!keepsHeldCoins && ofCoins) Interlocked.Increment(ref _coinsVersion);
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
             _writesOnThisThread++;
             Interlocked.Increment(ref _writesVersion);
@@ -1235,9 +1248,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.SettledExitSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddReleaseFee(string scUID, long sats, LiteDatabase? db = null)
@@ -1246,9 +1259,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ReleaseFeeSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddShareReturn(string scUID, long sats, LiteDatabase? db = null)
@@ -1257,9 +1270,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ShareReturnSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddShareOwed(string scUID, long sats, LiteDatabase? db = null)
@@ -1268,9 +1281,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ShareOwedSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         /// <summary>Settled rows with a share recorded as owed whose wait is over now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
@@ -1286,9 +1299,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.SweepFeeSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         // ── Signer sets ─────────────────────────────────────────────────────────────────────────────────────
@@ -1869,7 +1882,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
             var built = PaymentSizesBuilt(db ?? Db);
             (string Vault, long SeenAt, long Items)? stored = !built ? null
@@ -1892,7 +1905,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             BtcWithdrawals.NoteReportPaymentWritten(row.SmartContractUID, db);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
-            NoteWritten(); // and after, as for a coin
+            NoteWrittenNotOfCoins(); // and after, as for a coin
         }
 
         /// <summary>
