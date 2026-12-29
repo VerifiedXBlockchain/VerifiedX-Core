@@ -596,10 +596,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// What one transaction of the report being applied was matched against with no row taking it (<see cref="AttributeSpend"/>):
-        /// the vault's open rows as they stood (their generation and stamp), the vault's figures then, and whether it is kept, and
+        /// the vault's open rows as they stood (their generation and stamp), the figures used by waiting rows, if any, and whether it is kept, and
         /// open, as a payment. Each coin of the transaction it spends asks again, after the coin's holder is voided.
         /// </summary>
-        private sealed record ReportMatch(int Generation, long Stamp, VaultShortfall Figure, bool KeptOpen);
+        private sealed record ReportMatch(int Generation, long Stamp, VaultShortfall? Figure, bool KeptOpen);
 
         /// <summary>The report's <see cref="ReportMatch"/> of each vault and transaction; null outside a report.</summary>
         [ThreadStatic] private static Dictionary<string, ReportMatch>? _reportMatches;
@@ -822,7 +822,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             HashSet<string>? ownScripts = null;
             ReportOpenRows? rowsOfVault = null;
             ReportMatch? before = null;
-            VaultShortfall? figureNow = null;
+            VaultShortfall? figure = null;
             // From Globals.WithdrawalMatchBudgetHeight, once the report's budget is spent the transaction is matched to the vault's
             // fixed rows only (and exit parts), counted still: a waiting row it pays is settled by the passes after the report, which
             // match it to the kept payment (ReportBudget), but a fixed one would be paid again by its own transaction.
@@ -883,8 +883,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             before = sameRows;
                             open = rowsOfVault.FixedItCouldPay(spend.Outputs, savedSince);
                         }
-                        // Equality includes which payments the vault is awaiting, not just their sum.
-                        else if (sameRows.Figure == (figureNow = ShortfallOf(vault, vfxHeight, db)))
+                        // Only a waiting row can change its answer with the shortfall. If none used it,
+                        // only saved rows can now need it. Otherwise include the latest holds before
+                        // comparing, including which payments they await, and reuse that figure below.
+                        else if (sameRows.Figure == null || sameRows.Figure == (figure = ShortfallOf(vault, vfxHeight, db)))
                         {
                             before = sameRows;
                             open = rowsOfVault.ThoseItCouldPay(spend.Outputs, savedSince);
@@ -894,7 +896,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             long? leftTheVault = null; // read for the first row the transaction could pay
-            VaultShortfall? figure = null; // read once: nothing is written until a row takes the payment
             if (!noneItCouldPay) ChargeReport(vfxHeight, db, PinMatchCharge);
             // Keep request order within each group. A held row with its own payment comes last.
             if (vfxHeight >= Globals.SignedPaymentSettlesHeight)
@@ -909,7 +910,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!(figures?.CouldPay(row) ?? CouldPay(row, spend.Outputs))) continue;
                 RowsMatchedForTests++;
                 ownScripts ??= rowsOfVault?.OwnScripts;
-                ShareOfWaiting(row, leftTheVault ??= CountedAsLost(vault, spend.Txid, inputSats, spend.Outputs, vfxHeight, db, ownScripts, figures), vfxHeight, db, ref figure);
+                if (SharesShortfall(row, vfxHeight))
+                    ShareOfWaiting(row, leftTheVault ??= CountedAsLost(vault, spend.Txid, inputSats, spend.Outputs, vfxHeight, db, ownScripts, figures), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts)
                     ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ownScripts, ref inPlaceOfAnother);
                 if (paid == null) continue;
@@ -921,9 +923,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // No row took it: what it was matched against, for a later coin of it in this report.
             var keptAlready = before?.KeptOpen == true;
             if (!noneItCouldPay && rowsOfVault is { Read: true } && _reportMatches != null)
-                // Once the budget is spent the figures a match keeps are never asked again (fixed rows only): those of the last match kept.
-                _reportMatches[key] = new ReportMatch(rowsOfVault.Generation, rowsOfVault.Stamp,
-                    figureNow ?? (fixedOnly && before != null ? before.Figure : ShortfallOf(vault, vfxHeight, db)), keptAlready);
+                _reportMatches[key] = new ReportMatch(rowsOfVault.Generation, rowsOfVault.Stamp, figure, keptAlready);
             if (keptAlready)
             {
                 // Kept, and open, since an earlier coin of it in this report: as reading it again would find it.
@@ -990,9 +990,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// the rows after it: the same as reading them for each row, as nothing is written in between.
         private static void ShareOfWaiting(VaultWithdrawalRow row, long leftTheVaultSats, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure)
         {
-            if (vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep)
+            if (SharesShortfall(row, vfxHeight))
                 row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), leftTheVaultSats);
         }
+
+        private static bool SharesShortfall(VaultWithdrawalRow row, long vfxHeight) =>
+            vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep;
 
         /// <summary>What a transaction took out of a vault: the coins it spent less what it paid back to an address of the vault.</summary>
         private static long LeftTheVault(string vault, long inputSats, IReadOnlyList<BtcTxOutput>? outputs, LiteDatabase? db, HashSet<string>? ownScripts = null)
@@ -1449,7 +1452,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             static bool Open(VaultPaymentRow p) => p.ClaimedByRef == null && !p.Dropped;
             var last = index.Ordered.LastOrDefault(Open);
             if (last == null) return false; // no payment to match it to: nothing is worked out, as before
-            var shared = vfxHeight >= Globals.VaultShortfallSharedFromStartHeight && row.State == VaultWithdrawalState.Waiting && !row.IsSweep;
+            var shared = SharesShortfall(row, vfxHeight);
             if (shared)
             {
                 figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);

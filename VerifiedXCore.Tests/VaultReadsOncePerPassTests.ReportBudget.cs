@@ -73,6 +73,62 @@ namespace VerifiedXCore.Tests
             return (rows, reads, outcome);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AReportOfOnePayment_HoldsTheFixedRequests_AndCountsThePaymentOnce(bool fromTheHeight)
+        {
+            var budget = BudgetHeights();
+            var prior = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight);
+            try
+            {
+                await Start();
+                BudgetFrom(fromTheHeight);
+                (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1, 1);
+
+                async Task<(long Figures, long Read, string Outcome)> Report(int count)
+                {
+                    var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                    await OwnerBalanceHeld(vault.Uid, vault.Script);
+                    await MineAndReport(Pay(null, Enumerable.Range(0, count).Select(_ => (vault.Script, 20_000L)).ToArray()));
+                    var requests = Enumerable.Range(0, count).Select(_ => Request(vault.Uid, 15_000, 10)).ToArray();
+                    await ValidThenApply(Next(retry: false), requests);
+                    var coins = requests.Select(t => BtcAttestStore.Coin(Row(t, vault.Uid).Pins.Single().Inputs.Single())!).ToList();
+                    // Pays the requested amount with its fee, below the fixed payout. It awaits booking.
+                    var tx = Pay(coins.Select(OutPointOf), (Destination, 10_000L), (vault.Script, coins.Sum(c => c.ValueSats) - 15_000));
+                    var figures = BtcWithdrawals.OwnerFigureReads;
+                    var read = BtcWithdrawals.AwaitedRowsReadForTests;
+                    await MineAndReport(tx);
+                    figures = BtcWithdrawals.OwnerFigureReads - figures;
+                    read = BtcWithdrawals.AwaitedRowsReadForTests - read;
+                    var txid = tx.GetHash().ToString();
+                    var rows = requests.Select(t => Row(t, vault.Uid)).ToList();
+                    Assert.All(rows, row =>
+                    {
+                        Assert.Equal(VaultWithdrawalState.Held, row.State);
+                        Assert.Equal(txid, row.HeldForTxid);
+                    });
+                    var awaiting = BtcWithdrawals.AwaitedPayments(vault.Uid, Tip + 1, null);
+                    Assert.Single(awaiting);
+                    Assert.Equal(15_000L, awaiting[txid]);
+                    return (figures, read, string.Join("\n", rows.Select(r => $"{r.State}|{r.ShortfallShareSats}|{r.SettledTxid}")));
+                }
+
+                var few = await Report(3);
+                var more = await Report(18);
+                Assert.True(more.Figures <= few.Figures + 1, $"Owner reads grew from {few.Figures} to {more.Figures}");
+                Assert.True(more.Read <= 6 * (few.Read + 3), $"Held rows read grew from {few.Read} to {more.Read}");
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                Assert.Equal(more.Outcome, (await Report(18)).Outcome);
+            }
+            finally
+            {
+                BtcWithdrawals.PaymentIndexOffForTests = false;
+                (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = prior;
+                RestoreBudgetHeights(budget);
+            }
+        }
+
         [Fact]
         public async Task AnOutputOutsideThePayableRange_NeedsNoKeyLookup()
         {
