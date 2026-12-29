@@ -304,7 +304,7 @@ namespace VerifiedXCore.Tests
                     stops++;
                     if (killedBeforeMark) throw new System.IO.IOException("The account store refused the stop.");
                 };
-                if (killedBeforeMark) await Settings.InitiateStartupUpdate();
+                if (killedBeforeMark) Assert.True(await Settings.RecordStartAsync());
                 refusing = true;
                 await Take(block);
                 refusing = false;
