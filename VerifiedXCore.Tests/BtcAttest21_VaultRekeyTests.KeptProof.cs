@@ -50,7 +50,7 @@ namespace VerifiedXCore.Tests
             },
         });
 
-        private static (long Bytes, bool ForGood) KeptOf(FrostDkgAttestation.Proof proof)
+        private static long KeptOf(FrostDkgAttestation.Proof proof)
         {
             Assert.NotNull(VBTCChainView.GetVault(proof.ContractUID));
             return VBTCChainView.KeptForTests(proof.ContractUID)!.Value;
@@ -82,8 +82,7 @@ namespace VerifiedXCore.Tests
                 }
 
                 var (usual, kept) = (KeptOf(ordinary), KeptOf(other));
-                Assert.True(usual.ForGood && kept.ForGood);
-                Assert.InRange(kept.Bytes, 1, usual.Bytes + 1_000);
+                Assert.InRange(kept, 1, usual + 1_000);
                 var read = FrostDkgAttestation.ParseProof(VBTCChainView.GetVault(other.ContractUID)!.Feature.DKGProof)!;
                 Assert.Empty(read.Round1Proofs!);
                 Assert.Equal(other.Participants, read.Participants);
@@ -165,10 +164,11 @@ namespace VerifiedXCore.Tests
             Assert.Null(FrostDkgAttestation.Validate(feature, made.ContractUID, Minter.Address, () => Active(holders, false), requireKeyPackageHash: true));
 
             await Apply(Tip + 1, CreationWith(made, text));
-            var (bytes, forGood) = KeptOf(made);
-            Assert.True(forGood, $"{bytes:N0} of {VBTCChainView.MostEntryBytes:N0} bytes");
-            Assert.InRange(bytes, 1, VBTCChainView.MostEntryBytes - 2 * 2 * VBTCChainView.MaxDisplayChars);
+            Assert.InRange(KeptOf(made), 1, VBTCChainView.MostEntryBytes - 2 * 2 * VBTCChainView.MaxDisplayChars);
             var kept = VBTCChainView.GetVault(made.ContractUID)!.Feature;
+            Assert.Equal(made.Participants, kept.ValidatorAddressesSnapshot);
+            Assert.Equal((made.TaprootAddress, made.GroupPublicKey), (kept.DepositAddress, kept.FrostGroupPublicKey));
+            Assert.Equal(made.Participants, BtcAttestStore.ScriptRowForVault(made.ContractUID)!.Holders);
             Assert.Null(FrostDkgAttestation.Validate(kept, made.ContractUID, Minter.Address, () => Active(holders, false), requireKeyPackageHash: true));
         }
     }

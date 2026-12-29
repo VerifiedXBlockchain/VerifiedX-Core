@@ -482,6 +482,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static Proof? Read(string? base64) =>
             string.IsNullOrEmpty(base64) ? null : JsonConvert.DeserializeObject<Proof>(Encoding.UTF8.GetString(Convert.FromBase64String(base64)));
 
+        /// <summary>The most names a node keeps in memory of a vault's: one more than a ceremony has is still too many to who counts them.</summary>
+        internal const int MostNamesKept = MaxParticipants + 1;
+        /// <summary>The most characters a node keeps of such a name. An address has fewer, so a longer one is nobody's, cut or not.</summary>
+        internal const int MaxNameChars = 64;
+        /// <summary>The most characters a node keeps in memory of an address or a key of a vault's.</summary>
+        internal const int MaxValueChars = 256;
+
         /// <summary>The most characters a proof of so many participants takes as a ceremony writes it (about 900 for each, less without the possession proofs).</summary>
         internal static int MostProofChars(int participants) => 4_096 + 1_500 * Math.Min(participants, MaxParticipants);
 
@@ -499,10 +506,16 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (proof == null) return "";
             if (text.Length <= MostProofChars(proof.Participants?.Count ?? 0)) return text;
 
-            // One more than the most is still too many to who counts them; a name or a value cut is still none that a ceremony has.
-            const int most = MaxParticipants + 1, name = 64, value = 256, signature = 512;
-            static string Cut(string? s, int length) => VerifiedXCore.Models.TokenAccount.Cut(s!, length);
-            var participants = (proof.Participants ?? new()).Take(most).Where(p => p?.Length <= name).ToHashSet(StringComparer.Ordinal);
+            // A name or a value cut is still none that a ceremony has. Nor is one with a character that takes more than one in the text, up to
+            // six for a control character: each is a '?' here, which nothing a ceremony writes has, so the text stays as short as one of its.
+            const int most = MostNamesKept, name = MaxNameChars, value = MaxValueChars, signature = 512;
+            static bool Plain(char c) => c is >= ' ' and <= '~' and not '"' and not '\\';
+            static string Cut(string? s, int length)
+            {
+                var cut = VerifiedXCore.Models.TokenAccount.Cut(s!, length);
+                return cut == null || cut.All(Plain) ? cut! : string.Concat(cut.Select(c => Plain(c) ? c : '?'));
+            }
+            var participants = (proof.Participants ?? new()).Take(most).Where(p => p?.Length <= name && p.All(Plain)).ToHashSet(StringComparer.Ordinal);
             return Encode(new Proof
             {
                 ProofType = Cut(proof.ProofType, name), ContractUID = Cut(proof.ContractUID, value), GroupPublicKey = Cut(proof.GroupPublicKey, value),

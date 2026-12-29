@@ -190,26 +190,52 @@ namespace VerifiedXCore.Tests
             Assert.Equal(proof, FrostDkgAttestation.ProofToKeep(proof));
 
             var uid = StoreVault(made.Participants, proof: proof);
-            Assert.Equal(proof, VBTCChainView.GetVault(uid)!.Feature.DKGProof);
-            Assert.True(VBTCChainView.KeptForTests(uid)!.Value.ForGood);
+            var kept = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal((proof, Deposit), (kept.DKGProof, kept.DepositAddress));
+            Assert.Equal(made.Participants, kept.ValidatorAddressesSnapshot);
+            Assert.InRange(VBTCChainView.KeptForTests(uid)!.Value, 1, VBTCChainView.MostEntryBytes);
         }
 
         /// <summary>
-        /// A vault from before the ceremony rules can name more holders than any ceremony has. They are answered in full each time, and it is
-        /// kept among a few such, not for good.
+        /// A vault can name more holders than any ceremony has, in names no address has. It is kept with one name too many, each no longer than
+        /// an address can be, and its code is not run again.
         /// </summary>
         [Fact]
-        public void AVaultHeavierThanAnyCeremonyMakes_IsAnsweredInFull_AndNotKeptForGood()
+        public void AVaultThatNamesMoreThanAnyCeremonyHas_IsKeptWithOneNameTooMany()
         {
             var many = Enumerable.Range(0, 12_000).Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
             var uid = StoreVault(many);
-            for (var pass = 0; pass < 2; pass++)
-            {
-                Assert.Equal(many, VBTCChainView.GetVault(uid)!.Feature.ValidatorAddressesSnapshot);
-                var kept = VBTCChainView.KeptForTests(uid)!.Value;
-                Assert.False(kept.ForGood);
-                Assert.True(kept.Bytes > VBTCChainView.MostEntryBytes);
-            }
+            var kept = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(many.Take(FrostDkgAttestation.MaxParticipants + 1).Select(n => n[..64]), kept.ValidatorAddressesSnapshot);
+            Assert.InRange(VBTCChainView.KeptForTests(uid)!.Value, 1, VBTCChainView.MostEntryBytes);
+            Assert.Equal(0, RunsOf(() => Assert.Same(kept, VBTCChainView.GetVault(uid)!.Feature)));
+            Assert.Equal(many, VBTCChainView.GetVaultAsWritten(uid)!.Feature.ValidatorAddressesSnapshot);
+        }
+
+        /// <summary>
+        /// A character can take up to six in a proof's text, and none that does is in what a ceremony writes. So the kept text is no longer than
+        /// the largest ceremony's whatever the names, signatures and values are made of, and none of them is taken for a real one.
+        /// </summary>
+        [Theory]
+        [InlineData('\u0001')]
+        [InlineData('"')]
+        [InlineData('\u20AC')]
+        [InlineData('s')]
+        public void TheKeptProof_IsNoLongerThanACeremonys_WhateverItsTextsAreMadeOf(char character)
+        {
+            const int many = FrostDkgAttestation.MaxParticipants + 1;
+            string Text(int length) => new(character, length);
+            var made = CeremonyProof(Text(300));
+            (made.ProofType, made.ContractUID, made.GroupPublicKey, made.TaprootAddress, made.Owner) = (Text(300), Text(300), Text(300), Text(300), Text(300));
+            made.Participants = Enumerable.Range(0, many).Select(i => i.ToString("D4") + Text(60)).ToList();
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = Text(600) }).ToList();
+            made.Round1Proofs = made.Participants.ToDictionary(p => p, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) });
+
+            var kept = FrostDkgAttestation.ProofToKeep(FrostDkgAttestation.Encode(made))!;
+            Assert.InRange(kept.Length, 1, FrostDkgAttestation.MostProofChars(FrostDkgAttestation.MaxParticipants));
+            var read = FrostDkgAttestation.ParseProof(kept)!;
+            Assert.Equal((many, many, made.Threshold), (read.Participants.Count, read.Attestations.Count, read.Threshold));
+            Assert.Equal(character == 's' ? many : 0, read.Round1Proofs!.Count);
         }
 
         [Fact]

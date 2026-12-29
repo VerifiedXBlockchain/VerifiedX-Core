@@ -68,9 +68,10 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A vault's code that makes <paramref name="texts"/> long texts where a built-in catches a limit's stop, and answers by whether it was
         /// stopped. Not stopped it is an S3C vault; stopped, a public one, or with <paramref name="hidden"/> (which makes the texts in the read's
-        /// first run) no vault at all.
+        /// first run) no vault at all. With <paramref name="names"/> it is what <paramref name="body"/> says, but not stopped it names what these
+        /// lines of code put in "names" as its holders. <paramref name="dkgProof"/>: its proof.
         /// </summary>
-        private static string AnswersByALimit(string body, string minter, int texts, bool hidden = false)
+        private static string AnswersByALimit(string body, string minter, int texts, bool hidden = false, string? names = null, string dkgProof = "proof")
         {
             string Repeated(string line, int times) => string.Concat(Enumerable.Repeat(line + "\n", times));
             var source = NEW29_ContractCodeTests.Source(body);
@@ -80,7 +81,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(from >= 0 && to > from, function);
                 source = source[..from] + code + "\n" + source[to..];
             }
-            var proof = JsonConvert.SerializeObject("proof|->1");
+            var proof = JsonConvert.SerializeObject(dkgProof + "|->1");
             // Nothing after the stopped run may make a text: the read would be stopped there, and refused.
             Instead("NftMain", "GetNFTId", $"function NftMain(data : string) : string\n{{\nreturn \"vBTC|->test fixture|->{minter}\"\n}}");
             Instead("GetDKGProof", "GetImageBase", $"function GetDKGProof() : string\n{{\nreturn {proof}\n}}");
@@ -91,6 +92,11 @@ namespace VerifiedXCore.Tests
                 source = source.Replace("function GetNFTId() : string", "function NamedId() : string");
                 source = source.Replace("function GetNFTFeatures() : string", "function NamedFeatures() : string");
                 source += $"\nfunction GetNFTId() : string\n{{\n{work}return NamedId()\n}}\nfunction GetNFTFeatures() : string\n{{\nif finished == 1 {{ return NamedFeatures() }}\nreturn \"\"\n}}";
+            }
+            else if (names != null)
+            {
+                source = source.Replace("function GetValidatorSnapshot() : string", "function NamedHolders() : string");
+                source += $"\nfunction OtherHolders() : string\n{{\nvar names = \"\"\n{names}\nreturn names\n}}\nfunction GetValidatorSnapshot() : string\n{{\nif finished == 1 {{ return OtherHolders() }}\nreturn NamedHolders()\n}}";
             }
             else Instead("GetIsStC", "GetLinkedContractUID", "function GetIsStC() : string\n{\nif finished == 1 { return \"true\" }\nreturn \"false\"\n}");
             return NEW29_ContractCodeTests.Body($@"var finished = 0
@@ -635,7 +641,8 @@ function getProperties(p : string) : any
 
         /// <summary>
         /// A node with no memory left to shorten what it read of a vault still knows what its code says: the creation's apply watches the
-        /// vault, as every other node's does, and a later read keeps it. After a start it is read as the same vault.
+        /// vault, as every other node's does, and a later read keeps it. Any other reader is told of the lack, in a block too, and never given
+        /// the texts as they are written, which other nodes do not judge by. After a start it is read as the same vault.
         /// </summary>
         [Fact]
         public async Task AnApplyWithNoMemoryToShortenAVault_StillWatchesIt()
@@ -649,9 +656,18 @@ function getProperties(p : string) : any
             {
                 VBTCChainView.ShorteningForTests = () => { tried++; throw new OutOfMemoryException(); };
                 await Apply(Tip + 1, create);
+                Assert.Equal(3, tried);
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                using (ContractReadScope.Suspend()) Assert.Throws<NodeStateFaultException>(() => VBTCChainView.GetVault(uid));
+                Assert.Null(VBTCChainView.FromState(SmartContractStateTrei.GetSmartContractState(uid), out var failed));
+                Assert.True(failed);
+                Assert.False(VBTCChainView.AnswerKept(uid));
+                tried = 0;
+                VBTCChainView.ShorteningForTests = () => { if (++tried < 3) throw new OutOfMemoryException(); };
+                Assert.NotNull(VBTCChainView.GetVault(uid));                                                             // the third time it had it
+                Restart();
             }
             finally { VBTCChainView.ShorteningForTests = null; }
-            Assert.True(tried > 0);
             var watched = BtcAttestStore.ScriptRowForVault(uid);
             Assert.NotNull(watched);
             Assert.False(VBTCChainView.AnswerKept(uid));
