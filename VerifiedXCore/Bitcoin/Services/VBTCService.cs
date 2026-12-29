@@ -4981,6 +4981,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         SmartContractMain.SmartContractData.SaveReadCopy(scMain, scState.SmartContractUID, scState.ContractData);
 
+                        BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
                         if (localAddresses.Contains(ownerNow))
                         {
                             await VBTCContractV2.SaveSmartContract(chainVault, null, ownerNow);

@@ -1611,12 +1611,7 @@ namespace VerifiedXCore.Data
                                     // Sync VBTCContractV2.OwnerAddress on reserve transfer completion
                                     try
                                     {
-                                        var vbtcContract = VBTCContractV2.GetContractToNote(scUID);
-                                        if (vbtcContract != null && vbtcContract.OwnerAddress != rtx.ToAddress)
-                                        {
-                                            vbtcContract.OwnerAddress = rtx.ToAddress;
-                                            VBTCContractV2.UpdateContract(vbtcContract);
-                                        }
+                                        VBTCContractV2.SetOwner(scUID, rtx.ToAddress);
                                     }
                                     catch (Exception ex) { if (IsNodeLocalFault(ex)) settlementFaults++; }
                                 }
@@ -1989,16 +1984,7 @@ namespace VerifiedXCore.Data
                                     // Re-sync any local vBTC V2 record to the (unchanged) state-trei
                                     // owner — reverts a recipient's prematurely stamped ownership on
                                     // every node applying the callback.
-                                    try
-                                    {
-                                        var vbtcContract = VBTCContractV2.GetContractToNote(scUID);
-                                        if (vbtcContract != null && vbtcContract.OwnerAddress != scStateTrei.OwnerAddress)
-                                        {
-                                            vbtcContract.OwnerAddress = scStateTrei.OwnerAddress;
-                                            VBTCContractV2.UpdateContract(vbtcContract);
-                                        }
-                                    }
-                                    catch (Exception ex) { NoteApplyStepFailed(height, ex); }
+                                    RecordFollowsOwner(scUID, scStateTrei.OwnerAddress, height);
                                 }
                             }
                           }
@@ -2303,6 +2289,7 @@ namespace VerifiedXCore.Data
                                 scStateTrei.NextOwner = null;
                                 scStateTrei.IsLocked = false;
                                 await WriteContractStateAsync(scDb, scStateTrei);
+                                RecordFollowsOwner(scUID, recoveryAddress, height);
                             }
 
                         }
@@ -2455,6 +2442,7 @@ namespace VerifiedXCore.Data
                                 sc.NextOwner = null;
                                 sc.IsLocked = false;
                                 await WriteContractStateAsync(_scDb, sc);
+                                RecordFollowsOwner(sc.SmartContractUID, _recoveryAddress, height);
                             }
                         }
                     }
@@ -2935,29 +2923,29 @@ namespace VerifiedXCore.Data
                     scStateTreiRec.Nonce += 1;
                     scStateTreiRec.ContractData = data;
                     scStateTreiRec.Locators = !string.IsNullOrWhiteSpace(locator) ? locator : scStateTreiRec.Locators;
-
-                    // Sync VBTCContractV2.OwnerAddress when ownership transfers at state level
-                    // This ensures the local vBTC V2 contract DB stays in sync with state trei
-                    try
-                    {
-                        var vbtcContract = VBTCContractV2.GetContractToNote(scUID);
-                        if (vbtcContract != null && vbtcContract.OwnerAddress != tx.ToAddress)
-                        {
-                            vbtcContract.OwnerAddress = tx.ToAddress;
-                            VBTCContractV2.UpdateContract(vbtcContract);
-                            SCLogUtility.Log($"Synced VBTCContractV2.OwnerAddress to {tx.ToAddress} for contract {scUID}", 
-                                "StateData.TransferSmartContract()");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
-                        ErrorLogUtility.LogError($"Failed to sync VBTCContractV2 owner: {ex.Message}", "StateData.TransferSmartContract()");
-                    }
                 }
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
+                if (!tx.FromAddress.StartsWith("xRBX")) RecordFollowsOwner(scUID, tx.ToAddress, tx.Height);
             }
 
+        }
+
+        /// <summary>
+        /// This wallet's record of a vault, where it has one, names the owner a block gave the contract. Called after the state's write: a
+        /// record being made meanwhile takes the owner from there (VBTCContractV2.FollowChainOwner).
+        /// </summary>
+        private static void RecordFollowsOwner(string scUID, string? owner, long height)
+        {
+            try
+            {
+                if (VBTCContractV2.SetOwner(scUID, owner))
+                    SCLogUtility.Log($"Synced VBTCContractV2.OwnerAddress to {owner} for contract {scUID}", "StateData.RecordFollowsOwner()");
+            }
+            catch (Exception ex)
+            {
+                NoteApplyStepFailed(height, ex); // a fault of this node's storage is flagged, as the other applies do
+                ErrorLogUtility.LogError($"Failed to sync VBTCContractV2 owner: {ex.Message}", "StateData.RecordFollowsOwner()");
+            }
         }
         private static void BurnSmartContract(Transaction tx, long height)
         {
@@ -3768,6 +3756,7 @@ namespace VerifiedXCore.Data
                 }
 
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
+                RecordFollowsOwner(scUID, tx.FromAddress, block.Height);
             }
 
             var from = GetSpecificAccountStateTrei(tx.FromAddress);

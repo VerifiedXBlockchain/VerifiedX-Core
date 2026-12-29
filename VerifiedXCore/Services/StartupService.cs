@@ -1993,11 +1993,12 @@ namespace VerifiedXCore.Services
                         {
                             SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
                             VBTCContractV2.DeleteRecord(recordId, vaultUid);
+                            continue;
                         }
+                        // One an address here owns: a record an earlier build left with the owner before a sale or a recovery.
+                        if (ownerLocal) VBTCContractV2.FollowChainOwner(vaultUid, recordId);
                         // Balance holders and pending recipients keep their rows.
-                        // (No owner re-sync here: consumers OR the state trei for ownership,
-                        // and rewriting OwnerAddress would break owner-keyed lookups for a
-                        // wallet that minted, transferred away, and kept a balance.)
+                        // (No owner re-sync for a vault owned elsewhere: consumers OR the state trei for ownership.)
                     }
                 }
             }

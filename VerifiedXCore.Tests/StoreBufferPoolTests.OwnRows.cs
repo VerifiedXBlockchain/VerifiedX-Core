@@ -95,7 +95,7 @@ namespace VerifiedXCore.Tests
             VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = Vault, OwnerAddress = vault.OwnerAddress });
             DbContext.DB_vBTC = WatchedStore.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC, (call, collection) =>
             {
-                if (fails && call == "Update" && collection == DbContext.RSRV_VBTC_V2_CONTRACTS) throw new IOException("There is not enough space on the disk.");
+                if (fails && call is ("Update" or "UpdateMany") && collection == DbContext.RSRV_VBTC_V2_CONTRACTS) throw new IOException("There is not enough space on the disk.");
             });
             var data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = Vault, ToAddress = recipient, Data = vault.ContractData, Locators = "NA", MD5List = "NA" } });
             StateData.BlockStartFailedAtHeight = -1;

@@ -99,6 +99,7 @@ namespace VerifiedXCore.Data
                         CarryOwnerPosition(sc, to);
                         (sc.OwnerAddress, sc.NextOwner, sc.IsLocked) = (to, null, false);
                         await WriteContractStateAsync(contracts, sc);
+                        RecordFollowsOwner(sc.SmartContractUID, to, block.Height);
                     });
                 case ReserveRecovery.Parts.Tokens:
                     // A reserve cannot pause, mint or hand a token contract on: without this its owner's powers were stuck for good (round 28).

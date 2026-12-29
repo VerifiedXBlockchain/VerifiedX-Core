@@ -128,6 +128,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal("SC does not exist.", msgAt);
         }
 
+        /// <summary>A completed sale of a vault this wallet keeps a record of: the record names the buyer, and keeps everything else it holds.</summary>
+        [Theory]
+        [InlineData("Sale_Complete()")]
+        [InlineData("M_Sale_Complete()")]
+        public async Task ACompletedSale_MakesTheBuyerTheOwnerInTheWalletsRecord(string function)
+        {
+            TipAtGate();
+            var uid = ListedContract(10M);
+            VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetDb().InsertSafe(new VerifiedXCore.Bitcoin.Models.VBTCContractV2
+            {
+                SmartContractUID = uid, OwnerAddress = _seller, DepositAddress = "deposit", Balance = 2M,
+                WithdrawalStatus = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalStatus.Requested, ActiveWithdrawalRequestHash = "request",
+            });
+            var sale = SaleComplete(uid, _seller, 10M, function);
+            sale.Height = Gate;
+            Assert.True(await StateData.UpdateTreis(new Block { Height = Gate, StateRoot = "root", Transactions = new List<Transaction> { sale } }));
+
+            Assert.Equal(_buyer.Address, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
+            var record = VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(_buyer.Address, record.OwnerAddress);
+            Assert.Equal((2M, "deposit", "request"), (record.Balance, record.DepositAddress, record.ActiveWithdrawalRequestHash));
+        }
+
         [Fact]
         public async Task NegativeInnerPayment_OnAContractNeverMinted_IsRefusedByThePositivityRule_AtGate()
         {
