@@ -95,6 +95,17 @@ namespace VerifiedXCore.Bitcoin.Models
                 .Where(r => r["Its"].AsBoolean && r["_id"].IsNumber).Select(r => r["_id"].AsInt64);
 
         /// <summary>
+        /// A contract's records, for one write over all of them that reads no other: by the store ids they have now, and while they are still this
+        /// contract's. <paramref name="and"/> says what else must hold (its values from @2 on). Null when there is none.
+        /// </summary>
+        private static BsonExpression? RecordsOf(string smartContractUID, string and = "", params BsonValue[] values)
+        {
+            var ids = new BsonArray(StoreIdsOf(smartContractUID).Select(id => new BsonValue(id)));
+            return ids.Count == 0 ? null
+                : BsonExpression.Create("$._id IN @0 AND $.SmartContractUID = @1" + and, new BsonValue[] { ids, new BsonValue(smartContractUID) }.Concat(values).ToArray());
+        }
+
+        /// <summary>
         /// The group key of every record, one record at a time and nothing else of it (null where it has none). Throws when a record that was
         /// there at the call is gone before it is read, for a key would be missing.
         /// </summary>
@@ -420,17 +431,14 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             try
             {
-                var removed = 0;
-                foreach (var id in StoreIdsOf(smartContractUID)) removed += GetDb().DeleteManySafe(
-                    "$._id = @3 AND $.SmartContractUID = @0"
-                    + " AND COUNT($.WithdrawalHistory[*]) = 0"
-                    + " AND ($.WithdrawalStatus = null OR $.WithdrawalStatus = @1 OR $.WithdrawalStatus = @2)"
+                return RecordsOf(smartContractUID,
+                    " AND COUNT($.WithdrawalHistory[*]) = 0"
+                    + " AND ($.WithdrawalStatus = null OR $.WithdrawalStatus = @2 OR $.WithdrawalStatus = @3)"
                     + " AND $.ActiveWithdrawalRequestHash = null AND $.ActiveWithdrawalAmount = null AND $.WithdrawalRequestBlock = null"
                     + " AND ($.ActiveWithdrawalBTCDestination = null OR $.ActiveWithdrawalBTCDestination = '')"
                     + " AND ($.FrostPubkeyPackage = null OR $.FrostPubkeyPackage = '')"
                     + " AND ($.CreateTxHash = null OR $.CreateTxHash = '')",
-                    new BsonValue(smartContractUID), new BsonValue(VBTCWithdrawalStatus.None.ToString()), new BsonValue((int)VBTCWithdrawalStatus.None), new BsonValue(id));
-                return removed > 0;
+                    new BsonValue(VBTCWithdrawalStatus.None.ToString()), new BsonValue((int)VBTCWithdrawalStatus.None)) is { } these && GetDb().DeleteManySafe(these) > 0;
             }
             catch (Exception ex)
             {
@@ -613,8 +621,8 @@ namespace VerifiedXCore.Bitcoin.Models
             try
             {
                 var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
-                var written = 0;
-                foreach (var id in StoreIdsOf(smartContractUID)) written += UpdateFields(x => new VBTCContractV2
+                if (RecordsOf(smartContractUID, " AND ($.CreateTxHash = null OR $.CreateTxHash = '') AND ($.FrostPubkeyPackage = null OR $.FrostPubkeyPackage = '')") is not { } these) return false;
+                System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> fields = x => new VBTCContractV2
                 {
                     DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
@@ -625,10 +633,8 @@ namespace VerifiedXCore.Bitcoin.Models
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
                     LinkedContractUID = RecordedLinkedId(vault.LinkedContractUID),
-                }, x => x.Id == id && x.SmartContractUID == smartContractUID
-                    && (x.CreateTxHash == null || x.CreateTxHash == "")
-                    && (x.FrostPubkeyPackage == null || x.FrostPubkeyPackage == ""));
-                return written > 0;
+                };
+                return GetDb().UpdateManySafe(DbContext.DB_vBTC.Mapper.GetExpression(fields), these) > 0;
             }
             catch (Exception ex)
             {
@@ -637,16 +643,17 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
-        public static void DeleteContract(string smartContractUID) => DeleteRecords(() => StoreIdsOf(smartContractUID), smartContractUID);
+        public static void DeleteContract(string smartContractUID) => DeleteRecords(() => RecordsOf(smartContractUID));
 
         /// <summary>Deletes the record under a store id while it is still this contract's: a restore of the wallet's records can give the id to another's.</summary>
-        internal static void DeleteRecord(long id, string smartContractUID) => DeleteRecords(() => new[] { id }, smartContractUID);
+        internal static void DeleteRecord(long id, string smartContractUID) =>
+            DeleteRecords(() => BsonExpression.Create("$._id = @0 AND $.SmartContractUID = @1", id, smartContractUID));
 
-        private static void DeleteRecords(Func<IEnumerable<long>> which, string smartContractUID)
+        private static void DeleteRecords(Func<BsonExpression?> which)
         {
             try
             {
-                foreach (var id in which()) GetDb().DeleteManySafe(x => x.Id == id && x.SmartContractUID == smartContractUID);
+                if (which() is { } these) GetDb().DeleteManySafe(these);
             }
             catch (Exception ex)
             {
