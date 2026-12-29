@@ -58,6 +58,9 @@ namespace VerifiedXCore.Tests
             {
                 Assert.Equal(Named(Carried(h)), Named(MembershipChain.ChainAt(h)));
                 Assert.Equal(Named(Carried(h)), Named(MembershipChain.ChainBefore(h)));
+                var bySeq = MembershipChain.BySeqAt(h);
+                foreach (var seq in Enumerable.Range(0, Carried(h).Count + 6)) // from below the anchor to past the last
+                    Assert.Equal(Carried(h).LastOrDefault(r => r.RecordSeq == seq)?.RecordHash, bySeq(seq)?.RecordHash);
             }
             var changes = BlockchainData.GetBlocks().FindAll().ToList().Where(b => b.MembershipRun is { Count: > 0 }).Select(b => b.Height + 1).OrderBy(h => h).ToList();
             Assert.Equal(changes, MembershipChain.ChangeHeights(from - 1, Tip + 1));
@@ -267,6 +270,49 @@ namespace VerifiedXCore.Tests
             if (!theSameBlock) After("the one after it", null);
 
             Assert.Equal(theSameBlock ? demotion.RecordHash : anchor.RecordHash, InForce(5_000_001));
+        }
+
+        /// <summary>A chain's records that counts how many of them are looked at.</summary>
+        private sealed class Looked : IReadOnlyList<CasterMembershipRecord>
+        {
+            private readonly List<CasterMembershipRecord> _records;
+            public long At;
+            public Looked(IEnumerable<CasterMembershipRecord> records) => _records = records.ToList();
+            public CasterMembershipRecord this[int index] { get { At++; return _records[index]; } }
+            public int Count => _records.Count;
+            public IEnumerator<CasterMembershipRecord> GetEnumerator() { foreach (var r in _records) { At++; yield return r; } }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        /// <summary>
+        /// The committee's term is walked back over ten thousand records to the one that began it: a few records are looked at for each
+        /// step, not all of those after it.
+        /// </summary>
+        [Fact]
+        public void ALongTerm_IsWalkedBackWithoutGoingThroughTheListForEachStep()
+        {
+            const int records = 10_000;
+            var chain = new Looked(Enumerable.Range(3, records).Select(seq => new CasterMembershipRecord
+            {
+                RecordSeq = seq, ChangeType = seq == 3 ? VreeElection.EmergencyElectionChangeType : "Promotion", LapseHeight = seq == 3 ? 5_000 : 0,
+            }));
+            var term = VreeElection.TermOf(chain[^1], seq => MembershipChain.BySeq(chain, seq));
+            Assert.Equal(3, term!.RecordSeq);
+            Assert.InRange(chain.At, records, 16 * records);
+        }
+
+        /// <summary>A look-up by number gives what a search from the list's end gives: also where a number is missing, or there twice.</summary>
+        [Fact]
+        public void ALookUpByNumber_GivesTheLastRecordOfThatNumber()
+        {
+            var random = new Random(1);
+            for (var round = 0; round < 300; round++)
+            {
+                var seq = (long)random.Next(5);
+                var chain = Enumerable.Range(0, random.Next(20)).Select(i => new CasterMembershipRecord { RecordSeq = seq += random.Next(8) switch { 0 => 0, 1 => 2, _ => 1 }, RecordHash = $"{i}" }).ToList();
+                for (var asked = -1L; asked <= seq + 2; asked++)
+                    Assert.Same(chain.LastOrDefault(r => r.RecordSeq == asked), MembershipChain.BySeq(chain, asked));
+            }
         }
 
         /// <summary>A snapshot is restored to below blocks that carried records, and other blocks take their heights.</summary>

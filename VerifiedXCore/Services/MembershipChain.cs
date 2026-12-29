@@ -298,7 +298,24 @@ namespace VerifiedXCore.Services
         public static Func<long, CasterMembershipRecord?> BySeqAt(long height)
         {
             var chain = ChainAt(height) ?? new List<CasterMembershipRecord>();
-            return seq => chain.LastOrDefault(r => r.RecordSeq == seq);
+            return seq => BySeq(chain, seq);
+        }
+
+        /// <summary>
+        /// The record of <paramref name="chain"/> at a sequence number, or null; the last one where it is there twice. The chain's records
+        /// are in the order of their numbers (each extends the one before it, <see cref="RunRefusal"/>), so the list is halved, not gone
+        /// through: a term is walked back one record at a time (VreeElection.TermOf), at any height a peer names.
+        /// </summary>
+        internal static CasterMembershipRecord? BySeq(IReadOnlyList<CasterMembershipRecord> chain, long seq)
+        {
+            var (from, to) = (0, chain.Count); // the last record numbered seq or less is before "to"
+            while (from < to)
+            {
+                var middle = from + (to - from) / 2;
+                if (chain[middle].RecordSeq <= seq) from = middle + 1;
+                else to = middle;
+            }
+            return from > 0 && chain[from - 1] is { } last && last.RecordSeq == seq ? last : null;
         }
 
         // ── Judging a run ────────────────────────────────────────────────────────────────────────
@@ -384,7 +401,7 @@ namespace VerifiedXCore.Services
 
             var chained = new List<CasterMembershipRecord>(ChainAt(block.Height) ?? new List<CasterMembershipRecord>());
             if (activation) chained.Add(run[0]);
-            CasterMembershipRecord? BySeq(long seq) => chained.LastOrDefault(r => r.RecordSeq == seq);
+            CasterMembershipRecord? BySeq(long seq) => MembershipChain.BySeq(chained, seq);
             for (var i = from; i < run.Count; i++)
             {
                 var r = run[i];

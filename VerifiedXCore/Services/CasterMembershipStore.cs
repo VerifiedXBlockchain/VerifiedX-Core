@@ -651,7 +651,7 @@ namespace VerifiedXCore.Services
         public static Func<long, CasterMembershipRecord?> BySeqToExtend()
         {
             var next = (Globals.LastBlock?.Height ?? -1) + 1;
-            return MembershipChain.ChainBefore(next) is { Count: > 0 } chain ? seq => chain.LastOrDefault(r => r.RecordSeq == seq) : GetBySeq;
+            return MembershipChain.ChainBefore(next) is { Count: > 0 } chain ? seq => MembershipChain.BySeq(chain, seq) : GetBySeq;
         }
 
         /// <summary>
