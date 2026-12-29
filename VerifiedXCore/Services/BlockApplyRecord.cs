@@ -11,6 +11,9 @@ namespace VerifiedXCore.Services
     /// the state says which of the steps the block had begun and ended, and the next start finishes the block where that is certain
     /// (<see cref="StartupService.FinishLastBlockAsync"/>). A rebuild and a restore have their own marks (StateTreiStatusService) and
     /// write the row when they end.
+    ///
+    /// A commit only hands its pages to its own store's log writer, so the stores can reach the disk in another order than they were
+    /// written in. The row waits for them: a step begins on disk before another store is written, and ends there after them all.
     /// </summary>
     internal static class BlockApplyRecord
     {
@@ -43,14 +46,28 @@ namespace VerifiedXCore.Services
         /// <summary>Test seam: runs before a step is written.</summary>
         internal static Action<Step, long>? BeforeStepForTests;
 
+        /// <summary>
+        /// The next block is about to be stored: the row of the one before is on disk first, since a stored block over an older row would
+        /// read as one that was cut off. Throws when it cannot be there, and the block is then not stored. The first block has none before
+        /// it (and a new chain is begun in one transaction, in which no log can be waited for).
+        /// </summary>
+        internal static void BeforeStoring(Block next)
+        {
+            if (next.Height > 0) DbContext.DB_AccountStateTrei?.WaitForLog();
+        }
+
         /// <summary>The block is stored, and its first write to the state follows. Throws when it cannot be written: nothing is applied without it.</summary>
-        internal static void Applying(Block block) => Write(block.Height, block.Hash, Step.Applying);
+        internal static void Applying(Block block)
+        {
+            DbContext.DB?.WaitForLog(); // never a state ahead of the stored blocks
+            Begin(block, Step.Applying);
+        }
 
         /// <summary>Every write of the block to the state was made.</summary>
-        internal static void Applied(Block block) => TryWrite(block.Height, block.Hash, Step.Applied);
+        internal static void Applied(Block block) => TryEnd(block.Height, block.Hash, Step.Applied);
 
         /// <summary>Payments are due at the block, and the first write of their settlement follows. Throws when it cannot be written.</summary>
-        internal static void Settling(Block block) => Write(block.Height, block.Hash, Step.Settling);
+        internal static void Settling(Block block) => Begin(block, Step.Settling);
 
         /// <summary>
         /// The block's state and settlements are in. Not written while the state waits for a repair: the row then stays where a write
@@ -58,13 +75,13 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static void Done(Block block)
         {
-            if (!StateTreiStatusService.NeedsRepair()) TryWrite(block.Height, block.Hash, Step.Done);
+            if (!StateTreiStatusService.NeedsRepair()) TryEnd(block.Height, block.Hash, Step.Done);
         }
 
         /// <summary>A rebuild, a restore or a rollback left the state as of the stored block at <paramref name="height"/>.</summary>
         internal static void DoneThrough(long height)
         {
-            try { Write(height, BlockchainData.GetBlockByHeight(height)?.Hash ?? "", Step.Done); }
+            try { End(height, BlockchainData.GetBlockByHeight(height)?.Hash ?? "", Step.Done); }
             catch (Exception ex) { NotWritten(height, Step.Done, ex); }
         }
 
@@ -96,6 +113,19 @@ namespace VerifiedXCore.Services
 
         private static ILiteCollection<Row>? Rows() => DbContext.DB_AccountStateTrei?.GetCollection<Row>(Collection);
 
+        private static void Begin(Block block, Step step)
+        {
+            Write(block.Height, block.Hash, step);
+            DbContext.DB_AccountStateTrei.WaitForLog();
+        }
+
+        private static void End(long height, string hash, Step step)
+        {
+            DbContext.DB?.WaitForLog(); // a rollback removed blocks from it
+            foreach (var store in StateSnapshotService.StateStores()) store.WaitForLog();
+            Write(height, hash, step);
+        }
+
         private static void Write(long height, string hash, Step step)
         {
             BeforeStepForTests?.Invoke(step, height);
@@ -104,9 +134,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>A row left behind has the next start repair a block that was whole; it never has it take a block for whole that is not.</summary>
-        private static void TryWrite(long height, string hash, Step step)
+        private static void TryEnd(long height, string hash, Step step)
         {
-            try { Write(height, hash, step); }
+            try { End(height, hash, step); }
             catch (Exception ex) { NotWritten(height, step, ex); }
         }
 

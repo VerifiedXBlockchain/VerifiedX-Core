@@ -15,7 +15,11 @@ namespace VerifiedXCore.Tests
         private ILiteEngine _inner = null!;
         private Action<string, string?> _called = null!;
 
-        public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
+        public void WaitForLog()
+        {
+            _called(nameof(WaitForLog), null);
+            ((ILogWait)_inner).WaitForLog();
+        }
 
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called)
         {
@@ -24,6 +28,16 @@ namespace VerifiedXCore.Tests
             ((WatchedStore)(object)engine)._inner = new LiteEngine(GetPathUtility.GetDatabasePath() + file);
             ((WatchedStore)(object)engine)._called = called;
             return new LiteDatabase(engine);
+        }
+
+        /// <summary>The open database itself, watched from here on. Collections taken from it before are not.</summary>
+        public static void Around(LiteDatabase open, Action<string, string?> called)
+        {
+            var field = typeof(LiteDatabase).GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var engine = Create<ILiteEngine, WatchedStore>();
+            ((WatchedStore)(object)engine)._inner = (ILiteEngine)field.GetValue(open)!;
+            ((WatchedStore)(object)engine)._called = called;
+            field.SetValue(open, engine);
         }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
