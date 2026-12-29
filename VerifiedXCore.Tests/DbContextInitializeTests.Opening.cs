@@ -17,7 +17,8 @@ namespace VerifiedXCore.Tests
     {
         private async Task<string[]> StartupErrors()
         {
-            var log = Path.Combine(GetPathUtility.GetDatabasePath(), "errorlog.txt");
+            var log = Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX",
+                Globals.IsTestNet ? "DatabasesTestNet" : "Databases", "errorlog.txt");
             await LogFile.AppendAsync(log, Environment.NewLine, source: null);
             return File.ReadAllLines(log);
         }
