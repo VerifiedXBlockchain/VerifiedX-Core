@@ -390,6 +390,7 @@ namespace VerifiedXCore.Data
                 catch (Exception ex) { ErrorLogUtility.LogError($"Rating transaction {transaction.Hash} failed: {ex.Message}", "TransactionData.AddToPool()"); }
             }
 
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(transaction);
             if (IsPoolConflict(transaction))
                 return false;
 
@@ -1898,6 +1899,7 @@ namespace VerifiedXCore.Data
                     return ("Not broadcast: this node could not check it against this address's balance and waiting transactions just now. It was not sent. Submit it again.", false);
                 }
                 BeforeSubmittedAdmittedForTests?.Invoke();
+                VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
@@ -1957,6 +1959,7 @@ namespace VerifiedXCore.Data
                     return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
                 }
                 BeforeReceivedAdmittedForTests?.Invoke();
+                VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
