@@ -124,7 +124,6 @@ namespace VerifiedXCore.Tests
             ["Controllers/TXV1Controller.cs|json-parse"] = 16,
             ["Controllers/V1Controller.cs|json-parse"] = 2,
             ["Controllers/V1Controller.cs|log-write"] = 2,
-            ["Controllers/V2Controller.cs|json-parse"] = 2,
             ["Controllers/VOV1Controller.cs|json-parse"] = 2,
             ["Controllers/WebShopV1Controller.cs|json-parse"] = 4,
             ["DST/DSTClient.cs|json-parse"] = 3,
