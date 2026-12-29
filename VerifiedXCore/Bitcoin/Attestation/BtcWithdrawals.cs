@@ -974,12 +974,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // ── Steps ───────────────────────────────────────────────────────────────────────────────────────────
 
-        private static bool TryPin(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        private static bool TryPin(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, bool periodicRetry = false)
         {
-            if (!MatchBudgeted(vfxHeight, db)) return TryPinRow(row, vfxHeight, db);
+            if (!MatchBudgeted(vfxHeight, db)) return TryPinRow(row, vfxHeight, db, periodicRetry);
             var budget = _pinBudget!;
             var before = budget.Used;
-            var result = TryPinRow(row, vfxHeight, db);
+            var result = TryPinRow(row, vfxHeight, db, periodicRetry);
             if (budget.Used > before)
             {
                 var key = (row.SmartContractUID, budget.InRetry);
@@ -988,7 +988,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return result;
         }
 
-        private static bool TryPinRow(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db)
+        private static bool TryPinRow(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, bool periodicRetry)
         {
             if (row.IsBridgeExit)
             {
@@ -1016,8 +1016,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: triedInFull)) return true; // paid already, by a transaction the chain had not seen a request for
             // Both the block's start and a later report can settle a payment already made.
             // Leave an expired held request to close without fixing new coins. The periodic
-            // retry still gives every waiting row its last try.
-            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0
+            // retry still gives every waiting row its last try, even if resumed in a later block.
+            if (!periodicRetry && vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0
                 && PastItsWindow(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
                 return false;
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,

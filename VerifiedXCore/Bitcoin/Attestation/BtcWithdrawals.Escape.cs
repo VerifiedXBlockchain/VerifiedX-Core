@@ -580,7 +580,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (!Tried(waiting)) continue;
                         BeginRowReads();
                         var before = budget?.Used ?? 0;
-                        TryPin(waiting, vfxHeight, db);
+                        TryPin(waiting, vfxHeight, db, periodicRetry: true);
                         if (budget != null) budget.StartWork += budget.Used - before; // all of a try's work, its matching too
                     }
             }

@@ -10,6 +10,47 @@ namespace VerifiedXCore.Tests
 {
     public partial class VaultReadsOncePerPassTests
     {
+        [Fact]
+        public async Task APeriodicRetryResumedInTheNextBlock_StillTriesTheNextExpiredHeldRequest()
+        {
+            var prior = BudgetHeights();
+            var used = BtcWithdrawals.PinBudgetStartsUsedForTests;
+            try
+            {
+                await Start();
+                var a = await CreateVault(Tip + 1, keyHolders: Signers);
+                var b = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, (a.Script, 500_000L), (b.Script, 500_000L)));
+                BudgetFrom(true);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                var first = Request(a.Uid, 10_000, 5);
+                var next = Request(b.Uid, 10_000, 2);
+                await ValidThenApply(Next(retry: false), first, next);
+                var row = Row(first, a.Uid);
+                var cursor = BtcAttestStore.RetryOrderKey(row);
+                Assert.NotNull(cursor);
+                Assert.NotNull(BtcWithdrawals.HeldSince(Row(next, b.Uid)));
+                var retry = row.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1;
+                while (retry % BtcAttestRules.TakeRetryBlocks != 0) retry++;
+                // The periodic pass reads just the first request. The same pass continues in the next block.
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                BudgetFrom(true, blockBudget: 2 * BtcWithdrawals.PinTryCharge);
+                await Apply(retry);
+                Assert.Equal(cursor, BtcAttestStore.GetMeta()!.RetryPassAfter);
+                Assert.NotNull(BtcWithdrawals.HeldSince(Row(next, b.Uid)));
+                BudgetFrom(true);
+                await Apply(retry + 1);
+                Assert.Null(BtcAttestStore.GetMeta()!.RetryPassAfter);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(next, b.Uid).State);
+                Assert.Single(Row(next, b.Uid).Pins);
+            }
+            finally
+            {
+                BtcWithdrawals.PinBudgetStartsUsedForTests = used;
+                RestoreBudgetHeights(prior);
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
