@@ -10,6 +10,49 @@ namespace VerifiedXCore.Tests
 {
     public partial class VaultReadsOncePerPassTests
     {
+        [Theory]
+        [InlineData(3)]
+        [InlineData(85)]
+        public async Task ADrawnVaultGetsTheFirstTry_EvenOutsideThePageOfOlderRequests(int earlier)
+        {
+            const int budget = 320;
+            var prior = BudgetHeights();
+            var started = BtcWithdrawals.PinBudgetStartsUsedForTests;
+            try
+            {
+                await Start();
+                var busy = await CreateVault(Tip + 1, keyHolders: Signers);
+                var other = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(null, (busy.Script, 2_000_000L), (other.Script, 2_000_000L)));
+                // Both vaults require a full try. Pick the first ordinary block that draws the second vault.
+                var draw = Tip + 3;
+                while (draw % BtcAttestRules.TakeRetryBlocks < 3 ||
+                    string.CompareOrdinal(BtcWithdrawals.TurnOf($"{draw}|{other.Uid}"), BtcWithdrawals.TurnOf($"{draw}|{busy.Uid}")) >= 0) draw++;
+                KeptWideOn(busy.Uid, 2_400, 1);
+                KeptWideOn(other.Uid, 2_400, 2);
+                BudgetFrom(true);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                var first = Enumerable.Range(0, earlier).Select(_ => Request(busy.Uid, 10_000, 5)).ToArray();
+                await ValidThenApply(draw - 2, first);
+                var mine = Request(other.Uid, 10_000, 2);
+                await ValidThenApply(draw - 1, mine);
+                Assert.All(first, t => Assert.NotNull(BtcWithdrawals.HeldSince(Row(t, busy.Uid))));
+                Assert.NotNull(BtcWithdrawals.HeldSince(Row(mine, other.Uid)));
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                BudgetFrom(true, blockBudget: budget);
+                Assert.Null(BtcAttestStore.GetMeta()!.HeldPassAfter);
+                var counts = CountedAttestStore.Install();
+                var names = BtcAttestStore.VaultsWithHeldRows(100, null).ToArray();
+                Assert.Equal(new[] { busy.Uid, other.Uid }.OrderBy(v => v, StringComparer.Ordinal), names.OrderBy(v => v, StringComparer.Ordinal));
+                Assert.Equal(2L, counts.Documents(BtcAttestStore.Withdrawals));
+                await Apply(draw);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(mine, other.Uid).State);
+                Assert.True(BtcWithdrawals.VaultMatchUsedForTests(other.Uid) >= 150);
+                Assert.Contains(first, t => BtcWithdrawals.HeldSince(Row(t, busy.Uid)) != null);
+            }
+            finally { BtcWithdrawals.PinBudgetStartsUsedForTests = started; RestoreBudgetHeights(prior); }
+        }
+
         [Fact]
         public async Task SmallWindows_HeldAndNewRequestsKeepTheirTurnAcrossBlocks()
         {

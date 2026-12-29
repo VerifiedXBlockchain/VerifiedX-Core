@@ -1474,6 +1474,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
             + TagEndExpression + ", '')";
         internal const string HeldVaultIndexName = "HeldVaultTag";
 
+        /// <summary>
+        /// One name per held vault for a block's draw when the age page is incomplete. Seek past
+        /// each vault's entire range. The number of seeks is independent of the rows in that range.
+        /// </summary>
+        internal static IEnumerable<string> VaultsWithHeldRows(int most, LiteDatabase? db)
+        {
+            var store = db ?? Db;
+            var col = store.GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var order = BsonExpression.Create(HeldVaultIndexExpression);
+            var after = "";
+            for (var i = 0; i < most; i++)
+            {
+                var first = col.Query().Where(DbQuery.GT(HeldVaultIndexExpression, after)).OrderBy(order).FirstOrDefault();
+                if (first == null) yield break;
+                var key = VaultKeyOf(first.SmartContractUID);
+                // Older rows can have no tag. Break a tie on the stored key by ordinal UID,
+                // including equivalent spellings and the shared prefix of long names.
+                var vault = first.SmartContractUID;
+                if (first.OrderTag == null)
+                {
+                    var at = key + "|" + D19(first.HeldSinceVfxHeight ?? 0) + "|0";
+                    vault = col.Find(DbQuery.EQ(HeldVaultIndexExpression, at)).Select(r => r.SmartContractUID).Min(StringComparer.Ordinal)!;
+                }
+                yield return vault;
+                after = AboveAll(key + "|" + D19(long.MaxValue));
+            }
+        }
+
         /// <summary>Tests only: how many held rows were read in order (<see cref="HeldInOrder"/>).</summary>
         internal static long HeldRowsReadForTests => Interlocked.Read(ref _heldRowsRead);
         private static long _heldRowsRead;

@@ -458,6 +458,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long StartWork;
             /// <summary>While the retry pass or the held rows' pass tries a row: all its work goes to <see cref="StartWork"/>, its matching with it.</summary>
             public bool InRetry;
+            // Only for the one draw before older rows can use up the room for a wider window.
+            public string? DrawnVault;
             // A payment written later in the block can change even a negative answer.
             public Dictionary<string, (long Version, long Restore, bool Any)>? PaymentWindows;
         }
@@ -490,13 +492,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// no more than the block's budget can try, the longest held first (<see cref="BtcAttestStore.HeldInOrder"/>): the others keep their
         /// place for the next blocks. Before it all of them.
         /// </summary>
-        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db)
+        private static List<VaultWithdrawalRow> HeldRows(long vfxHeight, LiteDatabase? db, out bool partial)
         {
+            partial = false;
             if (vfxHeight < Globals.WithdrawalMatchBudgetHeight) return BtcAttestStore.WithdrawalsHeldByPinBudget(db);
             // A pass over the held rows with its place kept in the state: each block goes on from where the last stopped, and starts again
             // from the longest held once the end is reached. A row held and passed over keeps its place, behind which every other is reached.
             var meta = BtcAttestStore.GetMeta(db);
             var (rows, end) = BtcAttestStore.HeldInOrderAfter(meta?.HeldPassAfter, (int)((PinCoinReadBudgetForTests ?? PinCoinReadBudget) / PinTryCharge), db);
+            partial = !end || meta?.HeldPassAfter != null;
             var after = end || rows.Count == 0 ? null : BtcAttestStore.HeldOrderKey(rows[^1]);
             if (meta != null && meta.HeldPassAfter != after)
             {
@@ -715,7 +719,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // payment read even when the request itself arrived in this block.
             var startLeft = StartShareNow - budget.StartWork;
             if (budget.InRetry) left = Math.Min(left, startLeft);
-            if (reserve == 0 || (left >= StartShareNow && startLeft >= StartShareNow)) return false;
+            if (reserve == 0 || budget.DrawnVault == vault || (left >= StartShareNow && startLeft >= StartShareNow)) return false;
 
             // One vault cannot start more tries after spending a quarter of the reserve
             // in this pass, even when the matching itself was free.
@@ -725,7 +729,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var units = PaymentWindowUnits(vault, budget.Height, budget.Db);
             // Above LargeUnits the vault already has its own turn. A standing mark does
             // not read this whole window and must be checked under its existing rule.
-            if (units > LargeUnits || units <= PinFixCharge) return false;
+            if (units > LargeUnits) return false;
+            // Use the same key charge as ChargeVaultKeys, including on a warm node.
+            units += BtcAttestStore.ScriptRowCountForVault(vault, budget.Db) / KeyRowsPerUnit;
+            if (units <= PinFixCharge) return false;
             if (!budget.InRetry && startLeft < left && IsHeldVault(vault)) left = startLeft;
             return left < StartShareNow && units + PinMatchCharge + PinVaultCharge + PinTryCharge > left - reserve;
         }
@@ -854,6 +861,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
             && budget.HeldRows >= (HeldRowsBudgetForTests ?? HeldRowsBudget) && _chargedTakeable?.Contains(scUID) != true;
 
+        // Give one held vault the first try by height and vault alone. A long queue of
+        // older requests on a different vault cannot buy an extra place in this draw.
+        // A partial age page can miss a vault altogether. Include one name per indexed
+        // range up to the block's normal row limit, keeping the page in the draw too.
+        private static VaultWithdrawalRow? FirstHeldTry(List<VaultWithdrawalRow> rows, bool partial, long height, LiteDatabase? db)
+        {
+            IEnumerable<string> names = rows.Select(r => r.SmartContractUID);
+            if (partial)
+                names = names.Concat(BtcAttestStore.VaultsWithHeldRows(PinCoinReadBudget / PinTryCharge, db));
+            var vault = names.Where(v => !string.IsNullOrEmpty(v)).Distinct(StringComparer.Ordinal)
+                .OrderBy(v => TurnOf($"{height}|{v}"), StringComparer.Ordinal).ThenBy(v => v, StringComparer.Ordinal).FirstOrDefault();
+            if (vault == null) return null;
+            // Keep the usual exit and age order within the chosen vault.
+            return rows.FirstOrDefault(r => r.SmartContractUID == vault)
+                ?? BtcAttestStore.OldestHeldOf(vault, 1, _ => true, db).FirstOrDefault();
+        }
+
         /// <summary>
         /// At a block's start (from Globals.VaultPinBudgetHeight): the withdrawals the last block held back are tried again,
         /// themselves only, within this block's budget and before this block's own requests. Waiting only for the retry of
@@ -871,7 +895,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (_pinBudget == null || vfxHeight % BtcAttestRules.TakeRetryBlocks == 0) return; // that block retries every waiting row
             var exitsToo = vfxHeight >= Globals.CoinsInValueOrderHeight;
-            var inTurn = ExitsFirst(HeldInTurn(HeldRows(vfxHeight, db).Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight).ToList();
+            var rows = HeldRows(vfxHeight, db, out var partial);
+            var inTurn = ExitsFirst(HeldInTurn(rows.Where(w => !w.IsBridgeExit || exitsToo), vfxHeight), vfxHeight).ToList();
+            var first = exitsToo && vfxHeight >= Globals.WithdrawalMatchBudgetHeight ? FirstHeldTry(inTurn, partial, vfxHeight, db) : null;
+            if (first != null)
+            {
+                inTurn.Remove(first);
+                inTurn.Insert(0, first);
+            }
             var done = new HashSet<string>(StringComparer.Ordinal);
             using (RetryReadsOnce(db))
             {
@@ -911,12 +942,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // Count the whole try as in RetryPass, even on a vault with no payments to match.
                     // InRetry keeps ChargeMatch from counting the matching a second time.
                     var before = start?.Used ?? 0;
-                    if (start != null) start.InRetry = true;
+                    if (start != null)
+                    {
+                        start.InRetry = true;
+                        if (held == first) start.DrawnVault = held.SmartContractUID;
+                    }
                     try { TryPin(held, vfxHeight, db); }
                     finally
                     {
                         if (start != null)
                         {
+                            start.DrawnVault = null;
                             start.InRetry = false;
                             start.StartWork += start.Used - before;
                         }
