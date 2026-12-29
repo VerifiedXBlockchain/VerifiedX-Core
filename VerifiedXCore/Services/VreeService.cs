@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
         private const int MaxProbeRecords = 8;
         /// <summary>The most bytes of records a probe carries: with its certificate it stays under the 5 MB a validator's API reads.</summary>
         internal const int MaxProbeRecordBytes = 4 * 1024 * 1024;
-        private const int MaxProbeAttestations = 16;
+        internal const int MaxProbeAttestations = 16;
         /// <summary>Claims of a block above or beside the tip that one survey checks.</summary>
         private const int MaxClaimsPerSurvey = 5;
         /// <summary>How many electors a signer asks for the record, besides the casters and seeds it knows.</summary>

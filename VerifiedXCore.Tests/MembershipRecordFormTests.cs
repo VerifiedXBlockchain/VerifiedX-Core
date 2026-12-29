@@ -183,10 +183,23 @@ namespace VerifiedXCore.Tests
             else Assert.Contains("holds a text of more than", refusal);
             Assert.Equal(taken ? hold.RecordSeq : _anchor.RecordSeq, HeldSeq());
 
-            Hold(hold);                                                                                          // an earlier build took it
-            Assert.Equal(taken ? 1 : 0, MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(_anchor.RecordSeq), VreeService.MaxProbeRecordBytes).Count);
-            var answer = JsonConvert.DeserializeObject<MembershipRecordResponse>(string.Concat(CasterMembershipStore.AnswerSince(-1).Select(part => Encoding.UTF8.GetString(part.Span))))!;
-            Assert.Equal(taken ? new[] { _anchor.RecordSeq, hold.RecordSeq } : new[] { _anchor.RecordSeq }, answer.Records.Select(r => r.RecordSeq));
+            Hold(hold);                                                                                          // an earlier build took it, and one after it
+            var next = Signed(HoldOver(hold, Tip + 2), Casters.Take(3));
+            Hold(next);
+            Assert.Equal(taken ? 2 : 1, MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(_anchor.RecordSeq), VreeService.MaxProbeRecordBytes).Count);
+            MembershipRecordResponse Answer(long since) => JsonConvert.DeserializeObject<MembershipRecordResponse>(
+                string.Concat(CasterMembershipStore.AnswerSince(since).Select(part => Encoding.UTF8.GetString(part.Span))))!;
+            var all = Answer(-1);
+            Assert.Equal(new[] { _anchor, hold, next }.Where(r => taken || r != hold).Select(r => r.RecordSeq), all.Records.Select(r => r.RecordSeq));
+            Assert.Equal(next.RecordSeq, all.HeadSeq);
+
+            // A peer that holds it, and not the one after it, asks for both and takes the later one.
+            var (records, head) = (Answer(hold.RecordSeq - 1).Records, next.RecordSeq);
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(next.RecordSeq);
+            CasterMembershipStore.InvalidateCache();
+            Assert.Equal(hold.RecordSeq, HeldSeq());
+            CasterDiscoveryService.AdoptResponses(hold.RecordSeq, new List<(string, long, List<CasterMembershipRecord>)> { ("10.0.0.7", head, records) });
+            Assert.Equal(next.RecordSeq, HeldSeq());
         }
 
         // ── Records a block carries ──────────────────────────────────────────────────────────────

@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>A probe holds to what the validator's port reads whatever the records are: those that do not fit are left for the validator to pull.</summary>
         [Fact]
-        public void TheRecordsOfAProbe_EndWhereTheyWouldNoLongerFit()
+        public void TheRecordsOfAProbe_EndWhereTheyNoLongerFit_AndHoldNoLongText()
         {
             var records = new List<CasterMembershipRecord> { HoldOver(_head, H + 1) };
             for (var i = 2; i <= 6; i++) records.Add(HoldOver(records[^1], H + i));
@@ -86,7 +86,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(records, MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
             Assert.Equal(records.Take(3), MembershipRecordForm.Fitting(records, 3 * one + one / 2));
             records[2] = HoldOver(records[1], H + 3, new string('e', 1_000));
-            Assert.Equal(records.Take(2), MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
+            Assert.Equal(records.Where((_, i) => i != 2), MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
         }
 
         /// <summary>An election is kept and passed on byte for byte as its electors ratified it, also when it came with longer spellings of their signatures.</summary>

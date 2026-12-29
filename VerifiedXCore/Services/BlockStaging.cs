@@ -215,7 +215,7 @@ namespace VerifiedXCore.Services
         public const int MaxAttestationSignatureChars = 512;
 
         /// <summary>Direct validation judges the received list first. If trimming changes it, or it still
-        /// holds more entries than the committee has members,
+        /// holds more entries than its committee can have signed (<see cref="MostSigners"/>),
         /// keep the entries that counted, even when an older rule counted a later entry
         /// for the same address or the committee's entries followed the storage limit.</summary>
         internal static void TrimStoredCertificate(Block block)
@@ -224,7 +224,7 @@ namespace VerifiedXCore.Services
             if (certificate?.Attestations is not { Count: > 0 } original) return;
             TrimCertificate(block);
             if (!ConsensusCertificateVerifier.Required(block)) return;
-            if (ReferenceEquals(original, certificate.Attestations) && original.Count <= ConsensusCertificateVerifier.AttestorSetFor(block).Count) return;
+            if (ReferenceEquals(original, certificate.Attestations) && original.Count <= MostSigners(block)) return;
 
             var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries);
             if (counted.Count == 0) return;
@@ -247,6 +247,14 @@ namespace VerifiedXCore.Services
             certificate.Attestations = counted;
             TrimCertificate(block);
         }
+
+        /// <summary>
+        /// The most members the committee of this block can have. Where the membership chain gives it, it is the same on every node.
+        /// Elsewhere this node's own records do, and a node still catching up can hold older ones than the block's signers: an honest
+        /// certificate of a larger committee than it knows is stored as it came, so only what no committee reaches is too many.
+        /// </summary>
+        private static int MostSigners(Block block) =>
+            MembershipChain.ActiveAt(block.Height) ? ConsensusCertificateVerifier.AttestorSetFor(block).Count : VreeService.MaxProbeAttestations;
 
         /// <summary>
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a

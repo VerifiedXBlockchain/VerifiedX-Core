@@ -662,9 +662,11 @@ namespace VerifiedXCore.Services
                     if (!Current(history = _history))
                     {
                         var change = Interlocked.Read(ref _changes); // counted before the read: a change made meanwhile has it read again
-                        // One a peer would refuse for its long text ends the answer: with it in, the whole answer is refused.
-                        var records = GetSince(long.MinValue).TakeWhile(r => MembershipRecordForm.LongText(r) == null).ToList();
-                        var opening = records.Count == 0 ? none : JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = records[^1].RecordSeq });
+                        // One whose long text a peer would refuse stays out: with it in, the whole answer is refused. A peer that holds it
+                        // from an earlier build takes those after it.
+                        var stored = GetSince(long.MinValue);
+                        var records = stored.Where(r => MembershipRecordForm.LongText(r) == null).ToList();
+                        var opening = stored.Count == 0 ? none : JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = stored[^1].RecordSeq });
                         using var text = new MemoryStream();
                         text.Write(Encoding.UTF8.GetBytes(opening[..^end.Length]));
                         var starts = new List<(long, int)>(records.Count);

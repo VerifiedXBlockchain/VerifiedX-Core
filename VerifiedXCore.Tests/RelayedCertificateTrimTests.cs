@@ -135,6 +135,31 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A node that is catching up takes older blocks without judging their certificates, and its own records may be older than the
+        /// committee that signed one: a certificate of more members than it knows is stored as it came.
+        /// </summary>
+        [Fact]
+        public async Task ANodeThatIsCatchingUp_KeepsTheCertificateOfALargerCommitteeThanItKnows()
+        {
+            var prior = Globals.CertEnforceHeight;
+            try
+            {
+                await Start();
+                Hold(Record(3, 50, "prev", Committee.Take(3), "Promotion", Committee[2].Address));
+                Globals.CertEnforceHeight = 1;
+                var block = NextBlock(Committee.Concat(new[] { NewKey(), NewKey() }), null);
+                Assert.True(ConsensusCertificateVerifier.Required(block));
+                Assert.Equal(3, ConsensusCertificateVerifier.AttestorSetFor(block).Count);
+                Globals.IsChainSynced = false;
+
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false, blockDownloads: true));
+                Assert.Equal(6, Named(block).Count);
+                Assert.Equal(Named(block), Named(BlockchainData.GetBlockByHeight(block.Height)!));
+            }
+            finally { Globals.CertEnforceHeight = prior; }
+        }
+
         /// <summary>The key of a vote's signature may have more leading "1"s, which the verifier reads past: the vote is kept, in its short form.</summary>
         [Fact]
         public async Task DirectValidation_KeepsAVoteWithALongerSpellingOfItsKey_InItsShortForm()

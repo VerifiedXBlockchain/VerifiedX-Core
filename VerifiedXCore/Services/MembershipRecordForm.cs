@@ -108,14 +108,15 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        /// <summary>The records from the first on that a message of <paramref name="maxBytes"/> can carry: it ends before one with a long text, or one that no longer fits.</summary>
+        /// <summary>The records from the first on that a message of <paramref name="maxBytes"/> can carry: without any with a long text, up to the one that no longer fits.</summary>
         public static List<CasterMembershipRecord> Fitting(IEnumerable<CasterMembershipRecord> records, int maxBytes)
         {
             var fitting = new List<CasterMembershipRecord>();
             long bytes = 0;
             foreach (var r in records)
             {
-                if (LongText(r) != null || (bytes += Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(r))) > maxBytes) break;
+                if (LongText(r) != null) continue;
+                if ((bytes += Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(r))) > maxBytes) break;
                 fitting.Add(r);
             }
             return fitting;
