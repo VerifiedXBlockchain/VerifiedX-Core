@@ -141,7 +141,11 @@ namespace VerifiedXCore.Tests
                 if (docs.Count > 0) store.InsertBulk(docs);
                 var undecided = epoch.Electors.Count * EvidenceWatcher.MaxUndecidedTextsPerSigner;
                 EvidenceWatcher.ForgetForTests();   // as after a restart: the store is counted again on the first text
-                Assert.Equal(rows + undecided, EvidenceWatcher.ElectionTextsHeldForTests());
+                GC.Collect();
+                var (open, held, peak) = (Stopwatch.StartNew(), GC.GetTotalMemory(false), 0L);
+                using (new System.Threading.Timer(_ => peak = Math.Max(peak, GC.GetTotalMemory(false) - held), null, 0, 5))
+                    Assert.Equal(rows + undecided, EvidenceWatcher.ElectionTextsHeldForTests());
+                Console.WriteLine($"[timing] the store of {rows + undecided} rows opened: {open.ElapsedMilliseconds} ms, at most {peak / 1_048_576:N0} MB more memory held meanwhile");
 
                 var payload = CasterMembershipStore.CanonicalPayload(unsigned);
                 var signatures = signers.Select(v => new RecordSignature { SignerAddress = v.Address, Signature = SignatureService.CreateSignature(payload, v.Key, v.Pub) })
@@ -179,7 +183,7 @@ namespace VerifiedXCore.Tests
                     verdict = VreeElection.JudgeCarried(block);
                     clock.Stop();
                     Console.WriteLine($"[timing] JudgeCarried{(heldFirst ? " (every signer's lone text held)" : " (first text after a restart: the store counted from every row)")}: {epoch.Electors.Count} electors, {signers.Count} signatures, "
-                        + $"{rows} decided and {undecided} undecided rows held{(casters > 0 ? $" of {body.Length:N0} bytes" : "")}: {clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, verdict {verdict}"
+                        + $"{rows} decided and {undecided} undecided rows held{(casters > 0 ? $" of {body.Length:N0} bytes" : "")}: {clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read, verdict {verdict}"
                         + (heldFirst ? $"; seeing the lone texts first took {setupMs} ms" : ""));
                     if (!heldFirst)
                     {
@@ -196,7 +200,7 @@ namespace VerifiedXCore.Tests
                         clock.Stop();
                         Assert.Equal(VreeElection.CarriedVerdict.Valid, nextVerdict);
                         Console.WriteLine($"[timing] JudgeCarried (the store's count held): {epoch.Electors.Count} electors, {signers.Count} signatures, {rows} decided and {undecided} undecided rows held: "
-                            + $"{clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, verdict {nextVerdict}");
+                            + $"{clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read, verdict {nextVerdict}");
                     }
                 });
                 Assert.Equal(VreeElection.CarriedVerdict.Valid, verdict);
