@@ -439,6 +439,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly HashSet<(string Vault, bool Close, bool Start)> AwaitedTurns = new();
             // Count the full read. One indivisible payment set may exceed even half a block.
             public long LargestNewRead;
+            /// <summary>What the try under way has read as a new request's (<see cref="NoteNewRead"/>); null between tries.</summary>
+            public long? TryReads;
             // All the work of a try, including coin selection and writes. A vault with no
             // payments still spends units. Count its two turns separately.
             public readonly Dictionary<(string Vault, bool Start), long> Tries = new();
@@ -597,8 +599,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             else
             {
                 if (inPass && !(_chargedPayments ??= new(StringComparer.Ordinal)).Add(key)) return;
-                if (!_pinBudget.InRetry && !IsHeldVault(scUID))
-                    _pinBudget.LargestNewRead = Math.Max(_pinBudget.LargestNewRead, units);
+                if (!_pinBudget.InRetry && !IsHeldVault(scUID)) NoteNewRead(_pinBudget, units);
             }
             ChargeMatch(scUID, units);
         }

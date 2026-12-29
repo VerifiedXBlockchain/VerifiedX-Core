@@ -58,7 +58,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             budget.UsedOnceABlock += units;
             if (budget.InRetry) return; // its whole try is counted for the block's start
             if (IsHeldVault(scUID)) budget.StartWork += units;
-            else budget.LargestNewRead = Math.Max(budget.LargestNewRead, units);
+            else NoteNewRead(budget, units);
+        }
+
+        /// <summary>
+        /// A read of a new request, for the half of the budget that stays the other vaults' (PinRoom). From Globals.CoinWaitsCountedHeight all
+        /// that one try reads counts as one: a request looks for coins twice, and each time may read what other transactions spent.
+        /// </summary>
+        private static void NoteNewRead(PinBudget budget, long units)
+        {
+            if (budget.TryReads is { } earlier && budget.Height >= Globals.CoinWaitsCountedHeight) budget.TryReads = units += earlier;
+            budget.LargestNewRead = Math.Max(budget.LargestNewRead, units);
         }
 
         /// <summary>Tests only: what the last block's searches read to tell how long coins wait (<see cref="CoinWaits"/>).</summary>

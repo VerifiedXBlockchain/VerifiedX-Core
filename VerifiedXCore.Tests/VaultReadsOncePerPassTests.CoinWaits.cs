@@ -56,6 +56,41 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The largest coins of a vault were made by one payment of many coins, and the smallest coin that covers a request by another. The one
+        /// request reads both, each more than half of the block's budget: the other half stays for the next vault's request all the same.
+        /// </summary>
+        [Fact]
+        public async Task ARequestThatReadsWhatTwoPaymentsSpent_LeavesTheOtherVaultsHalfOfTheBudget()
+        {
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight);
+            try
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = (1, 1, 1, 1, 1, 1);
+                await Start();
+                var (many, other) = (await CreateVault(Tip + 1, keyHolders: Signers), await CreateVault(Tip + 1, keyHolders: Signers));
+                foreach (var vault in new[] { many, other }) await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await MineAndReport(Pay(other.Script, 60_000));
+                await MineAndReport(await OnePaymentMakesItsCoins(many.Script));
+                var deposit = Pay(null, Enumerable.Range(0, CoinsSpent).Select(_ => (many.Script, 10_100L)).ToArray());
+                await MineAndReport(deposit);
+                await MineAndReport(Pay(Enumerable.Range(0, CoinsSpent).Select(i => new OutPoint(deposit, i)).ToArray(), (many.Script, 50_000)));
+                var (first, second) = (Request(many.Uid, 40_000, 20), Request(other.Uid, 40_000, 10));
+                foreach (var request in new[] { first, second }) Assert.True((await Verify(request, Next(retry: false))).Ok);
+                BtcWithdrawals.PinCoinReadBudgetForTests = 700; // each payment's 400 coins are more than half of it
+
+                await Apply(Next(retry: false), first, second);
+
+                Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, 2 * (1 + CoinsSpent), 2 * CoinsSpent + 10);
+                Assert.Equal((VaultWithdrawalState.Pinned, VaultWithdrawalState.Pinned), (Row(first, many.Uid).State, Row(second, other.Uid).State));
+            }
+            finally
+            {
+                BtcWithdrawals.PinCoinReadBudgetForTests = null;
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = prior;
+            }
+        }
+
+        /// <summary>
         /// A payment made coins under a vault's replaced key and under its present one. The block with its report plans the sweep of the first and then
         /// fixes a request on the second: what the request reads counts for the block's budget, though the sweep has read the same.
         /// </summary>

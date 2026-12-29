@@ -1086,11 +1086,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static bool TryPin(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, bool periodicRetry = false)
         {
-            if (!MatchBudgeted(vfxHeight, db)) return TryPinRow(row, vfxHeight, db, periodicRetry);
-            var budget = _pinBudget!;
-            var before = budget.Used;
-            var result = TryPinRow(row, vfxHeight, db, periodicRetry);
-            if (budget.Used > before)
+            if (_pinBudget is not { } budget) return TryPinRow(row, vfxHeight, db, periodicRetry);
+            var (before, counted) = (budget.Used, MatchBudgeted(vfxHeight, db));
+            budget.TryReads = 0;
+            bool result;
+            try { result = TryPinRow(row, vfxHeight, db, periodicRetry); }
+            finally { budget.TryReads = null; }
+            if (counted && budget.Used > before)
             {
                 var key = (row.SmartContractUID, budget.InRetry);
                 budget.Tries[key] = budget.Tries.GetValueOrDefault(key) + budget.Used - before;
