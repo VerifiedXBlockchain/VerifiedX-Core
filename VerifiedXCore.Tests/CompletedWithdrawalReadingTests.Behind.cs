@@ -363,8 +363,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// That a server was put back is told by a count, whatever time an answer has. What it said before does not count, also when it is dated an hour later, and what it
-        /// says since does.
+        /// That a server was put back is told by a count, whatever time an answer has. A history from before does not count, also when it is dated an hour later. Without one from
+        /// before, what it says since counts.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -386,19 +386,15 @@ namespace VerifiedXCore.Tests
             _server.Confirm(withdrawal.Txid, historyBefore ? 0 : 80);
             if (historyBefore) _server.Balance = 100_000_000;
             await Probe(_server);
-            if (!historyBefore) AnHourLater();
             Assert.Equal(historyBefore ? NotVerified : Left, await OwnerNeeds(0.95M, _vault));
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
 
-            // (So is dated what was noted until now.)
+            // (So is dated the history there is.)
             static void AnHourLater()
             {
                 var hidden = BindingFlags.Static | BindingFlags.NonPublic;
                 var histories = (Dictionary<string, DepositHistory>)typeof(DepositBalanceLookup).GetField("_histories", hidden)!.GetValue(null)!;
                 foreach (var (address, history) in histories.ToList()) histories[address] = history with { AtUtc = history.AtUtc.AddHours(1) };
-                foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
-                    foreach (var time in blocks!.GetType().GetFields().Where(f => f.FieldType == typeof(DateTime)))
-                        time.SetValue(blocks, ((DateTime)time.GetValue(blocks)!).AddHours(1));
             }
         }
 

@@ -97,6 +97,87 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Put back and noticed; it catches up between two looks at the heights, gives a history with the withdrawal, and is put back to the same state again. The next look finds it
+        /// where it was at the last one.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task PutBackTwiceToTheSameState_GivesNoCoinTwice(bool historyRefusedLater, bool readBefore)
+        {
+            var withdrawal = Withdrawal(10, 10);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            Use(_server);
+            await Probe(_server);
+            if (readBefore) { Assert.Equal(Left, await OwnerNeeds(0.9M, _vault)); DepositBalanceLookup.ClearCache(); }
+            PutBack();
+            await Probe(_server);
+            (_server.Tip, _server.Balance) = (1_000, 90_000_000);
+            _server.Confirm(withdrawal.Txid, 10);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            PutBack();
+            await Probe(_server);
+            HalfAMinuteLater();
+            if (historyRefusedLater) { DepositBalanceLookup.ClearCache(); _server.NoHistory = true; }
+            Assert.Equal(NotVerified, await OwnerNeeds(0.95M, _vault));
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+
+            void PutBack()
+            {
+                (_server.Tip, _server.Balance) = (980, 100_000_000);
+                _server.Confirm(withdrawal.Txid, 0);
+            }
+        }
+
+        /// <summary>It goes back by three blocks, says there that it has the withdrawal in one of its last, and comes to its old height again on other blocks, which do not have it.</summary>
+        [Fact]
+        public async Task BackAndUpToTheSameHeightOnOtherBlocks_GivesNoCoinTwice()
+        {
+            var withdrawal = Withdrawal(10, 8);
+            Completed(withdrawal);
+            (_server.Balance, _server.NoHistory) = (90_000_000, true);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            using var second = new BitcoinServer(_server, 3, 90_000_000) { NoHistory = true }; // (at 997, with five confirmations)
+            Use(second);
+            await Probe(second);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            foreach (var (tip, confirmations, balance) in new[] { (994, 2, 90_000_000L), (997, 0, 100_000_000L) })
+            {
+                (second.Tip, second.Balance) = (tip, balance);
+                second.Confirm(withdrawal.Txid, confirmations);
+                HalfAMinuteLater();
+                await Probe(second);
+                Assert.Equal(confirmations > 0 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
+            }
+        }
+
+        /// <summary>
+        /// One server alone. A deposit came since the balance that is remembered: a send that needs it is not refused by the old one, the server is asked anew. One of more than there is
+        /// costs one more question, and while a block is filled one for the vault, however many wait on it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADepositOfAMomentAgo_IsNotRefused(bool withdrawnFrom)
+        {
+            if (withdrawnFrom) Completed(Withdrawal(10, 10));
+            _server.Balance = 90_000_000;
+            Assert.Equal(Left, await OwnerNeeds(0.5M, _vault));
+            _server.Balance = 190_000_000;
+            Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 1.9M), await OwnerNeeds(1.5M, _vault));
+
+            var asked = _server.Balances;
+            using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+                for (var i = 0; i < 20; i++) Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 1.9M), await OwnerNeeds(2M, _vault));
+            Assert.Equal(asked + 1, _server.Balances);
+
+            _server.NoBalance = true;
+            Assert.Equal(NotVerified, await OwnerNeeds(2M, _vault)); // (an old balance is no refusal when there is no new one)
+        }
+
+        /// <summary>
         /// The last block and the balance come over one connection, also when the server tells of new blocks in between, and with them the server takes no longer in the pool's order than
         /// for one question. All questions about a withdrawal take one connection too.
         /// </summary>
@@ -143,6 +224,27 @@ namespace VerifiedXCore.Tests
                 Assert.Null(await other.GetTip());
                 Assert.Equal("the connection is closed", other.LastFailure);
             }
+        }
+
+        /// <summary>The fastest server is stuck before a deep withdrawal, and is not known to be behind: what it says does not show it. Its history is asked for once, and not at each check.</summary>
+        [Fact]
+        public async Task TheHistoryOfTheFastestThatLacksIt_IsAskedOnce()
+        {
+            Completed(Withdrawal(10, 8));
+            _server.Balance = 90_000_000;
+            using var stuck = new BitcoinServer(_server, 9, 100_000_000) { Claims = 990 };
+            Use(_server);
+            await Probe(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            for (var i = 0; i < 4; i++)
+            {
+                Use(stuck, _server);
+                await Probe(stuck, _server);
+                Assert.False(stuck.Settings.IsLagging);
+                DepositBalanceLookup.ClearCache();
+                Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            }
+            Assert.Equal((1, 1), (stuck.Histories, _server.Histories));
         }
     }
 }

@@ -138,6 +138,8 @@ namespace VerifiedXCore.Bitcoin.Services
         private sealed class Blocks
         {
             public int Highest;
+            /// <summary>What it said last. 0 when it has shown a later block than that since.</summary>
+            public int Last;
             /// <summary>Which of all that were noticed was the last time it was put back to an earlier state. None: 0.</summary>
             public long PutBack;
             public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)> Withdrawals = new();
@@ -310,7 +312,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (ReferenceEquals(await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false), DepositHistory.NoAnswer))
                         return null;
                 }
-                else if (!of.ContainsKey(servers[0].Server.Label))
+                else if (!of.ContainsKey(servers[0].Server.Label) && servers[0].Lacks == 0)
                 {
                     // The best one is asked too, once: balances that are asked for ahead are of it (DepositBalanceLookup.AskAheadAsync).
                     var asked = check.History.AskAsync(servers[0].Server, txids, check.Allowance);
@@ -359,15 +361,15 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (height >= blocks.Highest - ElectrumServerPool.MaxTipLagBlocks)
                 {
                     // (Its last blocks are others. In fewer of them there is no withdrawal that was in none.)
-                    if (height != blocks.Highest)
+                    if (height != blocks.Last)
                         foreach (var one in blocks.Withdrawals.Where(w => w.Value.Height > height
-                                || (w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Highest || w.Value.Confirmations > 0))))
+                                || (w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Last || w.Value.Confirmations > 0))))
                             blocks.Withdrawals.TryRemove(one);
-                    blocks.Highest = Math.Max(blocks.Highest, height);
+                    (blocks.Highest, blocks.Last) = (Math.Max(blocks.Highest, height), height);
                     return true;
                 }
                 blocks.Withdrawals.Clear();
-                blocks.Highest = height;
+                (blocks.Highest, blocks.Last) = (height, height);
                 lock (_blocksOf)
                 {
                     Volatile.Write(ref blocks.PutBack, _putBacks + 1); // (first: who reads the number from now on finds it there)
@@ -388,13 +390,14 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since the look at the vault began. One that is deep keeps its
         /// first time: the balances since then are without it.
         /// </summary>
-        /// <param name="height">The block it was found in; 0 for none.</param>
+        /// <param name="height">The block it was found in; 0 for none. The server has that one, also when it has said none so late yet.</param>
         internal static void Found(string server, string txid, DateTime atUtc, int confirmations, int height, long putBacks)
         {
             var blocks = _blocksOf.GetOrAdd(server, _ => new());
             lock (blocks)
             {
                 if (blocks.PutBack > putBacks) return;
+                if (height > blocks.Last) (blocks.Highest, blocks.Last) = (Math.Max(blocks.Highest, height), 0);
                 blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations, height), (_, known) =>
                     known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations, height));
             }

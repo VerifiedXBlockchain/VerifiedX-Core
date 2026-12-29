@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         private static int _probeLoopStarted;
 
         /// <summary>Servers a caller may use now, best first. Empty when none is configured or all are cooling down.</summary>
-        public static List<ClientSettings> GetCandidates() => GetCandidates(DateTime.UtcNow);
+        public static List<ClientSettings> GetCandidates() => GetCandidates(RunningTime.UtcNow);
 
         internal static List<ClientSettings> GetCandidates(DateTime nowUtc)
         {
@@ -41,9 +41,9 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 var ready = servers.Where(s => s.CooldownUntilUtc <= nowUtc).ToList();
                 var inStep = ready.Where(s => !s.IsLagging).ToList();
-                // One alone is followed by those behind: some questions take two servers' answers.
+                // One alone is followed by those behind: some questions take two servers' answers. (Whether one that failed is back is not known until it has answered.)
                 // OrderBy is stable: servers never measured keep their configured order.
-                return (inStep.Count > 1 ? inStep : ready)
+                return (inStep.Count(s => s.FailCount == 0) > 1 ? inStep : ready)
                     .OrderBy(s => s.IsLagging)
                     .ThenBy(s => s.FailCount)
                     .ThenBy(s => s.LastLatencyMs ?? long.MaxValue)
@@ -94,7 +94,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 server.FailCount++;
                 failures = server.FailCount;
                 cooldown = CooldownFor(failures);
-                server.CooldownUntilUtc = DateTime.UtcNow + cooldown;
+                server.CooldownUntilUtc = RunningTime.UtcNow + cooldown; // (the machine's clock can be set back)
             }
 
             // First failure, then every 10th: a dead server is re-probed every minute.
