@@ -13,6 +13,73 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public async Task ADrawSkipsAnUnavailableVaultAndStillFindsTheNextOneOutsideThePage(bool exit)
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                var height = Tip + 4;
+                var names = new[] { "a", "b", "c" }.OrderBy(v => BtcWithdrawals.TurnOf($"{height}|{v}"), StringComparer.Ordinal).ToArray();
+                using var write = VerifiedXCore.Data.StateWriteContext.WritingAt(height - 1);
+                var rows = names.Select(name => new VaultWithdrawalRow
+                {
+                    Ref = $"held|{name}", SmartContractUID = name, RequestVfxHeight = height - 2,
+                    WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = height - 1,
+                    DestinationScriptHex = "51", State = VaultWithdrawalState.Waiting,
+                }).ToArray();
+                if (exit) rows[0].IsBridgeExit = true;
+                else rows[0].CancelRequestedAtVfxHeight = height - 1;
+                foreach (var row in rows) BtcAttestStore.SaveWithdrawal(row);
+                var page = new List<VaultWithdrawalRow> { rows[2] };
+                using var counts = CountedAttestStore.Install();
+                var (first, order) = BtcWithdrawals.DrawHeldTry(page, new HashSet<string>(), true, height, null);
+                Assert.Equal(rows[1].Ref, first?.Ref);
+                Assert.Equal(new[] { rows[1].Ref, rows[2].Ref }, order.Select(r => r.Ref));
+                Assert.Equal(3L, counts.Documents(BtcAttestStore.Withdrawals));
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
+
+        [Fact]
+        public async Task AnExpiredHeldRequestWaitsForTheNextClose_WhenTheClosingAllowanceIsSpent()
+        {
+            var prior = BudgetHeights();
+            var used = (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(vault.Script, 500_000));
+                BudgetFrom(true);
+                var mine = Request(vault.Uid, 10_000, 2);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                await ValidThenApply(Next(retry: false), mine);
+                var row = Row(mine, vault.Uid);
+                Assert.NotNull(BtcWithdrawals.HeldSince(row));
+                var height = row.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1;
+                while (height % BtcAttestRules.TakeRetryBlocks == 0) height++;
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance;
+                await Apply(height);
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(mine, vault.Uid).State);
+                Assert.Empty(Row(mine, vault.Uid).Pins);
+                BtcWithdrawals.ClosesStartUsedForTests = null;
+                for (int i = 0; i < 3 && Row(mine, vault.Uid).State == VaultWithdrawalState.Waiting; i++)
+                    await Apply(Next(retry: false));
+                Assert.Equal(VaultWithdrawalState.Expired, Row(mine, vault.Uid).State);
+            }
+            finally
+            {
+                (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = used;
+                RestoreBudgetHeights(prior);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public void ADrawUsesTheNextLiveRow_AndLeavesExitsAheadOfOrdinaryRequests(bool alreadyClosed)
         {
             const long height = 900;
@@ -43,11 +110,14 @@ namespace VerifiedXCore.Tests
         {
             const long height = 900;
             var names = new[] { "a", "b", "c", "d" }.OrderBy(v => BtcWithdrawals.TurnOf($"{height}|{v}"), StringComparer.Ordinal).ToArray();
-            var page = names.Skip(2).ToArray();
-            foreach (var ranges in new[] { names, names.Reverse().ToArray() })
+            var rows = names.Select(vault => new VaultWithdrawalRow { SmartContractUID = vault }).ToArray();
+            var page = rows.Skip(2).ToArray();
+            foreach (var ranges in new[] { rows, rows.Reverse().ToArray() })
             {
-                Assert.Equal(names[0], BtcWithdrawals.DrawVault(page, ranges, 4, height));
-                Assert.Equal(names[2], BtcWithdrawals.DrawVault(page, ranges, 3, height));
+                Assert.Same(rows[0], BtcWithdrawals.DrawVault(page, ranges, 4, height, _ => true));
+                Assert.Same(rows[2], BtcWithdrawals.DrawVault(page, ranges, 3, height, _ => true));
+                // Filtering a row cannot make an incomplete set look complete.
+                Assert.Same(rows[2], BtcWithdrawals.DrawVault(page, ranges, 3, height, r => r != rows[0]));
             }
         }
 
@@ -83,7 +153,7 @@ namespace VerifiedXCore.Tests
                 BudgetFrom(true, blockBudget: budget);
                 Assert.Null(BtcAttestStore.GetMeta()!.HeldPassAfter);
                 var counts = CountedAttestStore.Install();
-                var names = BtcAttestStore.VaultsWithHeldRows(100, null).ToArray();
+                var names = BtcAttestStore.FirstHeldRowsByVault(100, null).Select(r => r.SmartContractUID).ToArray();
                 Assert.Equal(new[] { busy.Uid, other.Uid }.OrderBy(v => v, StringComparer.Ordinal), names.OrderBy(v => v, StringComparer.Ordinal));
                 Assert.Equal(2L, counts.Documents(BtcAttestStore.Withdrawals));
                 await Apply(draw);

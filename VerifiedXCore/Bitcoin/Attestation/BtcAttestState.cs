@@ -1475,10 +1475,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string HeldVaultIndexName = "HeldVaultTag";
 
         /// <summary>
-        /// One name per held vault for a block's draw when the age page is incomplete. Seek past
+        /// One row per held vault for a block's draw when the age page is incomplete. Seek past
         /// each vault's entire range. The number of seeks is independent of the rows in that range.
         /// </summary>
-        internal static IEnumerable<string> VaultsWithHeldRows(int most, LiteDatabase? db)
+        internal static IEnumerable<VaultWithdrawalRow> FirstHeldRowsByVault(int most, LiteDatabase? db)
         {
             var store = db ?? Db;
             var col = store.GetCollection<VaultWithdrawalRow>(Withdrawals);
@@ -1491,13 +1491,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var key = VaultKeyOf(first.SmartContractUID);
                 // Older rows can have no tag. Break a tie on the stored key by ordinal UID,
                 // including equivalent spellings and the shared prefix of long names.
-                var vault = first.SmartContractUID;
                 if (first.OrderTag == null)
                 {
                     var at = key + "|" + D19(first.HeldSinceVfxHeight ?? 0) + "|0";
-                    vault = col.Find(DbQuery.EQ(HeldVaultIndexExpression, at)).Select(r => r.SmartContractUID).Min(StringComparer.Ordinal)!;
+                    first = col.Find(DbQuery.EQ(HeldVaultIndexExpression, at))
+                        .OrderBy(r => r.SmartContractUID, StringComparer.Ordinal).ThenBy(r => r.Ref, StringComparer.Ordinal).First();
                 }
-                yield return vault;
+                yield return first;
                 after = AboveAll(key + "|" + D19(long.MaxValue));
             }
         }

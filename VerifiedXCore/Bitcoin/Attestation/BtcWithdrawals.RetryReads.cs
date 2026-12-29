@@ -861,6 +861,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db)
             && budget.HeldRows >= (HeldRowsBudgetForTests ?? HeldRowsBudget) && _chargedTakeable?.Contains(scUID) != true;
 
+        // A partial page can include no row at all of a vault. Consider its oldest held
+        // row too when all ranges fit. One more seek detects overflow. No further reads
+        // are needed to skip vaults with no ordinary try among those rows.
+        internal const int HeldDrawVaultLimit = 500;
+
         // A closed row cannot take the turn of another request on its vault. Keep the
         // exit queue intact, then draw the first ordinary try by height and vault.
         internal static (VaultWithdrawalRow? First, IEnumerable<VaultWithdrawalRow> Order) DrawHeldTry(
@@ -872,16 +877,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && !PastItsWindow(row, height) && !string.IsNullOrEmpty(row.SmartContractUID)
                 && !string.IsNullOrEmpty(row.DestinationScriptHex);
 
-            var page = inTurn.Where(Eligible).DistinctBy(row => row.SmartContractUID, StringComparer.Ordinal)
-                .ToDictionary(row => row.SmartContractUID, StringComparer.Ordinal);
-            const int limit = PinCoinReadBudget / PinTryCharge;
-            var extra = partial ? BtcAttestStore.VaultsWithHeldRows(limit + 1, db).ToList() : null;
-            var vault = DrawVault(page.Keys, extra, limit, height);
-            if (vault == null) return (null, inTurn);
-            var first = page.GetValueOrDefault(vault)
-                ?? BtcAttestStore.OldestHeldOf(vault, 1, Eligible, db, limit).FirstOrDefault();
-            // A vault outside the page may have only exits or pending closes.
-            if (first == null && DrawVault(page.Keys, null, limit, height) is { } next) first = page[next];
+            var extra = partial ? BtcAttestStore.FirstHeldRowsByVault(HeldDrawVaultLimit + 1, db).ToList() : null;
+            var first = DrawVault(inTurn, extra, HeldDrawVaultLimit, height, Eligible);
             if (first == null) return (null, inTurn);
 
             var exits = inTurn.TakeWhile(row => row.IsBridgeExit);
@@ -889,14 +886,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return (first, exits.Append(first).Concat(ordinary.Where(row => row.Ref != first.Ref)));
         }
 
-        // The store's ordering of vault names can vary. Use its extra names only
-        // as a complete set. On overflow the age page advances in consensus order.
-        internal static string? DrawVault(IEnumerable<string> page, IReadOnlyCollection<string>? extra, int limit, long height)
+        // Never choose from a prefix in store order. The page takes precedence within
+        // each vault. A vault gets just one place regardless of how many rows it has.
+        internal static VaultWithdrawalRow? DrawVault(IEnumerable<VaultWithdrawalRow> page,
+            IReadOnlyCollection<VaultWithdrawalRow>? extra, int limit, long height, Func<VaultWithdrawalRow, bool> eligible)
         {
-            var names = extra != null && extra.Count <= limit ? page.Concat(extra) : page;
-            return names.Distinct(StringComparer.Ordinal)
-                .OrderBy(v => TurnOf($"{height}|{v}"), StringComparer.Ordinal)
-                .ThenBy(v => v, StringComparer.Ordinal).FirstOrDefault();
+            var rows = extra != null && extra.Count <= limit ? page.Concat(extra) : page;
+            return rows.Where(eligible).DistinctBy(row => row.SmartContractUID, StringComparer.Ordinal)
+                .OrderBy(row => TurnOf($"{height}|{row.SmartContractUID}"), StringComparer.Ordinal)
+                .ThenBy(row => row.SmartContractUID, StringComparer.Ordinal).FirstOrDefault();
         }
 
         /// <summary>
@@ -947,6 +945,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (done.Contains(held.Ref)) continue;
                     EnterIfUnmarked(held, vfxHeight, db);
+                    // An expiry left for a later close must not be fixed on coins in the meantime.
+                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && !held.IsBridgeExit && PastItsWindow(held, vfxHeight)) continue;
                     if (start != null && start.StartWork >= StartShareNow) continue;
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
