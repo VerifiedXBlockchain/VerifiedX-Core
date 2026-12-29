@@ -1892,6 +1892,10 @@ namespace VerifiedXCore.Services
             {
                 if (VBTCContractV2.GetDb()?.Count() > 0)
                 {
+                    // Taken before the accounts and the pending sends below: a record made after they are read is not judged by them.
+                    var vaultRecords = VBTCContractV2.RecordIds();
+                    // Pending recipients can keep a record which the owner and ledger backfill will never visit.
+                    VBTCContractV2.KeepAllBounded();
                     var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
                     var rAccounts = ReserveAccount.GetReserveAccounts();
                     if (rAccounts != null)
@@ -1930,24 +1934,10 @@ namespace VerifiedXCore.Services
                     }
                     catch { }
 
-                    // Every record is reached by its store id and one is read at a time, also one the chain has no contract for: an
-                    // earlier build saved a record under the id the contract's code gave at that moment, not always the chain's.
-                    var tooLongVaults = 0;
-                    foreach (var (recordId, vaultUid, idTooLong) in VBTCContractV2.RecordIds())
+                    foreach (var (recordId, vaultUid, _) in vaultRecords)
                     {
-                        if (idTooLong)
-                        {
-                            VBTCContractV2.DeleteRecordById(recordId); // no contract on the chain can have it
-                            tooLongVaults++;
-                            continue;
-                        }
                         var scStateTreiRec = vaultUid == null ? null : SmartContractStateTrei.GetSmartContractState(vaultUid);
-                        if (scStateTreiRec == null)
-                        {
-                            // Kept: it can be a vault made here whose creation is not mined yet.
-                            VBTCContractV2.KeepBounded(recordId, null);
-                            continue;
-                        }
+                        if (scStateTreiRec == null) continue; // it can be a vault made here whose creation is not mined yet
 
                         var ownerLocal = scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress);
                         var nextOwnerLocal = scStateTreiRec.NextOwner != null && localAddrs.Contains(scStateTreiRec.NextOwner);
@@ -1964,18 +1954,11 @@ namespace VerifiedXCore.Services
                             SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
                             VBTCContractV2.DeleteRecordById(recordId);
                         }
-                        else
-                        {
-                            // Pending recipients can keep a record which the owner and ledger backfill will never visit.
-                            VBTCContractV2.KeepBounded(recordId, scStateTreiRec.OwnerAddress);
-                        }
                         // Balance holders and pending recipients keep their rows.
                         // (No owner re-sync here: consumers OR the state trei for ownership,
                         // and rewriting OwnerAddress would break owner-keyed lookups for a
                         // wallet that minted, transferred away, and kept a balance.)
                     }
-                    if (tooLongVaults > 0)
-                        SCLogUtility.Log($"Removed {tooLongVaults} vault records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
                 }
             }
             catch (Exception ex)

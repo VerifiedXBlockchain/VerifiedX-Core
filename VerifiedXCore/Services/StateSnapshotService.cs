@@ -62,6 +62,7 @@ namespace VerifiedXCore.Services
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
         private const string CheckpointCommitmentTag = "fncommit";
+        private const string VaultRecordsTag = "vbtcv2c";
 
         /// <summary>
         /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
@@ -113,7 +114,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName, DiffTracked = true, KeyField = "_id", TombstoneTag = StateTombstone.COLL_BRIDGE_EXITS },
             new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName, DiffTracked = true },
-            new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
+            new SnapColl { Tag = VaultRecordsTag, SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by
             // stamp, not whole. Their rows are never deleted (a status changes instead), so no tombstones are needed.
@@ -792,6 +793,9 @@ namespace VerifiedXCore.Services
         {
             var sourceDb = spec.SourceDb();
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
+
+            // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
+            if (spec.Tag == VaultRecordsTag) VerifiedXCore.Bitcoin.Models.VBTCContractV2.KeepAllBounded();
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));

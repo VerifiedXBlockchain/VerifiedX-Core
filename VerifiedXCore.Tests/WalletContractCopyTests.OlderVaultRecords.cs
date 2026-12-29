@@ -45,11 +45,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// One contract whose code gives another id at every start, through many starts of an earlier build, and records under ids longer than
-        /// any on the chain: the first pass holds one at a time and leaves the first kind small and none of the second, and so does everything
-        /// that reads the records after it (the snapshot, a restore from it, the contract list, the clean-up of key shares).
+        /// any on the chain: the start pass, or a snapshot taken before it, holds one at a time and leaves the first kind small and none of the
+        /// second, for everything that reads the records after it (the next snapshot, a restore from it, the contract list).
         /// </summary>
-        [Fact]
-        public async Task RecordsUnderIdsTheChainDoesNotHave_AreMadeSmallOrGo_AtTheStartPass()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RecordsUnderIdsTheChainDoesNotHave_AreMadeSmallOrGo_AtTheStartPassOrTheFirstSnapshot(bool snapshotFirst)
         {
             Globals.PathAuditRulesHeight = 0;
             LocalOwner();
@@ -64,20 +66,89 @@ namespace VerifiedXCore.Tests
             read = null;
             Assert.True(RecordBytes() > 70_000_000, $"{RecordBytes():N0} bytes"); // read once: the store's page cache is warm
 
-            var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
+            Globals.LastBlock = new Block { Height = 100 };
+            var (held, _) = await HeldWhile(async () =>
+            {
+                if (snapshotFirst) await StateSnapshotService.BootstrapAsync(); // as the start does, before the pass
+                else await StartupService.UpdateSCOwnership();
+                return 0;
+            });
 
-            _out.WriteLine($"the pass held at most {held / 1e6:N0} MB");
+            _out.WriteLine($"held at most {held / 1e6:N0} MB");
             Assert.True(held < 24_000_000, $"{held}");                      // all of them would take 150 MB
             Assert.Equal(ids.OrderBy(x => x), VBTCContractV2.GetDb().FindAll().Select(r => r.SmartContractUID).OrderBy(x => x));
             Assert.All(VBTCContractV2.GetDb().FindAll(), r => Assert.True(VBTCContractV2.IsBounded(r)));
             Assert.All(Stored(), d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
             Assert.True(ids.ToHashSet().SetEquals(VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds()));
 
-            await StateSnapshotService.UpdateCycleAsync(100, "tip");
+            if (!snapshotFirst) await StateSnapshotService.UpdateCycleAsync(100, "tip");
             BlockRollbackUtility.WipeChainDerivedState();
             Assert.True(StateSnapshotService.RestoreSlotToLive(StateSnapshotService.GetSlots().Single(s => s.Height == 100).SlotId));
             Assert.Equal(starts, Stored().Count());
             Assert.All(Stored(), d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
+        }
+
+        /// <summary>A slot an earlier build filled brings its records back whole: the next snapshot has them small again.</summary>
+        [Fact]
+        public async Task RecordsARestoreBroughtBackWhole_AreSmallAgainInTheNextSnapshot()
+        {
+            LocalOwner();
+            var record = SavedByAnEarlierBuild(NewUid(), SmartContractMain.GenerateSmartContractInMemory(PaddedVault(NewUid(), doublings: 4, proofDoublings: 6)), _owner);
+            await StateSnapshotService.UpdateCycleAsync(90, "older");
+            var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 90).SlotId;
+            var filled = Assert.Single(DbContext.DB_Snapshot.GetCollectionNames().Where(n => n.Contains("vbtcv2c") && DbContext.DB_Snapshot.GetCollection(n).Count() == 1));
+            var whole = LiteDB.BsonMapper.Global.ToDocument(record);
+            DbContext.DB_Snapshot.GetCollection(filled).Update(whole);       // as an earlier build filled it
+
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
+            Assert.False(VBTCContractV2.IsBounded(VBTCContractV2.GetContract(record.SmartContractUID)!));
+            await StateSnapshotService.UpdateCycleAsync(100, "tip");
+
+            Assert.True(VBTCContractV2.IsBounded(VBTCContractV2.GetContract(record.SmartContractUID)!));
+            Assert.All(DbContext.DB_Snapshot.GetCollectionNames().Where(n => n.Contains("vbtcv2c") && n != filled).SelectMany(n => DbContext.DB_Snapshot.GetCollection(n).FindAll()),
+                d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
+        }
+
+        /// <summary>
+        /// A record made while the pass runs, for a balance on its way to an address here (credited once it unlocks, which makes no record): the
+        /// pass, which read the pending sends before, leaves it and its copy. A record there before the pass that nothing here has a claim on goes.
+        /// </summary>
+        [Fact]
+        public async Task ARecordMadeDuringThePass_IsNotJudgedByWhatThePassReadBefore()
+        {
+            LocalOwner();
+            var (gone, made) = (NewUid(), NewUid());
+            foreach (var uid in new[] { gone, made }) State(uid, Plain(uid), "xSomeoneElse");
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = gone, OwnerAddress = "xSomeoneElse", DKGProof = "theproof" });
+            VBTCContractV2.BeforeBoundingForTests = _ =>
+            {
+                SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(made)), null);
+                VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = made, OwnerAddress = "xSomeoneElse" });
+            };
+            try { await StartupService.UpdateSCOwnership(); }
+            finally { VBTCContractV2.BeforeBoundingForTests = null; }
+
+            Assert.Equal(made, Assert.Single(VBTCContractV2.GetDb().FindAll()).SmartContractUID);
+            Assert.Equal(made, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>A block's change to a record that was read before it was brought to its form keeps the change, and the form.</summary>
+        [Fact]
+        public void ARecordWrittenWholeFromAnEarlierRead_KeepsTheChange_AndItsForm()
+        {
+            var uid = NewUid();
+            State(uid, "code", "xChainOwner");
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = new string('o', 5_000), DepositAddress = "tb1qfixture", DKGProof = "theproof", ValidatorAddressesSnapshot = Holders.Concat(Holders).ToList() });
+            var read = VBTCContractV2.GetContract(uid)!;
+            VBTCContractV2.KeepAllBounded();
+
+            (read.WithdrawalStatus, read.ActiveWithdrawalAmount) = (VBTCWithdrawalStatus.Requested, 0.5M);
+            VBTCContractV2.UpdateContract(read);
+
+            var after = VBTCContractV2.GetContract(uid)!;
+            Assert.True(VBTCContractV2.IsBounded(after));
+            Assert.Equal((VBTCWithdrawalStatus.Requested, 0.5M, "xChainOwner", "tb1qfixture", 4), (after.WithdrawalStatus, after.ActiveWithdrawalAmount, after.OwnerAddress, after.DepositAddress, after.ValidatorAddressesSnapshot.Count));
         }
 
         /// <summary>Before a pass, too: no reader of the records' ids is given one longer than any the chain can hold.</summary>
@@ -87,11 +158,14 @@ namespace VerifiedXCore.Tests
             var (ordinary, longest) = (NewUid(), new string('i', SmartContractMain.SmartContractData.MaxChainIdBytes));
             var overInBytes = new string('é', SmartContractMain.SmartContractData.MaxChainIdBytes - 1); // few enough characters, twice the bytes
             foreach (var id in new[] { ordinary, longest + "i", longest, overInBytes, new string('j', 200_000) })
+            {
                 VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = id });
+                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = id + "v1", RBXAddress = _owner });
+            }
 
             Assert.Equal(new[] { ordinary, longest }, VBTCContractV2.ContractUids());
             Assert.Equal(new[] { false, true, false, true, true }, VBTCContractV2.RecordIds().Select(r => r.TooLong));
-            Assert.True(new HashSet<string> { ordinary, longest }.SetEquals(VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds()));
+            Assert.True(new HashSet<string> { ordinary, longest, ordinary + "v1" }.SetEquals(VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds()));
         }
 
         /// <summary>A vault made here whose creation is not mined yet: the pass takes the proof an earlier build kept and nothing else, and the vault is used as it is once it is on the chain.</summary>
@@ -128,6 +202,7 @@ namespace VerifiedXCore.Tests
                 LinkedContractUID = new string('l', 5_000), ValidatorAddressesSnapshot = new List<string> { "older", "older" }, TotalRegisteredValidators = 2,
             };
             VBTCContractV2.GetDb().Insert(old);
+            State(uid, "code", "xChainOwner");
             var chain = new TokenizationV2Feature { DepositAddress = "tb1qchain", FrostGroupPublicKey = "chainkey", LinkedContractUID = "linked:1", ValidatorAddressesSnapshot = Holders.ToList(), RequiredThreshold = 51 };
             VBTCContractV2.BeforeBoundingForTests = id =>
             {
@@ -136,7 +211,7 @@ namespace VerifiedXCore.Tests
                 now.OwnerAddress = "xOwnerAfterTheTransfer";
                 VBTCContractV2.GetDb().Update(now);
             };
-            try { VBTCContractV2.KeepBounded(old.Id, "xOwnerBefore"); }
+            try { VBTCContractV2.KeepBounded(old.Id); }
             finally { VBTCContractV2.BeforeBoundingForTests = null; }
 
             var after = VBTCContractV2.GetContract(uid)!;
@@ -144,11 +219,11 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Holders, after.ValidatorAddressesSnapshot);
 
             VBTCContractV2.GetDb().Update(old);                              // and with nothing written meanwhile, each goes to its bound
-            Assert.True(VBTCContractV2.KeepBounded(old.Id, "xOwner"));
+            Assert.True(VBTCContractV2.KeepBounded(old.Id));
             after = VBTCContractV2.GetContract(uid)!;
             Assert.True(VBTCContractV2.IsBounded(after));
-            Assert.Equal(("xOwner", "tb1qolder", null, null, 1), (after.OwnerAddress, after.DepositAddress, after.FrostGroupPublicKey, after.LinkedContractUID, after.TotalRegisteredValidators));
-            Assert.False(VBTCContractV2.KeepBounded(old.Id, "xOwner"));
+            Assert.Equal(("xChainOwner", "tb1qolder", null, null, 1), (after.OwnerAddress, after.DepositAddress, after.FrostGroupPublicKey, after.LinkedContractUID, after.TotalRegisteredValidators));
+            Assert.False(VBTCContractV2.KeepBounded(old.Id));
         }
 
         /// <summary>The pass's work grows in step with the number of records: none makes it search the store for another.</summary>
