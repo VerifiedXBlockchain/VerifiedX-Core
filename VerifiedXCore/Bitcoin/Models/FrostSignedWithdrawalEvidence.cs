@@ -38,6 +38,8 @@ namespace VerifiedXCore.Bitcoin.Models
         ///. The record itself is kept: it still answers for the signing.
         /// </summary>
         public long PinReleasedAt { get; set; }
+        /// <summary>The transaction was signed on a chain this node has left since: the chain it went back to had not fixed it (<see cref="NoteLeftBehind"/>).</summary>
+        public bool LeftBehind { get; set; }
 
         public const string CollectionName = "rsrv_frost_signed_evidence";
 
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.VaultUID, false);
             c.EnsureIndex(x => x.BtcTxId, false);
             c.EnsureIndex("RequestInAnySpelling", SpellingIndexExpression);
+            c.EnsureIndex("LeftChain", LeftChainIndexExpression);
             return c;
         }
 
@@ -171,6 +174,61 @@ namespace VerifiedXCore.Bitcoin.Models
                 .Select(e => e.WithdrawalRequestHash.ToLowerInvariant()).Distinct(StringComparer.Ordinal).OrderBy(h => h, StringComparer.Ordinal).ToList();
         }
 
+        /// <summary>The index on a record of a transaction signed on a chain this node has left, by its vault; null for every other.</summary>
+        internal const string LeftChainIndexExpression = "IIF($.LeftBehind = true, $.VaultUID, null)";
+
+        /// <summary>The records of a vault's transactions signed on a chain this node has left. Throws when they cannot be read.</summary>
+        public static List<FrostSignedWithdrawalEvidence> LeftBehindOf(string vault)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            return c.Find(DbQuery.EQ(LeftChainIndexExpression, vault)).ToList().Where(e => e.LeftBehind && e.VaultUID == vault).ToList();
+        }
+
+        /// <summary>
+        /// Marks the records written since <paramref name="since"/> of a transaction that <paramref name="isLeft"/> says the chain has not fixed: before a rewind the
+        /// chain the node goes back to. Throws when the store cannot be read or written; a record of it that does not read is told and passed over.
+        /// </summary>
+        internal static void NoteLeftBehind(long since, Func<FrostSignedWithdrawalEvidence, bool> isLeft)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var db = DbContext.DB_vBTC;
+            FrostSignedWithdrawalEvidence? Read(BsonDocument stored)
+            {
+                try
+                {
+                    var record = db.Mapper.ToObject<FrostSignedWithdrawalEvidence>(stored);
+                    if (record.LeftBehind || record.Timestamp < since || string.IsNullOrEmpty(record.BtcTxId)) return null;
+                    record.VaultUID ??= Attestation.BtcVaultKeys.VaultOf(record.ScUID);
+                    return string.IsNullOrEmpty(record.VaultUID) ? null : record; // not of a vault the chain watches
+                }
+                catch (Exception ex)
+                {
+                    LogUtility.Log($"Signing record {stored["_id"]} does not read, so it is not marked: {ex.Message}", "FrostSignedWithdrawalEvidence.NoteLeftBehind()");
+                    return null;
+                }
+            }
+            foreach (var record in db.GetCollection(CollectionName).FindAll().Select(Read).OfType<FrostSignedWithdrawalEvidence>().ToList())
+            {
+                if (isLeft(record)) Change(c, record.Id, now => (now.LeftBehind, now.VaultUID) = (true, now.VaultUID ?? record.VaultUID));
+            }
+        }
+
+        private static readonly object Rows = new();
+
+        /// <summary>
+        /// Changes one record as it is now; false when it is gone. A record is written back whole, so two that change one at once would undo each other: a share
+        /// recorded again while a rewind marks the record would take the mark away.
+        /// </summary>
+        private static bool Change(ILiteCollection<FrostSignedWithdrawalEvidence> c, long id, Action<FrostSignedWithdrawalEvidence> change)
+        {
+            lock (Rows)
+            {
+                if (c.FindById(id) is not { } now) return false;
+                change(now);
+                return c.Update(now);
+            }
+        }
+
         private bool IsOfVault(string scUID) =>
             string.Equals(VaultUID, scUID, StringComparison.Ordinal) || string.Equals(FROST.FrostSigningAuthorization.VaultOf(ScUID), scUID, StringComparison.Ordinal);
 
@@ -199,6 +257,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
         internal static bool WriteFailsForTests;
 
+        /// <summary>What happens on the node between the reading of the records and the writing of one, for tests.</summary>
+        internal static Action? BeforeRecordForTests;
+
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
@@ -214,16 +275,20 @@ namespace VerifiedXCore.Bitcoin.Models
                 var c = Coll();
                 if (c == null) return false;
                 var txid = (btcTxId ?? string.Empty).Trim().ToLowerInvariant();
-                var held = c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList();
-                var rec = held.FirstOrDefault(r => string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase))
-                          ?? held.FirstOrDefault(r => string.IsNullOrWhiteSpace(r.BtcTxId))
-                          ?? new FrostSignedWithdrawalEvidence { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
-                rec.BtcTxId = txid;
-                try { rec.VaultUID ??= Attestation.BtcVaultKeys.VaultOf(scUID); } catch { }
-                rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
-                rec.Timestamp = TimeUtil.GetTime();
-                if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
-                if (rec.Id == 0) c.Insert(rec); else c.Update(rec);
+                lock (Rows) // see Change
+                {
+                    var held = c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList();
+                    var rec = held.FirstOrDefault(r => string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase))
+                              ?? held.FirstOrDefault(r => string.IsNullOrWhiteSpace(r.BtcTxId))
+                              ?? new FrostSignedWithdrawalEvidence { ScUID = scUID, WithdrawalRequestHash = withdrawalRequestHash };
+                    BeforeRecordForTests?.Invoke();
+                    rec.BtcTxId = txid;
+                    try { rec.VaultUID ??= Attestation.BtcVaultKeys.VaultOf(scUID); } catch { }
+                    rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
+                    rec.Timestamp = TimeUtil.GetTime();
+                    if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
+                    if (rec.Id == 0) c.Insert(rec); else c.Update(rec);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -294,8 +359,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 {
                     if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
                     if (r.PinReleasedAt > 0) continue;
-                    r.PinReleasedAt = TimeUtil.GetTime();
-                    if (c.Update(r)) n++;
+                    if (Change(c, r.Id, now => now.PinReleasedAt = TimeUtil.GetTime())) n++;
                 }
                 return n;
             }
@@ -316,8 +380,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 var n = 0;
                 foreach (var r in ForPayment(scUID, reference))
                 {
-                    r.OperatorReleased = true;
-                    if (c.Update(r)) n++;
+                    if (Change(c, r.Id, now => now.OperatorReleased = true)) n++;
                 }
                 return n;
             }
