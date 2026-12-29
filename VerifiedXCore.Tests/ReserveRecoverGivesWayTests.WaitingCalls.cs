@@ -148,7 +148,8 @@ namespace VerifiedXCore.Tests
                 Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = hash, Pad = new string('p', padding) }),
             }, _vault);
             var none = Naming(null, 0);
-            Assert.True(await PeerTakes(none));
+            Assert.False(await PeerTakes(none));
+            TransactionData.GetPool().InsertSafe(none); // as a pool an older node left holds it
 
             Assert.False(await PeerTakes(Naming(null, 1)));
             Assert.False(await PeerTakes(Naming("", 2)));

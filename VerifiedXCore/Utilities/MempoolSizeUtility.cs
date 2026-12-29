@@ -128,7 +128,7 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>Whether a RESERVE row is a Recover(): for a row of the pool from its facts, otherwise as ReserveCallOf reads it.</summary>
-        private static bool IsRecover(Transaction tx)
+        internal static bool IsRecover(Transaction tx)
         {
             return (Data.CandidateFacts.Known(tx) is { } facts ? facts.ReserveCall : ReserveCallOf(tx)) == "Recover()";
         }
