@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
     /// asks its peers, or the operator's route does, and what goes out to peers is what they receive.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostShareRecoveryCheckTests : IDisposable
+    public partial class FrostShareRecoveryCheckTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
