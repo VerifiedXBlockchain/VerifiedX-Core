@@ -12,6 +12,30 @@ namespace VerifiedXCore.Tests
 {
     public partial class VaultReadsOncePerPassTests
     {
+        [Fact]
+        public async Task ReportFigures_OnlyActualDestinationsCanAddStepsToAnAssignment()
+        {
+            await Start();
+            const string vault = "figures";
+            var script = "0014" + new string('b', 40);
+            using (StateWriteContext.WritingAt(Tip))
+            {
+                BtcAttestStore.SavePayment(BookingPayment(vault, 1, 1, Tip, (BookingAddress(1), 20_000)));
+                BtcAttestStore.SavePayment(BookingPayment(vault, 2, 2, Tip, (script.ToUpperInvariant(), 20_000)));
+                BtcAttestStore.SavePayment(BookingPayment(vault, 3, 3, Tip, (script, 20_000)));
+            }
+            // Give a private copy of the index one extra candidate for this destination.
+            var rows = KeptPaymentsCache.PackedSeenSince(vault, 0, Tip, null);
+            var set = new KeptPaymentsCache.KeptSet { Payments = rows.Payments };
+            var expected = KeptPaymentsCache.OpenPayers(set, new[] { script }).ToArray();
+            Assert.Equal(new[] { 2, 3 }.Select(n => n.ToString("x64")), expected.Select(i => set.Payments[i].Txid));
+            var entries = set.ByDestination!;
+            var hint = entries.Single(e => e.At == expected[0]).Hash;
+            for (var i = 0; i < entries.Length; i++) entries[i].Hash = hint;
+            Array.Sort(entries);
+            Assert.Equal(expected, KeptPaymentsCache.OpenPayers(set, new[] { script }).ToArray());
+        }
+
         [Theory]
         [InlineData(300, 300, true)]
         [InlineData(300, 300, false)]
@@ -48,7 +72,6 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(before.Rows, kept.Rows);
                 Assert.Equal(kept, fresh);
                 Assert.Equal((24L, 30L, 27L), (kept.Steps, kept.Payments, kept.Units));
-
             }
             finally
             {

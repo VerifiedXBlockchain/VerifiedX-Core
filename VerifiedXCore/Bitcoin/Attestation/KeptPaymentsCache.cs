@@ -451,10 +451,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         var isOdd = packed.Odd != null && packed.Odd.ContainsKey(i);
                         var odd = isOdd ? packed.Odd![i] : null;
-                        var from = i == 0 ? 0 : packed.Ends[i - 1];
-                        var toAsked = isOdd ? string.Equals(odd, destination, StringComparison.OrdinalIgnoreCase)
-                            : asked != null && new ReadOnlySpan<byte>(packed.Scripts, from, packed.Ends[i] - from).SequenceEqual(asked);
-                        if (!toAsked) continue; // another script under the same hash
                         outputs.Add(new BtcTxOutput { ScriptHex = destination, Sats = packed.Sats[i] });
                         places.Add(place);
                         toDestination += packed.Sats[i];
@@ -501,7 +497,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A process-local lookup hint. HashCode mixes its per-process seed with the script and its
-        /// encoding. Reduced compares the whole scripts, so a shared hash cannot change a view.
+        /// encoding. PayersOf checks the whole script before a payment can count as a step.
         /// </summary>
         private static uint HashOf(ReadOnlySpan<byte> bytes, bool text)
         {
@@ -550,7 +546,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// Of the set's payments, those with an output of at least dust to the destination (or one under the same hash), in the set's
+        /// Of the set's payments, those with an output of at least dust to the destination, in the set's
         /// order, each with those outputs and their places among its outputs of at least dust.
         /// </summary>
         private static SortedDictionary<int, List<(int Output, int Place)>> PayersOf(KeptSet set, byte[]? asked, string destination)
@@ -567,15 +563,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var payers = new SortedDictionary<int, List<(int, int)>>();
             for (var i = from; i < index.Length && index[i].Hash == hash; i++)
             {
-                if (!payers.TryGetValue(index[i].At, out var outputs)) payers[index[i].At] = outputs = new List<(int, int)>();
-                outputs.Add((index[i].Output, index[i].Place));
+                var (_, at, output, place) = index[i];
+                var packed = set.Payments[at].Outputs;
+                var start = output == 0 ? 0 : packed.Ends[output - 1];
+                var matches = packed.Odd != null && packed.Odd.TryGetValue(output, out var odd)
+                    ? string.Equals(odd, destination, StringComparison.OrdinalIgnoreCase)
+                    : asked != null && packed.Scripts.AsSpan(start, packed.Ends[output] - start).SequenceEqual(asked);
+                if (!matches) continue;
+                if (!payers.TryGetValue(at, out var outputs)) payers[at] = outputs = new List<(int, int)>();
+                outputs.Add((output, place));
             }
             return payers; // each payment's outputs in their order: the index is sorted by hash, place, then output
         }
 
         // The query that supplied the set is already closed. A payment found
         // under several scripts is unpacked once, in Bitcoin height and txid
-        // order. PaidOutput checks the actual script even on a hash collision.
+        // order. Only exact destinations enter the assignment step count.
         internal static IEnumerable<int> OpenPayers(KeptSet set, IEnumerable<string> destinations)
         {
             var selected = new HashSet<int>();
