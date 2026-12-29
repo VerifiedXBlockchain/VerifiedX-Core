@@ -113,6 +113,57 @@ namespace VerifiedXCore.Tests
             Assert.True(FrostSignedWithdrawalEvidence.Record("vault", "payment", "tx", null));
         }
 
+        /// <summary>
+        /// A record written while a wait for the disk goes on is not covered by that wait: its share leaves only after a wait that began later,
+        /// also when no wait could be made for the record before it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecordWrittenDuringAWait_WaitsForTheNext(bool noneCouldBeMadeBetween)
+        {
+            var (scheduler, limit) = (FrostSignedWithdrawalEvidence.WaitsOn, FrostSignedWithdrawalEvidence.DiskWait);
+            using var begun = new SemaphoreSlim(0);
+            using var second = new ManualResetEventSlim();
+            var waits = 0;
+            FrostSignedWithdrawalEvidence.DiskWait = TimeSpan.FromSeconds(30);
+            FrostSignedWithdrawalEvidence.WaitingForTests = entered =>
+            {
+                if (!entered) return;
+                var nth = Interlocked.Increment(ref waits);
+                begun.Release();
+                if (nth == 2) second.Wait(TimeSpan.FromSeconds(20));
+            };
+            Task<bool> Ask(string payment) => Task.Factory.StartNew(() => FrostSignedWithdrawalEvidence.Record("vault", payment, "tx", null), TaskCreationOptions.LongRunning);
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            try
+            {
+                var one = Ask("one");
+                Assert.True(await begun.WaitAsync(10_000));
+                if (noneCouldBeMadeBetween)
+                {
+                    FrostSignedWithdrawalEvidence.WaitsOn = null!; // the call that makes the wait throws
+                    Assert.False(await Ask("between"));
+                    FrostSignedWithdrawalEvidence.WaitsOn = scheduler;
+                }
+                var next = Ask("next");
+                await Task.Delay(300);
+                release();
+
+                Assert.True(await one.WaitAsync(TimeSpan.FromSeconds(20)));
+                Assert.NotSame(next, await Task.WhenAny(next, Task.Delay(300)));
+                second.Set();
+                Assert.True(await next.WaitAsync(TimeSpan.FromSeconds(20)));
+                Assert.Equal(2, waits);
+            }
+            finally
+            {
+                second.Set();
+                release();
+                (FrostSignedWithdrawalEvidence.WaitsOn, FrostSignedWithdrawalEvidence.DiskWait, FrostSignedWithdrawalEvidence.WaitingForTests) = (scheduler, limit, null);
+            }
+        }
+
         private sealed class NoThread : TaskScheduler
         {
             protected override void QueueTask(Task task) => throw new OutOfMemoryException("no thread, as the test says");

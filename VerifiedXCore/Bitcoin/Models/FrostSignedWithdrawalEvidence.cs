@@ -291,7 +291,6 @@ namespace VerifiedXCore.Bitcoin.Models
                 // One that ended without having started had no thread: the next record asks for another.
                 if (!ReferenceEquals(_waitsFor, db) || _wait.IsCompleted)
                 {
-                    _waitsFor = db;
                     _wait = _wait.ContinueWith(_ =>
                     {
                         lock (Waits) if (ReferenceEquals(_waitsFor, db)) _waitsFor = null;
@@ -301,6 +300,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         finally { WaitingForTests?.Invoke(false); }
                         return unit.Entered;
                     }, CancellationToken.None, TaskContinuationOptions.LongRunning, WaitsOn);
+                    _waitsFor = db; // only once the wait is there: with none made, _wait is still the one before, which may have begun
                 }
                 wait = _wait;
             }
