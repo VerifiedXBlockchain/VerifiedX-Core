@@ -128,6 +128,7 @@ namespace VerifiedXCore.BrowserWalletServices
                 return new { success = false, message = $"No VFX note with sufficient balance to cover the fixed ZK fee of {fee} VFX." };
             var vfxFeeInput = vfxNotes.First(n => n.Amount >= fee);
 
+            using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
             // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
             PrivacyApiHelper.MarkInputsSpentLocally(zfxAddress, inputs, asset);
             PrivacyApiHelper.MarkInputsSpentLocally(zfxAddress, new[] { vfxFeeInput }, "VFX");
@@ -208,6 +209,7 @@ namespace VerifiedXCore.BrowserWalletServices
                 return new { success = false, message = $"No VFX note with sufficient balance to cover the fixed ZK fee of {fee} VFX." };
             var vfxFeeInput = vfxNotes.First(n => n.Amount >= fee);
 
+            using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
             // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
             PrivacyApiHelper.MarkInputsSpentLocally(fromZfxAddress, inputs, asset);
             PrivacyApiHelper.MarkInputsSpentLocally(fromZfxAddress, new[] { vfxFeeInput }, "VFX");

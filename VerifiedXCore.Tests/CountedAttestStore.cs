@@ -25,7 +25,9 @@ namespace VerifiedXCore.Tests
         private CountedAttestStore() { }
 
         /// <summary>Closes DbContext.DB_BtcAttest and opens the same file again behind a counting engine. DbContext.CloseDB disposes it.</summary>
-        public static CountedAttestStore Install()
+        public static CountedAttestStore Install() => Install((engine, mapper) => new LiteDatabase(engine, mapper));
+
+        internal static CountedAttestStore Install(Func<ILiteEngine, BsonMapper, LiteDatabase> open)
         {
             var counts = new CountedAttestStore();
             var mapper = DbContext.DB_BtcAttest.Mapper;
@@ -33,7 +35,7 @@ namespace VerifiedXCore.Tests
             var engine = new LiteEngine(new EngineSettings { Filename = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_BTC_ATTEST });
             var counted = DispatchProxy.Create<ILiteEngine, CountingEngine>();
             ((CountingEngine)(object)counted).Init(engine, counts);
-            DbContext.DB_BtcAttest = new LiteDatabase(counted, mapper);
+            DbContext.DB_BtcAttest = open(counted, mapper);
             BtcAttestStore.EnsureIndexes(DbContext.DB_BtcAttest);
             return counts;
         }
@@ -54,8 +56,9 @@ namespace VerifiedXCore.Tests
         public void Dispose() { }
 
         /// <summary>Forwards every call to the real engine; counts Query and the documents its reader returns.</summary>
-        public class CountingEngine : DispatchProxy
+        public class CountingEngine : DispatchProxy, ILogWait
         {
+            public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
             private ILiteEngine _inner = null!;
             private CountedAttestStore _counts = null!;
 

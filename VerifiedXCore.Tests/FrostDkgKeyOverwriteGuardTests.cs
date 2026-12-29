@@ -71,6 +71,11 @@ namespace VerifiedXCore.Tests
             Assert.Contains("GROUP-A", why);
 
             Assert.True(FrostValidatorKeyStore.CanReplace(existing, Key("sc", "group-a"), out _)); // case-insensitive same key
+            // Another share of the same key: only one that was checked to be this validator's.
+            Assert.False(FrostValidatorKeyStore.CanReplace(existing, Key("sc", "GROUP-A", pkg: "other"), out var another));
+            Assert.Contains("another share of the same key", another);
+            Assert.False(FrostValidatorKeyStore.CanReplace(existing, Key("sc", "GROUP-A", pkg: "other"), out _, incomingIsTheVaultsKey: true));
+            Assert.True(FrostValidatorKeyStore.CanReplace(existing, Key("sc", "GROUP-A", pkg: "other"), out _, isTheHoldersShare: true));
             // Key material with no group key recorded (#274, C-186): only the same material, or a share bound against the vault's key.
             Assert.False(FrostValidatorKeyStore.CanReplace(Key("sc", ""), Key("sc", "GROUP-B", pkg: "other"), out var noGroup));
             Assert.Contains("no group key recorded", noGroup);

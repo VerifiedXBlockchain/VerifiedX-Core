@@ -181,9 +181,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Save or update a validator's key package for a specific contract.
         /// SECURITY: an existing record with a DIFFERENT group public key is never overwritten —
-        /// that would discard the real vault key and lock the collateral forever. Only an
-        /// idempotent re-save of the SAME group key (metadata refresh, backup restore) updates.
-        /// Returns false when the save was refused.
+        /// that would discard the real vault key and lock the collateral forever.
+        /// Replacing a share for the same group key requires a check that the new share
+        /// belongs to this validator (<paramref name="isTheHoldersShare"/>).
+        /// Returns true only after the committed share has reached disk.
         /// </summary>
         /// <summary>
         /// Taken around the look-up and the write: two ceremonies finishing at once for one contract could otherwise both
@@ -192,35 +193,47 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         private static readonly object SaveGate = new();
 
-        public static bool SaveKeyPackage(FrostValidatorKeyStore keyStore)
+        public static bool SaveKeyPackage(FrostValidatorKeyStore keyStore, bool isTheHoldersShare = false)
         {
-            lock (SaveGate) return SaveKeyPackageUnderGate(keyStore);
+            lock (SaveGate) return SaveKeyPackageUnderGate(keyStore, isTheHoldersShare);
         }
 
-        private static bool SaveKeyPackageUnderGate(FrostValidatorKeyStore keyStore)
+        private static bool SaveKeyPackageUnderGate(FrostValidatorKeyStore keyStore, bool isTheHoldersShare)
         {
+            using var work = DbBackgroundWork.Enter();
+            if (!work.Entered) return false;
             try
             {
                 var db = GetDb();
                 var existing = Opened(FiledUnder(keyStore.SmartContractUID).Where(x => x.ValidatorAddress == keyStore.ValidatorAddress).FirstOrDefault());
 
+                bool written; // a write that fails is logged and not thrown
                 if (existing == null)
                 {
                     var row = ForDisk(keyStore);
-                    db.InsertSafe(row);
+                    written = db.InsertSafe(row) is not null;
                     keyStore.Id = row.Id;
                 }
                 else
                 {
-                    if (!CanReplace(existing, keyStore, out var refuseReason))
+                    // A record can spell the group key its own way; a checked share takes the place of one of the same key however it is spelled.
+                    var ofTheSameKey = isTheHoldersShare && FrostKeyShareBinding.NormalizeKey(existing.GroupPublicKey) == FrostKeyShareBinding.NormalizeKey(keyStore.GroupPublicKey);
+                    if (!CanReplace(existing, keyStore, out var refuseReason, isTheHoldersShare: isTheHoldersShare) && !ofTheSameKey)
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to overwrite key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}: {refuseReason}",
                             "FrostValidatorKeyStore.SaveKeyPackage");
                         return false;
                     }
                     keyStore.Id = existing.Id;
-                    db.UpdateSafe(ForDisk(keyStore));
+                    written = db.UpdateSafe(ForDisk(keyStore));
                 }
+                if (!written)
+                {
+                    ErrorLogUtility.LogError($"[FROST KeyStore] The key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress} was NOT saved: the database did not write it.",
+                        "FrostValidatorKeyStore.SaveKeyPackage");
+                    return false;
+                }
+                DbContext.DB_vBTC.WaitForLog();
 
                 LogUtility.Log($"[FROST KeyStore] Saved key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}", 
                     "FrostValidatorKeyStore.SaveKeyPackage");
@@ -244,8 +257,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// it is replaced only by the same key material, or by a share checked against the vault's group key on chain
         /// (<paramref name="incomingIsTheVaultsKey"/>: the binding and an operator's bind). Before, any record replaced it
         /// (#274, C-186).
+        /// With the same group key, another share replaces it only when it was checked to be this validator's share of
+        /// that key (<paramref name="isTheHoldersShare"/>: <see cref="FrostShareCheck"/>).
         /// </summary>
-        public static bool CanReplace(FrostValidatorKeyStore existing, FrostValidatorKeyStore incoming, out string reason, bool incomingIsTheVaultsKey = false)
+        public static bool CanReplace(FrostValidatorKeyStore existing, FrostValidatorKeyStore incoming, out string reason, bool incomingIsTheVaultsKey = false, bool isTheHoldersShare = false)
         {
             reason = "";
             if (existing == null) return true;
@@ -264,23 +279,50 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 reason = "the existing record holds key material with no group key recorded; only the same key material, or a share bound against the vault's key on chain, replaces it";
                 return false;
             }
+            if (hasKey && !string.IsNullOrEmpty(existingGroup) && !isTheHoldersShare
+                && !string.Equals(existing.KeyPackage, incoming?.KeyPackage, StringComparison.Ordinal))
+            {
+                reason = "the existing record holds another share of the same key; only a share checked against that key replaces it";
+                return false;
+            }
             return true;
         }
 
         /// <summary>
-        /// Get a validator's key package for a specific contract
+        /// Get a validator's key package for a specific contract. More than one share of a key can be filed under its vault: shares
+        /// were once restored from peers unchecked, and the binding joins what was filed under the ceremony's id. The one used is
+        /// the one the chain shows to be the validator's (<see cref="FrostShareCheck"/>); where that cannot be told, the oldest.
         /// </summary>
         public static FrostValidatorKeyStore? GetKeyPackage(string smartContractUID, string validatorAddress)
         {
             try
             {
-                return Opened(FiledUnder(smartContractUID).Where(x => x.ValidatorAddress == validatorAddress).FirstOrDefault());
+                var held = HeldUnder(smartContractUID, validatorAddress);
+                return (Differ(held) ? FrostShareCheck.TheHoldersOwn(smartContractUID, held) : null) ?? held.FirstOrDefault();
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to get FROST key package: {ex.Message}", "FrostValidatorKeyStore.GetKeyPackage");
                 return null;
             }
+        }
+
+        /// <summary>A validator's records under an id, opened, oldest first.</summary>
+        private static List<FrostValidatorKeyStore> HeldUnder(string smartContractUID, string validatorAddress) =>
+            FiledUnder(smartContractUID).Where(x => x.ValidatorAddress == validatorAddress).ToList().Select(r => Opened(r)!).ToList();
+
+        private static bool Differ(List<FrostValidatorKeyStore> records) => records.Skip(1).Any(r => !SameShare(r, records[0]));
+
+        private static bool SameShare(FrostValidatorKeyStore a, FrostValidatorKeyStore b) => a.KeyPackage == b.KeyPackage && a.PubkeyPackage == b.PubkeyPackage;
+
+        /// <summary>
+        /// Whether a record is another share than the one the chain shows to be its validator's, which is held under the same id. It stays
+        /// in the store and is not sent to peers: a peer keeps one backup of a contract, the last it was sent.
+        /// </summary>
+        internal static bool IsBesideTheRightOne(FrostValidatorKeyStore record)
+        {
+            var held = HeldUnder(record.SmartContractUID, record.ValidatorAddress);
+            return Differ(held) && FrostShareCheck.TheHoldersOwn(record.SmartContractUID, held) is { } right && !SameShare(right, record);
         }
 
         /// <summary>
@@ -317,16 +359,36 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         }
 
         /// <summary>
-        /// Update the SmartContractUID on a key store record (used to fix ceremonyId → real SCUID).
+        /// Update the SmartContractUID on a key store record (used to fix ceremonyId → real SCUID). A share that the chain shows
+        /// not to be the validator's is not filed under its vault while the vault has no other: as the vault's it would be sent to
+        /// peers in the place of a good backup, and the right one would no longer count as missing. It stays where it is.
         /// </summary>
         public static bool UpdateSmartContractUID(long recordId, string newSmartContractUID, bool boundToTheVaultsKey = false)
         {
+            if (ShownWrongFor(recordId, newSmartContractUID) is { } wrong)
+            {
+                ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {wrong}. It is kept as it is; the right share can be restored from peers (FrostKeyRecover).",
+                    "FrostValidatorKeyStore.UpdateSmartContractUID");
+                return false;
+            }
             // Under the save lock: a share sealed between this read and this write would be put back in the clear.
             lock (SaveGate) return UpdateSmartContractUIDUnderGate(recordId, newSmartContractUID, boundToTheVaultsKey);
         }
 
+        private static string? ShownWrongFor(long recordId, string newSmartContractUID)
+        {
+            try
+            {
+                var record = Opened(GetDb().FindById(recordId));
+                return record == null || HeldUnder(newSmartContractUID, record.ValidatorAddress).Any(r => r.Id != recordId) ? null : FrostShareCheck.ShownWrong(newSmartContractUID, record);
+            }
+            catch { return null; } // the store cannot be read: the update says so
+        }
+
         private static bool UpdateSmartContractUIDUnderGate(long recordId, string newSmartContractUID, bool boundToTheVaultsKey)
         {
+            using var work = DbBackgroundWork.Enter();
+            if (!work.Entered) return false;
             try
             {
                 var db = GetDb();
@@ -336,7 +398,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     // Never relabel onto a contract that already has a record with a DIFFERENT group key.
                     var opened = Opened(record.Copy())!; // compared and backed up by its share; written back as stored
                     var collision = Opened(FiledUnder(newSmartContractUID).Where(x => x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id).FirstOrDefault());
-                    if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey))
+                    // (Another share of the same key may join it: this writes over no record, both stay, and GetKeyPackage tells which is used.)
+                    // A record can spell the group key its own way.
+                    var ofTheSameKey = FrostKeyShareBinding.NormalizeKey(collision?.GroupPublicKey) is { Length: > 0 } itsKey && itsKey == FrostKeyShareBinding.NormalizeKey(opened.GroupPublicKey);
+                    if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey, isTheHoldersShare: true) && !ofTheSameKey)
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {why}", "FrostValidatorKeyStore.UpdateSmartContractUID");
                         return false;
@@ -345,7 +410,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     var oldUID = record.SmartContractUID;
                     record.SmartContractUID = newSmartContractUID;
                     opened.SmartContractUID = newSmartContractUID;
-                    db.UpdateSafe(record);
+                    if (!db.UpdateSafe(record))
+                    {
+                        ErrorLogUtility.LogError($"[FROST KeyStore] Record {recordId} was NOT relabelled onto {newSmartContractUID}: the database did not write it. It stays under {oldUID}.", "FrostValidatorKeyStore.UpdateSmartContractUID");
+                        return false;
+                    }
+                    DbContext.DB_vBTC.WaitForLog();
                     LogUtility.Log($"[FROST KeyStore] Updated SCUID from {oldUID} → {newSmartContractUID} for validator {record.ValidatorAddress}",
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 

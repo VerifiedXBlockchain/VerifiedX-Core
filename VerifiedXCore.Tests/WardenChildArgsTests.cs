@@ -16,6 +16,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal("", info.Arguments);
         }
 
+        /// <summary>The child is looked at every few seconds for as long as it runs: nothing of a look stays behind with the process.</summary>
+        [Fact]
+        public async System.Threading.Tasks.Task AChildLookedAtOften_KeepsOneWaitForItsEnd()
+        {
+            if (System.OperatingSystem.IsWindows()) return;
+            using var child = System.Diagnostics.Process.Start("sleep", "60")!;
+            try
+            {
+                var exited = child.WaitForExitAsync();
+                for (var i = 0; i < 50; i++) Assert.False(await WardenService.EndedWithinAsync(child, exited, System.TimeSpan.FromMilliseconds(1)));
+                var waits = (System.Delegate)typeof(System.Diagnostics.Process).GetField("_onExited", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(child)!;
+                Assert.Single(waits.GetInvocationList());
+            }
+            finally { child.Kill(); }
+            Assert.True(await WardenService.EndedWithinAsync(child, child.WaitForExitAsync(), System.TimeSpan.FromSeconds(10)));
+        }
+
         [Fact]
         public void TheLoggedArguments_HideTheCredentials()
         {

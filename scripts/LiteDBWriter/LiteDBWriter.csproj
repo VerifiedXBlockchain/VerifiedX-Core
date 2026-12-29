@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <Deterministic>true</Deterministic>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Use the Cecil version shipped with the pinned .NET 6 SDK. -->
+    <Reference Include="Mono.Cecil" HintPath="$(MSBuildSDKsPath)/Microsoft.NET.ILLink.Tasks/tools/net6.0/Mono.Cecil.dll" />
+  </ItemGroup>
+</Project>

@@ -26,7 +26,7 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// Base for it, and a chain without it pays the exit as well.
     /// From <see cref="Globals.SignedPaymentSettlesHeight"/> a payment this validator signed that the chain did not take for its
     /// withdrawal is booked for it, whether the request is held here or stands on the chain, with the raise its requester signed
-    /// where its fee needs one (<see cref="BookSignedPaymentsAsync"/>); a raise is held until the withdrawal is paid, or none of the
+    /// where its fee needs one (<see cref="BookSignedPaymentsAsync"/>), and one signed for a bridge exit in the same way; a raise is held until the withdrawal is paid, or none of the
     /// payments this validator signed for it can still pay it.
     /// A vault's re-key goes the same way on every node: Bitcoin may already have been paid to the key it made (a sweep, a
     /// fee bump's change, a released coin), and only a chain that records that key can move it again. It is held until one
@@ -40,8 +40,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// A creation, a fee raise, a lock or a move goes in again as it was signed while it is young enough. After that only its
     /// sender can make it again, so a wallet holds its own too, and signs them anew (<see cref="SendAnewAsync"/>). A refund's
     /// votes are the casters' to give again (BurnExitConsensusService.TakeUpAgain).
+    /// A bridge exit a payment of which may be signed is held on every node too (SignedRequestCarry.Exits.cs).
     /// </summary>
-    public static class SignedRequestCarry
+    public static partial class SignedRequestCarry
     {
         public class Carried
         {
@@ -54,6 +55,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             public string LastRefusal { get; set; } = string.Empty;
             /// <summary>Whether the operator was told that this is not back on the chain after <see cref="ReportAfterSeconds"/>; it stays held.</summary>
             public bool Reported { get; set; }
+            /// <summary>Whether the operator was told that this cannot be read back.</summary>
+            public bool ReportedUnreadable { get; set; }
             /// <summary>
             /// Of a held release: the Bitcoin transactions the chain fixed for it, one for each time it was removed. Empty when the state
             /// could not say: it is then held until the withdrawal is paid or released.
@@ -69,6 +72,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             public int MovedGeneration { get; set; }
             /// <summary>Of a held move: the lowest height a rewind that removed it went back to. What the chain has at or below that was there before the move.</summary>
             public long KeptUpTo { get; set; }
+            /// <summary>Of a held exit to Bitcoin: its burn, and its parts with the payments of them that may be signed. Null and empty for all else.</summary>
+            public string? ExitBurn { get; set; }
+            public List<ExitPart> ExitParts { get; set; } = new();
         }
 
         /// <summary>
@@ -85,6 +91,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (db == null) return null;
             var c = db.GetCollection<Carried>(CollectionName);
             c.EnsureIndex(x => x.TxHash, false);
+            c.EnsureIndex(x => x.ExitBurn, false);
             return c;
         }
 
@@ -129,7 +136,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         private static bool HeldOnEveryNode(Transaction tx) =>
             tx.TransactionType is TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL or TransactionType.VBTC_V2_BRIDGE_LOCK or TransactionType.VBTC_V2_BRIDGE_BURN_REFUND
-                or TransactionType.VBTC_V2_BURN_ATTESTATION or TransactionType.VBTC_V2_S3C_VAULT_MOVE;
+                or TransactionType.VBTC_V2_BURN_ATTESTATION or TransactionType.VBTC_V2_S3C_VAULT_MOVE or TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC;
 
         /// <summary>
         /// The transaction a row holds with all a pass needs of it: its hash and, for one held for its key, that key's id. Null
@@ -199,11 +206,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// (once booked it is held no longer), with the raise the booking carried, a raise of such a request's Bitcoin fee, a vault's re-key (on every node: one started to go back to a block has not read yet that it validates,
         /// and one that stopped validating still has its shares), a holder's control of its bridge exit (on every node: anyone
         /// may send it), a bridge lock and a burn's refund that Base may rest on, a burn's attestation and an S3C vault's move (on
-        /// every node), and a creation whose key this node has a share of. A raise and a vault's creation also where this
+        /// every node), an exit to Bitcoin a payment of which may be signed (on every node), with the fee rate the booking of an
+        /// exit's payment carried, and a creation whose key this node has a share of. A raise and a vault's creation also where this
         /// node has their sender's account (<see cref="IsOwn"/>).
         /// </summary>
         private static IEnumerable<(Transaction Kept, string Name)> KeptOf(Transaction? tx, Block block)
         {
+            if (tx?.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED && RateOfBooking(tx) is { } rate)
+                yield return (rate, $"The exit's fee rate in booking {tx.Hash}");
             if (OneKeptOf(tx, block) is not { } kept) yield break;
             yield return kept;
             if (tx!.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _)
@@ -234,6 +244,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return VerifiedXCore.Bitcoin.Services.BurnAttestations.Parse(tx.Data, height)?.Claim is { } claim ? (tx, NameOf(claim, tx)) : null;
                 case TransactionType.VBTC_V2_S3C_VAULT_MOVE:
                     return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.MoveVaultOf(tx) is { } moved ? (tx, $"The move {tx.Hash} of vault {moved}'s key") : null;
+                case TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC:
+                    return PartsSignedFor(tx) != null ? (tx, $"The bridge exit {tx.Hash}, a Bitcoin payment of which may be signed,") : null;
                 case TransactionType.VBTC_V2_PAYMENT_BOOKED:
                     return VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.TryParse(tx.Data, out var booking, out _)
                         && VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.RequestOf(booking!) is { } request && !string.IsNullOrEmpty(request.Hash) && SignedFor(request.Hash)
@@ -358,7 +370,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     foreach (var row in c.FindAll().Where(r => r.KeptUpTo > kept).ToList())
                     {
                         (row.KeptUpTo, row.HeldAt) = (kept, TimeUtil.GetTime());
-                        c.Update(row);
+                        if (!c.Update(row)) throw new System.IO.IOException($"Could not retain {row.TxHash} at height {kept}.");
                     }
             foreach (var block in removed)
             {
@@ -373,10 +385,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                             row.TxJson = JsonConvert.SerializeObject(keep.Kept);
                             row.RemovedAtHeight = block.Height;
                             row.HeldAt = TimeUtil.GetTime();
-                            row.Reported = false;
+                            (row.Reported, row.ReportedUnreadable) = (false, false);
                             if (ReleaseTxidOf(keep.Kept, block.Height) is { } txid && !row.ReleaseTxids.Contains(txid)) row.ReleaseTxids.Add(txid);
                             var (rateFixed, rateBorne) = RateFixedOf(keep.Kept, block.Height);
                             (row.RateFixed, row.RateBorne) = (row.RateFixed || rateFixed, row.RateBorne || rateBorne);
+                            KeepParts(row, keep.Kept);
                             // Held a second time from a state that is gone (a restore failed after it wiped it), it keeps what was read first.
                             if (keep.Kept.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
                             {
@@ -384,7 +397,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 if (moved >= 0 || row.Id == 0) row.MovedGeneration = moved;
                                 row.KeptUpTo = Math.Min(row.Id == 0 ? long.MaxValue : row.KeptUpTo, keptUpTo ?? block.Height - 1);
                             }
-                            if (row.Id == 0) c.Insert(row); else c.Update(row);
+                            if (row.Id == 0) c.Insert(row);
+                            else if (!c.Update(row)) throw new System.IO.IOException($"Could not hold {hash} before the rewind.");
                         }
                         held++;
                         var line = $"{keep.Name} in block {block.Height} goes with the block; it is held.";
@@ -393,6 +407,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     }
                 }
             }
+            // The caller can remove the blocks as soon as Hold returns. Include earlier holds moved back to the new height.
+            DbContext.DB_vBTC.WaitForLog();
             return held;
         }
 
@@ -441,30 +457,37 @@ namespace VerifiedXCore.Bitcoin.FROST
                     foreach (var block in blocks.Find(DbQuery.Between(nameof(Block.Height), from, from + 9)).ToList())
                         yield return block;
             }
+            NoteSignedAbove(height);
             return Hold(Above(), height);
         }
 
         /// <summary>
         /// Whether a payment this validator signed for a withdrawal request on a vault may still pay it: the chain keeps it, taken for
         /// no other withdrawal and still within the time one is booked, or none of the coins it spends is spent yet. A record that
-        /// does not name its coins may. Throws when its records cannot be read.
+        /// does not name its coins may. So may one it signed for an equal withdrawal of the vault that another payment settled
+        /// (<see cref="SignedForAnEqualOne"/>). Throws when its records cannot be read.
         /// </summary>
         internal static bool MayStillPay(string requestHash, string scUID)
         {
-            var oldest = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight - VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.RememberedPaymentBlocks;
-            return FrostSignedWithdrawalEvidence.SignedFor(requestHash, scUID).Any(e =>
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Payment(e.BtcTxId, scUID) is { Dropped: false } kept ? kept.ClaimedByRef == null && kept.SeenAtVfxHeight >= oldest
-                : VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.CoinsAt(e.Outpoints).Values.All(c => c.Status != VerifiedXCore.Bitcoin.Attestation.VaultCoinStatus.Spent));
+            return FrostSignedWithdrawalEvidence.SignedFor(requestHash, scUID).Any(e => MayStillPay(e, scUID))
+                || VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawal(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RefOf(requestHash, scUID)) is { } owed && SignedForAnEqualOne(owed) != null;
         }
+
+        private static bool MayStillPay(FrostSignedWithdrawalEvidence signed, string scUID) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Payment(signed.BtcTxId, scUID) is { Dropped: false } kept
+                ? kept.ClaimedByRef == null && kept.SeenAtVfxHeight >= VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight - VerifiedXCore.Bitcoin.Attestation.BtcAttestRules.RememberedPaymentBlocks
+                : VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.CoinsAt(signed.Outpoints).Values.All(c => c.Status != VerifiedXCore.Bitcoin.Attestation.VaultCoinStatus.Spent);
 
         /// <summary>
         /// Why this validator takes no cancellation of a withdrawal it signed a Bitcoin payment for that may still confirm, into its mempool or
         /// a block of its own; null for any other transaction. A withdrawal can be cancelled only while the chain has fixed
         /// nothing for it, so that payment was signed on a chain that was left: once it confirms the vault has paid, and the
-        /// cancellation has refunded it. A validator's rule, not a block's: no other node can know what was signed.
+        /// cancellation has refunded it. A validator's rule, not a block's: no other node can know what was signed. Nor the cancellation
+        /// of a bridge exit that may be paid so, or an exit of its burn on other vaults (<see cref="HeldExitRefusal"/>), on any node.
         /// </summary>
         public static string? CancellationRefusal(Transaction tx)
         {
+            if (HeldExitRefusal(tx) is { } exit) return exit;
             if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelledBy(tx) is not { } row) return null;
             try
             {
@@ -487,7 +510,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Books the payments the chain keeps as made for nothing open that this validator signed, each for the withdrawal it is owed to, where
-        /// that is on this chain and unpaid (BtcPaymentBooking, version 2). One whose request is not on this chain is booked
+        /// that is on this chain and unpaid (BtcPaymentBooking, version 2; version 3 for a bridge exit's part, <see cref="BookExitPaymentAsync"/>). One whose request is not on this chain is booked
         /// from the request held here (<see cref="BookAsync"/>).
         /// </summary>
         private static async Task BookSignedPaymentsAsync(List<string> put)
@@ -502,6 +525,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     foreach (var requestHash in FrostSignedWithdrawalEvidence.RequestsSignedWith(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AsSigned(payment, height).Txid, payment.SmartContractUID))
                     {
                         if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) break;
+                        if (await BookExitPaymentAsync(payment, requestHash, height, put)) continue;
                         if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(requestHash, payment.SmartContractUID)
                             || RequestOnChain(requestHash, payment.SmartContractUID) is not { } request) continue;
                         Transaction? raise = null;
@@ -509,7 +533,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                         if (why != null && (raises ??= HighestHeldRaises()).TryGetValue(VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RefOf(requestHash, payment.SmartContractUID), out raise))
                             why = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.RefusalUnattested(request, payment, height, raise);
                         Transaction? booking = null;
-                        if (why == null) (booking, why) = await SendBookingAsync(request, payment, onChain: true, raise);
+                        if (why == null) (booking, why) = await SendBookingAsync(payment, request.Hash, attestations =>
+                            VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations, onChain: true, raise));
                         if (booking != null) put.Add(booking.Hash);
                         else NoteNotBooked(payment, requestHash, why);
                     }
@@ -538,12 +563,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             LogUtility.Log($"Payment {payment.Txid} of vault {payment.SmartContractUID} for withdrawal request {requestHash} not booked: {why}", "SignedRequestCarry.BookSignedPaymentsAsync()");
         }
 
-        /// <summary>Makes a booking with its holders' word, puts it in this node's mempool and sends it on; or why not.</summary>
-        private static async Task<(Transaction? Sent, string? Why)> SendBookingAsync(Transaction request, VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow payment, bool onChain = false, Transaction? raise = null)
+        /// <summary>
+        /// Makes a booking with its holders' word that they signed the payment for <paramref name="signedFor"/> (a request's hash, an exit's
+        /// signing reference), puts it in this node's mempool and sends it on; or why not.
+        /// </summary>
+        private static async Task<(Transaction? Sent, string? Why)> SendBookingAsync(VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow payment, string signedFor,
+            Func<List<VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Attestation>, Transaction> make)
         {
-            var attestations = await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(
-                VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AsSigned(payment, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight), request.Hash);
-            var booking = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, payment.SmartContractUID, payment.Txid, attestations, onChain, raise);
+            var booking = make(await VerifiedXCore.Bitcoin.Attestation.BtcPaymentBookingAttest.GatherAsync(
+                VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.AsSigned(payment, VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight), signedFor));
             var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
             if (!ok) return (null, why);
             booking.TransactionRating = await TransactionRatingService.GetTransactionRating(booking);
@@ -557,7 +585,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// mempool and sent on; null when there is none to make (before the booking height, no such payment yet, or it is
         /// booked already).
         /// </summary>
-        internal static async Task<List<Transaction>> BookAsync(Transaction request)
+        /// <param name="unclaimed">The payments of the vaults this pass has read (<see cref="Attestation.BtcPaymentBooking.UnclaimedPaymentsOf"/>).</param>
+        private static async Task<List<Transaction>> BookAsync(Transaction request, Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>> unclaimed)
         {
             var sent = new List<Transaction>();
             var height = VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight;
@@ -567,10 +596,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // A booking of this part already waiting: nothing more to send for it now.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingOfRequestInMempool(request.Hash, scUID)) continue;
                 // Each payment that would pay it, the one this validator signed for it first, until its holders vouch for one.
-                foreach (var payment in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayments(request, scUID, height))
+                if (!unclaimed.TryGetValue(scUID, out var kept)) unclaimed[scUID] = kept = VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.UnclaimedPaymentsOf(scUID, height);
+                foreach (var payment in VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.BookablePayments(request, scUID, height, kept))
                 {
                     if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.BookingInMempool(payment.Id)) continue; // another request's booking of it waits
-                    var (booking, why) = await SendBookingAsync(request, payment);
+                    var (booking, why) = await SendBookingAsync(payment, request.Hash, attestations =>
+                        VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Create(request, scUID, payment.Txid, attestations));
                     if (booking == null)
                     {
                         LogUtility.Log($"Payment {payment.Txid} of vault {scUID} for withdrawal request {request.Hash} not booked: {why}", "SignedRequestCarry.BookAsync()");
@@ -604,12 +635,13 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (c == null || !AtNetworkHeight()) return put;
             if (!ownOnly) await BookSignedPaymentsAsync(put);
             var held = c.FindAll().Select(row => (Row: row, Tx: ReadBack(row))).ToList();
+            var unclaimed = new Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>>(StringComparer.Ordinal);
             foreach (var (row, tx) in held.OrderBy(h => Turn(h.Row, h.Tx)))
             {
                 try
                 {
                     var own = tx != null && IsOwn(tx, row.RemovedAtHeight);
-                    if (!ownOnly || own || tx != null && HeldOnEveryNode(tx)) await ResubmitAsync(c, row, tx, put, letGoOnly: ownOnly && !own);
+                    if (!ownOnly || own || tx != null && HeldOnEveryNode(tx)) await ResubmitAsync(c, row, tx, put, letGoOnly: ownOnly && !own, unclaimed);
                 }
                 catch (Exception ex)
                 {
@@ -622,13 +654,15 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// One control of a burn's exit waits in the mempool at a time, and a rate is taken only above the last: a cancellation
+        /// One rate of a burn's exit waits in the mempool at a time, and is taken only above the last: a cancellation
         /// goes first, then the highest rate each part of the exit had a transaction at: a payment signed at it or at a lower one is
         /// then the exit's own, however soon it is reported. The others follow, the lowest first: after one that a part cannot bear,
-        /// or can no more on other coins, that part would have no transaction at a lower one. All else in the order it was held.
+        /// or can no more on other coins, that part would have no transaction at a lower one. An exit goes last, after the rate it is
+        /// to start at. All else in the order it was held.
         /// </summary>
         private static long Turn(Carried row, Transaction? tx) =>
-            tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, row.RemovedAtHeight) is not { } control ? 0
+            tx?.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC ? long.MaxValue
+            : tx?.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ParseExitControl(tx.Data, row.RemovedAtHeight) is not { } control ? 0
             : control.Action != VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction ? -1
             : row.RateFixed && row.RateBorne && !CannotBear(control) ? VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.MaxFeeRate + 1 - control.FeeRate
             : VerifiedXCore.Bitcoin.Attestation.BtcCanonicalWithdrawal.MaxFeeRate + control.FeeRate;
@@ -670,6 +704,19 @@ namespace VerifiedXCore.Bitcoin.FROST
         private static bool HeldTooLong(Carried row) => TimeUtil.GetTime() - row.HeldAt > ReportAfterSeconds;
 
         /// <summary>
+        /// Whether <paramref name="scUID"/> is on this chain as a vault whose payments it does not record. What is watched is so from the
+        /// block that made it, so this never changes: no payment of the vault is ever reported or booked. Not while a block is applied,
+        /// which writes the contract first, and not from a state that is not whole.
+        /// </summary>
+        private static bool IsUnwatched(string scUID) =>
+            SmartContractStateTrei.GetSmartContractHeader(scUID) != null && !Globals.TreisUpdating
+            && VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.ScriptRowForVault(scUID) == null
+            && !StateIsNotWhole() && StateTreiStatusService.GetStatus()?.IncompleteApply != true;
+
+        /// <summary>Whether a request is too old for any block, a key holder's too.</summary>
+        private static bool NoBlockTakesIt(Transaction request) => TimeUtil.GetTime() - request.Timestamp > LedgerIntegrityRules.AgedRequestMaxAgeSeconds;
+
+        /// <summary>
         /// Writes down a try that did not put <paramref name="name"/> back. The operator is told once, when it is
         /// <paramref name="overdue"/>; from then on only a new reason is logged, as it may be held for months.
         /// </summary>
@@ -693,14 +740,16 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <param name="tx">What the row holds (<see cref="ReadBack"/>).</param>
         /// <param name="letGoOnly">On a node that sends only its wallet's own, for what is not: the row goes once this chain has it, and nothing is sent.</param>
-        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, bool letGoOnly)
+        /// <param name="unclaimed">The vaults' kept payments this pass has read.</param>
+        private static async Task ResubmitAsync(ILiteCollection<Carried> c, Carried row, Transaction? tx, List<string> put, bool letGoOnly,
+            Dictionary<string, List<VerifiedXCore.Bitcoin.Attestation.VaultPaymentRow>> unclaimed)
         {
             if (tx == null)
             {
                 // Dropped, nothing would say any more that a key's shares are held for it (HeldKeys). Another rewind that holds
                 // it again writes it anew.
-                if (row.Reported) return;
-                row.Reported = true;
+                if (row.ReportedUnreadable) return;
+                row.ReportedUnreadable = true;
                 lock (Gate) if (AsRead(c, row)) c.Update(row);
                 var unread = $"Held transaction {row.TxHash} (removed with block {row.RemovedAtHeight}) cannot be read back. It stays held, and no key share is cleaned up while it does. Operator attention required.";
                 ErrorLogUtility.LogError(unread, "SignedRequestCarry.ResubmitDueAsync()");
@@ -725,6 +774,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     TransactionType.VBTC_V2_BRIDGE_LOCK => await ResubmitLockAsync(c, row, tx, letGoOnly),
                     TransactionType.VBTC_V2_BRIDGE_BURN_REFUND => await ResubmitRefundAsync(c, row, tx, letGoOnly),
                     TransactionType.VBTC_V2_BURN_ATTESTATION => await ResubmitAttestationAsync(c, row, tx, letGoOnly),
+                    TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC => await ResubmitExitAsync(c, row, tx, letGoOnly),
                     _ => await ResubmitMoveAsync(c, row, tx, letGoOnly),
                 };
                 if (sent != null) put.Add(sent);
@@ -737,7 +787,9 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             // Held until it stands on every vault it withdraws from: mined again, or each vault's part booked.
             var vaults = VerifiedXCore.Bitcoin.Services.VBTCService.GetVbtcV2WithdrawalOutflows(tx, asWritten: true).Select(o => o.ScUid).Distinct(StringComparer.Ordinal).ToList();
-            bool Stands() => vaults.Count > 0 && vaults.All(v => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)?.RequestBlockHeight > 0);
+            bool StandsOn(string v) => VBTCWithdrawalRequest.GetByTransactionHash(tx.Hash, v)?.RequestBlockHeight > 0;
+            bool Stands() => vaults.Count > 0 && vaults.All(StandsOn);
+            bool NeverBooked() => vaults.Count > 0 && vaults.All(v => StandsOn(v) || IsUnwatched(v));
             if (Stands())
             {
                 if (LetGo(c, row, Stands))
@@ -762,7 +814,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // Not mined again (it is too old, say): where the chain keeps the payment this validator signed for a vault's
             // part, the payment is booked against its requester instead, while the requester still holds what it asked for.
             // The request stays held until every part stands, so a part whose payment is reported later is booked then.
-            if (!ok && await BookAsync(tx) is { Count: > 0 } booked)
+            if (!ok && await BookAsync(tx, unclaimed) is { Count: > 0 } booked)
             {
                 put.AddRange(booked.Select(b => b.Hash));
                 row.Attempts++;
@@ -781,9 +833,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             var paid = string.Join(", ", FrostSignedWithdrawalEvidence.AllFor(tx.Hash).Select(e => $"{e.ScUID}: Bitcoin {e.BtcTxId}"));
             var atStake = $"This validator signed its payment ({paid}), which may be paid while the request's escrow is not debited on this chain.";
             // Neither its age nor the time it was held ends the hold once payments are booked: a request no block takes is booked
-            // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would.
-            if (!VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
-                && (heldTooLong || await TransactionData.IsTxTimestampStale(tx)))
+            // when its payment is reported, which Bitcoin or a branch may still have to do. Before that height nothing would, and
+            // nothing ever does on a vault whose payments the chain does not record.
+            if (VerifiedXCore.Bitcoin.Attestation.BtcPaymentBooking.Active(VerifiedXCore.Bitcoin.Services.VBTCService.NextBlockHeight)
+                ? heldTooLong && NoBlockTakesIt(tx) && NeverBooked()
+                : heldTooLong || await TransactionData.IsTxTimestampStale(tx))
             {
                 if (!LetGo(c, row, () => !Stands())) return;
                 var line = $"Withdrawal request {tx.Hash} (removed with block {row.RemovedAtHeight}) could not be put back on this chain ({why}). {atStake} Operator attention required.";
@@ -1016,7 +1070,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     LogUtility.Log($"{name} (removed with block {row.RemovedAtHeight}) is needed no more on this chain; no longer held.", "SignedRequestCarry.ResubmitDueAsync()");
                 return null;
             }
-            if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlInMempool(asked.BurnHash, null)) return null;
+            if (letGoOnly || VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitControlWaitsFor(asked, null)) return null;
             var rate = asked.Action == VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.RateAction;
             var exit = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.LiveExitOf(asked.BurnHash);
             var tx = VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.Create(held.TransactionType, held.Data);

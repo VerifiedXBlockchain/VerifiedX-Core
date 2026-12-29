@@ -145,6 +145,7 @@ namespace VerifiedXCore.Controllers
                         out var selErr))
                     return Fail(selErr ?? "Input selection failed.");
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs, "VFX");
 
@@ -209,6 +210,7 @@ namespace VerifiedXCore.Controllers
                         out var selErr))
                     return Fail(selErr ?? "Input selection failed.");
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs, "VFX");
 
@@ -284,6 +286,7 @@ namespace VerifiedXCore.Controllers
                     ? new[] { first, second }
                     : new[] { second, first };
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs.ToArray(), "VFX");
 
@@ -961,6 +964,7 @@ namespace VerifiedXCore.Controllers
                     return Fail($"No VFX note with sufficient balance to cover the fixed ZK fee of {fee} VFX.");
                 var vfxFeeInput = vfxNotes.First(n => n.Amount >= fee);
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs, asset);
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, new[] { vfxFeeInput }, "VFX");
@@ -1048,6 +1052,7 @@ namespace VerifiedXCore.Controllers
                     return Fail($"No VFX note with sufficient balance to cover the fixed ZK fee of {fee} VFX.");
                 var vfxFeeInput = vfxNotes.First(n => n.Amount >= fee);
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast to prevent race with auto-scanner
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs, asset);
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, new[] { vfxFeeInput }, "VFX");
@@ -1136,6 +1141,7 @@ namespace VerifiedXCore.Controllers
                     return Fail($"No VFX note with sufficient balance to cover the fixed ZK fee of {fee} VFX.");
                 var vfxFeeInput = vfxNotes.First(n => n.Amount >= fee);
 
+                using var send = NodeShutdown.BeginSend(); // notes set aside for a send that is refused would stay set aside
                 // Mark spent inputs BEFORE broadcast
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, inputs.ToArray(), asset);
                 PrivacyApiHelper.MarkInputsSpentLocally(req.ZfxAddress, new[] { vfxFeeInput }, "VFX");

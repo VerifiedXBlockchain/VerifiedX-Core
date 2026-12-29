@@ -187,12 +187,17 @@ namespace VerifiedXCore.Tests
 
         // ── §10.2c: durable before signing ───────────────────────────────────────────────────────────────────────
 
-        /// <summary>What a second database opened on a copy of the config file (not its log) holds now.</summary>
+        /// <summary>What LiteDB can recover from the files on disk before the live store closes or checkpoints.</summary>
         private static LiteDB.BsonDocument? OnDisk(string collection, LiteDB.BsonValue id)
         {
-            var copy = Path.Combine(_copies, Guid.NewGuid().ToString("N") + ".db");
-            Directory.CreateDirectory(_copies);
-            File.Copy(GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_CONFIG, copy);
+            // Take a fresh copy of the data and committed log together. Never flush the live store here.
+            var folder = Directory.CreateDirectory(Path.Combine(_copies, Guid.NewGuid().ToString("N"))).FullName;
+            var file = DbContext.RSRV_DB_CONFIG;
+            var copy = Path.Combine(folder, file);
+            var source = GetPathUtility.GetDatabasePath();
+            File.Copy(Path.Combine(source, file), copy);
+            var log = Path.GetFileNameWithoutExtension(file) + "-log" + Path.GetExtension(file);
+            if (File.Exists(Path.Combine(source, log))) File.Copy(Path.Combine(source, log), Path.Combine(folder, log));
             using var second = new LiteDB.LiteDatabase(new LiteDB.ConnectionString { Filename = copy, Connection = LiteDB.ConnectionType.Direct });
             return second.GetCollection(collection).FindById(id);
         }

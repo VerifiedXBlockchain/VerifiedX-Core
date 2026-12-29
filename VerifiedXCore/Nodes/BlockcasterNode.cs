@@ -1373,7 +1373,7 @@ namespace VerifiedXCore.Nodes
                     if (CasterRoundAudit == null || CasterRoundAudit.BlockHeight < Height)
                     {
                         CasterRoundAudit = new CasterRoundAudit(Height);
-                        Console.Clear();
+                        ConsoleWriterService.Clear();
                     }
                     else if (CasterRoundAudit.BlockHeight == Height)
                     {
@@ -2663,7 +2663,7 @@ namespace VerifiedXCore.Nodes
                     if (CasterRoundAudit == null || CasterRoundAudit.BlockHeight < Height)
                     {
                         CasterRoundAudit = new CasterRoundAudit(Height);
-                        Console.Clear();
+                        ConsoleWriterService.Clear();
                     }
                     else if (CasterRoundAudit.BlockHeight == Height)
                     {

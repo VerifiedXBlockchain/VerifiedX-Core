@@ -434,6 +434,16 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Why a share is not to leave now that its record is written, or null: a restore is running or failed (<see cref="SignedRequestCarry.StateIsNotWhole"/>), or one that ended since
+        /// took the payment of a vault the chain watches or its transaction away (<see cref="WatchedPaymentNoLongerPinned"/>). A restore says that it runs before it marks this validator's records
+        /// (<see cref="SignedRequestCarry.HoldAbove"/>), so one that says nothing here finds this record when it marks them.
+        /// </summary>
+        public static string? RewoundWhileSigning(string reference, string scUID, string? txid) =>
+            SignedRequestCarry.StateIsNotWhole()
+                ? "This validator is going back to an earlier block, or its state is not whole; no share is given"
+                : WatchedPaymentNoLongerPinned(reference, scUID, txid);
+
+        /// <summary>
         /// Why this validator opens no signing session now, for a vault of any kind, or null. A Bitcoin transaction it
         /// helps sign is final, and what it signs for (a pinned withdrawal, an exit's part, a sweep, a request) is read
         /// from its own chain, which is not: an automatic rewind onto the majority's branch has no depth limit, and takes
@@ -556,9 +566,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>
         /// The leader of a ceremony waits for the request to settle rather than start one every signer refuses: a completion
         /// called as soon as a request is mined (an exchange, the S3C bridge) takes about two and a half minutes longer, and
-        /// does not fail. It stops waiting if the chain is not moving and leaves the answer to the signers.
+        /// does not fail. It stops waiting if the chain is not moving and leaves the answer to the signers. False once the node is
+        /// closing: no ceremony is to begin then.
         /// </summary>
-        internal static async Task WaitForRequestToSettleAsync(long requestHeight, int maxSeconds = 300)
+        internal static async Task<bool> WaitForRequestToSettleAsync(long requestHeight, int maxSeconds = 300)
         {
             // From the finality enforce height the signers wait for the request's block to be final, which takes longer.
             if ((Globals.LastBlock?.Height ?? 0) + 1 >= Globals.FinalityEnforceHeight) maxSeconds = Math.Max(maxSeconds, VerifiedXCore.Services.Finality.WaitSeconds);
@@ -566,9 +577,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var tip = Globals.LastBlock?.Height ?? -1;
                 if (requestHeight <= 0 || tip < requestHeight
-                    || (tip - requestHeight >= WithdrawalSigningDepth && VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) == null)) return;
-                await Task.Delay(TimeSpan.FromSeconds(2));
+                    || (tip - requestHeight >= WithdrawalSigningDepth && VerifiedXCore.Services.Finality.BitcoinActRefusal(requestHeight) == null)) break;
+                if (!await VerifiedXCore.Services.NodeShutdown.WaitAsync(TimeSpan.FromSeconds(2))) break;
             }
+            return !VerifiedXCore.Services.NodeShutdown.Begun;
         }
 
         /// <summary>

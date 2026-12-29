@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
 using LiteDB;
+using LiteDB.Engine;
 using VerifiedXCore.Utilities;
 using System.Collections.Concurrent;
 
@@ -236,6 +237,17 @@ namespace VerifiedXCore.Data
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
             new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file })), mapper);
 
+        private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
+            OpenAttestation(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file }), mapper);
+
+        internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
+        {
+            var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+            var db = new LiteDatabase(new StoreRoom(engine, writes), mapper);
+            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+            return db;
+        }
+
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
 
@@ -277,7 +289,7 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
@@ -686,7 +698,7 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
@@ -734,6 +746,29 @@ namespace VerifiedXCore.Data
             {
                 ErrorLogUtility.LogError($"Could not back up {dbFileName} before migration: {ex.Message}", "DbContext.TryBackupSecretDbFile()");
             }
+        }
+
+        /// <summary>Every open store, by the name of its property here.</summary>
+        internal static List<(string Name, LiteDatabase Db)> Stores() =>
+            typeof(DbContext).GetProperties(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Where(p => p.PropertyType == typeof(LiteDatabase))
+                .Select(p => (p.Name, Db: (LiteDatabase?)p.GetValue(null)))
+                .Where(x => x.Db != null).Select(x => (x.Name, x.Db!)).ToList();
+
+        /// <summary>
+        /// Makes a write and puts it on disk before it returns. A commit only hands its pages to the store's log writer; a
+        /// checkpoint returns once they are in the data file. Null when it went through, or why not.
+        /// </summary>
+        internal static string? SaveOnDisk(LiteDatabase db, Action write)
+        {
+            try
+            {
+                write();
+                db.WaitForLog();
+                db.Checkpoint();
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
         }
 
         public static void CloseDB()

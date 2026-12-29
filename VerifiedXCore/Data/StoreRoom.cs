@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
@@ -18,7 +19,8 @@ namespace VerifiedXCore.Data
     /// route there is and each that comes:
     /// What a request to this node asks for (<see cref="UseStoreRoom"/>: its API, its validator port, its peers) has <see cref="MostOfRequests"/>
     /// rooms. A look-up inside another, which holds a room already, and a write, which holds its collection against all others, find up to
-    /// <see cref="MostOfRequestsInAll"/>. The next look-up waits for a room, those of the caller with the fewest first; a write never waits.
+    /// <see cref="MostOfRequestsInAll"/>, and a caller that holds no room in the store finds one up to half way there: whoever asks for a
+    /// lot has taken the share, and leaves the others some. The next look-up waits for a room, those of the caller with the fewest first; a write never waits.
     /// A request may hold a lock while it waits, one this node needs to sign or to take a block, with others behind it that wait with it next.
     /// So requests wait no longer than <see cref="RequestWaitMs"/> from when the first found no room, all of them together, and are refused
     /// from then on as a full store refuses them, until there was room for all for a while.
@@ -28,7 +30,7 @@ namespace VerifiedXCore.Data
     /// What this node does with neither around it asks the store as it always did.
     /// This node's own handling: no block or transaction means anything else by it.
     /// </summary>
-    internal sealed class StoreRoom : ILiteEngine
+    internal sealed class StoreRoom : ILiteEngine, ILogWait
     {
         /// <summary>How many of a store's hundred rooms requests take. (Tests lower it.)</summary>
         internal static int MostOfRequests = 75;
@@ -153,7 +155,39 @@ namespace VerifiedXCore.Data
         private int _blocksWaiting;
         private long _fullSince; // since when no query or write found room; 0: the last one did
 
-        public StoreRoom(ILiteEngine store) => _store = store;
+        // A derived in-memory index can watch one collection, including writes through the
+        // underlying LiteDatabase API. No extra store query is needed to test its revision.
+        internal sealed class CollectionRevision
+        {
+            private readonly string _name;
+            private long _version;
+            private int _pending;
+
+            public CollectionRevision(string name) => _name = name;
+            public bool Watches(string name) => string.Equals(_name, name, StringComparison.OrdinalIgnoreCase);
+            public long Version => Interlocked.Read(ref _version);
+            // Null outside an explicit transaction. A transaction can hold an older view even before its first write.
+            internal ThreadLocal<bool?> TransactionWrite { get; } = new();
+            public bool Pending => Volatile.Read(ref _pending) != 0;
+            public void Changed() => Interlocked.Increment(ref _version);
+            public void BeginWrite() => Interlocked.Increment(ref _pending);
+            public void EndWrite()
+            {
+                Changed();
+                Interlocked.Decrement(ref _pending);
+            }
+        }
+
+        private readonly CollectionRevision? _revision;
+        // Null outside an explicit transaction, false until it writes the watched collection.
+        private readonly ThreadLocal<bool?>? _changed;
+
+        public StoreRoom(ILiteEngine store, CollectionRevision? revision = null)
+        {
+            _store = store;
+            _revision = revision;
+            _changed = revision?.TransactionWrite;
+        }
 
         /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>
         internal (int Rooms, int Waiting) NowForTests { get { lock (_gate) return (_ofRequests, _line.Count); } }
@@ -196,7 +230,9 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private int Most(bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more ? MostOfRequestsInAll : MostOfRequests;
+        /// <summary>How many rooms may be taken for <paramref name="caller"/> to have one, which holds others here or none. (Under the gate.)</summary>
+        private int Most(string caller, bool more) => Volatile.Read(ref _blocksWaiting) > 0 ? 0 : more ? MostOfRequestsInAll
+            : _callers.ContainsKey(caller) ? MostOfRequests : (MostOfRequests + MostOfRequestsInAll + 1) / 2;
 
         /// <summary>A room for a request's query or write. Throws what a full store throws when there is none for it, in time.</summary>
         private Room Enter(string caller, bool write)
@@ -206,7 +242,7 @@ namespace VerifiedXCore.Data
             lock (_gate)
             {
                 var inner = here.Rooms > 0;
-                if (_ofRequests < Most(inner || write)) Take(caller);
+                if (_ofRequests < Most(caller, inner || write)) Take(caller);
                 else if (write || here.Writes > 0 || !RequestsMayWait() || !HasPlaceInLine(caller)) throw new NoRoom();
                 else _line.Add(waiting = new Waiting { Caller = caller, Inner = inner });
             }
@@ -264,7 +300,7 @@ namespace VerifiedXCore.Data
             while (_line.Count > 0)
             {
                 var next = _line.MinBy(w => (!w.Inner, _callers.GetValueOrDefault(w.Caller)))!;
-                if (_ofRequests >= Most(next.Inner)) return;
+                if (_ofRequests >= Most(next.Caller, next.Inner)) return;
                 Leave(next);
                 Take(next.Caller);
                 next.Turn.SetResult(true);
@@ -343,7 +379,34 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private T Write<T>(Func<T> write)
+        // Between the first write and the end of an explicit transaction there
+        // may be no call in progress and nothing in the log for WaitForLog yet.
+        private readonly ThreadLocal<bool?> _transactionWritten = new();
+        private int _uncommitted;
+        internal bool HasUncommittedWrite => Volatile.Read(ref _uncommitted) != 0;
+
+        private void EndPendingWrite()
+        {
+            if (_transactionWritten.Value == true) Interlocked.Decrement(ref _uncommitted);
+            _transactionWritten.Value = null;
+        }
+
+        private T Write<T>(Func<T> write, bool changesData = true)
+        {
+            Services.NodeShutdown.BeginStoreWrite();
+            try
+            {
+                if (changesData && _transactionWritten.IsValueCreated && _transactionWritten.Value == false)
+                {
+                    _transactionWritten.Value = true;
+                    Interlocked.Increment(ref _uncommitted);
+                }
+                return WriteInRoom(write);
+            }
+            finally { Services.NodeShutdown.EndStoreWrite(); }
+        }
+
+        private T WriteInRoom<T>(Func<T> write)
         {
             if (Work.Live is not { } work) return Found(write());
             if (work.Caller is not { } caller) return AskForABlock(write);
@@ -380,12 +443,25 @@ namespace VerifiedXCore.Data
             }
         }
 
+        private bool Begin()
+        {
+            var began = _store.BeginTrans();
+            if (began)
+            {
+                // A failed operation may already have rolled back an earlier transaction.
+                EndPendingWrite();
+                _transactionWritten.Value = false;
+                if (_changed != null) _changed.Value = false;
+            }
+            return began;
+        }
+
         public bool BeginTrans()
         {
-            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(_store.BeginTrans);
+            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(Begin, changesData: false);
             var room = Enter(caller, write: true);
             var began = false;
-            try { return began = Found(_store.BeginTrans()); }
+            try { return began = Found(Begin()); }
             finally
             {
                 if (began) _transaction.Value = room;
@@ -398,31 +474,99 @@ namespace VerifiedXCore.Data
 
         private bool End(Func<bool> transaction)
         {
-            try { return transaction(); }
+            Services.NodeShutdown.BeginStoreWrite();
+            try
+            {
+                var ended = transaction();
+                EndPendingWrite();
+                return ended;
+            }
             finally
             {
-                if (_transaction.Value is { } room)
+                try
                 {
-                    _transaction.Value = null;
-                    room.Dispose();
+                    if (_changed != null)
+                    {
+                        if (_changed.Value == true) _revision!.EndWrite();
+                        _changed.Value = null;
+                    }
+                }
+                finally
+                {
+                    Services.NodeShutdown.EndStoreWrite();
+                    if (_transaction.Value is { } room)
+                    {
+                        _transaction.Value = null;
+                        room.Dispose();
+                    }
                 }
             }
         }
 
-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Insert(collection, docs, autoId));
-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Write(() => _store.Update(collection, docs));
-        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Write(() => _store.UpdateMany(collection, transform, predicate));
-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Write(() => _store.Upsert(collection, docs, autoId));
-        public int Delete(string collection, IEnumerable<BsonValue> ids) => Write(() => _store.Delete(collection, ids));
-        public int DeleteMany(string collection, BsonExpression predicate) => Write(() => _store.DeleteMany(collection, predicate));
-        public bool DropCollection(string name) => Write(() => _store.DropCollection(name));
-        public bool RenameCollection(string name, string newName) => Write(() => _store.RenameCollection(name, newName));
+        private T Change<T>(string name, Func<T> write, string? renamed = null)
+        {
+            if (_revision == null || (!_revision.Watches(name) && (renamed == null || !_revision.Watches(renamed))))
+                return Write(write);
+            // Explicit transactions can see their own changes before other threads do.
+            // Keep the shared index out of use until the commit or rollback completes.
+            if (_changed!.Value == false)
+            {
+                _revision.BeginWrite();
+                _changed.Value = true;
+            }
+            try { return Write(write); }
+            finally { _revision.Changed(); }
+        }
+
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Insert(collection, docs, autoId));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => _store.Update(collection, docs));
+        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => _store.UpdateMany(collection, transform, predicate));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Upsert(collection, docs, autoId));
+        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => _store.Delete(collection, ids));
+        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => _store.DeleteMany(collection, predicate));
+        public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
+        public bool RenameCollection(string name, string newName) => Change(name, () => _store.RenameCollection(name, newName), newName);
         public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Write(() => _store.EnsureIndex(collection, name, expression, unique));
         public bool DropIndex(string collection, string name) => Write(() => _store.DropIndex(collection, name));
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
+
+        // Only at exit. The bundled engine uses TryCheckpoint after a commit.
+        // Its public Checkpoint can wait a full minute behind a single reader.
+        private const BindingFlags PrivateField = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        internal static ILiteEngine EngineAtExit(LiteDatabase db) =>
+            typeof(LiteDatabase).GetField("_engine", PrivateField)?.GetValue(db) as ILiteEngine
+                ?? throw new MissingFieldException("LiteDatabase", "_engine");
+
+        internal static bool MoveLogIfIdle(ILiteEngine engine)
+        {
+            if (engine is StoreRoom room) engine = room._store;
+            if (engine is not LiteEngine)
+            {
+                engine.Checkpoint();
+                return true;
+            }
+
+            var wal = typeof(LiteEngine).GetField("_walIndex", PrivateField)?.GetValue(engine);
+            var move = wal?.GetType().GetMethod("TryCheckpoint", Type.EmptyTypes)?.CreateDelegate<Func<int>>(wal);
+            if (move == null) throw new MissingMethodException("LiteDB TryCheckpoint is unavailable.");
+            // A zero result can also mean there was nothing to move.
+            return move() != 0 || wal!.GetType().GetProperty("CurrentReadVersion")?.GetValue(wal) is 0;
+        }
+
+        public void WaitForLog() => ((ILogWait)_store).WaitForLog();
         public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
-        public void Dispose() => _store.Dispose();
+        public void Dispose()
+        {
+            try { _store.Dispose(); }
+            finally
+            {
+                _revision?.Changed(); // a retained handle cannot serve a cached answer after close
+                _transactionWritten.Dispose();
+                _changed?.Dispose();
+            }
+        }
     }
 }

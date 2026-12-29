@@ -41,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
+            app.UseRequestGate(RequestGate.Side.Peers);
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
@@ -3596,6 +3597,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "This validator could not record the signing; no share is given" }));
                                 return;
                             }
+                            // A restore that began since the checks above has marked the records of what it takes away, and may have read them before
+                            // this one was written: this transaction would be one signed on a chain that was left, and nothing would say so.
+                            if (!string.IsNullOrEmpty(session.WithdrawalRequestHash)
+                                && FrostSigningAuthorization.RewoundWhileSigning(session.WithdrawalRequestHash, session.SmartContractUID ?? "", session.BtcTxId) is { } rewound)
+                            {
+                                LogUtility.Log($"[FROST] Sign Round 2 REFUSED for session {sessionId}: {session.WithdrawalRequestHash}: {rewound}", "FrostStartup.SignRound2");
+                                context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = rewound }));
+                                return;
+                            }
 
                             // Store this validator's signature share
                             session.Round2Shares.TryAdd(myAddr, signatureShare);
@@ -4273,7 +4284,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             else
                 height = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(paymentReference, scUID)?.RequestBlockHeight ?? 0;
             if (height <= 0) return null;
-            return VerifiedXCore.Data.BlockchainData.GetBlockByHeight(height)?.Timestamp;
+            return VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(height);
         }
 
         internal static async Task<(bool Ok, string Reason)> CheckPriorSignedTransactionAsync(string scUID, string withdrawalRequestHash, string? requestedTxId, IEnumerable<string>? requestedOutpoints = null)
@@ -4310,14 +4321,19 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // signed on a chain this node has left: a rewind took the request with its fixed transaction, and the
                 // request was mined again and fixed on what coins were free then. Unless the two spend a common coin, both
                 // could confirm, so that one is judged as on a vault the chain does not watch: no second transaction while
-                // the first can still pay.
+                // the first can still pay. Nor is one judged, from the height at which every signer runs this rule, that the chain took for
+                // an equal payment of the vault: what was signed for that one may pay this one instead, and then its signers, whatever they
+                // signed for this one, sign nothing for it.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) != null)
                 {
+                    if (SignedRequestCarry.OwedAnothersPayment(scUID, requestedTxId) is { } owedAlready)
+                        return (false, $"Transaction {owedAlready}, which this validator signed for an equal payment of this vault that another transaction settled, can still confirm or has, and pays this one then; refusing to sign another");
                     var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId);
                     var requestedCoins = (requestedOutpoints ?? Enumerable.Empty<string>()).Select(o => (o ?? "").Trim().ToLowerInvariant()).Where(o => o.Length > 0).ToHashSet(StringComparer.Ordinal);
                     records = records.Where(e => !IsRequested(e)
                         && !fixedInState.Contains(e.BtcTxId, StringComparer.OrdinalIgnoreCase)
-                        && !e.Outpoints.Any(requestedCoins.Contains)).ToList();
+                        && !e.Outpoints.Any(requestedCoins.Contains)
+                        && !SignedRequestCarry.IsSpentOnAnother(scUID, e.BtcTxId, withdrawalRequestHash)).ToList();
                     if (records.Count == 0)
                         return (true, "");
                     allRecords = records;
@@ -4446,9 +4462,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (verdict == VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed)
                 {
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
-                        .ClearContractPin(scUID, pin.WithdrawalRequestHash, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
-                    // Durably: a pin cleared in memory alone came back from the signing record at the next restart.
-                    VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.NotePinReleased(scUID, pin.WithdrawalRequestHash, pin.BtcTxId);
+                        .ReleaseObservedPin(pin, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
                     return;
                 }
                 utxoCheckDetail = $"spendcheck={verdict} ({detail})";
