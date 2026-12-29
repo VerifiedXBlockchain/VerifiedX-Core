@@ -2244,38 +2244,23 @@ namespace VerifiedXCore.Controllers
             LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
             Globals.StopAllTimers = true;
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            
-            Environment.Exit(99);
+            await NodeShutdown.ExitAsync(99, "SendExit");
         }
 
         /// <summary>
         /// Sets restart variable and then stops all wallet functions and exits
         /// </summary>
-        /// <returns></returns>
+        /// <returns>An error if the restart could not be requested.</returns>
         [HttpGet("SetRestartAndExit")]
-        public async Task SetRestartAndExit()
+        public async Task<IActionResult> SetRestartAndExit()
         {
-            //use Id to get specific commands
             var delay = Task.Delay(2000);
-            LogUtility.Log("Send exit has been called. Closing Wallet.", "V1Controller.SendExit()");
-            Globals.StopAllTimers = true;
+            LogUtility.Log("Restart requested.", "V1Controller.SetRestartAndExit()");
             await delay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
-
-            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-            Environment.Exit(99);
+            // Shutdown stops the timers only after the restart request succeeds.
+            var exited = await NodeShutdown.ExitAsync(99, "SetRestartAndExit",
+                () => NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString()));
+            return exited ? NoContent() : StatusCode(500, "The restart failed. The node is still running.");
         }
 
         [HttpGet("SendExitComplete")]

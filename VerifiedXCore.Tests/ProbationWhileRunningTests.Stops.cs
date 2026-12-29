@@ -14,6 +14,32 @@ namespace VerifiedXCore.Tests
     /// <summary>What a node that stops still does to its state.</summary>
     public partial class ProbationWhileRunningTests
     {
+        private sealed class StopScope : IDisposable
+        {
+            private readonly TimeSpan _limit = NodeShutdown.Limit;
+            private readonly bool _timers = Globals.StopAllTimers;
+            private readonly int _retry = StateTreiStatusService.WriteAgainMs;
+            private readonly string _validator = Globals.ValidatorAddress;
+
+            public StopScope()
+            {
+                NodeShutdown.ResetForTests();
+                Globals.ValidatorAddress = "";
+                StateTreiStatusService.WriteAgainMs = 300_000;
+            }
+
+            public void Dispose()
+            {
+                StateTreiStatusService.BeforeMarkWriteForTests = null;
+                NodeShutdown.ResetForTests();
+                Globals.StopAllTimers = _timers;
+                Globals.ValidatorAddress = _validator;
+                NodeShutdown.Limit = _limit;
+                StateTreiStatusService.WriteAgainMs = _retry;
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
         /// <summary>
         /// A block that is being applied as the node stops is waited for, with the mark its apply leaves: a mark the storage does not take makes the
         /// stop no good one. The blocks that come after it are not taken any more.
@@ -32,16 +58,14 @@ namespace VerifiedXCore.Tests
                 Id = Guid.NewGuid(), Hash = "due-payment", FromAddress = From, ToAddress = To, Amount = 1M, Height = 1, ConfirmTimestamp = 1,
                 TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
             });
-            var (wait, again) = (Settings.BlockWaitMs, StateTreiStatusService.WriteAgainMs);
+            using var scope = new StopScope();
             using var applying = new ManualResetEventSlim();
             using var goOn = new ManualResetEventSlim();
             try
             {
-                StateTreiStatusService.WriteAgainMs = 300_000;
-                Globals.ValidatorAddress = "";
-                await Settings.InitiateStartupUpdate();
+                Assert.True(await Settings.RecordStartAsync());
                 Assert.False(Settings.GetSettings()!.CorrectShutdown);
-                if (block == "not applied in time") Settings.BlockWaitMs = 100;
+                if (block == "not applied in time") NodeShutdown.Limit = TimeSpan.FromMilliseconds(200);
                 var fails = block.StartsWith("its writes");
                 StateData.SettleRowForTests = _ =>
                 {
@@ -52,14 +76,14 @@ namespace VerifiedXCore.Tests
                 if (fails) StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
                 var taken = Task.Run(() => TakeABlock());
                 Assert.True(applying.Wait(20_000));
-                var stop = Settings.InitiateShutdownUpdate();
+                var stop = NodeShutdown.CloseAsync("stopping during apply");
                 if (block != "not applied in time")
                 {
                     await Task.Delay(300);
                     Assert.False(Settings.GetSettings()!.CorrectShutdown);                                               // nothing is noted before the block is through
                     goOn.Set();
                 }
-                await stop;
+                Assert.Equal(goodStop, await stop);
                 Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
                 goOn.Set();
                 Assert.True(await taken);
@@ -71,82 +95,79 @@ namespace VerifiedXCore.Tests
                 var next = TakeABlock();
                 await Task.Delay(300);
                 Assert.Equal((false, tip), (next.IsCompleted, Globals.LastBlock.Height));
-                await Settings.InitiateShutdownUpdate();                                                                 // asked to stop twice: as the first time
+                Assert.Same(stop, NodeShutdown.CloseAsync("again"));
                 Assert.Equal(tip, Globals.LastBlock.Height);
-                Settings.TakeBlocksAgain();
+                NodeShutdown.ResetForTests();
                 Assert.True(await next);
             }
             finally
             {
                 goOn.Set();
                 (StateData.SettleRowForTests, StateTreiStatusService.BeforeMarkWriteForTests) = (null, null);
-                (Settings.BlockWaitMs, StateTreiStatusService.WriteAgainMs) = (wait, again);
-                Settings.TakeBlocksAgain();
-                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             }
         }
 
-        /// <summary>A stop that does not come to its exit leaves a node that takes blocks again, and that is not taken for one that was stopped properly.</summary>
+        /// <summary>A failed restart leaves the node running. No closing work or clean mark has begun.</summary>
         [Fact]
         public async Task AStopWithoutAnExit_LeavesANodeThatGoesOn()
         {
             await Start();
             StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-            var hold = Settings.HoldMs;
-            try
-            {
-                Globals.ValidatorAddress = "";
-                Settings.HoldMs = 2_000;
-                await Settings.InitiateShutdownUpdate();
-                Assert.True(Settings.GetSettings()!.CorrectShutdown);
-                var next = TakeABlock();
-                await Task.Delay(200);
-                Assert.False(next.IsCompleted);
-                Assert.True(await next.WaitAsync(TimeSpan.FromSeconds(20)));
-                Assert.False(Settings.GetSettings()!.CorrectShutdown);
-            }
-            finally
-            {
-                Settings.HoldMs = hold;
-                Settings.TakeBlocksAgain();
-                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-            }
+            using var scope = new StopScope();
+            Assert.True(await Settings.RecordStartAsync());
+            await NodeShutdown.ExitAsync(0, "restart", () => throw new IOException("cannot start"));
+            Assert.False(NodeShutdown.Stopping);
+            Assert.True(await TakeABlock().WaitAsync(TimeSpan.FromSeconds(20)));
+            Assert.False(Settings.GetSettings()!.CorrectShutdown);
         }
 
-        /// <summary>
-        /// A stop held up by the storage until the node takes blocks again is not noted as a good one when it goes on: a block may be cut off then.
-        /// </summary>
+        /// <summary>A late write after the close timed out cannot turn that stop into a clean one.</summary>
         [Fact]
-        public async Task AStopHeldUpUntilBlocksAreTakenAgain_IsNoGoodOne()
+        public async Task AStopHeldUpUntilItsLimit_IsNoGoodOne()
+        {
+            await StopHeldUp(checkLimit: false);
+        }
+
+        /// <summary>A forced stop keeps to its time limit even while the state record waits on storage.</summary>
+        [Fact]
+        public async Task AForcedStop_KeepsToItsLimit_WhileTheStorageHoldsItUp()
+        {
+            await StopHeldUp(checkLimit: true);
+        }
+
+        private async Task StopHeldUp(bool checkLimit)
         {
             await Start();
             StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-            var (hold, again) = (Settings.HoldMs, StateTreiStatusService.WriteAgainMs);
+            using var scope = new StopScope();
+            Assert.True(await Settings.RecordStartAsync());
             using var free = new ManualResetEventSlim();
+            using var writing = new ManualResetEventSlim();
+            using var finished = new ManualResetEventSlim();
+            StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
+            StateTreiStatusService.SetFailed(Reason);
+            StateTreiStatusService.BeforeMarkWriteForTests = _ => { writing.Set(); free.Wait(20_000); };
+            NodeShutdown.Limit = TimeSpan.FromSeconds(2);
+            NodeShutdown.StoresClosedForTests = () => finished.Set();
             try
             {
-                (Settings.HoldMs, StateTreiStatusService.WriteAgainMs) = (500, 300_000);
-                Globals.ValidatorAddress = "";
-                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
-                StateTreiStatusService.SetFailed(Reason);
-                StateTreiStatusService.BeforeMarkWriteForTests = _ => free.Wait(20_000);
-                var stop = Task.Run(Settings.InitiateShutdownUpdate);
-                for (var i = 0; i < 200 && BlockValidatorService.ValidateBlockSemaphore.CurrentCount != 0; i++) await Task.Delay(10);
-                Assert.True(await TakeABlock().WaitAsync(TimeSpan.FromSeconds(20)));
-                Assert.False(stop.IsCompleted);
-                free.Set();
-                await stop;
-                Assert.False(StoredStatus.FindById(1)["IsSynced"].AsBoolean);                                             // the mark is written, and yet
+                var time = Stopwatch.StartNew();
+                var close = NodeShutdown.CloseAsync("storage held up");
+                Assert.True(writing.Wait(10_000));
+                Assert.False(await close);
+                if (checkLimit) Assert.InRange(time.ElapsedMilliseconds, 1_900, 10_000);
                 Assert.False(Settings.GetSettings()!.CorrectShutdown);
+                Assert.Equal(0, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
             }
             finally
             {
                 free.Set();
-                StateTreiStatusService.BeforeMarkWriteForTests = null;
-                (Settings.HoldMs, StateTreiStatusService.WriteAgainMs) = (hold, again);
-                Settings.TakeBlocksAgain();
-                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+                var done = finished.Wait(20_000);
+                NodeShutdown.StoresClosedForTests = null;
+                Assert.True(done);
             }
+            Assert.False(StoredStatus.FindById(1)["IsSynced"].AsBoolean);
+            Assert.False(Settings.GetSettings()!.CorrectShutdown);
         }
 
         /// <summary>A rebuild of the withdrawal store keeps the lock for long. A block that waits behind it can still be applied, so the stop is no good one.</summary>
@@ -156,57 +177,21 @@ namespace VerifiedXCore.Tests
             await Start();
             StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             var running = typeof(Bitcoin.Services.VBTCWithdrawalStoreRebuildService).GetField("_running", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-            var (wait, before) = (Settings.BlockWaitMs, running.GetValue(null));
+            using var scope = new StopScope();
+            Assert.True(await Settings.RecordStartAsync());
+            var before = running.GetValue(null);
             await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
             try
             {
                 running.SetValue(null, Convert.ChangeType(1, running.FieldType));
-                Globals.ValidatorAddress = "";
-                Settings.BlockWaitMs = 100;
-                await Settings.InitiateShutdownUpdate();
+                NodeShutdown.Limit = TimeSpan.FromMilliseconds(200);
+                Assert.False(await NodeShutdown.CloseAsync("during withdrawal rebuild"));
                 Assert.False(Settings.GetSettings()!.CorrectShutdown);
             }
             finally
             {
                 running.SetValue(null, before);
                 BlockValidatorService.ValidateBlockSemaphore.Release();
-                Settings.BlockWaitMs = wait;
-                Settings.TakeBlocksAgain();
-            }
-        }
-
-        /// <summary>A forced stop goes on when its limit is over, also while the storage keeps the first of its writes waiting.</summary>
-        [Fact]
-        public async Task AForcedStop_KeepsToItsLimit_WhileTheStorageHoldsItUp()
-        {
-            await Start();
-            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-            var again = StateTreiStatusService.WriteAgainMs;
-            using var free = new ManualResetEventSlim();
-            using var ended = new ManualResetEventSlim();
-            try
-            {
-                StateTreiStatusService.WriteAgainMs = 300_000;
-                Globals.ValidatorAddress = "";
-                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
-                StateTreiStatusService.SetFailed(Reason);
-                StateTreiStatusService.BeforeMarkWriteForTests = _ => { free.Wait(20_000); ended.Set(); };
-                var time = Stopwatch.StartNew();
-                Assert.False(await MonitoringService.UpdateForStopAsync(200));
-                Assert.InRange(time.ElapsedMilliseconds, 150, 10_000);
-                free.Set();
-                Assert.True(ended.Wait(20_000));
-                Settings.TakeBlocksAgain();
-                Assert.True(await MonitoringService.UpdateForStopAsync(20_000));
-                Assert.True(Settings.GetSettings()!.CorrectShutdown);
-            }
-            finally
-            {
-                free.Set();
-                StateTreiStatusService.BeforeMarkWriteForTests = null;
-                StateTreiStatusService.WriteAgainMs = again;
-                Settings.TakeBlocksAgain();
-                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
             }
         }
     }

@@ -109,6 +109,8 @@ namespace VerifiedXCore
             }
 
 
+            NodeShutdown.HandleSignals();
+
             // Start monitoring service if warden_monitoring is enabled
             if (Globals.IsWardenMonitoring)
             {
@@ -138,10 +140,12 @@ namespace VerifiedXCore
 
             var isRestarted = Environment.GetEnvironmentVariable("VFX-Restart", EnvironmentVariableTarget.User);
             var isUpdated = Environment.GetEnvironmentVariable("VFX-Updated", EnvironmentVariableTarget.User);
-            if (isRestarted == "1")
+            if (int.TryParse(isRestarted, out var before) && before > 0)
             {
                 Console.WriteLine("Restarted Detected!");
                 Environment.SetEnvironmentVariable("VFX-Restart", null, EnvironmentVariableTarget.User);
+                // Longer than the one before can take to end. The port below is not enough: which one the node uses is not read yet.
+                if (before > 1) NodeShutdown.WaitForTheOneBefore(before, NodeShutdown.HardLimit + TimeSpan.FromSeconds(30)); // 1: an older build's value
                 bool exit = false;
                 while(!exit)
                 {
@@ -1140,6 +1144,11 @@ namespace VerifiedXCore
             if (!string.IsNullOrWhiteSpace(command))
             {
                 string commandResult = "";
+                if (NodeShutdown.Begun)
+                {
+                    Console.WriteLine("The node is closing.");
+                    return;
+                }
                 if (command.Contains(","))
                 {
                     var splitCommand = command.Split(',');
@@ -1153,26 +1162,11 @@ namespace VerifiedXCore
 
                 if (commandResult == "_EXIT")
                 {
-                    Globals.StopAllTimers = true;
                     Console.WriteLine("Closing and Exiting Wallet Application.");
-                    while (Globals.TreisUpdating)
-                    {
-                        await Task.Delay(100);
-                        //waiting for treis to stop
-                    }
-
-                    await Settings.InitiateShutdownUpdate();
-                    
-                    // Use exit code 99 to signal intentional user exit to warden
                     if (Globals.IsWardenMonitoring)
-                    {
                         Console.WriteLine("Signaling warden to stop...");
-                        Environment.Exit(99);
-                    }
-                    else
-                    {
-                        Environment.Exit(0);
-                    }
+                    // Use exit code 99 to signal intentional user exit to warden
+                    await NodeShutdown.ExitAsync(Globals.IsWardenMonitoring ? 99 : 0, "exit command");
                 }
 
                 Console.WriteLine(commandResult);
