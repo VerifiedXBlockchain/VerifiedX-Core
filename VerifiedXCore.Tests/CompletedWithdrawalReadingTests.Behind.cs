@@ -488,7 +488,7 @@ namespace VerifiedXCore.Tests
             foreach (var (btc, asked) in new[] { (1M, 1), (1M, 1), (0.9M, 2) })
             {
                 if (asked == 2) _server.Balance = 90_000_000;
-                look.Of = new Dictionary<string, DateTime> { [_server.Settings.Label] = asked == 1 ? DateTime.MinValue : RunningTime.UtcNow };
+                look.Of = new Dictionary<string, BalancesFrom> { [_server.Settings.Label] = new(asked == 1 ? DateTime.MinValue : RunningTime.UtcNow, 0) };
                 Assert.Equal((btc, asked), ((await look.BalanceAsync(null, null)).ConfirmedBtc, _server.Balances));
             }
         }
@@ -726,8 +726,8 @@ namespace VerifiedXCore.Tests
             var hidden = BindingFlags.Static | BindingFlags.NonPublic;
             foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
             {
-                var found = (ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations)>)blocks!.GetType().GetField("Withdrawals")!.GetValue(blocks)!;
-                foreach (var (withdrawal, was) in found) found[withdrawal] = (was.AtUtc - by, was.Confirmations);
+                var found = (ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)>)blocks!.GetType().GetField("Withdrawals")!.GetValue(blocks)!;
+                foreach (var (withdrawal, was) in found) found[withdrawal] = was with { AtUtc = was.AtUtc - by };
             }
         }
 

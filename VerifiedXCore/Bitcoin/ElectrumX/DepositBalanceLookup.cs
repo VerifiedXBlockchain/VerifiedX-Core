@@ -6,10 +6,22 @@ using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.ElectrumX
 {
-    /// <summary>A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>), or the fact that no server answered.</summary>
-    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default)
+    /// <summary>
+    /// A deposit address's confirmed BTC balance, with when its server was asked for it (<see cref="RunningTime"/>) and the height of the last block that server had then (null when it
+    /// did not say), or the fact that no server answered.
+    /// </summary>
+    public readonly record struct DepositBalanceAnswer(bool Answered, decimal ConfirmedBtc, string? Server, bool NoOtherServer, DateTime AtUtc = default, int? Tip = null)
     {
         public static DepositBalanceAnswer NoAnswer(bool noOtherServer = false) => new(false, 0M, null, noOtherServer);
+    }
+
+    /// <summary>
+    /// Which balances of a server are without the withdrawals that count as gone from a vault: those asked for after a time, of a machine that had the withdrawals' blocks. The
+    /// server's name does not say which machine it was: it can stand for several, and one can be put back to an earlier state.
+    /// </summary>
+    public readonly record struct BalancesFrom(DateTime AtUtc, int Height)
+    {
+        public bool Has(DateTime askedAtUtc, int? tip) => askedAtUtc >= AtUtc && (tip ?? 0) >= Height;
     }
 
     /// <summary>
@@ -48,29 +60,29 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>The most addresses whose answers are remembered; past it the oldest answers are let go first. (Tests lower it.)</summary>
         internal static int MaxRememberedAddresses = 20_000;
 
-        private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc)> _cache = new();
+        private static readonly ConcurrentDictionary<string, (decimal Btc, string Server, DateTime AtUtc, int? Tip)> _cache = new();
         private static readonly object _rememberLock = new();
 
         /// <summary>
-        /// How one server is asked for a balance (Ok, BTC). Tests replace it; production asks Electrum through
+        /// How one server is asked for a balance (Ok, BTC and the height of its last block). Tests replace it; production asks Electrum through
         /// <see cref="ElectrumServerPool.AttemptAsync"/>, which also records the server's health.
         /// </summary>
-        internal static Func<ClientSettings, string, Task<(bool Ok, decimal Btc)>> QueryServer = QueryElectrumAsync;
+        internal static Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, int? Tip) Value)>> QueryServer = QueryElectrumAsync;
 
         /// <param name="address">The Bitcoin address.</param>
         /// <param name="bypassCache">Ask the network even when a recent answer is remembered.</param>
         /// <param name="excludeServer">Label of a server not to ask (the one whose answer is being double-checked).</param>
-        /// <param name="of">The balance has to be of one of these servers, by label, and asked for after this time. Null: of any.</param>
+        /// <param name="of">The balance has to be of one of these servers, by label, and one of these balances of it. Null: any.</param>
         /// <param name="allowance">What the question counts in. When it is used up nobody is asked.</param>
-        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, IReadOnlyDictionary<string, DateTime>? of = null,
+        public static async Task<DepositBalanceAnswer> GetConfirmedBalanceAsync(string address, bool bypassCache = false, string? excludeServer = null, IReadOnlyDictionary<string, BalancesFrom>? of = null,
             LookupAllowance? allowance = null)
         {
             if (string.IsNullOrEmpty(address))
                 return DepositBalanceAnswer.NoAnswer();
 
             if (!bypassCache && _cache.TryGetValue(address, out var hit) && IsRecent(hit.AtUtc)
-                && (of == null || (of.TryGetValue(hit.Server, out var since) && hit.AtUtc >= since)))
-                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false, hit.AtUtc);
+                && (of == null || (of.TryGetValue(hit.Server, out var from) && from.Has(hit.AtUtc, hit.Tip))))
+                return new DepositBalanceAnswer(true, hit.Btc, hit.Server, false, hit.AtUtc, hit.Tip);
 
             var candidates = ElectrumServerPool.GetCandidates().Where(s => of == null ? s.Label != excludeServer : of.ContainsKey(s.Label)).ToList();
             if (candidates.Count == 0)
@@ -79,16 +91,23 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (allowance is { Another: false })
                 return DepositBalanceAnswer.NoAnswer();
 
-            var (askedAt, from) = (RunningTime.UtcNow, Environment.TickCount64);
-            var found = await ElectrumServerPool.FirstSuccessAsync(candidates, s => QueryServer(s, address));
-            allowance?.TookABalance(Environment.TickCount64 - from);
+            var (askedAt, began) = (RunningTime.UtcNow, Environment.TickCount64);
+            var found = await ElectrumServerPool.FirstSuccessAsync(candidates, async s =>
+            {
+                var answer = await QueryServer(s, address);
+                if (!answer.Ok || of == null || of[s.Label].Has(askedAt, answer.Value.Tip)) return answer;
+                // Another machine of that name, or put back since. What was found in the blocks it does not have is not taken for it again.
+                if (answer.Value.Tip is { } height) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, height);
+                return (false, default);
+            });
+            allowance?.TookABalance(Environment.TickCount64 - began);
             if (found == null)
                 return DepositBalanceAnswer.NoAnswer();
 
-            var (server, btc) = found.Value;
+            var (server, (btc, tip)) = found.Value;
             if (excludeServer == null) // a second opinion does not take the place of the first: that one goes with the remembered history
-                Remember(address, (btc, server.Label, askedAt));
-            return new DepositBalanceAnswer(true, btc, server.Label, false, askedAt);
+                Remember(address, (btc, server.Label, askedAt, tip));
+            return new DepositBalanceAnswer(true, btc, server.Label, false, askedAt, tip);
         }
 
         private static bool IsRecent(DateTime atUtc) => RunningTime.UtcNow - atUtc < CacheTtl;
@@ -282,7 +301,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// it is never remembered. Writes are one per server answer, so they are taken one at a time: the count, the
         /// letting go of the oldest and the new answer are one step, and the table never holds more than its limit.
         /// </summary>
-        private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc) answer)
+        private static void Remember(string address, (decimal Btc, string Server, DateTime AtUtc, int? Tip) answer)
         {
             if (!IsBitcoinAddress(address))
                 return;
@@ -323,7 +342,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             lock (_histories) { _histories.Clear(); _refused.Clear(); }
         }
 
-        private static Task<(bool Ok, decimal Btc)> QueryElectrumAsync(ClientSettings server, string address)
+        /// <summary>The server is asked for its last block and then, over the same connection, for the balance: that is of a machine that had the block.</summary>
+        private static Task<(bool Ok, (decimal Btc, int? Tip) Value)> QueryElectrumAsync(ClientSettings server, string address)
         {
             BitcoinAddress destination;
             try
@@ -332,12 +352,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             catch
             {
-                return Task.FromResult((true, 0M)); // not an address on this network: it holds nothing, no server needed
+                return Task.FromResult((true, (0M, (int?)null))); // not an address on this network: it holds nothing, no server needed
             }
 
-            return ElectrumServerPool.AttemptAsync(server,
-                async c => (await c.GetBalance(destination)).Confirmed / 100_000_000M,
-                AttemptTimeout);
+            return ElectrumServerPool.AttemptAsync(server, async c =>
+            {
+                c.OneConnection = true;
+                var tip = (await c.GetTip())?.Height;
+                if (!c.LastCallAnswered) return default;
+                return ((await c.GetBalance(destination)).Confirmed / 100_000_000M, tip);
+            }, AttemptTimeout);
         }
     }
 }

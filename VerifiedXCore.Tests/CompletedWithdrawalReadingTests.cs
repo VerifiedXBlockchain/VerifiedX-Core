@@ -1188,12 +1188,16 @@ namespace VerifiedXCore.Tests
             public int? Claims { get; set; }
             /// <summary>Asked for the blocks after another's, it answers with this.</summary>
             public string? Shows { get; set; }
+            /// <summary>Its name stands for these machines, and each new connection reaches the next of them.</summary>
+            public BitcoinServer[]? Machines { get; set; }
+            /// <summary>Who asked for its last block is told of a new one on the same connection, just before the next answer.</summary>
+            public bool TellsOfNewBlocks { get; set; }
             private static readonly X509Certificate2 Cert = MakeCertificate();
             private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
             private readonly CancellationTokenSource _stop = new();
             private readonly ConcurrentDictionary<string, (NBitcoin.Transaction Tx, int Confirmations)> _transactions = new();
             private long _bytesGiven;
-            private int _histories, _balances, _places;
+            private int _histories, _balances, _places, _connections, _reached;
 
             public BitcoinServer()
             {
@@ -1206,7 +1210,8 @@ namespace VerifiedXCore.Tests
                         TcpClient client;
                         try { client = await _listener.AcceptTcpClientAsync(_stop.Token); }
                         catch { return; }
-                        _ = Task.Run(() => Serve(client));
+                        var reached = Machines == null ? this : Machines[_reached++ % Machines.Length];
+                        _ = Task.Run(() => Serve(client, reached));
                     }
                 });
             }
@@ -1230,6 +1235,7 @@ namespace VerifiedXCore.Tests
             public ConcurrentQueue<(string Txid, bool Confirmations)> Asked { get; } = new();
             public int Histories => _histories;
             public int Balances => _balances;
+            public int Connections => _connections;
             /// <summary>How often it was asked whether a transaction is in a block.</summary>
             public int Places => _places;
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
@@ -1296,28 +1302,34 @@ namespace VerifiedXCore.Tests
                 }
             }
 
-            private async Task Serve(TcpClient client)
+            private async Task Serve(TcpClient client, BitcoinServer machine)
             {
                 try
                 {
+                    Interlocked.Increment(ref _connections);
                     using (client)
                     using (var ssl = new SslStream(client.GetStream(), false))
                     {
                         await ssl.AuthenticateAsServerAsync(Cert);
                         using var reader = new StreamReader(ssl, Encoding.UTF8, false, 1024, leaveOpen: true);
-                        if (await reader.ReadLineAsync() is not { } line) return;
-                        var request = JObject.Parse(line);
-                        var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
-                        if (Answer((string?)request["method"], (JArray)request["params"]!) is { } result) reply["result"] = result;
-                        else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };
-                        AfterAnswer?.Invoke((string?)request["method"]);
-                        if (HangsUpOnHistory && (string?)request["method"] == "blockchain.scripthash.get_history") return;
-                        if (DelayMs > 0) await Task.Delay(DelayMs);
-                        if (HistoryDelayMs > 0 && (string?)request["method"] == "blockchain.scripthash.get_history") await Task.Delay(HistoryDelayMs);
-                        var bytes = Encoding.UTF8.GetBytes(reply.ToString(Newtonsoft.Json.Formatting.None) + "\n");
-                        Interlocked.Add(ref _bytesGiven, bytes.Length);
-                        await ssl.WriteAsync(bytes);
-                        await ssl.FlushAsync();
+                        for (var subscribed = false; await reader.ReadLineAsync() is { } line;)
+                        {
+                            var request = JObject.Parse(line);
+                            var reply = new JObject { ["jsonrpc"] = "2.0", ["id"] = request["id"] };
+                            if (machine.Answer((string?)request["method"], (JArray)request["params"]!) is { } result) reply["result"] = result;
+                            else reply["error"] = new JObject { ["code"] = 2, ["message"] = "not found" };
+                            AfterAnswer?.Invoke((string?)request["method"]);
+                            if (HangsUpOnHistory && (string?)request["method"] == "blockchain.scripthash.get_history") return;
+                            if (DelayMs > 0) await Task.Delay(DelayMs);
+                            if (HistoryDelayMs > 0 && (string?)request["method"] == "blockchain.scripthash.get_history") await Task.Delay(HistoryDelayMs);
+                            var told = !(subscribed && TellsOfNewBlocks) ? "" : new JObject { ["jsonrpc"] = "2.0", ["method"] = "blockchain.headers.subscribe",
+                                ["params"] = new JArray(new JObject { ["height"] = machine.Tip + 1, ["hex"] = Header(machine.Tip + 1) }) }.ToString(Newtonsoft.Json.Formatting.None) + "\n";
+                            subscribed |= (string?)request["method"] == "blockchain.headers.subscribe";
+                            var bytes = Encoding.UTF8.GetBytes(told + reply.ToString(Newtonsoft.Json.Formatting.None) + "\n");
+                            Interlocked.Add(ref _bytesGiven, bytes.Length);
+                            await ssl.WriteAsync(bytes);
+                            await ssl.FlushAsync();
+                        }
                     }
                 }
                 catch { /* the client had enough */ }

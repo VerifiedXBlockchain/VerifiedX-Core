@@ -859,7 +859,7 @@ namespace VerifiedXCore.Tests
                 if (taken) return await answer(s, address);
                 Interlocked.Increment(ref refused);
                 ElectrumServerPool.ReportFailure(s, "one too many");
-                return (false, 0M);
+                return (false, default);
             };
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 69.5M)).Ok);
             Assert.InRange(refused, 1, DepositBalanceLookup.AtOnce); // it was tried once

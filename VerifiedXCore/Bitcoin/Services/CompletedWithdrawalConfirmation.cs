@@ -44,7 +44,8 @@ namespace VerifiedXCore.Bitcoin.Services
     /// too long) each is asked for by its txid, and counts only once it is deep.
     ///
     /// However deep it is, a server that is behind has the coin still in the vault's balance. So the balance of a vault is of a server that was found to
-    /// have those withdrawals in its own blocks (<see cref="VaultHistory.Of"/>): by its history, or without one by its answers about each.
+    /// have those withdrawals in its own blocks (<see cref="VaultHistory.Of"/>): by its history, or without one by its answers about each. And as a server's name can
+    /// stand for several machines, the machine that gives the balance says its last block with it: that one is no earlier than any of the withdrawals' blocks.
     ///
     /// The transaction body and its inputs' previous transactions are checked against their txids, so a server cannot
     /// make up a body. What follows from a transaction is kept for the life of the process: a check reads so much
@@ -129,17 +130,17 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>For vaults without a history: how many confirmations a transaction had, when, and which server said they are enough. It has no fewer later.</summary>
         private static readonly Kept<Tuple<int, DateTime, string?>> _seen = new();
         /// <summary>
-        /// What was found in the blocks of a server: of a withdrawal, how many confirmations it had there (none when it was in no block) and when. One that was deep
-        /// stays so. Anything else is taken until the server has a new block, and for <see cref="FoundTtl"/> at most: a check that ran out of its allowance goes
-        /// on where the last one was. There is one, of some 120 bytes, for a withdrawal that did take its amount out of the vault and each server
-        /// asked about that vault.
+        /// What was found in the blocks of a server: of a withdrawal, how many confirmations it had there (none when it was in no block), in which block, and when. One that was
+        /// deep stays so, until the server says a last block from before that one. Anything else is taken until the server has another block, and for
+        /// <see cref="FoundTtl"/> at most: a check that ran out of its allowance goes on where the last one was. There is one, of some 120 bytes, for a withdrawal
+        /// that did take its amount out of the vault and each server asked about that vault.
         /// </summary>
         private sealed class Blocks
         {
             public int Highest;
             /// <summary>Which of all that were noticed was the last time it was put back to an earlier state. None: 0.</summary>
             public long PutBack;
-            public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations)> Withdrawals = new();
+            public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)> Withdrawals = new();
         }
         private static readonly ConcurrentDictionary<string, Blocks> _blocksOf = new(StringComparer.Ordinal);
         internal static TimeSpan FoundTtl = TimeSpan.FromMinutes(10); // (tests lower it)
@@ -296,23 +297,23 @@ namespace VerifiedXCore.Bitcoin.Services
             }
 
             // Those have left the vault, but not by every server: the balance has to be of one that has them all in its blocks.
-            var of = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            var of = new Dictionary<string, BalancesFrom>(StringComparer.Ordinal);
             if (gone.Count > 0 && check.History.Used == null)
             {
                 var txids = gone.Select(w => w.Txid).ToList();
-                var servers = check.History.Servers();
-                foreach (var one in servers.Select(s => new OnServer(s, txids)).Where(s => s.Has.Count == txids.Count))
-                    of[one.Server.Label] = one.Since;
+                var servers = check.History.Servers().Select(s => new OnServer(s, txids)).ToList();
+                foreach (var one in servers.Where(s => s.Has.Count == txids.Count))
+                    of[one.Server.Label] = one.From;
                 if (of.Count == 0)
                 {
                     var asked = check.History.GetAsync(check.Allowance);
                     if (ReferenceEquals(await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false), DepositHistory.NoAnswer))
                         return null;
                 }
-                else if (!of.ContainsKey(servers[0].Label))
+                else if (!of.ContainsKey(servers[0].Server.Label))
                 {
                     // The best one is asked too, once: balances that are asked for ahead are of it (DepositBalanceLookup.AskAheadAsync).
-                    var asked = check.History.AskAsync(servers[0], txids, check.Allowance);
+                    var asked = check.History.AskAsync(servers[0].Server, txids, check.Allowance);
                     await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false);
                 }
                 if (of.Count == 0 && check.History.Used == null)
@@ -320,16 +321,21 @@ namespace VerifiedXCore.Bitcoin.Services
                     var asked = OneWithTheMostAsync(check, txids);
                     if (await (share?.NotCounting(asked) ?? asked).ConfigureAwait(false) is not { } most)
                         return null;
-                    of[most.Server.Label] = most.Since;
+                    of[most.Server.Label] = most.From;
                     CountAsThere(gone.Where(w => !most.Has.Contains(w.Txid)));
                 }
             }
             if (check.History.Used is { } given)
             {
-                of[given.Server] = given.AtUtc;
                 CountAsThere(gone.Where(w => given.Heights.GetValueOrDefault(w.Txid) < 1));
+                var highest = 0;
                 foreach (var (txid, _) in gone)
-                    Found(given.Server, txid, given.AtUtc, given.Heights.GetValueOrDefault(txid) is var height and > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, check.History.PutBacks);
+                {
+                    var height = Math.Max(0, given.Heights.GetValueOrDefault(txid));
+                    highest = Math.Max(highest, height);
+                    Found(given.Server, txid, given.AtUtc, height > 0 ? Math.Max(1, (given.TipHeight ?? 0) - height + 1) : 0, height, check.History.PutBacks);
+                }
+                of[given.Server] = new(given.AtUtc, highest);
             }
             (check.History.MayHaveLeft, check.History.Of) = (mayHaveLeft, of.Count > 0 ? of : null);
             return notCounted;
@@ -354,7 +360,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     // (Its last blocks are others. In fewer of them there is no withdrawal that was in none.)
                     if (height != blocks.Highest)
-                        foreach (var one in blocks.Withdrawals.Where(w => w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Highest || w.Value.Confirmations > 0)))
+                        foreach (var one in blocks.Withdrawals.Where(w => w.Value.Height > height
+                                || (w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Highest || w.Value.Confirmations > 0))))
                             blocks.Withdrawals.TryRemove(one);
                     blocks.Highest = Math.Max(blocks.Highest, height);
                     return true;
@@ -381,13 +388,16 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Remembers what was found in a server's blocks (<see cref="Blocks"/>), unless it was put back since the look at the vault began. One that is deep keeps its
         /// first time: the balances since then are without it.
         /// </summary>
-        internal static void Found(string server, string txid, DateTime atUtc, int confirmations, long putBacks)
+        /// <param name="height">The block it was found in; 0 for none.</param>
+        internal static void Found(string server, string txid, DateTime atUtc, int confirmations, int height, long putBacks)
         {
             var blocks = _blocksOf.GetOrAdd(server, _ => new());
             lock (blocks)
-                if (blocks.PutBack <= putBacks)
-                    blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations), (_, known) =>
-                        known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations));
+            {
+                if (blocks.PutBack > putBacks) return;
+                blocks.Withdrawals.AddOrUpdate(HashOf(txid), (atUtc, confirmations, height), (_, known) =>
+                    known.AtUtc > atUtc || Math.Min(known.Confirmations, confirmations) >= CacheAfterConfirmations ? known : (atUtc, confirmations, height));
+            }
         }
 
         /// <summary>
@@ -420,8 +430,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public ClientSettings Server { get; }
             public HashSet<string> Has { get; } = new(StringComparer.Ordinal);
             public int Lacks { get; private set; }
-            /// <summary>From then on its balances are without those it has.</summary>
-            public DateTime Since { get; private set; } = DateTime.MinValue;
+            /// <summary>Its balances that are without those it has.</summary>
+            public BalancesFrom From { get; private set; }
             public bool AllAsked => _notAsked.Count == 0;
 
             public OnServer(ClientSettings server, IEnumerable<string> txids)
@@ -430,76 +440,75 @@ namespace VerifiedXCore.Bitcoin.Services
                 var found = _blocksOf.GetValueOrDefault(server.Label)?.Withdrawals;
                 foreach (var txid in txids)
                     if (found != null && found.TryGetValue(HashOf(txid), out var one) && (one.Confirmations >= CacheAfterConfirmations || RunningTime.UtcNow - one.AtUtc < FoundTtl))
-                        Take(txid, one.AtUtc, one.Confirmations);
+                        Take(txid, one.AtUtc, one.Confirmations, one.Height);
                     else
                         _notAsked.Enqueue(txid);
             }
 
-            private void Take(string txid, DateTime atUtc, int confirmations)
+            private void Take(string txid, DateTime atUtc, int confirmations, int height)
             {
                 if (confirmations < 1) Lacks++;
-                else if (Has.Add(txid) && atUtc > Since) Since = atUtc;
+                else if (Has.Add(txid)) From = new(atUtc > From.AtUtc ? atUtc : From.AtUtc, Math.Max(From.Height, height));
             }
 
             /// <summary>Asks it about the next one. False when it does not answer.</summary>
             public async Task<bool> AskNextAsync(Check check)
             {
                 var txid = _notAsked.Peek();
-                if (await ConfirmationsAsync(txid, check.Allowance).ConfigureAwait(false) is not { } confirmations)
+                if (await PlaceAsync(txid, check.Allowance).ConfigureAwait(false) is not { } place)
                     return false;
                 var now = RunningTime.UtcNow;
-                Found(Server.Label, txid, now, confirmations, check.History.PutBacks);
-                Take(_notAsked.Dequeue(), now, confirmations);
+                Found(Server.Label, txid, now, place.Confirmations, place.Height, check.History.PutBacks);
+                Take(_notAsked.Dequeue(), now, place.Confirmations, place.Height);
                 return true;
             }
 
             /// <summary>
-            /// How many confirmations the transaction has in the server's own blocks, none when it is in no block there. Many servers pass the question for them on to a
-            /// node that can be ahead of them. So the block those lead to, counted from the server's own last one, has to have it: when the two
-            /// are not in step, it does not. Null when it does not answer.
+            /// How many confirmations the transaction has in the server's own blocks and in which of them it is, none (0, 0) when it is in no block there. Many servers pass the
+            /// question for the confirmations on to a node that can be ahead of them. So the block those lead to, counted from the server's own last one, has to have it: when the
+            /// two are not in step, it does not. All is asked over one connection, or two machines of one name that are a block apart would not be in step either. Null when it does not answer.
             /// </summary>
-            private async Task<int?> ConfirmationsAsync(string txid, LookupAllowance allowance)
+            private async Task<(int Confirmations, int Height)?> PlaceAsync(string txid, LookupAllowance allowance)
             {
-                if (_tip == null && !await AskLastBlockAsync().ConfigureAwait(false))
-                    return null;
-                // (It may have been asked a moment ago.)
-                var confirmations = _seen.Find(txid) is { } seen && seen.Item3 == Server.Label && RunningTime.UtcNow - seen.Item2 < DepositBalanceLookup.CacheTtl ? seen.Item1 : (int?)null;
-                for (int? tried = null; ;)
+                (int, int)? place = null;
+                await LookupAllowance.AskAsync(allowance, Server, async c =>
                 {
-                    if (confirmations == null)
+                    c.OneConnection = true;
+                    return place = await AskAsync(c);
+                }).ConfigureAwait(false);
+                return place;
+
+                // (An error is an answer too: it does not know the transaction, or has it in another block.)
+                async Task<(int, int)?> AskAsync(Client c)
+                {
+                    if (_tip == null && !await AskLastBlockAsync(c)) return null;
+                    // (It may have been asked a moment ago.)
+                    var confirmations = _seen.Find(txid) is { } seen && seen.Item3 == Server.Label && RunningTime.UtcNow - seen.Item2 < DepositBalanceLookup.CacheTtl ? seen.Item1 : (int?)null;
+                    for (int? tried = null; ;)
                     {
-                        (var heard, confirmations) = await AskAsync(async c => (int?)await c.GetConfirms(txid)).ConfigureAwait(false);
-                        if (!heard) return null;
+                        if (confirmations == null)
+                        {
+                            confirmations = await c.GetConfirms(txid);
+                            if (!c.LastCallAnswered) return null;
+                        }
+                        var height = _tip!.Value - confirmations.Value + 1;
+                        if (confirmations < 1 || height < 1 || height == tried)
+                            return (0, 0);
+                        var block = (await c.GetBlockchainTransactionGetMerkle(txid, height)).Height;
+                        if (!c.LastCallAnswered) return null;
+                        if (block == height) return (confirmations.Value, height);
+                        if (tried != null) return (0, 0);
+                        // Perhaps a block came between the two questions, or the last block was that of another machine: both once more.
+                        (tried, confirmations) = (height, null);
+                        if (!await AskLastBlockAsync(c)) return null;
                     }
-                    var height = _tip!.Value - (confirmations ?? 0) + 1;
-                    if (confirmations is null or < 1 || height < 1 || height == tried)
-                        return 0;
-                    var (answers, block) = await AskAsync(async c => (await c.GetBlockchainTransactionGetMerkle(txid, height))?.Height).ConfigureAwait(false);
-                    if (!answers) return null;
-                    if (block == height) return confirmations;
-                    if (tried != null) return 0;
-                    // Perhaps a block came between the two questions: both once more.
-                    (tried, confirmations) = (height, null);
-                    if (!await AskLastBlockAsync().ConfigureAwait(false)) return null;
                 }
 
                 // (One that was put back since is left out: what is taken here of what was found in its blocks is from before.)
-                async Task<bool> AskLastBlockAsync()
+                async Task<bool> AskLastBlockAsync(Client c)
                 {
-                    _tip = (await AskAsync(async c => (await c.GetTip())?.Height).ConfigureAwait(false)).Value;
+                    _tip = (await c.GetTip())?.Height;
                     return _tip is { } height && SaidLastBlock(Server.Label, height);
-                }
-
-                // (An error is an answer too: it does not know the transaction, or has it in another block.)
-                async Task<(bool Heard, T? Value)> AskAsync<T>(Func<Client, Task<T>> question)
-                {
-                    var heard = false;
-                    var (ok, value) = await LookupAllowance.AskAsync(allowance, Server, async c =>
-                    {
-                        try { return await question(c); }
-                        finally { heard = c.LastCallAnswered; }
-                    }).ConfigureAwait(false);
-                    return (heard, ok ? value : default);
                 }
             }
         }

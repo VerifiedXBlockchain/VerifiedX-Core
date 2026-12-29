@@ -113,8 +113,8 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         }
 
         /// <summary>
-        /// Runs one call against one server with fresh short-lived connections, records the outcome on the server,
-        /// and returns (Ok, value). <paramref name="timeout"/>, when given, bounds the whole attempt.
+        /// Runs one call against one server with fresh short-lived connections (or one: <see cref="Client.OneConnection"/>), records the outcome on
+        /// the server, and returns (Ok, value). <paramref name="timeout"/>, when given, bounds the whole attempt.
         /// </summary>
         public static async Task<(bool Ok, T Value)> AttemptAsync<T>(ClientSettings server, Func<Client, Task<T>> call, TimeSpan? timeout = null)
         {
@@ -141,9 +141,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 return (false, default!);
             }
 
+            if (client.OneConnection)
+                client.Dispose(); // it is open still
             if (client.LastCallSucceeded)
             {
-                ReportSuccess(server, sw.ElapsedMilliseconds);
+                ReportSuccess(server, client.FirstAnswerMs ?? sw.ElapsedMilliseconds);
                 return (true, value);
             }
 

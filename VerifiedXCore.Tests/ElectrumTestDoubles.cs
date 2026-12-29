@@ -8,12 +8,12 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// Replaces the Electrum server list and the per-server balance query for one test: each named server either
-    /// answers with a BTC balance or does not answer. Health is recorded on the pool as the real query does.
+    /// answers with a BTC balance, and has every block there is, or does not answer. Health is recorded on the pool as the real query does.
     /// </summary>
     internal sealed class FakeElectrum : IDisposable
     {
         private readonly List<ClientSettings>? _priorServers = Globals.ClientSettings;
-        private readonly Func<ClientSettings, string, Task<(bool Ok, decimal Btc)>> _priorQuery = DepositBalanceLookup.QueryServer;
+        private readonly Func<ClientSettings, string, Task<(bool Ok, (decimal Btc, int? Tip) Value)>> _priorQuery = DepositBalanceLookup.QueryServer;
         private readonly Dictionary<string, (bool Answers, decimal Btc)> _answers = new();
 
         /// <summary>Hosts asked, in order.</summary>
@@ -34,7 +34,7 @@ namespace VerifiedXCore.Tests
                     ElectrumServerPool.ReportSuccess(server, 1);
                 else
                     ElectrumServerPool.ReportFailure(server, "fake: no answer");
-                return Task.FromResult((answers, btc));
+                return Task.FromResult((answers, (btc, (int?)int.MaxValue)));
             };
         }
 

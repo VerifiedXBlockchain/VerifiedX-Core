@@ -89,7 +89,7 @@ namespace VerifiedXCore.Bitcoin.Services
         private readonly bool _bypassCache;
         private readonly string[] _exclude;
         private Task<DepositHistory?>? _asked;
-        private (IReadOnlyDictionary<string, DateTime>? Of, Task<DepositBalanceAnswer> Asked)? _balance;
+        private (IReadOnlyDictionary<string, BalancesFrom>? Of, Task<DepositBalanceAnswer> Asked)? _balance;
 
         /// <param name="exclude">Labels of servers not to ask.</param>
         public VaultHistory(string? address, bool bypassCache = false, params string[] exclude) => (_address, _bypassCache, _exclude) = (address, bypassCache, exclude);
@@ -107,7 +107,9 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             var others = Globals.ClientSettings.Select(s => s.Label).Where(l => l != server.Label);
             var given = await DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude.Concat(others).ToArray()).ConfigureAwait(false);
-            if (given is not { Server.Length: > 0 } || !txids.All(t => given.Heights.GetValueOrDefault(t) > 0))
+            if (given is not { Server.Length: > 0 })
+                return false;
+            if (!txids.All(t => given.Heights.GetValueOrDefault(t) > 0))
                 return false;
             _asked = Task.FromResult<DepositHistory?>(given);
             return true;
@@ -117,10 +119,10 @@ namespace VerifiedXCore.Bitcoin.Services
         internal List<ClientSettings> Servers() => ElectrumServerPool.GetCandidates().Where(s => !_exclude.Contains(s.Label)).ToList();
 
         /// <summary>
-        /// The servers, by label, whose balances from a time on are without the withdrawals that count as gone from the vault: only from one of
-        /// them can the balance be. One that is behind has the coins still in it. Null when nothing counts as gone and no history was given.
+        /// The servers, by label, with those of their balances that are without the withdrawals that count as gone from the vault: only one of
+        /// them can be the balance. A server that is behind has the coins still in it. Null when nothing counts as gone and no history was given.
         /// </summary>
-        public IReadOnlyDictionary<string, DateTime>? Of { get; set; }
+        public IReadOnlyDictionary<string, BalancesFrom>? Of { get; set; }
 
         /// <summary>The balance that goes with what counts as gone (asked for again when the one there is does not).</summary>
         /// <param name="excludeServer">Label of a server not to ask.</param>
@@ -134,9 +136,9 @@ namespace VerifiedXCore.Bitcoin.Services
             return asked;
         }
 
-        private bool GoesWith(IReadOnlyDictionary<string, DateTime>? of, Task<DepositBalanceAnswer> asked) =>
-            Of == null || (asked is { IsCompletedSuccessfully: true, Result: { Answered: true, Server: { } server, AtUtc: var at } }
-                ? Of.TryGetValue(server, out var since) && at >= since
+        private bool GoesWith(IReadOnlyDictionary<string, BalancesFrom>? of, Task<DepositBalanceAnswer> asked) =>
+            Of == null || (asked is { IsCompletedSuccessfully: true, Result: { Answered: true, Server: { } server, AtUtc: var at, Tip: var tip } }
+                ? Of.TryGetValue(server, out var from) && from.Has(at, tip)
                 : of != null && Of.Keys.All(of.ContainsKey)); // none of them gave one
 
         /// <summary>The completed withdrawals counted as still in the vault that may have left it (<see cref="CompletedWithdrawalConfirmation.BtcTxFacts.MayHaveLeft"/>), in BTC.</summary>
