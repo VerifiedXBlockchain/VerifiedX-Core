@@ -195,6 +195,35 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>A node that misses a block has the set kept all the same: else each question read every block below the gap whole again.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ANodeThatMissesABlock_ReadsTheWindowOnceForItsTip(bool atAHeight)
+        {
+            var (last, synced) = (Globals.LastBlock, Globals.IsChainSynced);
+            try
+            {
+                var at5 = NewKey();
+                Chain(0, 10, "a", h => h == 5 ? Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, at5, h) : null);
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 7);
+                (Globals.IsChainSynced, Globals.LastBlock) = (true, BlockchainData.GetBlockByHeight(10)!);
+                VBTCValidatorRegistry.InvalidateCache();
+                VBTCValidatorRegistry.ResetWindowForTests();
+                List<string> Active() => (atAHeight ? VBTCValidatorRegistry.GetActiveValidatorsAt(10) : VBTCValidatorRegistry.GetActiveValidators()).Select(v => v.ValidatorAddress).ToList();
+
+                Assert.Equal(new[] { at5.Address }, Active());
+                var read = VBTCValidatorRegistry.BlocksReadOnThisThread;
+                Assert.Equal(new[] { at5.Address }, Active());
+                Assert.Equal(read, VBTCValidatorRegistry.BlocksReadOnThisThread);
+            }
+            finally
+            {
+                (Globals.LastBlock, Globals.IsChainSynced) = (last, synced);
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
         /// <summary>
         /// A validator's transaction read while this node was out of memory is read again. What was made of it then was kept for as long as its
         /// block is in the window, so this node had other active validators than the rest.

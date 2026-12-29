@@ -313,19 +313,24 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// The hash of the block <paramref name="window"/> ends with, or null when its blocks are not one chain: one is missing, or is not
-        /// the one the block above it names.
+        /// The hash of the block <paramref name="window"/> ends with, or null when blocks were taken away or replaced while it was read. Where
+        /// each block is the one the block above it names, none was. Else, as on a node that misses a block, each height is asked again, from
+        /// the top down, as blocks come back from the lowest up: the store still holds the same block there, or still none.
         /// </summary>
-        private static string? ChainOf(List<BlockSummary?> window)
+        private static string? TopOf(long scanFrom, List<BlockSummary?> window)
         {
-            for (var i = window.Count - 1; i >= 0; i--)
-                if (string.IsNullOrEmpty(window[i]?.Hash) || (i + 1 < window.Count && window[i]!.Hash != window[i + 1]!.PrevHash)) return null;
-            return window.Count == 0 ? null : window[^1]!.Hash;
+            var top = window.Count == 0 ? null : window[^1]?.Hash;
+            var chain = !string.IsNullOrEmpty(top);
+            for (var i = window.Count - 2; chain && i >= 0; i--)
+                chain = !string.IsNullOrEmpty(window[i]?.Hash) && window[i]!.Hash == window[i + 1]!.PrevHash;
+            for (var i = window.Count - 1; !chain && i >= 0; i--)
+                if (BlockchainData.StoredBlockHashAt(scanFrom + i) != window[i]?.Hash) return null;
+            return top;
         }
 
         /// <param name="of">
-        /// The hash of the block the answer is the active set of, or null when it is of no one chain: blocks were taken away or replaced while
-        /// the scan went through them, one is missing, or the scan failed. The answer is kept under this hash or not at all: blocks taken away
+        /// The hash of the block the answer is the active set of, or null when there is none, blocks were taken away or replaced while the scan
+        /// went through them (<see cref="TopOf"/>), or the scan failed. The answer is kept under this hash or not at all: blocks taken away
         /// during the scan and put back after it left a set without their transactions under the right hash.
         /// </param>
         private static List<VBTCValidator> ScanBlocks(long currentHeight, out string? of, bool consensus = false, int windowBlocks = SCAN_WINDOW)
@@ -353,7 +358,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             ProcessExit(tx, h, validatorMap);
                     }
                 }
-                of = ChainOf(window);
+                of = TopOf(scanFrom, window);
             }
             catch (Exception ex)
             {
