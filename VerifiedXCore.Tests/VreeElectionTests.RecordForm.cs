@@ -122,5 +122,44 @@ namespace VerifiedXCore.Tests
             Assert.Equal(honest.RecordHash, CasterMembershipStore.ComputeRecordHash(kept));
             Assert.Equal(honest.Signatures.Select(s => (s.SignerAddress, s.Signature)), kept.Signatures.Select(s => (s.SignerAddress, s.Signature)));
         }
+
+        /// <summary>The copy on the block may lack signatures that ratify the election, where this node took the block before it could judge it. The copy that came in is kept then.</summary>
+        [Theory]
+        [InlineData("one of them")]
+        [InlineData("none")]
+        [InlineData("no list")]
+        [InlineData("of another")]
+        [InlineData("more than it needs")]
+        public void AnElectionWhoseBlockHasNotTheSignaturesThatRatifyIt_IsKeptAsItCame(string onBlock)
+        {
+            var honest = Ratified(0);
+            var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(honest))!;
+            if (onBlock == "one of them") copy.Signatures = copy.Signatures.Take(1).ToList();
+            if (onBlock == "none") copy.Signatures.Clear();
+            if (onBlock == "no list") copy.Signatures = null!;
+            if (onBlock == "of another") foreach (var s in copy.Signatures) s.Signature = honest.Signatures[0].Signature;
+            if (onBlock == "more than it needs") copy.Signatures.AddRange(Enumerable.Range(0, 2_000).Select(i => new RecordSignature { SignerAddress = $"xOther{i}", Signature = honest.Signatures[0].Signature }));
+            StallAt(H + 3, 5);
+            _blocks[H + 1] = new Block { Height = H + 1, Hash = "b", MembershipRecord = copy };
+
+            Assert.True(CasterMembershipStore.TryAppend(JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(honest))!, out var why, fromSync: true), why);
+
+            Assert.Equal(honest.Signatures.Select(s => (s.SignerAddress, s.Signature)), CasterMembershipStore.GetSince(_head.RecordSeq).Single().Signatures.Select(s => (s.SignerAddress, s.Signature)));
+        }
+
+        /// <summary>The records follow the chain also while the block that carries an election cannot be read: the election is stored as the chain has it.</summary>
+        [Fact]
+        public void AnElectionWhoseBlockCannotBeRead_IsStoredAsTheChainHasIt()
+        {
+            var honest = Ratified(0);
+            StallAt(H + 3, 5);
+            Store(Signed(Ordinary(HeadSeq + 1, 600, _head.RecordHash, _committee.Take(4), "Demotion"), _committee.Take(3)));
+            var reads = VreeElection.BlockAt;
+            VreeElection.BlockAt = height => height == H + 1 ? throw new System.IO.IOException("unreadable") : reads(height);
+
+            CasterMembershipStore.FollowChain(new List<CasterMembershipRecord> { _head, honest }, H + 4);
+
+            Assert.Equal((HeadSeq + 1, honest.RecordHash), (CasterMembershipStore.GetCurrent()!.RecordSeq, CasterMembershipStore.GetCurrent()!.RecordHash));
+        }
     }
 }

@@ -1291,11 +1291,26 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The copy of a record on this node's own block at its effective height, or null. A record past that height is taken by the
-        /// block (<see cref="OwnChainCarries"/>), and its own signatures are not looked at: the block's are the ones to keep.
+        /// An election as this node stores it. One past its height is taken by the block that carries it (<see cref="OwnChainCarries"/>), and its
+        /// own signatures are not looked at: where the block has others, and those ratify the record, they are the ones kept. The record as it came
+        /// where they do not, and where the block cannot be read: storing the records never waits for it.
         /// </summary>
-        internal static CasterMembershipRecord? OwnBlocksCopy(CasterMembershipRecord c) =>
-            Globals.LastBlock?.Height >= c.EffectiveFromHeight && BlockAt(c.EffectiveFromHeight) is { } block ? CopyOn(block, c) : null;
+        internal static CasterMembershipRecord AsOnOwnBlock(CasterMembershipRecord c, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            try
+            {
+                if (!(Globals.LastBlock?.Height >= c.EffectiveFromHeight) || BlockAt(c.EffectiveFromHeight) is not { } block || CopyOn(block, c) is not { } own || SameSignatures(own, c)) return c;
+                return bySeq(c.RecordSeq - 1) is { } prev && ContentRefusal(EpochFor(prev, c, bySeq), prev, own) == null ? MembershipRecordForm.Copy(c, own.Signatures) : c;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The election at {c.EffectiveFromHeight} is stored as it came, its block could not be read: {ex.Message}", "VreeElection.AsOnOwnBlock()");
+                return c;
+            }
+        }
+
+        private static bool SameSignatures(CasterMembershipRecord a, CasterMembershipRecord b) =>
+            (a.Signatures ?? new()).Select(s => (s?.SignerAddress, s?.Signature)).SequenceEqual((b.Signatures ?? new()).Select(s => (s?.SignerAddress, s?.Signature)));
 
         // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
         private static CasterMembershipRecord? CopyOn(Block block, CasterMembershipRecord c) =>
