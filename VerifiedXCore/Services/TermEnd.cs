@@ -57,7 +57,7 @@ namespace VerifiedXCore.Services
         {
             [LiteDB.BsonId] public string Id { get; set; } = "";
             public long Checkpoint { get; set; }
-            /// <summary>This node waited for the election in vain, and follows the chain past the order.</summary>
+            /// <summary>This node follows the chain past the order: it waited for the election in vain, or the order came too late (<see cref="ComesTooLate"/>).</summary>
             public bool GivenUp { get; set; }
             public TermEndOrder Order { get; set; } = new();
         }
@@ -250,6 +250,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// Whether an order comes too late for this node to go back by itself: further past the end than any reorganisation goes, on a chain where
+        /// finality was not standing still at the end, or two thirds of the seats voted for a checkpoint past it. Then the electors did not have the order
+        /// either. The committee can ask for the signatures itself in the moment it gives the proof, and show the order when it likes: every node would
+        /// take back what was built since, and the seats, bound by votes from a checkpoint past the end, could finalize nothing on the branch elected
+        /// there. The node keeps such an order as one it gave up: it follows its chain, and goes over when the electors did elect.
+        /// </summary>
+        private static bool ComesTooLate(TermEndOrder order)
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            return tip >= order.EndsAt + ForkChoiceUtility.MAX_REORG_DEPTH
+                && ((Finality.LastFinal() is { } final && FinalityVote.EpochOf(order.EndsAt) - final.Epoch < Globals.FinalityCensorshipEpochs)
+                    || (Finality.LastJustified() is { } justified && FinalityVote.HeightOf(justified.Epoch) >= order.EndsAt));
+        }
+
+        /// <summary>
         /// Judges an order and keeps it. It is on disk before it counts: a node that restarts at the end of the term must not
         /// follow the committee it no longer follows. True when it is kept and was not before.
         /// </summary>
@@ -258,12 +273,13 @@ namespace VerifiedXCore.Services
             refusal = "";
             if (order != null && !string.IsNullOrEmpty(order.CheckpointHash) && Holds(order)) { refusal = "known"; return false; }
             if (Refusal(order) is { } not) { refusal = not; return false; }
+            var late = ComesTooLate(order!);
             lock (Sync)
             {
                 var kept = KeptUnsafe();
                 if (kept.Any(k => k.Id == IdOf(order!))) { refusal = "known"; return false; }
                 if (Rows() is not { } rows) { refusal = "the orders cannot be written"; return false; }
-                var row = new KeptOrder { Id = IdOf(order!), Checkpoint = order!.Checkpoint, Order = order };
+                var row = new KeptOrder { Id = IdOf(order!), Checkpoint = order!.Checkpoint, GivenUp = late, Order = order };
                 rows.Upsert(row);
                 kept.Add(row);
                 foreach (var old in kept.OrderByDescending(k => k.Checkpoint).Skip(MostKept).ToList())

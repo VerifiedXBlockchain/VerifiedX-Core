@@ -180,7 +180,7 @@ namespace VerifiedXCore.Services
         public static string? Take(TermEndOrder? order)
         {
             if (!TermEnd.Keep(order, out var refusal)) return refusal;
-            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, or made blocks far too slowly. An election follows there.";
+            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, or made blocks far too slowly. {(TermEnd.Standing() != null ? "An election follows there." : "This node goes over to the chain with the election once a seat has it.")}";
             CasterLogUtility.Log($"TERM-END: {note}", "VREE");
             ConsoleWriterService.Output($"[Validators] {note}");
             return null;
