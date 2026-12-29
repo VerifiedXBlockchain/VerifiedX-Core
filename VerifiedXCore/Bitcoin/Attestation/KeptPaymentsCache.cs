@@ -60,6 +60,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public long AllKeys;
             public long SeenFrom;
+            public bool InSeenOrder;
             public List<PackedPayment> Payments = new();
             public KeptSet? Set;
             public long Bytes;
@@ -101,6 +102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public long AllKeys;
             public long SeenFrom;
+            public bool InSeenOrder;
             /// <summary>Of a large vault's payments since a mark (<see cref="HoldChanged"/>): the payment writes they were read under.</summary>
             public long Writes;
             public KeptSet Set = new();
@@ -298,10 +300,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static KeptSet PackedSeenSince(string scUID, long seenFrom, long vfxHeight, LiteDatabase? db)
         {
             var store = db ?? BtcAttestStore.Db;
+            var inSeenOrder = BtcAttestStore.InSeenOrder(scUID, seenFrom);
             if (OffForTests || store == null || string.IsNullOrEmpty(scUID))
             {
                 Interlocked.Increment(ref _storeReads);
-                return KeptSet.Of(BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db).Select(w => Pack(w, store, share: false)).ToList());
+                var rows = BtcAttestStore.EachPaymentSeenSince(scUID, seenFrom, db).Select(w => Pack(w, store, share: false)).ToList();
+                if (!inSeenOrder) rows.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+                return KeptSet.Of(rows);
             }
             var key = KeyOf(store, scUID);
             long writes;
@@ -310,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
                 if (_byVault.TryGetValue(key, out var kept))
                 {
-                    if (kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom)
+                    if (kept.AllKeys == BtcAttestStore.AllKeysVersion && kept.SeenFrom <= seenFrom && kept.InSeenOrder == inSeenOrder)
                     {
                         _uses.Remove(kept.Use);
                         _uses.AddLast(kept.Use);
@@ -331,7 +336,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (_thisBlock.TryGetValue(key, out var read))
                 {
-                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom == seenFrom)
+                    if (read.AllKeys == BtcAttestStore.AllKeysVersion && read.SeenFrom == seenFrom && read.InSeenOrder == inSeenOrder)
                     {
                         _blockUses.Remove(read.Use);
                         _blockUses.AddLast(read.Use);
@@ -362,6 +367,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes + bytes);
                 }
             }
+            if (!inSeenOrder) packed.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
             packed.TrimExcess();
             var set = KeptSet.Of(packed);
             lock (Gate)
@@ -369,6 +375,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (vfxHeight != _blockHeight) { var height = vfxHeight; ClearBlock(); _blockHeight = height; }
                 // Not kept when the store may have moved while it was read.
                 if (allKeys != BtcAttestStore.AllKeysVersion || writes != _writes) return set;
+                // Another reader may have filled the same entry during this read.
+                Remove(key);
+                RemoveBlock(key);
                 if (bytes <= Limit)
                 {
                     // Kept from block to block: what the block held for it is the cache's now.
@@ -376,13 +385,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     while (_bytes + needed > Limit && _uses.First is { } least) Remove(least.Value);
                     foreach (var payment in packed) Share(payment);
                     var rowBytes = EntryBytes + packed.Sum(BytesOf);
-                    _byVault[key] = new Entry { AllKeys = allKeys, SeenFrom = seenFrom, Payments = packed, Set = set, Bytes = rowBytes, Use = _uses.AddLast(key) };
+                    _byVault[key] = new Entry { AllKeys = allKeys, SeenFrom = seenFrom, InSeenOrder = inSeenOrder, Payments = packed, Set = set, Bytes = rowBytes, Use = _uses.AddLast(key) };
                     _bytes += rowBytes;
                 }
                 else if (heldForBlock)
                 {
                     while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
-                    _thisBlock[key] = new BlockEntry { AllKeys = allKeys, SeenFrom = seenFrom, Set = set, Bytes = bytes, Use = _blockUses.AddLast(key) };
+                    _thisBlock[key] = new BlockEntry { AllKeys = allKeys, SeenFrom = seenFrom, InSeenOrder = inSeenOrder, Set = set, Bytes = bytes, Use = _blockUses.AddLast(key) };
                     _blockBytes += bytes;
                     BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes);
                 }
@@ -730,9 +739,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// A kept payment of the vault was written (<see cref="BtcAttestStore.SavePayment"/>). One claimed or marked dropped, nothing
         /// else of it changed, is changed as kept, where a read again would give it, in the same place (the store's order is by vault and
-        /// the height it was seen at, which did not change); any other write (a new one, one confirmed again) makes the vault read again.
+        /// the height it was seen at, which did not change). Insert a new payment in store order. Read again on a replacement.
         /// </summary>
-        public static void NoteWritten(VaultPaymentRow row, LiteDatabase? db)
+        public static void NoteWritten(VaultPaymentRow row, LiteDatabase? db, bool added)
         {
             var store = db ?? BtcAttestStore.Db;
             if (store == null || string.IsNullOrEmpty(row.SmartContractUID)) return;
@@ -742,6 +751,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 AdvanceWrites(key);
                 var keptAt = _byVault.TryGetValue(key, out var kept) ? kept.Payments.FindIndex(p => p.Id == row.Id) : -1;
                 var readAt = _thisBlock.TryGetValue(key, out var read) ? read.Set.Payments.FindIndex(v => v.Id == row.Id) : -1;
+                if (added && keptAt < 0 && readAt < 0 && (kept != null || read != null))
+                {
+                    AddPayment(key, store, row, kept, read);
+                    return;
+                }
                 var inPlace = (kept == null || (keptAt >= 0 && SameButClaim(kept.Payments[keptAt], row)))
                     && (read == null || (readAt >= 0 && SameButClaim(read.Set.Payments[readAt], row)));
                 if (!inPlace)
@@ -770,6 +784,62 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (_blockBytes > BlockLimit) RemoveBlock(key);
                 }
             }
+        }
+
+        // Called under Gate. Replace the set, leaving a reader of the old
+        // version its original places and its own destination index.
+        private static void AddPayment(string key, LiteDatabase store, VaultPaymentRow row, Entry? kept, BlockEntry? block)
+        {
+            var from = kept?.SeenFrom ?? block!.SeenFrom;
+            var version = kept?.AllKeys ?? block!.AllKeys;
+            if (row.SeenAtVfxHeight < from || version != BtcAttestStore.AllKeysVersion) return;
+
+            var payments = kept?.Payments ?? block!.Set.Payments;
+            var added = Pack(row, store, share: kept != null);
+            var next = new List<PackedPayment>(payments.Count + 1);
+            next.AddRange(payments);
+            // The height range visits equal heights in insertion order and the long UID bucket last.
+            var inSeenOrder = kept?.InSeenOrder ?? block!.InSeenOrder;
+            var at = next.Count;
+            if (!inSeenOrder)
+            {
+                while (at > 0 && string.CompareOrdinal(next[at - 1].Id, added.Id) > 0) at--;
+            }
+            else if (row.SmartContractUID.Length <= 200)
+            {
+                while (at > 0 && (next[at - 1].SmartContractUID.Length > 200
+                    || next[at - 1].SeenAtVfxHeight > added.SeenAtVfxHeight)) at--;
+            }
+            next.Insert(at, added);
+            var set = KeptSet.Of(next);
+            var bytes = BytesOf(added);
+            if (kept != null)
+            {
+                LetGoViews(kept.Set);
+                Share(added);
+                kept.Payments = next;
+                kept.Set = set;
+                kept.Bytes += bytes;
+                _bytes += bytes;
+                _uses.Remove(kept.Use);
+                _uses.AddLast(kept.Use);
+                while (_bytes > Limit && _uses.First is { } least && least.Value != key) Remove(least.Value);
+                if (_bytes <= Limit) return;
+                // Too large to keep between blocks. Count even shared outputs
+                // against the block's separate limit from here on.
+                Remove(key);
+                bytes = EntryBytes + next.Sum(p => BytesOf(p) + p.Outputs.Bytes);
+            }
+            else
+            {
+                bytes += block!.Bytes + added.Outputs.Bytes;
+                RemoveBlock(key);
+            }
+            if (bytes > BlockLimit) return;
+            while (_blockBytes + bytes > BlockLimit && _blockUses.First is { } least) RemoveBlock(least.Value);
+            _thisBlock[key] = new BlockEntry { SeenFrom = from, InSeenOrder = inSeenOrder, AllKeys = version, Bytes = bytes, Set = set, Use = _blockUses.AddLast(key) };
+            _blockBytes += bytes;
+            BlockPeakBytesForTests = Math.Max(BlockPeakBytesForTests, _blockBytes);
         }
 
         private static bool SameButClaim(PackedPayment kept, VaultPaymentRow row) =>

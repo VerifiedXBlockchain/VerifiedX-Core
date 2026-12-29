@@ -737,7 +737,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try { payments.DropIndex("PaymentVaultChangedId"); } // the same order once kept by id (not whole on every node): no longer read
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Payment index PaymentVaultChangedId: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
-            // payment's write and its sum's would leave them short with the marker in place. Read one payment at a time.
+            // payment's write and its sum's would leave them short with the marker in place. Read a short page at a time.
             RebuildPaymentSizes(db);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
@@ -1876,10 +1876,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : was is { } known ? (known.New ? null : (row.SmartContractUID, known.SeenAtVfxHeight, PaymentItems(row)))
                 : payments.FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
             var store = db ?? Db;
+            bool added;
             var began = stored == null && store.BeginTrans();
             try
             {
-                if (payments.Upsert(row)) KeepPaymentKeys(row, store);
+                added = payments.Upsert(row);
+                if (added) KeepPaymentKeys(row, store);
                 if (built) NotePaymentSize(store, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row)));
                 if (began) store.Commit();
             }
@@ -1888,7 +1890,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (began) store.Rollback();
                 throw;
             }
-            KeptPaymentsCache.NoteWritten(row, db); // and after: a read between the two is not kept, and what is kept of it changes
+            KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }
 
@@ -2065,18 +2067,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <see cref="PaymentSeenIndexExpression"/>, so the vault's older payments are not loaded. A UID the index does not
         /// key (empty, or over 200 characters) is read as before.
         /// </summary>
-        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null) =>
-            EachPaymentSeenSince(scUID, seenFrom, db).ToList();
+        public static List<VaultPaymentRow> PaymentsOfSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
+        {
+            var rows = EachPaymentSeenSince(scUID, seenFrom, db).ToList();
+            if (!InSeenOrder(scUID, seenFrom)) rows.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+            return rows;
+        }
+
+        // An equality seek on the vault alone can start at any equal key. Order those results by ID once
+        // materialized, after packing for a kept read, so the store never has to sort whole payments.
+        internal static bool InSeenOrder(string uid, long from) => uid is { Length: > 0 and <= 200 } && from >= 0;
 
         /// <summary>
-        /// <see cref="PaymentsOfSeenSince"/> one row at a time, in the same order: nothing holds the rows read before the one given
+        /// <see cref="PaymentsOfSeenSince"/> one row at a time, before any sort by ID: nothing holds the rows read before the one given
         /// (KeptPaymentsCache keeps what matching needs of each and lets the row go).
         /// </summary>
         internal static IEnumerable<VaultPaymentRow> EachPaymentSeenSince(string scUID, long seenFrom, LiteDatabase? db = null)
         {
             var d = db ?? Db;
             var col = d.GetCollection<VaultPaymentRow>(Payments);
-            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200 || seenFrom < 0)
+            if (!InSeenOrder(scUID, seenFrom))
                 return col.Find(x => x.SmartContractUID == scUID).Where(x => x.SeenAtVfxHeight >= seenFrom);
             var collation = d.Collation;
             // The range starts a height below and ends past every height: a UID equal to this one only as the database
