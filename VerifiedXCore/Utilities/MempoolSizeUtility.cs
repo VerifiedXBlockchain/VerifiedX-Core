@@ -416,6 +416,7 @@ namespace VerifiedXCore.Utilities
         {
             private readonly long[] _bytes = new long[3], _rows = new long[3], _checks = new long[3], _ms = new long[3], _deadMs = new long[3];
             private long _totalBytes, _beforeTheParts, _aheadOfRecovers;
+            private long _restReaders; // of the rest lane's bytes, those of its rows that may read contract code
             private long _aheadRows, _aheadChecks, _aheadMs, _aheadOutsideSharedTime;
 
             // Leave at least as much as the work already charged ahead of recoveries. Use what
@@ -466,9 +467,11 @@ namespace VerifiedXCore.Utilities
 
             /// <summary>
             /// Whether <paramref name="size"/> more bytes fit the block and, in its own part, the lane's room: its part of what
-            /// the transactions taken before the parts (<see cref="TakenBeforeTheParts"/>) leave of the block.
+            /// the transactions taken before the parts (<see cref="TakenBeforeTheParts"/>) leave of the block. With
+            /// <paramref name="halfOf"/>, the size must fit half the part too, beside what the rows of its own kind hold: true for
+            /// those that may read contract code, false for the rest lane's others.
             /// </summary>
-            public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false)
+            public bool HasRoom(Lane lane, long size, bool ownPart, bool beforeTheParts = false, bool aheadOfRecovers = false, bool? halfOf = null)
             {
                 if (!FitsTheCut(_totalBytes, size)) return false;
                 if (lane == Lane.Priority && beforeTheParts)
@@ -483,6 +486,7 @@ namespace VerifiedXCore.Utilities
                 }
                 var part = PartOf(PriorityLaneBytes - _beforeTheParts, lane);
                 if (ownPart && _bytes[(int)lane] + size > part) return false;
+                if (halfOf is { } readers && (readers ? _restReaders : _bytes[(int)lane] - _restReaders) + size > part / 2) return false;
                 if (lane != Lane.Priority || !aheadOfRecovers) return true;
                 // In the shared pass, count only the room that has not gone to other work.
                 var available = ownPart ? part : PriorityLaneBytes - _totalBytes + _aheadOfRecovers;
@@ -524,19 +528,20 @@ namespace VerifiedXCore.Utilities
                 TookCandidate(lane, ms);
                 _deadMs[(int)lane] += Math.Max(0, ms);
             }
-            public void Add(Lane lane, long size, bool beforeTheParts = false, bool aheadOfRecovers = false)
+            public void Add(Lane lane, long size, bool beforeTheParts = false, bool aheadOfRecovers = false, bool reader = false)
             {
+                if (lane == Lane.Rest && reader) _restReaders += size;
                 if (lane == Lane.Priority && beforeTheParts) _beforeTheParts += size; else _bytes[(int)lane] += size;
                 if (lane == Lane.Priority && !beforeTheParts && aheadOfRecovers) _aheadOfRecovers += size;
                 _totalBytes += size;
             }
 
             /// <summary>The room taken is what <paramref name="rows"/> hold, each in its lane.</summary>
-            public void Holds(IEnumerable<Transaction> rows, Func<Transaction, Lane> laneOf, Func<Transaction, long> sizeOf)
+            public void Holds(IEnumerable<Transaction> rows, Func<Transaction, Lane> laneOf, Func<Transaction, long> sizeOf, Func<Transaction, bool>? isReader = null)
             {
                 Array.Clear(_bytes);
-                _totalBytes = _beforeTheParts = _aheadOfRecovers = 0;
-                foreach (var tx in rows) Add(laneOf(tx), sizeOf(tx), TakenBeforeTheParts(tx), AheadOfRecovers(tx));
+                _totalBytes = _beforeTheParts = _aheadOfRecovers = _restReaders = 0;
+                foreach (var tx in rows) Add(laneOf(tx), sizeOf(tx), TakenBeforeTheParts(tx), AheadOfRecovers(tx), isReader?.Invoke(tx) == true);
             }
         }
 
@@ -554,6 +559,7 @@ namespace VerifiedXCore.Utilities
             private readonly Dictionary<Transaction, Lane> _lanes = new(ReferenceEqualityComparer.Instance);
             private readonly List<Transaction>[] _orders = { new(), new(), new() };
             private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
+            private readonly HashSet<Transaction> _readers = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
             /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
             private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
@@ -708,8 +714,28 @@ namespace VerifiedXCore.Utilities
                 {
                     _lanes[tx] = lane;
                     _orders[(int)lane].Add(tx);
+                    if (lane == Lane.Rest && Data.CandidateFacts.Of(tx).ProposalReadsCode) _readers.Add(tx);
                 }
             }
+
+            /// <summary>Whether a row of the rest lane is a reader: one that may read contract code (CandidateFacts.ProposalReadsCode).</summary>
+            public bool IsReader(Transaction tx) => _readers.Contains(tx);
+
+            /// <summary>Whether rows of both kinds wait in the rest lane: readers, and others.</summary>
+            public bool BothKindsOpen()
+            {
+                bool reader = false, other = false;
+                foreach (var tx in _orders[(int)Lane.Rest])
+                {
+                    if (!IsOpen(tx)) continue;
+                    if (IsReader(tx)) reader = true; else other = true;
+                    if (reader && other) return true;
+                }
+                return false;
+            }
+
+            /// <summary>The size of every open candidate that has its turn in the shared room before the rest lane's readers.</summary>
+            public long OpenBytesBeforeReaders() => _orders.Sum(o => o.Where(t => IsOpen(t) && !IsReader(t)).Sum(SizeOf));
 
             /// <summary>Whether the block has no candidate at all.</summary>
             public bool IsEmpty => _orders.All(o => o.Count == 0);

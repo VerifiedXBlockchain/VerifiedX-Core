@@ -513,10 +513,16 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A better-paid reader that does not fit the part has the shared room before a cheaper one, which waits with its own
+        /// part: only at the front of its sender, for one block, and where the shared room is there for it. With payments that
+        /// fill the block it is not, and the cheaper reader has its half at once.
+        /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AReaderReservesRoomOnlyAtTheFrontOfItsSenderAndForOneBlock(bool earlierWaiting)
+        [InlineData(true, 300)]
+        [InlineData(false, 300)]
+        [InlineData(false, 1_100)]
+        public async Task AReaderReservesRoomOnlyAtTheFrontOfItsSenderAndForOneBlock(bool earlierWaiting, int paymentsKb)
         {
             var priorSize = Globals.VbtcVaultTxSizeHeight;
             var priorSearch = TransactionData.FirstReadersSearchForTests;
@@ -542,21 +548,26 @@ namespace VerifiedXCore.Tests
                 MempoolEvictionUtility.NoteInserted(large);
                 Assert.True(await PeerTakes(small));
                 Assert.Equal(large.Hash, TransactionData.BestPaidReadsFirst(new() { small, large })[0].Hash);
-                Crowd(110, 1_100); // Only the smaller reader fits the part. Payments take the shared room.
+                Crowd(110, paymentsKb); // Only the smaller reader fits the part.
 
                 // Spend the first-place search time, so the ordinary price order decides.
                 long clock = 0;
                 TransactionData.ProposalMilliseconds = () => System.Threading.Interlocked.Read(ref clock);
                 TransactionData.FirstReadersSearchForTests = () => System.Threading.Interlocked.Add(ref clock,
                     MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 4);
+                var readers = new List<string>(); // in the order of their full checks
+                TransactionData.FullCheckingForTests = t => { if (t.Hash == large.Hash || t.Hash == small.Hash) readers.Add(t.Hash); };
+                var reserves = !earlierWaiting && paymentsKb < 1_100;
+
                 var first = await Proposed();
-                Assert.DoesNotContain(first, t => t.Hash == large.Hash);
-                Assert.Equal(earlierWaiting, first.Any(t => t.Hash == small.Hash));
-                if (earlierWaiting) return;
+                Assert.Contains(first, t => t.Hash == small.Hash);
+                Assert.Equal(paymentsKb < 1_100, first.Any(t => t.Hash == large.Hash));
+                Assert.Equal(reserves ? large.Hash : small.Hash, readers[0]);
+                if (!reserves) return;
                 await NextTip();
-                var second = await Proposed();
-                Assert.DoesNotContain(second, t => t.Hash == large.Hash);
-                Assert.Contains(second, t => t.Hash == small.Hash);
+                readers.Clear();
+                await Proposed(); // both still wait: the reservation was for one block
+                Assert.Equal(new[] { small.Hash, large.Hash }, readers);
             }
             finally
             {
@@ -747,7 +758,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Each rule that keeps a reader from the first place: marked, its counted reads more than a quarter of the allowance, or
         /// its sender's refused reads a quarter of what this node reads for one. The reader at a hundred times the smallest fee is
-        /// passed over, and the one at ten times takes the place.
+        /// passed over, and the one at ten times takes the place: of the lane's rows it is checked first, before the barred one.
         /// </summary>
         [Theory]
         [InlineData("marked")]
@@ -769,17 +780,22 @@ namespace VerifiedXCore.Tests
                     default: ContractAdmissionReads.ChargeRefused(barred.FromAddress, ContractAdmissionReads.MostUnitsPerSender / 4); break;
                 }
 
+                var rest = new List<string>(); // the lane's rows, in the order of their full checks
+                TransactionData.FullCheckingForTests = t => { if (t.TransactionType != TransactionType.TX) rest.Add(t.Hash); };
+
                 var chosen = (await Proposed()).Select(t => t.Hash).ToList();
 
                 Assert.Contains(next.Hash, chosen);
-                Assert.DoesNotContain(barred.Hash, chosen);
+                Assert.Equal(next.Hash, rest[0]);
+                Assert.NotEqual(barred.Hash, rest[1]); // the others come next: it has its turn in the readers' half, not the place
             }
             finally { RestoreLanes(); }
         }
 
         /// <summary>
         /// The search for the first place runs once a proposal, its time in the lane's: when it takes a quarter of the rest lane's
-        /// time, the place is given no more in that proposal, and the mint waits behind the rows that read no code.
+        /// time, the place is given no more in that proposal, and the mint has its turn behind the rows that read no code, in the
+        /// readers' half.
         /// </summary>
         [Fact]
         public async Task TheSearchForTheFirstPlace_RunsOnceAProposal_InTheLanesTime()
@@ -799,10 +815,14 @@ namespace VerifiedXCore.Tests
                     System.Threading.Interlocked.Add(ref clock, MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, MempoolSizeUtility.Lane.Rest) / 4);
                 };
 
+                var rest = new List<string>(); // the lane's rows, in the order of their full checks
+                TransactionData.FullCheckingForTests = t => { if (t.TransactionType != TransactionType.TX) rest.Add(t.Hash); };
+
                 var chosen = (await Proposed()).Select(t => t.Hash).ToList();
 
                 Assert.Equal(1, searches);
-                Assert.DoesNotContain(mint.Hash, chosen);
+                Assert.NotEqual(mint.Hash, rest[0]);
+                Assert.Contains(mint.Hash, chosen);
             }
             finally { TransactionData.FirstReadersSearchForTests = null; RestoreLanes(); }
         }
@@ -887,7 +907,7 @@ namespace VerifiedXCore.Tests
                 var others = SignAtFee(new Transaction { FromAddress = other.Address, ToAddress = other.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
                     Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid2, Data = VbtcTestContracts.BuildContractData(uid2, other.Address, null, name: "Plain"), MD5List = "NA" } }) }, other, 10M, Now - 3);
                 Assert.True(await PeerTakes(others));
-                Crowd(270, 1_100); // more than the rest lane's part: a reader comes in only by the first place
+                Crowd(270, 1_100); // more than the rest lane's part: a reader comes in by the first place or in the readers' half
                 TransactionData.FullCheckRefusalForTests = t => t.Hash == early.Hash ? "refused for now" : null; // the payment keeps waiting
                 var lateChecked = CountFullChecks(t => t.Hash == late.Hash);
 
@@ -895,7 +915,7 @@ namespace VerifiedXCore.Tests
 
                 Assert.Contains(others.Hash, chosen);
                 Assert.DoesNotContain(late.Hash, chosen);
-                Assert.Equal(0, lateChecked()); // not offered at the first place while its sender's payment waits
+                Assert.Equal(0, lateChecked()); // offered neither at the first place nor in the half while its sender's payment waits
             }
             finally { RestoreLanes(); }
         }

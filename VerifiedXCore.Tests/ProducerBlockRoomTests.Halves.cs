@@ -1,0 +1,439 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// The rest lane's own part among its two kinds of rows: those that may read contract code (the readers: mints, vault
+    /// creations, sales, token and NFT transfers, bridge locks) and the others. While both wait each kind has half of it, and
+    /// then either takes what the other leaves, so neither keeps the other out of a block, however many of it wait.
+    /// </summary>
+    public partial class ProducerBlockRoomTests
+    {
+        private static readonly long RestPart = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
+
+        /// <summary>
+        /// Tops the pool up through the hub method peers call: rows that read no code (<paramref name="kinds"/> in turn: a RESERVE
+        /// transaction or a shop's, neither with Data) to <paramref name="restKb"/>, and padded payments to <paramref name="paymentsKb"/>.
+        /// </summary>
+        private static async Task PeersTopUp(HashSet<string> others, int restKb, int paymentsKb, params string[] kinds)
+        {
+            var pool = TransactionData.GetPool().FindAll().ToList();
+            var rest = pool.Where(t => others.Contains(t.Hash)).Sum(MempoolSizeUtility.CandidateBytes);
+            var payments = pool.Where(t => t.TransactionType == TransactionType.TX).Sum(MempoolSizeUtility.CandidateBytes);
+            var reserveSender = Funded(1M);
+            var nonce = 0;
+            for (var i = 0; rest < restKb * 1024L; i++)
+            {
+                var shop = kinds[i % kinds.Length] == "shop";
+                if (!shop && nonce == 100) (reserveSender, nonce) = (Funded(1M), 0); // a sender may have 150 waiting
+                var by = shop ? Funded(1M) : reserveSender; // a block takes one shop transaction of a sender
+                var tx = Sign(new Transaction { FromAddress = by.Address, ToAddress = shop ? "DecShop_Base" : "Reserve_Base", Amount = 0.0M, Nonce = shop ? 0 : nonce++,
+                    TransactionType = shop ? TransactionType.DSTR : TransactionType.RESERVE }, by, Now - 200);
+                Assert.True(await PeerTakes(tx), "a row that reads no code is taken");
+                others.Add(tx.Hash);
+                rest += PooledBytes(tx);
+            }
+            while (payments < paymentsKb * 1024L)
+            {
+                var tx = Pay(Funded(), 0, Now - 200, size: 27_000);
+                Assert.True(await PeerTakes(tx), "a payment is taken");
+                payments += PooledBytes(tx);
+            }
+        }
+
+        /// <summary>Proposals, the tip moving on after each: what each took, after <paramref name="before"/> ran.</summary>
+        private async Task<List<List<Transaction>>> Blocks(int count, Func<int, Task> before)
+        {
+            var blocks = new List<List<Transaction>>();
+            for (var block = 1; block <= count; block++)
+            {
+                await before(block);
+                blocks.Add(await Proposed());
+                foreach (var t in blocks[^1]) TransactionData.GetPool().DeleteManySafe(x => x.Hash == t.Hash); // a block takes them
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                if (block < count) await NextTip();
+            }
+            return blocks;
+        }
+
+        /// <summary>A mint whose code takes a fifth of a block's read allowance.</summary>
+        private static Transaction AHeavyMintAt(decimal times)
+        {
+            var minter = Funded();
+            var uid = NewContractUid();
+            return SignAtFee(new Transaction { FromAddress = minter.Address, ToAddress = minter.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = HeavyBody(uid, minter.Address, 1, 0), MD5List = "NA" } }) }, minter, times, Now - 20);
+        }
+
+        /// <summary>A sale whose function does nothing: valid, a reader, and it reads nothing.</summary>
+        private static Transaction AnEmptySale(decimal times)
+        {
+            var by = Funded();
+            return SignAtFee(new Transaction { FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.NFT_SALE,
+                Data = JsonConvert.SerializeObject(new { Function = "Nothing()" }) }, by, times, Now - 30);
+        }
+
+        /// <summary>
+        /// 44 contract transactions, half at the smallest fee and half at fifty times it (small mints, a heavy one and a vault
+        /// creation of about 200 KB each), beside more rows that read no code than the rest lane's part holds and a full payments
+        /// lane, topped up before every block, all through the hub: the mints are in at once, and the creations, which half the
+        /// part does not hold, in the blocks of even height.
+        /// </summary>
+        [Theory]
+        [InlineData("reserve")]
+        [InlineData("reserve", "shop")]
+        public async Task ContractTransactions_BesideRowsThatReadNoCode_AreInWithinFourBlocks(params string[] kinds)
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1; // a vault's creation may be up to 256 KB
+                var readers = new List<Transaction>();
+                foreach (var times in new[] { 1M, 50M })
+                {
+                    for (var i = 0; i < 20; i++) readers.Add(AMintAt(times));
+                    readers.Add(AHeavyMintAt(times));
+                    readers.Add(AVaultCreation(440, times));
+                }
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, kinds); // older than the readers
+                foreach (var t in readers) Assert.True(await PeerTakes(t));
+
+                var blocks = await Blocks(4, _ => PeersTopUp(others, 270, 1_100, kinds));
+
+                var hashes = blocks.Select(b => b.Select(t => t.Hash).ToHashSet()).ToList();
+                foreach (var t in readers.Where(t => t.TransactionType == TransactionType.NFT_MINT)) Assert.Contains(t.Hash, hashes[0]);
+                foreach (var t in readers) Assert.Contains(hashes, b => b.Contains(t.Hash));
+                Assert.All(blocks.Where((_, i) => i % 2 == 0), b => Assert.True(b.Where(t => others.Contains(t.Hash)).Sum(PooledBytes) > RestPart / 2 - 1_024));
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A vault creation of about 200 KB at the smallest fee, and in every block a small sale that pays more than it does,
+        /// beside the same crowd: in blocks of even height the first place goes to a reader larger than half the part, so the
+        /// creation is in within two blocks.
+        /// </summary>
+        [Fact]
+        public async Task AVaultCreation_BesideASmallReaderThatPaysMoreInEveryBlock_IsInWithinTwoBlocks()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var creation = AVaultCreation(440);
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                Assert.True(await PeerTakes(creation));
+
+                var blocks = await Blocks(2, async _ =>
+                {
+                    await PeersTopUp(others, 270, 1_100, "reserve");
+                    var sale = AnEmptySale(1_000M);
+                    Assert.True(sale.Fee > creation.Fee);
+                    Assert.True(await PeerTakes(sale));
+                });
+
+                Assert.Contains(blocks.SelectMany(b => b), t => t.Hash == creation.Hash);
+                Assert.All(blocks, b => Assert.Contains(b, t => others.Contains(t.Hash)));
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// More sales that read nothing, at the smallest fee, than the readers' half holds, older than ten mints that pay twice
+        /// the smallest fee: a reader is placed by the larger of its share of the reads and of the room, so the sales pay for
+        /// their room and the mints, which pay more for theirs, are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task SalesThatReadNothing_DoNotGoBeforeMintsThatPayMoreForTheirShare()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                long bytes = 0;
+                while (bytes < RestPart / 2 + 20_000) { var sale = AnEmptySale(1M); Assert.True(await PeerTakes(sale)); bytes += PooledBytes(sale); }
+                var mints = Enumerable.Range(0, 10).Select(_ => AMintAt(2M)).ToList();
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(mints, m => Assert.Contains(m.Hash, chosen));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Readers at the smallest fee, mints small and heavy or sales that read nothing, more in every block than their half holds,
+        /// beside withdrawals and rows that read no code: the readers take no more than their half and the corner a payment of
+        /// 27,000 bytes leaves of the shared room, and the withdrawals, held to neither half, keep a turn for each of the others'
+        /// and of the readers'.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReadersAtTheSmallestFee_LeaveTheOthersTheirHalf_AndTheWithdrawalsTheirTurns(bool sales)
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var vault = TokenUid(3100);
+                var holders = Enumerable.Range(0, 160).Select(_ => Funded()).ToList();
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = vault, OwnerAddress = Funded().Address, ContractData = VbtcTestContracts.VbtcV2ContractData,
+                    SCStateTreiTokenizationTXes = holders.Select(h => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = h.Address, Amount = 0.0011M }).ToList()
+                });
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                {
+                    ScriptHex = Guid.NewGuid().ToString("N"), SmartContractUID = vault, KeyUID = vault, CreatedAtVfxHeight = Tip,
+                    Holders = holders.Take(13).Select(h => h.Address).ToList(), HealthyHolders = 13, MinSigners = 9
+                });
+                var withdrawals = holders.Select(h => Sign(new Transaction
+                {
+                    FromAddress = h.Address, ToAddress = h.Address, Amount = 0.0M, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault,
+                        BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = 0.001M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
+                }, h, Now - 60)).ToList();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                await PoolWhileLive(withdrawals);
+                var readers = new HashSet<string>();
+                long reader = 0;
+
+                var blocks = await Blocks(2, async _ =>
+                {
+                    await PeersTopUp(others, 270, 1_100, "reserve");
+                    foreach (var t in Enumerable.Range(0, sales ? 200 : 120).Select(i => sales ? AnEmptySale(1M) : i % 40 == 0 ? AHeavyMintAt(1M) : AMintAt(1M)))
+                    {
+                        Assert.True(await PeerTakes(t));
+                        readers.Add(t.Hash);
+                        reader = PooledBytes(t);
+                    }
+                });
+
+                var taken = withdrawals.Select(t => t.Hash).ToHashSet();
+                foreach (var block in blocks)
+                {
+                    Assert.InRange(block.Where(t => readers.Contains(t.Hash)).Sum(PooledBytes), 1, RestPart / 2 + 28_000);
+                    Assert.True(block.Where(t => others.Contains(t.Hash) || taken.Contains(t.Hash)).Sum(PooledBytes) >= RestPart / 2 - 2_048);
+                }
+                var turns = RestPart / (PooledBytes(withdrawals[0]) + reader + 660); // a withdrawal, a reader and one of the others a turn
+                Assert.True(blocks[0].Count(t => taken.Contains(t.Hash)) >= Math.Min(turns, withdrawals.Count), $"{blocks[0].Count(t => taken.Contains(t.Hash))} of {turns}");
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// With one kind waiting in the rest lane, more of it than the part holds, there is nothing to share: it is offered in the
+        /// lane's order, and has the whole part.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WithOneKindWaiting_ItHasTheWholePart_InTheLanesOrder(bool readers)
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                await PeersTopUp(new HashSet<string>(), readers ? 0 : 300, 1_100, "reserve", "shop");
+                if (readers) for (long bytes = 0; bytes < 300 * 1024;) { var t = AMintAt(1M); Assert.True(await PeerTakes(t)); bytes += PooledBytes(t); }
+                var cut = new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock.Hash);
+                var order = TransactionData.RestTurns(cut.Order(MempoolSizeUtility.Lane.Rest)).Select(t => t.Tx).ToList();
+                if (readers) // the first place, by the fee
+                {
+                    var first = cut.Order(MempoolSizeUtility.Lane.Rest).OrderByDescending(t => t.Fee).First();
+                    order.Remove(first);
+                    order.Insert(0, first);
+                }
+                var room = new MempoolSizeUtility.LaneBudget();
+                var expected = new List<string>();
+                foreach (var tx in order)
+                    if (room.HasRoom(MempoolSizeUtility.Lane.Rest, cut.SizeOf(tx), ownPart: true)) { room.Add(MempoolSizeUtility.Lane.Rest, cut.SizeOf(tx)); expected.Add(tx.Hash); }
+                var offered = new List<string>();
+                TransactionData.FullCheckingForTests = tx => { if (tx.TransactionType != TransactionType.TX) offered.Add(tx.Hash); };
+
+                await Proposed();
+
+                Assert.Equal(expected, offered.Take(expected.Count));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A sender's row that reads no code, then its mint at fifty times the smallest fee, then its token transfer: whether room
+        /// is left for the first or not, and when the closing passes free room that is filled again, no block takes a later one
+        /// before an earlier one, and all are in within a few blocks.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASendersRowsOfBothKinds_KeepTheirOrder(bool refilled)
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var (token, spentToken) = (TokenUid(41), TokenUid(42));
+                Token(token);
+                Token(spentToken);
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 300, 1_100, "reserve");
+                if (refilled)
+                {
+                    // Two transfers of which the holder covers one and a half: the closing passes leave the second out.
+                    var spender = AKey();
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei
+                    {
+                        Key = spender.Address, Balance = 1M, Nonce = 0,
+                        TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount(spentToken, "T", "T", 1.5M, 2, 0) },
+                    });
+                    foreach (var i in new[] { 0, 1 })
+                    {
+                        var spend = SignAtFee(Transfer(spender, spentToken, AKey().Address, Now - 100 + i, 20_000), spender, 60M, Now - 100 + i);
+                        Pooled(spend);
+                        MempoolEvictionUtility.NoteInserted(spend);
+                    }
+                }
+                var sender = Holder(token);
+                var cheap = Sign(new Transaction { FromAddress = sender.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE }, sender, Now - 20);
+                var uid = NewContractUid();
+                var mint = SignAtFee(new Transaction { FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Nonce = 1, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, sender.Address, null, name: "Plain"), MD5List = "NA" } }) }, sender, 50M, Now - 19);
+                var transfer = Transfer(sender, token, AKey().Address, Now - 18);
+                transfer.Nonce = 2;
+                transfer = Sign(transfer, sender, Now - 18);
+                var rows = new[] { cheap, mint, transfer };
+                foreach (var t in rows) Assert.True(await PeerTakes(t));
+
+                var blocks = await Blocks(4, _ => PeersTopUp(others, 300, 1_100, "reserve"));
+
+                var next = 0;
+                foreach (var block in blocks)
+                {
+                    var nonces = block.Where(t => t.FromAddress == sender.Address).Select(t => (int)t.Nonce).OrderBy(n => n).ToList();
+                    Assert.Equal(Enumerable.Range(next, nonces.Count), nonces);
+                    next += nonces.Count;
+                }
+                Assert.Equal(rows.Length, next);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Mints at ten times the smallest fee that their full check refuses for now, together more than the readers' half, beside
+        /// forty others at the smallest fee and the crowd: only what a block takes holds room, so the forty are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task ReadersRefusedAtTheirCheck_TakeNoRoomFromTheOtherReaders()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                var refused = Enumerable.Range(0, 100).Select(_ => AMintAt(10M)).ToList();
+                var mints = Enumerable.Range(0, 40).Select(_ => AMintAt(1M)).ToList();
+                Assert.True(refused.Sum(PooledBytes) > RestPart / 2);
+                foreach (var t in refused.Concat(mints)) Assert.True(await PeerTakes(t));
+                var hashes = refused.Select(t => t.Hash).ToHashSet();
+                TransactionData.FullCheckRefusalForTests = t => hashes.Contains(t.Hash) ? "refused for now" : null;
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(mints, m => Assert.Contains(m.Hash, chosen));
+                Assert.False(chosen.Overlaps(hashes));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A new vault creation of about 200 KB at ten times the smallest fee in every block, beside a full payments lane and
+        /// fewer or more rows that read no code than half the part: in a block of odd height the block has no room for it, so it
+        /// holds no smaller reader back there, and forty mints at the smallest fee are in within two blocks.
+        /// </summary>
+        [Theory]
+        [InlineData(110)]
+        [InlineData(270)]
+        public async Task ANewLargeCreationInEveryBlock_DoesNotKeepSmallMintsOut(int restKb)
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var others = new HashSet<string>();
+                await PeersTopUp(others, restKb, 1_100, "reserve");
+                var mints = Enumerable.Range(0, 40).Select(_ => AMintAt(1M)).ToList();
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+
+                var blocks = await Blocks(2, async _ =>
+                {
+                    await PeersTopUp(others, restKb, 1_100, "reserve");
+                    foreach (var __ in new[] { 1, 2 }) Assert.True(await PeerTakes(AVaultCreation(440, 10M)));
+                });
+
+                var taken = blocks.SelectMany(b => b).Select(t => t.Hash).ToHashSet();
+                Assert.All(mints, m => Assert.Contains(m.Hash, taken));
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A block crafted with the crowd, a full payments lane and twenty mints waiting holds the mints, keeps within its room,
+        /// and a peer takes and applies it.
+        /// </summary>
+        [Fact]
+        public async Task ABlockThatSharesThePart_IsTakenByAPeer()
+        {
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve", "shop");
+                var mints = Enumerable.Range(0, 20).Select(_ => AMintAt(1M)).ToList();
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                var counted = TransactionData.GetPool().FindAll().ToDictionary(t => t.Hash, MempoolSizeUtility.CandidateBytes);
+
+                var block = await CraftAndRelay();
+
+                Assert.All(mints, m => Assert.Contains(block.Transactions, t => t.Hash == m.Hash));
+                Assert.True(block.Transactions.Where(t => counted.ContainsKey(t.Hash)).Sum(t => counted[t.Hash]) <= MempoolSizeUtility.PriorityLaneBytes * 1.005M);
+                Assert.All(mints, m => Assert.NotNull(SmartContractStateTrei.GetSmartContractState(CandidateFacts.Of(m).CreationInText!)));
+            }
+            finally { RestoreLanes(); }
+        }
+    }
+}
