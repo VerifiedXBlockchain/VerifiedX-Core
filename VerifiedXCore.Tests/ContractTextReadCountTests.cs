@@ -156,6 +156,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(below, await CountedInABlock(height, now, padding));                                       // as if it were the short one
 
             Globals.ContractTextReadCountHeight = height;
+            CandidateFacts.ForgetAllForTests(); CandidateFacts.ReadRuleHeights(); // a node's rule heights are set before it reads its pool: the facts read under the old height go
             var plainUnits = await CountedInABlock(height, now, plain);
             var paddedUnits = await CountedInABlock(height, now, padding);
             Assert.True(paddedUnits > plainUnits + Reads * 1_000_000, $"{paddedUnits} against {plainUnits}");       // its line breaks, for each of its reads
@@ -633,14 +634,17 @@ namespace VerifiedXCore.Tests
         /// A vault the chain watches, holding a tenth of a Bitcoin's worth for <paramref name="holder"/>, whose code no node has read since it started,
         /// made by the block at <paramref name="madeAt"/>: before reads had a budget when not given. Its code is <paramref name="code"/>, a vault's when not given.
         /// </summary>
-        private string Watched(V holder, bool watched = true, long madeAt = 0, Func<string, string>? code = null)
+        private string Watched(V holder, bool watched = true, long madeAt = 0, Func<string, string>? code = null, string? otherHolder = null)
         {
             var uid = NewUid();
             var address = "bc1q" + uid[..32].PadLeft(38, '4');
+            var ledger = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder.Address, Amount = 0.1M } };
+            if (otherHolder != null)
+                ledger.Add(new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = otherHolder, Amount = 0.1M });
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
                 SmartContractUID = uid, OwnerAddress = Minter.Address, MinterAddress = Minter.Address, ContractData = code?.Invoke(uid) ?? VbtcTestContracts.VaultContractData(uid, Minter.Address, address),
-                SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX> { new() { FromAddress = "+", ToAddress = holder.Address, Amount = 0.1M } },
+                SCStateTreiTokenizationTXes = ledger,
             });
             if (watched)
                 BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = uid[..32], SmartContractUID = uid, DepositAddress = address, KeyUID = uid, Holders = new List<string> { Minter.Address }, MinSigners = 1, CreatedAtVfxHeight = madeAt });
@@ -663,6 +667,69 @@ namespace VerifiedXCore.Tests
             ToAddress = to.Address, TransactionType = TransactionType.VBTC_V2_TRANSFER,
             Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = vault, FromAddress = by.Address, ToAddress = to.Address, Amount = 0.01M }),
         }, by);
+
+        [Fact]
+        public async Task RestTurns_AWithdrawalHasItsOwnTurnOnTheSameVault()
+        {
+            await Start();
+            var (priorCheck, priorHeight) = (TransactionData.FullCheckingForTests, Globals.BitcoinAttestationHeight);
+            try
+            {
+                Globals.BitcoinAttestationHeight = Globals.ContractTextReadCountHeight = 1;
+                var (holder, from, to) = (Casters[0], Casters[1], Casters[2]);
+                var vault = Watched(holder, madeAt: Tip, otherHolder: from.Address);
+                var transfer = TransferFrom(holder, to, vault);
+                var withdrawal = Signed(new VfxTx
+                {
+                    ToAddress = from.Address, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault,
+                        BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = 0.01M, FeeRate = 10 }),
+                }, from);
+                foreach (var tx in new[] { transfer, withdrawal })
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.True(ok, why);
+                    tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                    Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out why), why);
+                }
+                var checks = new List<string>();
+                TransactionData.FullCheckingForTests = tx => checks.Add(tx.Hash);
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                    Assert.Equal(2, (await TransactionData.ProcessTxPool()).Count);
+                Assert.Equal(new[] { withdrawal.Hash, transfer.Hash }, checks);
+            }
+            finally { (TransactionData.FullCheckingForTests, Globals.BitcoinAttestationHeight) = (priorCheck, priorHeight); }
+        }
+
+        [Fact]
+        public async Task RestTurns_ASecondMintIsCheckedBeforeTheSecondWatchedTransfer()
+        {
+            await Start();
+            var (priorCheck, priorHeight) = (TransactionData.FullCheckingForTests, Globals.BitcoinAttestationHeight);
+            try
+            {
+                Globals.BitcoinAttestationHeight = Globals.ContractTextReadCountHeight = 1;
+                var checks = new List<TransactionType>();
+                foreach (var mint in new[] { false, false, true, true })
+                {
+                    var sender = NewKey();
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = sender.Address, Balance = 100M, Nonce = 0 });
+                    var uid = mint ? NewUid() : Watched(sender, madeAt: Tip);
+                    var tx = mint ? Mint(uid, Plain(uid, sender), sender) : TransferFrom(sender, Casters[1], uid);
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.True(ok, why);
+                    tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx);
+                    Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out why), why);
+                    Assert.Equal(mint, CandidateFacts.Of(tx).MayReadCode);
+                }
+                TransactionData.FullCheckingForTests = tx => checks.Add(tx.TransactionType);
+                using (ContractClock.ForBlock(TimeUtil.GetTime(), Tip + 1))
+                    Assert.Equal(4, (await TransactionData.ProcessTxPool()).Count);
+                Assert.Equal(new[] { TransactionType.NFT_MINT, TransactionType.VBTC_V2_TRANSFER,
+                    TransactionType.NFT_MINT, TransactionType.VBTC_V2_TRANSFER }, checks);
+            }
+            finally { (TransactionData.FullCheckingForTests, Globals.BitcoinAttestationHeight) = (priorCheck, priorHeight); }
+        }
 
         /// <summary>
         /// What a transfer names is known to be a vault without its code being read: a block of transfers from many vaults the chain watches,

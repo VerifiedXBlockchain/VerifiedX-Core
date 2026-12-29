@@ -866,6 +866,34 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The wallet brings its copy of a contract in line with the state, and while it reads the contract's code the block of the contract's last
+        /// change is taken back: what was noted for that block does not come back with the copy as it is written. Another block then changes the
+        /// contract at the same height, and the list goes by that one's code. The copy marked as published keeps no note either.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheMintedList_DoesNotGetBackWhatABlockTakenBackHadChanged_WithACopyWrittenMeanwhile(bool firstDynamic)
+        {
+            for (var i = 1; i <= 3; i++) Hold(i, false, false, null);
+            var uid = $"{3:x32}:1700000000";
+            var before = StateData.StateAppliedThrough;
+            OwnerWrites(3, Code(3, firstDynamic));
+            int[] With3(bool dynamic) => dynamic ? Down(2, 1) : Down(3, 1);
+            Assert.Equal(With3(firstDynamic), (await MintedPage(1)).Shown);
+            Assert.Equal(before + 1, Copy(uid).PhasesAskedAt);
+
+            Assert.True(await RunsOfCode(() => WalletContractCopyTests.BringInLine(Owner, uid), atTheFirst: () => StateData.NoteStateAppliedThrough(before)) > 0);
+            OwnerWrites(3, Code(3, !firstDynamic));
+            Assert.Equal(before + 1, SmartContractStateTrei.GetSmartContractHolding(uid)!.LastModifiedHeight);
+            Assert.Equal(With3(!firstDynamic), (await MintedPage(1)).Shown);
+
+            Assert.Equal(before + 1, Copy(uid).PhasesAskedAt);
+            SmartContractMain.SmartContractData.SetSmartContractIsPublished(uid);
+            Assert.Equal((true, null), (Copy(uid).IsPublished, Copy(uid).PhasesAskedAt));
+        }
+
+        /// <summary>
         /// A state that misses writes is marked for repair with no work on the wallet's copies before the mark, which a stop must find: their notes
         /// go with the wipe that every rebuild and restore begins with, also of a state marked at a start before the tip was loaded.
         /// </summary>
@@ -987,8 +1015,8 @@ namespace VerifiedXCore.Tests
             int[] SecondPage(bool withIt) => withIt ? Down(2, 1) : Down(2, 2);
             void AnHourPasses()
             {
-                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds;
-                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != null);
+                long? then = Utilities.TimeUtil.GetTime() - SmartContractMain.SmartContractData.PhasesHoldSeconds, forGood = SmartContractMain.SmartContractData.UntilItChanges;
+                SmartContractMain.SmartContractData.GetSCs().UpdateMany(x => new SmartContractMain { PhasesAskedTime = then }, x => x.PhasesAskedTime != forGood);
             }
 
             for (var i = 1; i <= all; i++) Hold(i, false, false, null);
@@ -1140,13 +1168,190 @@ namespace VerifiedXCore.Tests
             finally { (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight) = (budget, rule); }
         }
 
+        /// <summary>
+        /// Contracts sent to a wallet, whose copies keep no texts and whose code does not run, at any height or from one on: a list asks each whether
+        /// it is a vault once, and then runs the code of the nine it shows, for an hour. Then it asks again.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CopiesThatKeepNoTexts_WhoseCodeFails_AreAskedOnceInAWhile(bool fromAHeightOn)
+        {
+            using var _ = new NoTextsKept();
+            string Runs(int number) => VbtcTestContracts.BuildContractData($"{number:x32}:1700000000", "xSender", null);
+            string Fails(int number) => NEW29_ContractCodeTests.Body(fromAHeightOn
+                ? HandedTheHeight(number, false, "if(evoBlock > 499)\n{\nvar fails = 1 / (evoBlock - evoBlock)\n}\n")
+                : "var zero = 0\nvar fails = 1 / zero\n" + NEW29_ContractCodeTests.Source(Runs(number)));
+            var uids = Enumerable.Range(1, 30).Select(i => Sent(i, Fails(i), copyOf: Runs(i))).ToList();
+            Assert.Null(LedgerIntegrityRules.NotTimelessBecause(Fails(1)));
+            async Task<int> RunsToList()
+            {
+                JObject? answer = null;
+                var runs = await RunsOfCode(async () => answer = await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"));
+                Assert.Equal(30, (int)answer!["Count"]!);
+                Assert.Equal(Enumerable.Reverse(uids).Take(9), answer["Results"]!.Select(r => (string)r["SmartContractUID"]!));
+                Assert.All(answer["Results"]!, r => Assert.Equal("Unreadable contract", (string)r["Name"]!));
+                return runs;
+            }
+
+            Assert.True(await RunsToList() >= 30 + 9);
+            Assert.Equal(9, await RunsToList());
+            Globals.LastBlock = new Block { Height = 501 };
+            Assert.Equal(9, await RunsToList());
+            AnHourPassesForTheVaultNotes();
+            Assert.True(await RunsToList() >= 30 + 9);
+            Assert.Equal(9, await RunsToList());
+        }
+
+        /// <summary>
+        /// An earlier build noted for good that a V1 vault is none, and that an ordinary contract evolves by itself, and said nowhere how long that
+        /// holds. Such a note does not hold: the code is asked once more, and both lists are right again.
+        /// </summary>
+        [Fact]
+        public async Task WhatAnEarlierBuildNotedForGood_IsAskedOnceMore()
+        {
+            using var _ = new NoTextsKept();
+            void NotedBefore(string uid, string notedAt, string time, string answer, bool says)
+            {
+                var copies = DbContext.DB_Assets.GetCollection(DbContext.RSRV_ASSETS);
+                var copy = copies.FindAll().Single(c => c["SmartContractUID"] == uid);
+                (copy[notedAt], copy[answer]) = (SmartContractStateTrei.GetSmartContractHolding(uid)!.LastModifiedHeight, says);
+                copy.Remove(time);
+                Assert.True(copies.Update(copy));
+            }
+
+            var vault = Sent(2, CodeOf("V1"));
+            NotedBefore(vault, "VaultAskedAt", "VaultAskedTime", "OfAVault", false);
+            async Task<int> Listed() => (int)(await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"))["Count"]!;
+            Assert.Equal(0, await Listed());
+            Assert.True(Copy(vault).OfAVault);
+            Assert.Equal(0, await RunsOfCode(Listed));
+
+            for (var i = 11; i <= 13; i++) Hold(i, false, false, null);
+            for (var i = 11; i <= 13; i++) NotedBefore($"{i:x32}:1700000000", "PhasesAskedAt", "PhasesAskedTime", "EvolvesByItself", i == 12);
+            Assert.Equal((3 + 3, 3, Down(13, 11)), await MintedPage(1), PageEquality);
+            Assert.Equal((3, 3, Down(13, 11)), await MintedPage(1), PageEquality);
+        }
+
+        /// <summary>
+        /// The code of a V1 vault takes more to read than one read may while it is handed one height, and less at the next: that it is no vault's is
+        /// not kept for good, and the vault leaves the NFT list again.
+        /// </summary>
+        [Fact]
+        public async Task AV1VaultWhoseCodeALimitStoppedAtOneHeight_LeavesTheNftListAgain()
+        {
+            using var _ = new NoTextsKept();
+            var heavy = "if(evoBlock == 500)\n{\nvar long = \"x\"\n" + string.Concat(Enumerable.Repeat("long = long + long\n", 21)) + string.Concat(Enumerable.Repeat("long = long + \"\"\n", 14)) + "}\n";
+            Sent(7, NEW29_ContractCodeTests.Body(HandedTheHeight(7, true, heavy)), copyOf: VbtcTestContracts.BuildContractData($"{7:x32}:1700000000", "xSender", null));
+            async Task<int> Listed() => (int)(await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"))["Count"]!;
+
+            Assert.Equal(1, await Listed());
+            Globals.LastBlock = new Block { Height = 501 };
+            AnHourPassesForTheVaultNotes();
+            Assert.Equal(0, await Listed());
+        }
+
+        /// <summary>
+        /// This node has no memory to tell whether the code of a V1 vault goes by the clock: that says nothing of the contract, and the next list
+        /// asks again.
+        /// </summary>
+        [Fact]
+        public async Task AV1VaultWhoseCodeThisNodeHadNoMemoryToJudge_IsAskedAgain()
+        {
+            using var _ = new NoTextsKept();
+            var v1 = CodeOf("V1");
+            Sent(2, v1);
+            async Task<int> Listed() => (int)(await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"))["Count"]!;
+            Assert.Equal(0, await Listed()); // the V2 check's answer is kept from now on, by the code
+
+            OwnerWrites(2, v1);
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
+            var faults = 0;
+            LedgerIntegrityRules.ParseFactsForTests = code => { if (code == v1) { faults++; throw new OutOfMemoryException(); } };
+            try { await Listed(); }
+            finally { LedgerIntegrityRules.ParseFactsForTests = null; }
+            Assert.True(faults > 0);
+            Assert.Equal(0, await Listed());
+        }
+
+        /// <summary>
+        /// The tip falls to below Globals.PathAuditRulesHeight, as in a rollback, between a list's look at the rule and its check of a contract that
+        /// is a vault's by the older rule only: that answer is not noted, and once the chain is past the height again the list has the contract.
+        /// </summary>
+        [Theory]
+        [InlineData("vault")]
+        [InlineData("V1")]
+        public async Task ACopyThatKeepsNoTexts_NotesNoAnswerOfTheOlderRule_WhereTheTipFallsMeanwhile(string kind)
+        {
+            using var _ = new NoTextsKept();
+            Globals.PathAuditRulesHeight = 501;
+            var uid = Sent(2, NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(CodeOf(kind)) + "\nfunction Later() : bool\n{\nreturn dateProc(\"1\")\n}\n"));
+            async Task<int> Listed() => (int)(await List("/scapi/SCV1/GetAllSmartContracts/1/false/false"))["Count"]!;
+
+            SmartContractStateTrei.HeaderReadForTests = read => { if (read == uid) Globals.LastBlock = new Block { Height = 499 }; };
+            try { Assert.Equal(0, await Listed()); }
+            finally { SmartContractStateTrei.HeaderReadForTests = null; }
+            Assert.Equal(499, Globals.LastBlock.Height);
+
+            Globals.LastBlock = new Block { Height = 500 };
+            Assert.Equal(1, await Listed());
+        }
+
+        /// <summary>
+        /// Until disposed the tip is block 500, every copy of a contract sent here keeps no texts, and code is judged by the rules of
+        /// Globals.PathAuditRulesHeight.
+        /// </summary>
+        private sealed class NoTextsKept : IDisposable
+        {
+            private readonly (long, long, Block) _prior = (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight, Globals.LastBlock);
+            public NoTextsKept()
+            {
+                (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight, Globals.LastBlock) = (1, 0, new Block { Height = 500 });
+                StateData.NoteStateAppliedThrough(StateWriteContext.StampHeight); // what a test stores is stamped with this block
+            }
+            public void Dispose() => (SmartContractMain.SmartContractData.ReceivedCopiesBudgetBytes, Globals.PathAuditRulesHeight, Globals.LastBlock) = _prior;
+        }
+
+        private static void AnHourPassesForTheVaultNotes()
+        {
+            var copies = DbContext.DB_Assets.GetCollection(DbContext.RSRV_ASSETS);
+            foreach (var copy in copies.FindAll().Where(c => c["VaultAskedTime"].IsInt64 && c["VaultAskedTime"].AsInt64 != SmartContractMain.SmartContractData.UntilItChanges).ToList())
+            {
+                copy["VaultAskedTime"] = copy["VaultAskedTime"].AsInt64 - SmartContractMain.SmartContractData.PhasesHoldSeconds;
+                copies.Update(copy);
+            }
+        }
+
+        /// <summary>
+        /// The code of a contract that is handed the chain's height (evoBlock), with <paramref name="atTheHeight"/> run first as it is: an ordinary
+        /// contract's or a V1 vault's. Without the conversions the node writes, which are not timeless.
+        /// </summary>
+        private static string HandedTheHeight(int number, bool v1, string atTheHeight)
+        {
+            var features = Phases(true);
+            if (v1)
+                features.Add(new SmartContractFeatures
+                {
+                    FeatureName = FeatureName.Tokenization,
+                    FeatureFeatures = JObject.FromObject(new TokenizationFeature { AssetName = "vBTC", AssetTicker = "vBTC", DepositAddress = "tb1qfixture", PublicKeyProofs = "[]", ImageBase = "default" }),
+                });
+            var source = NEW29_ContractCodeTests.Source(VbtcTestContracts.BuildContractData($"{number:x32}:1700000000", "xSender", features));
+            var at = source.IndexOf('{', source.IndexOf("function DynamicEvolve(evoDate : int, evoBlock : int) : int", StringComparison.Ordinal)) + 1;
+            source = Regex.Replace(Regex.Replace(source.Insert(at, "\n" + atTheHeight), @"\bstring\(\w+\)", "\"0\""), @"\bint\(\w+\)", "0");
+            Assert.Null(LedgerIntegrityRules.NotTimelessBecause(NEW29_ContractCodeTests.Body(source)));
+            return source;
+        }
+
         private static SmartContractMain Copy(string uid) => SmartContractMain.SmartContractData.GetSCs().FindOne(x => x.SmartContractUID == uid);
 
-        /// <summary>A contract sent to the wallet, whose copy keeps no texts (ReceivedCopiesBudgetBytes is down).</summary>
-        private static string Sent(int number, string body, bool withFeatures = true)
+        /// <summary>
+        /// A contract sent to the wallet, whose copy keeps no texts (ReceivedCopiesBudgetBytes is down), read from <paramref name="copyOf"/> where its own
+        /// code does not run now.
+        /// </summary>
+        private static string Sent(int number, string body, bool withFeatures = true, string? copyOf = null)
         {
             var uid = $"{number:x32}:1700000000";
-            var copy = SmartContractMain.GenerateSmartContractInMemory(body);
+            var copy = SmartContractMain.GenerateSmartContractInMemory(copyOf ?? body);
             if (!withFeatures) copy.Features = new();
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, ContractData = body, MinterAddress = "xSender", OwnerAddress = Owner });
             Assert.NotNull(SmartContractMain.SmartContractData.SaveReadCopy(copy, uid, body));

@@ -102,6 +102,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                    ?? new List<string>();
         }
 
+        /// <summary>
+        /// Those of a key's holders that a list kept in memory names, for whoever asks it for an address. The key's row holds every name the
+        /// vault's code gave, however many and however long: a name longer than an address can be is left out, and of more names than any
+        /// key ceremony has every one that is no address. Nobody asks for those, so it answers as the row does.
+        /// </summary>
+        internal static IEnumerable<string> HoldersToKeep(IReadOnlyCollection<string> holders)
+        {
+            var asACeremonyHas = holders.Count <= FrostDkgAttestation.MaxParticipants;
+            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || AddressValidateUtility.IsAddressAmongNames(h)));
+        }
+
         /// <summary>How many of a key's holders sign together.</summary>
         public static int MinSigners(VaultDepositScriptRow key)
         {
@@ -661,6 +672,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             internal readonly record struct ListingRange(long First, long End, bool Open);
 
+            /// <summary>Per address, when a key lists it, of the names <see cref="HoldersToKeep"/> gives.</summary>
             internal Dictionary<string, ListingRange[]> Listing { get; private init; } = new(StringComparer.Ordinal);
 
             // A first key can take its holders from a contract which changes independently of the
@@ -856,13 +868,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
                     if (key.Holders is not { Count: > 0 })
                     {
-                        fromContract.Add((key, span));
+                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
                         continue;
                     }
                     var start = holders.Count;
-                    foreach (var holder in key.Holders)
+                    foreach (var holder in HoldersToKeep(key.Holders))
                     {
-                        if (holder == null) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         holders.Add(spans);
                     }

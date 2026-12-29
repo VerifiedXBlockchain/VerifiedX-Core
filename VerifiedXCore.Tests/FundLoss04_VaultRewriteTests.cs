@@ -382,11 +382,22 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// An operator resolving an ambiguous share is told which carrier is the vault, and the bind takes only that one: the
         /// carrier whose key-ceremony proof checks out for it, or, when none does, the one created first. A copy of the key,
-        /// made before or after the vault, carrying the vault's own proof or a proof it signed itself, is refused.
+        /// made before or after the vault, carrying the vault's own proof or a proof it signed itself, is refused. The vault's signatures count
+        /// however long they are written (<paramref name="ones"/>: leading "1"s of a key, which add nothing to it), so long that a node keeps the
+        /// proof in short.
         /// </summary>
-        [Fact]
-        public void AnAmbiguousShare_BindsOnlyToTheAttestedCarrier_OrWithNoneAttestedToTheFirstCreated()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(8_000)]
+        public void AnAmbiguousShare_BindsOnlyToTheAttestedCarrier_OrWithNoneAttestedToTheFirstCreated(int ones)
         {
+            string Written(string text)
+            {
+                if (ones == 0) return text;
+                var proof = FrostDkgAttestation.ParseProof(text)!;
+                proof.Attestations.ForEach(a => a.Signature = a.Signature.Replace(".", "." + new string('1', ones)));
+                return FrostDkgAttestation.Encode(proof);
+            }
             var priorSynced = Globals.IsChainSynced;
             FrostKeyShareBinding.ResetForTests();
             try
@@ -399,8 +410,10 @@ namespace VerifiedXCore.Tests
                 // validators. Then the vault, attested by the validators, and a copy carrying the vault's proof.
                 var earlyCopy = Carrier(key, validators);
                 var selfSigned = Carrier(key, strangers, proof: uid => CeremonyProof(uid, key, strangers));
-                var vault = Carrier(key, validators, proof: uid => CeremonyProof(uid, key, validators));
-                var vaultProof = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(vault)!.Feature.DKGProof;
+                var vault = Carrier(key, validators, proof: uid => Written(CeremonyProof(uid, key, validators)));
+                var onChain = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(vault)!;
+                Assert.Equal(ones > 0, onChain.ProofInShort);
+                var vaultProof = VerifiedXCore.Bitcoin.Services.VBTCChainView.ProofOnChain(onChain);
                 var proofCopy = Carrier(key, validators, proof: _ => vaultProof);
                 Assert.True(FrostDkgGuard.ContractHasAttestedDkgProof(selfSigned));   // its proof has the attested form...
                 var share = Share(Guid.NewGuid().ToString(), key.GroupKey);

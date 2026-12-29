@@ -248,12 +248,14 @@ namespace VerifiedXCore.Tests
 
                 var (ok, why) = await TransactionValidatorService.VerifyTX(booking);
                 Assert.False(ok);
+                Assert.NotNull(new ProposalPrecheck(Tip + 1).DeadReason(booking));
                 Assert.StartsWith(SameBlockDebitGuard.MinimumPositionPrefix, why);
                 Assert.StartsWith(SameBlockDebitGuard.MinimumPositionPrefix, SameBlockDebitGuard.TryRegister(booking, new SameBlockDebitGuard.State { BlockHeight = Tip + 1 }).Reason);
 
                 // Holding enough that nothing or the minimum is left, it is admitted.
                 await Mine(Transfer(vault, 0.00005M));
                 Assert.True((await TransactionValidatorService.VerifyTX(booking)).Item1);
+                Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(booking));
             }
             finally
             {
