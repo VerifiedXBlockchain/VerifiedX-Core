@@ -381,7 +381,13 @@ namespace VerifiedXCore.Bitcoin.Services
                     result.Message = "A state rebuild or snapshot restore is running; rebuild the withdrawal store after it.";
                     return result;
                 }
-                await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+                // An exit takes this lock for good and then waits for this unit to leave: the wait for it gives way.
+                while (!await VerifiedXCore.Services.BlockValidatorService.ValidateBlockSemaphore.WaitAsync(250))
+                    if (VerifiedXCore.Services.NodeShutdown.Stopping || DbBackgroundWork.CloseRequested)
+                    {
+                        result.Message = "The stores are closing; nothing was changed.";
+                        return result;
+                    }
                 holdingBlocks = true;
                 using var room = StoreRoom.ForABlock();
                 if (StateBeingRewritten())
@@ -417,7 +423,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");
                         return result;
                     }
-                    if (DbBackgroundWork.CloseRequested)
+                    if (VerifiedXCore.Services.NodeShutdown.Stopping || DbBackgroundWork.CloseRequested)
                     {
                         result.Message = $"Stopped at height {block.Height}: the stores are closing. The store stays unfinished and is rebuilt again.";
                         ErrorLogUtility.LogError(result.Message, "VBTCWithdrawalStoreRebuildService.RebuildFromChainAsync()");

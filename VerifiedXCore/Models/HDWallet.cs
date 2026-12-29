@@ -30,6 +30,10 @@ namespace VerifiedXCore.Models
             {
                 if (Globals.IsWalletEncrypted)
                     return (false, EncryptedWalletRefusal);
+                // The word-count prompt may have been open when the stores started closing.
+                using var save = DbBackgroundWork.Enter();
+                if (!save.Entered)
+                    return (false, "The node is closing. No HD wallet was created.");
                 var hd = GetHDWalletData();
                 var hdwExist = GetHDWallet();
                 if(hdwExist != null)
@@ -54,7 +58,8 @@ namespace VerifiedXCore.Models
                     WalletSeed = myMnemonicSeed
                 };
 
-                hd.InsertSafe(hdw);
+                if (hd.InsertSafe(hdw) is null)
+                    return (false, "The HD wallet could not be saved.");
 
                 return (true,myMnemonic);
             }
