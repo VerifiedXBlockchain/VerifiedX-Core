@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
     /// class: made of just the length asked for, and kept, it was too short for the next longer text, which was neither written nor read.
     /// And whatever its engine throws at a read or a write is a fault of this node, of any type, unless it refuses what is to be written.
     /// </summary>
-    public class StoreBufferPoolTests : MembershipChainTestBase
+    public partial class StoreBufferPoolTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;

@@ -96,10 +96,11 @@ namespace VerifiedXCore.Tests
             return uid;
         }
 
-        private static string StoredVault(string owner, string? holder = null, string? groupKey = null, string? deposit = null)
+        private static string StoredVault(string owner, string? holder = null, string? groupKey = null, string? deposit = null, bool repeatNames = false)
         {
             var uid = NewUid();
-            return Stored(VbtcTestContracts.VaultContractData(uid, owner, deposit ?? "bc1q" + uid[..32].PadLeft(38, '4'), groupKey ?? "02" + uid[..32] + uid[..32]), uid, owner, holder);
+            return Stored(VbtcTestContracts.VaultContractData(uid, owner, deposit ?? "bc1q" + uid[..32].PadLeft(38, '4'), groupKey ?? "02" + uid[..32] + uid[..32],
+                snapshot: repeatNames ? Enumerable.Repeat(owner, FrostDkgAttestation.MaxParticipants + 1) : null), uid, owner, holder);
         }
 
         /// <summary>Contracts that read as no vault without being run, last changed at <paramref name="height"/>.</summary>
@@ -568,13 +569,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>What an address holds is counted in full however much code is unread: only what a vault's code alone tells waits for it.</summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task TheBalancesOfWatchedVaults_WaitForNoCode(bool frozenUnlessRead)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task TheBalancesOfWatchedVaults_WaitForNoCode(bool frozenUnlessRead, bool repeatNames)
         {
             await Start();
             var (owner, holder) = (Casters[0].Address, Casters[1].Address);
-            var vaults = Enumerable.Range(0, 20).Select(_ => { var uid = StoredVault(owner, holder); Watched(uid); return uid; }).ToList();
+            var vaults = Enumerable.Range(0, 20).Select(_ => { var uid = StoredVault(owner, holder, repeatNames: repeatNames); Watched(uid); return uid; }).ToList();
             if (frozenUnlessRead) FrozenUnlessTheirCodeReads();
             JObject balances;
             var asks = 0;

@@ -424,8 +424,16 @@ namespace VerifiedXCore.Services
 
         private const string AcceptedFinalCollection = "rsrv_finality_accepted";
         private static readonly object AcceptedLock = new();
+        /// <summary>When <see cref="NoteFinal"/> first found the mark damaged, by this node's clock or its tip, whichever is later; null while the mark can be read.</summary>
+        private static long? _markFoundDamaged;
 
-        /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
+        /// <summary>
+        /// Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.
+        /// A damaged mark is written anew once a checkpoint is final that was made after the damage was found. What the mark held is
+        /// lost, but it was accepted before then: no block is taken that is stamped more than
+        /// BlockValidatorService.FutureBlockAllowanceSeconds past the clock, or before the block below it, so that checkpoint is higher.
+        /// An older one says nothing: the state may have been restored from before what the mark held.
+        /// </summary>
         internal static void NoteFinal(long height, string hash)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
@@ -436,9 +444,16 @@ namespace VerifiedXCore.Services
                 var chainId = ConsensusMessageFormatter.ChainIdAt(height);
                 lock (AcceptedLock)
                 {
-                    var row = col.FindById(1);
+                    AcceptedFinalRow? row = null;
+                    try { row = col.FindById(1); _markFoundDamaged = null; }
+                    catch (Exception ex) when (StateData.IsRowUnreadable(ex))
+                    {
+                        _markFoundDamaged ??= Math.Max(TimeUtil.GetTime(), Globals.LastBlock?.Timestamp ?? 0);
+                        if (!(BlockchainData.StoredBlockTimeAt(height) > _markFoundDamaged + BlockValidatorService.FutureBlockAllowanceSeconds)) throw;
+                    }
                     if (row != null && row.ChainId == chainId && row.Height >= height) return;
                     col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                    _markFoundDamaged = null;
                 }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }

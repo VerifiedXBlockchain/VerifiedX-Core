@@ -16,5 +16,8 @@
         /// once room is freed, so it is tried again later rather than parked.
         /// </summary>
         public bool NoRoom { get; set; }
+
+        /// <summary>With <see cref="NoRoom"/>: the length of a file there was no room for, as far as it is known (0: not even for an empty one).</summary>
+        public long RoomNeeded { get; set; }
     }
 }

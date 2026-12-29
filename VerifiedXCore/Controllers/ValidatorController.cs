@@ -1817,8 +1817,14 @@ namespace VerifiedXCore.Controllers
         /// <summary>The collector of a rung asks for this validator's signature on it. For a later rung it signs its request (<paramref name="asked"/>), and nobody else is given one; the answer names the rule that refused.</summary>
         [HttpGet]
         [Route("GetElectionSignature/{height}/{rung}")]
-        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null, [FromQuery] string? asked = null) =>
-            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced, asked)));
+        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null, [FromQuery] string? asked = null, [FromQuery] string? round = null) =>
+            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced, asked, round)));
+
+        /// <summary>As above, for a request that shows the electors' reports, by which this validator signs a rung that passes over members it did not find down itself.</summary>
+        [HttpPost]
+        [Route("GetElectionSignature/{height}/{rung}")]
+        public ActionResult<string> GetElectionSignatureByReports(long height, int rung, [FromBody] VreeSignatureRequest? request) =>
+            request?.Replaced == null ? BadRequest() : Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, string.Join(",", request.Replaced), request.Asked, shown: request)));
 
         /// <summary>An elector that collects the end of the committee's term asks for this validator's signature. A read: what it signs is the same for every asker.</summary>
         [HttpGet]
@@ -2077,7 +2083,7 @@ namespace VerifiedXCore.Controllers
                         ? $"Successfully recovered {recoveredCount} FROST key package(s) from peers"
                         : "No FROST key backup was recovered from any peer")
                         + (recovery.Unconfirmed.Count > 0
-                            ? $". {recovery.Unconfirmed.Count} could not be checked and were not restored: their vault is not on chain, or too few of the key's other holders answered. The peers keep them; run this again later."
+                            ? $". {recovery.Unconfirmed.Count} could not be checked or saved and were not restored: their vault is not on chain, too few of the key's other holders answered, or this node's key store did not take them (see the error log). The peers keep them; run this again later."
                             : "")
                 }));
             }
