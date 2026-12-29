@@ -52,8 +52,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        [Fact]
-        public async Task PinReaders_ABookingAndVaultViewBesideAnApplyUseTheirOwnAnswers()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PinReaders_ABookingAndVaultViewBesideAnApplyUseTheirOwnAnswers(bool withWithdrawal)
         {
             var prior = SettingsNow();
             var limits = BudgetHeights();
@@ -82,12 +84,13 @@ namespace VerifiedXCore.Tests
                 Assert.Null(BtcPaymentBooking.Refusal(booking!, height, out var first));
                 var share = first!.Draft.ShortfallShareSats;
                 var shortfall = BtcWithdrawals.ShortfallSatsOf(uid, height);
-                var next = Request(uid, 18_000, 3);
+                // Alone, only the booking can fill the table. With another request, the block also spends pin work.
+                var transactions = withWithdrawal ? new[] { tx, Request(uid, 18_000, 3) } : new[] { tx };
                 await BeginRecording();
-                await ValidThenApply(height, tx, next);
+                await ValidThenApply(height, transactions);
                 var expected = BtcWithdrawals.PinTablesForTests;
                 Assert.Equal(1, expected.Awaited);
-                Assert.True(expected.Used > 0);
+                if (withWithdrawal) Assert.True(expected.Used > 0);
                 var blocks = RecordedBlocks!;
                 RecordedBlocks = null;
 
