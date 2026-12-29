@@ -160,6 +160,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { "waiting" }, Pooled());
         }
 
+        /// <summary>
+        /// Those with no arrival noted, this node's own and those a restart found in the pool, go by the order they were put in it, also where
+        /// kinds with as much waiting are compared.
+        /// </summary>
+        [Fact]
+        public void OfKindsWithAsMuchWaiting_TheLatestPutInThePoolIsEvictedFirst_AlsoWithNoArrivalNoted()
+        {
+            foreach (var type in new[] { TransactionType.NFT_TX, TransactionType.SC_TX, TransactionType.FTKN_TX, TransactionType.ADNR })
+                TransactionData.GetPool().Insert(new Transaction { Hash = type.ToString(), FromAddress = "x", ToAddress = "y", Amount = 0M, Fee = 1M, Timestamp = 1, TransactionType = type, TransactionRating = TransactionRating.C });
+
+            Assert.Equal(new[] { "ADNR", "FTKN_TX", "SC_TX" }, MempoolEvictionUtility.EvictLowestPriority(targetCount: 1));
+            Assert.Equal(new[] { "NFT_TX" }, Pooled());
+        }
+
         [Fact]
         public void AnAdmittedTransaction_IsInsertedAndCountedTogether_ARefusedOneNeither()
         {

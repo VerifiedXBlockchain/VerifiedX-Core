@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
             var n = ++_made;
             var tx = new Transaction
             {
-                Hash = $"t{n}", FromAddress = from, ToAddress = "xTo", TransactionType = type, TransactionRating = rating,
+                Id = new LiteDB.ObjectId(n, 0, 0, 0), Hash = $"t{n}", FromAddress = from, ToAddress = "xTo", TransactionType = type, TransactionRating = rating,
                 Data = function == null ? null : JsonConvert.SerializeObject(new { Function = function, Hash = $"p{n}" }),
             };
             return MempoolParts.RowOf(tx, bytes, Start.AddSeconds(at ?? n), places);
@@ -180,8 +180,8 @@ namespace VerifiedXCore.Tests
                     pool.RemoveAll(x => gone.Contains(x.Tx.Hash));
                     if (goes == null) continue;
                     entered++;
-                    // One in eight is the node's own: it counts as earlier than those of others, and as later than the node's own before it.
-                    var asks = Row(types[asked % types.Length], $"x{asked % 7}", (TransactionRating)(1 + asked % 3), 1 + asked % 41, at: random.Next(8) != 0 ? 1_000 + i : i);
+                    // One in eight is the node's own, which has no arrival noted: it counts as earlier than those of others, and as later than the node's own put in before it.
+                    var asks = Row(types[asked % types.Length], $"x{asked % 7}", (TransactionRating)(1 + asked % 3), 1 + asked % 41, at: random.Next(8) != 0 ? 1_000 + i : 0);
                     followed.Enter(asks);
                     pool.Add(asks);
                 }

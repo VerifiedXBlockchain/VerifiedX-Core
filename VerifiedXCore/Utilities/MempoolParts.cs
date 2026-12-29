@@ -301,7 +301,7 @@ namespace VerifiedXCore.Utilities
                     var row = rows[at];
                     var leaves = row.Leaves[of] + (asks != null && row.Kind == asks.Kind && WithinKind(row, asks, of) < 0 ? asks.Takes[of] : 0);
                     if (first.Row == null || row.Rating > first.Row.Rating
-                        || row.Rating == first.Row.Rating && (leaves > first.Leaves || leaves == first.Leaves && row.ArrivedAt > first.Row.ArrivedAt))
+                        || row.Rating == first.Row.Rating && (leaves > first.Leaves || leaves == first.Leaves && Came(row, first.Row) > 0))
                         first = (row, leaves);
                 }
                 return first.Row;
