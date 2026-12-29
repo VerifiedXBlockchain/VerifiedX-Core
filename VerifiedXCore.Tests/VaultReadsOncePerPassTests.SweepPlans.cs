@@ -39,18 +39,20 @@ namespace VerifiedXCore.Tests
             }
             var keys = BtcAttestStore.ScriptRowsForVault(vault);
             var rate = BtcWithdrawals.SweepRateAt(height);
-            var expected = new Dictionary<string, (string Script, string Txid)>();
+            var expected = new Dictionary<string, (string Script, BtcCanonicalTx Tx)>();
             var next = new Dictionary<int, int>();
             foreach (var key in keys.SkipLast(1))
             {
                 var tx = BtcCanonicalWithdrawal.BuildSweep(key, keys[^1], rate, height, out _, out _);
                 if (tx == null) continue;
                 var n = next.GetValueOrDefault(key.Generation);
-                expected.Add($"sweep:{vault}|g{key.Generation}@{height}#{n}", (key.ScriptHex, tx.Txid));
+                expected.Add($"sweep:{vault}|g{key.Generation}@{height}#{n}", (key.ScriptHex, tx));
                 next[key.Generation] = n + 1;
             }
             Assert.Equal(new[] { OutputKey(1), OutputKey(41), OutputKey(40) }, expected.Values.Select(p => p.Script));
 
+            var candidates = BtcAttestStore.SweepKeys(vault, keys[^1].ScriptHex, System.Array.Empty<string>(), null);
+            Assert.Equal(new[] { OutputKey(1), OutputKey(22), OutputKey(41), OutputKey(40) }, candidates.Select(k => k.ScriptHex));
             using var counts = CountedAttestStore.Install();
             var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests;
             BtcWithdrawals.PlanSweeps(vault, height);
@@ -63,7 +65,13 @@ namespace VerifiedXCore.Tests
             var sweeps = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Where(r => r.IsSweep).ToList();
             Assert.Equal(expected.Count, sweeps.Count);
             foreach (var row in sweeps)
-                Assert.Equal(expected[row.Ref], (row.SweepFromScriptHex, Assert.Single(row.Pins).Txid));
+            {
+                var (script, tx) = expected[row.Ref];
+                var pin = Assert.Single(row.Pins);
+                Assert.Equal(script, row.SweepFromScriptHex);
+                Assert.Equal(tx.Txid, pin.Txid);
+                Assert.Equal(tx.Inputs, pin.Inputs);
+            }
         }
     }
 }
