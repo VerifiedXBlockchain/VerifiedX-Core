@@ -50,7 +50,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 endorsement = new Endorsement { Epoch = epoch.Value<long>(), ReportHash = hash.Value<string>()!, Signature = signature.Value<string>()! };
                 return true;
             }
-            catch { return false; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return false; }
         }
 
         /// <summary>
