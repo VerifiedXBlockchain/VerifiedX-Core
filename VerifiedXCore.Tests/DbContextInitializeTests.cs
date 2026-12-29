@@ -45,6 +45,21 @@ namespace VerifiedXCore.Tests
                 .Where(p => p.PropertyType == typeof(LiteDatabase))
                 .ToArray();
 
+        [Theory]
+        [InlineData(DbContext.RSRV_DB_VBTC)]
+        [InlineData(DbContext.RSRV_DB_SNAPSHOT)]
+        public void AnInvalidFreeListNamesTheStoreAndPreservesItsFiles(string file)
+        {
+            var path = Path.Combine(_tempRoot, file);
+            Assert.Null(DbContext.FreePageWarning(path, -1));
+            Assert.Null(DbContext.FreePageWarning(path, 1));
+            var warning = DbContext.FreePageWarning(path, 0);
+            Assert.Contains(file, warning);
+            Assert.DoesNotContain(_tempRoot, warning);
+            Assert.Contains("Do not delete", warning);
+            Assert.Contains("recovery", warning);
+        }
+
         [Fact]
         [Trait("Category", "CodeRules")]
         public void Initialize_OpensEveryDeclaredDatabase()
