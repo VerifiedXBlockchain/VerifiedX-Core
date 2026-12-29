@@ -41,6 +41,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Signing records from here on are under exact spellings only (older ones may hide an overwritten one):
                     // stamped before the server takes a request.
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.EnsureExactSpellingSince();
+                    // And what was signed on a chain an earlier version left is marked: here, so that no signing has to wait for it; one that finds it undone does it.
+                    try { SignedRequestCarry.NoteSignedBeforeMarks(); }
+                    catch (Exception ex) { VerifiedXCore.Utilities.LogUtility.Log($"The signing records from before a rewind marked them are looked through later: {ex.Message}", "FrostServer.Start()"); }
                     // So are the starts used before known again, and the places kept for creations that paid taken again, before anybody else's start is.
                     RestoreKeyCeremonyStarts(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     _ = builder.RunConsoleAsync();

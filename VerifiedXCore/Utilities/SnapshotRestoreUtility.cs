@@ -31,6 +31,7 @@ namespace VerifiedXCore.Utilities
         public static bool StateDestroyedByFailedRestore => _stateDestroyed;
 
         internal static void ClearStateDestroyed() => _stateDestroyed = false;
+        internal static void SetStateDestroyedForTests() => _stateDestroyed = true;
 
         /// <summary>Recorded as the state status's failure reason, so the stop outlives a restart.</summary>
         public const string StateDestroyedReason = "Snapshot restore failed after wiping the state";

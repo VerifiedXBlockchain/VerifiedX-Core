@@ -1388,8 +1388,8 @@ namespace VerifiedXCore.Services
         /// against the record: a stall the blocks read short may have been stamped short, and a node cannot tell an honestly
         /// short gap from one stamped so. Block times still give the rungs a stall opened (<paramref name="openRung"/>), which
         /// never read past what the chain stood, but a text kept on an undecided reading alone holds no room of its own in the
-        /// evidence watcher's store: it is kept in its elector's share, and in a full store gives way first to texts of electors
-        /// holding fewer. A node with its own arrival times reads as it did.</para>
+        /// evidence watcher's store: it is kept in its elector's share of the undecided texts, apart from the decided ones. A
+        /// node with its own arrival times reads as it did.</para>
         /// <para>Not refused: a record this node holds or its own block at E carries, and rung 0 of a rotation, which opens
         /// at the lapse with no stall. Refused: a record above the next block (this node does not hold the block its stall is
         /// at), and one whose blocks this node does not hold (it cannot be judged here, as <see cref="OwnChainCarries"/> cannot).</para>
