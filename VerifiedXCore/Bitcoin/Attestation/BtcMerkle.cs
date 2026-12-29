@@ -276,9 +276,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!string.Equals(strippedHex, strippedHex.ToLowerInvariant(), StringComparison.Ordinal)) return "the transaction is not lowercase hex";
             if (strippedHex.Length / 2 > MaxTxBytes) return $"the transaction is larger than {MaxTxBytes} bytes";
 
+            // Whatever fails below is the transaction's fault, but for a lack of this node's own memory, which is noted: a report
+            // refused for it as it is applied would be left out here alone (StateData.IsOutOfMemory).
             byte[] bytes;
             try { bytes = Convert.FromHexString(strippedHex); }
-            catch { return "the transaction is not valid hex"; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return "the transaction is not valid hex"; }
             // No transaction is refused for its size being that of an inner node (64 bytes) or less. What stops an
             // inner node being passed off as a transaction, or a made-up transaction being hung below a real 64-byte
             // one, is the depth: every proof of a block has exactly as many levels as its coinbase's, and bytes that
@@ -289,10 +291,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             Transaction parsed;
             try { parsed = Transaction.Load(bytes, Net); }
-            catch (Exception ex) { return $"the transaction does not parse: {ex.Message}"; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return $"the transaction does not parse: {ex.Message}"; }
             byte[] again;
             try { again = parsed.WithOptions(TransactionOptions.None).ToBytes(); }
-            catch (Exception ex) { return $"the transaction does not serialize: {ex.Message}"; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return $"the transaction does not serialize: {ex.Message}"; }
             if (!again.AsSpan().SequenceEqual(bytes))
                 return "the transaction is not in its canonical serialization without witness data";
             if (parsed.Inputs.Count == 0 || parsed.Outputs.Count == 0) return "the transaction has no inputs or no outputs";

@@ -45,7 +45,9 @@ namespace VerifiedXCore.Tests
         [InlineData("calls")]
         public Task ASendersNextTransactionAfterABlock_ReadsNoneOfItsWaitingOnesAgain(string kind) => WithRequests(1, async () =>
         {
-            Transaction Next(int i) => kind == "creations" ? Creation(i, 20_000) : kind == "requests" ? Request(0.001M, i, 20_000) : OtherCall(i, 20_000);
+            // Keep all 65 arrivals within the sender's byte allowance.
+            const int chars = 10_000;
+            Transaction Next(int i) => kind == "creations" ? Creation(i, chars) : kind == "requests" ? Request(0.001M, i, chars) : OtherCall(i, chars);
             for (var i = 0; i < 60; i++)        // more than a sender may have waiting of a kind with a limit
                 Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Next(i), TransactionData.GetPool(), out var refused), refused);
 

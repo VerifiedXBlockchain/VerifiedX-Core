@@ -475,7 +475,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public static Proof? ParseProof(string? base64)
         {
-            try { return Read(base64); }
+            try { return VerifiedXCore.Utilities.TextReads.Parsed(base64, Read); }
             catch { return null; }
         }
 

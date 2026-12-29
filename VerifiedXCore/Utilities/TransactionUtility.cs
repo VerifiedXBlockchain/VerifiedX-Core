@@ -22,7 +22,7 @@ namespace VerifiedXCore.Utilities
                 scUID = (string?)scData["ContractUID"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own: it says nothing of the text
 
             try
             {
@@ -35,7 +35,7 @@ namespace VerifiedXCore.Utilities
                         scUID = "NA"; // this is so the process tx mempool doesn't fail.
                 }
             }
-            catch { }
+            catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) { }
 
             if(!string.IsNullOrEmpty(scUID) && !string.IsNullOrEmpty(function))
             {
@@ -74,7 +74,7 @@ namespace VerifiedXCore.Utilities
                 if (!_object.TryGetValue(tx, out var known))
                 {
                     Reads++;
-                    _object[tx] = known = JObject.Parse(tx.Data);
+                    _object[tx] = known = TextReads.ObjectParse(tx.Data);
                 }
                 return known;
             }
