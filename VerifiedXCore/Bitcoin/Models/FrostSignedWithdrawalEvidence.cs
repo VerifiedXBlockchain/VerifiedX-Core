@@ -280,12 +280,16 @@ namespace VerifiedXCore.Bitcoin.Models
         private static Task<bool> _wait = Task.FromResult(true);
         private static LiteDatabase? _waitsFor;
 
+        /// <summary>Where the waits run; tests set one that refuses, as the system does when it has no thread to give.</summary>
+        internal static TaskScheduler WaitsOn = TaskScheduler.Default;
+
         private static bool OnDiskInTime(LiteDatabase db)
         {
             Task<bool> wait;
             lock (Waits)
             {
-                if (!ReferenceEquals(_waitsFor, db))
+                // One that ended without having started had no thread: the next record asks for another.
+                if (!ReferenceEquals(_waitsFor, db) || _wait.IsCompleted)
                 {
                     _waitsFor = db;
                     _wait = _wait.ContinueWith(_ =>
@@ -296,7 +300,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         try { if (unit.Entered) db.WaitForLog(); }
                         finally { WaitingForTests?.Invoke(false); }
                         return unit.Entered;
-                    }, CancellationToken.None, TaskContinuationOptions.LongRunning, TaskScheduler.Default);
+                    }, CancellationToken.None, TaskContinuationOptions.LongRunning, WaitsOn);
                 }
                 wait = _wait;
             }

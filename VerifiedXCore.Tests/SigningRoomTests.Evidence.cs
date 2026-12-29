@@ -98,6 +98,28 @@ namespace VerifiedXCore.Tests
             Assert.NotEmpty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, vault.Request.Hash, throwIfUnreadable: true));
         }
 
+        /// <summary>No thread can be had for the wait: that record's share is not given, and the next record is waited for again once there is one.</summary>
+        [Fact]
+        public void AWaitThatGetsNoThread_KeepsBackItsOwnShareOnly()
+        {
+            var before = FrostSignedWithdrawalEvidence.WaitsOn;
+            FrostSignedWithdrawalEvidence.WaitsOn = new NoThread();
+            try
+            {
+                Assert.False(FrostSignedWithdrawalEvidence.Record("vault", "payment", "tx", null));
+                Assert.False(FrostSignedWithdrawalEvidence.Record("vault", "payment", "tx", null));
+            }
+            finally { FrostSignedWithdrawalEvidence.WaitsOn = before; }
+            Assert.True(FrostSignedWithdrawalEvidence.Record("vault", "payment", "tx", null));
+        }
+
+        private sealed class NoThread : TaskScheduler
+        {
+            protected override void QueueTask(Task task) => throw new OutOfMemoryException("no thread, as the test says");
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+            protected override IEnumerable<Task> GetScheduledTasks() => Array.Empty<Task>();
+        }
+
         /// <summary>
         /// Many signings at once share the waits for their records: a disk that hangs is waited for by one thread, and once it writes again each
         /// has its answer, all from the next wait.
