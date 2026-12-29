@@ -1091,6 +1091,32 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ABackgroundCopyStartedBeforeARequiredResetCannotBecomeCurrent()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("alice", 100m, stamp: 35);
+                Task<bool> copy;
+                using (var held = new HeldCopy())
+                {
+                    await BlockPathCycle(40);
+                    copy = StateSnapshotService.RebuildCopy!;
+                    held.WaitCopied();
+                    StateTreiStatusService.SetSnapshotReset(true);
+                }
+                Assert.True(await copy);
+                await BlockPathCycle(50);
+                Assert.False(StateSnapshotService.HasValidSlot());
+                Assert.NotSame(copy, StateSnapshotService.RebuildCopy);
+                Assert.True(await StateSnapshotService.RebuildCopy!);
+                await BlockPathCycle(60);
+                var slot = Assert.Single(StateSnapshotService.GetSlots(), x => x.Status == SnapshotSlotStatus.Valid);
+                Assert.Equal(60, slot.Height);
+                Assert.Equal(100m, SlotBalance(slot.SlotId, "alice"));
+            });
+        }
+
+        [Fact]
         public async Task ABackgroundCopyOverlappingARollback_IsDropped_AndTheSlotRetakenFromTheNextBlock()
         {
             await WithBlockStore(async () =>

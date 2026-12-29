@@ -182,6 +182,9 @@ namespace VerifiedXCore.Services
         // Serialize the reset with publishing a slot. A copy already under way also
         // loses its generation, even if the snapshot store refuses the very first write.
         private static readonly object _slotReset = new();
+        // Reopening the same files in this process must not forget a mark the account
+        // store could not accept. A different data directory has its own snapshots.
+        private static (string? Root, bool TestNet)? _unwrittenReset;
 
         internal static void RetakeAfterMissedChange()
         {
@@ -194,6 +197,7 @@ namespace VerifiedXCore.Services
                     try { StateTreiStatusService.SetSnapshotReset(true); }
                     catch (Exception mark)
                     {
+                        _unwrittenReset = (Globals.CustomPath, Globals.IsTestNet);
                         ErrorLogUtility.LogError($"Could not save the snapshot reset requirement: {mark.Message}", nameof(RetakeAfterMissedChange));
                     }
                 }
@@ -217,8 +221,10 @@ namespace VerifiedXCore.Services
                 generation = Volatile.Read(ref _stateGeneration);
                 try
                 {
-                    if (StateTreiStatusService.PendingSnapshotReset() != true) return true;
+                    var local = _unwrittenReset == (Globals.CustomPath, Globals.IsTestNet);
+                    if (!local && StateTreiStatusService.PendingSnapshotReset() != true) return true;
                     ResetSlots();
+                    if (local) _unwrittenReset = null;
                     StateTreiStatusService.SetSnapshotReset(false);
                     generation = Volatile.Read(ref _stateGeneration);
                     return StateTreiStatusService.PendingSnapshotReset() != true;

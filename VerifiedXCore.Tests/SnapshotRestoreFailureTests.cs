@@ -106,6 +106,7 @@ namespace VerifiedXCore.Tests
         [InlineData(true, false, false)]
         [InlineData(true, true, false)]
         [InlineData(false, true, true)]
+        [InlineData(true, false, true)]
         public async Task AFailedDeletionAndSlotWriteRequireFreshCopiesEvenAfterReopening(bool reopen, bool reserve, bool statusFails)
         {
             for (long h = 1; h <= 60; h++) Globals.LastBlock = AddBlock(h);
@@ -182,7 +183,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(StateSnapshotService.HasValidSlot());
                 writable = true;
             }
-            Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            if (!statusFails || !reopen) Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
             Assert.Null(StateSnapshotService.PickSlotForRestore(61));
             Assert.Null(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
             Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Invalid, slot.Status));
@@ -191,6 +192,42 @@ namespace VerifiedXCore.Tests
             var fresh = Assert.Single(StateSnapshotService.GetSlots(), s => s.Status == SnapshotSlotStatus.Valid);
             Assert.Equal(70, fresh.Height);
             Assert.Null(StateSnapshotService.PickSlotForRestore(61));
+        }
+
+        [Fact]
+        public async Task ARequiredSnapshotResetDoesNotStopFreshSyncCopies()
+        {
+            for (long h = 1; h <= 50; h++) Globals.LastBlock = AddBlock(h);
+            Assert.Null(StateTreiStatusService.GetStatus());
+            await StateSnapshotService.UpdateCycleAsync(40, "hash-40");
+            Assert.True(StateSnapshotService.HasValidSlot());
+            StateTreiStatusService.SetSnapshotReset(true);
+            await StateSnapshotService.UpdateCycleAsync(50, "hash-50");
+            Assert.Null(StateSnapshotService.PickSlotForRestore(40));
+            Assert.Equal(50, StateSnapshotService.PickSlotForRestore(50)?.Height);
+        }
+
+        [Fact]
+        public void AReadFailureWhileMarkingRepairedKeepsTheRepairAndThePendingReset()
+        {
+            StateTreiStatusService.SetFailed("Requires repair");
+            StateTreiStatusService.SetSnapshotReset(true);
+            bool readable = false;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+            {
+                if (!readable && method == "Query" && name == "state_trei_status")
+                    throw new IOException("The status record cannot be read yet.");
+            });
+            StateTreiStatusService.SetSynced(60);
+            readable = true;
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.True(StateTreiStatusService.WriteBeforeStop());
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            var saved = StateTreiStatusService.GetStatus()!;
+            Assert.True(saved.IsSynced);
+            Assert.Equal(60, saved.LastSyncedHeight);
+            Assert.True(saved.SnapshotResetRequired);
         }
 
         [Fact]

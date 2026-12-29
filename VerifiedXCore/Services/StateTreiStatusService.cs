@@ -19,7 +19,7 @@ namespace VerifiedXCore.Services
         private const string COLLECTION_NAME = "state_trei_status";
 
         /// <summary>A record as this process knows it, of the state database it belongs to. Unread: made while the stored one could not be read, so what that holds is not in it.</summary>
-        private sealed record Known(LiteDB.LiteDatabase Db, StateTreiStatus? Status, bool Unread = false);
+        private sealed record Known(LiteDB.LiteDatabase Db, StateTreiStatus? Status, bool Unread = false, bool ReadResetOnWrite = false);
 
         /// <summary>The record with a mark that is not written: held while its write is made, and after one that failed until a later one succeeds.</summary>
         private static Known? _held;
@@ -142,7 +142,7 @@ namespace VerifiedXCore.Services
                 var (before, unread) = (Held(db), false);
                 var status = FailedRecord(before != null ? before.Status : Stored(db, out unread), reason);
                 also?.Invoke(status);
-                HoldAndWrite(new Known(db, status, before?.Unread ?? unread));
+                HoldAndWrite(new Known(db, status, before?.Unread ?? unread, before?.ReadResetOnWrite ?? false));
             }
         }
 
@@ -164,6 +164,9 @@ namespace VerifiedXCore.Services
             using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
+            // A repair counts before it is written. If reading the old flag fails,
+            // retry it together with the write instead of losing the repair.
+            if (held.ReadResetOnWrite) status.SnapshotResetRequired ??= StoredSnapshotReset(held.Db);
             BeforeMarkWriteForTests?.Invoke(status);
             ReplaceRecord(held.Db, col, status);
             Written(held.Db, status);
@@ -241,8 +244,13 @@ namespace VerifiedXCore.Services
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return null;
             var held = Held(db);
-            if (held != null && (!held.Unread || held.Status?.SnapshotResetRequired == true))
+            if (held != null && ((!held.Unread && !held.ReadResetOnWrite) || held.Status?.SnapshotResetRequired == true))
                 return held.Status?.SnapshotResetRequired;
+            return StoredSnapshotReset(db);
+        }
+
+        private static bool? StoredSnapshotReset(LiteDB.LiteDatabase db)
+        {
             using var own = NodeStateFaultException.ReadingOwnRecord();
             var stored = db.GetCollection(COLLECTION_NAME).FindById(1);
             var field = stored?[nameof(StateTreiStatus.SnapshotResetRequired)];
@@ -258,8 +266,14 @@ namespace VerifiedXCore.Services
             {
                 var (held, unread) = (Held(db), false);
                 var status = held != null ? held.Status : Stored(db, out unread);
-                var next = (status ?? new StateTreiStatus { Id = 1 }).WithSnapshotReset(required);
-                HoldAndWrite(new Known(db, next, held?.Unread ?? unread));
+                unread = held?.Unread ?? unread;
+                // Fresh sync permits copies before the first status record exists. A
+                // failed read, unlike a confirmed absence, gives no such assurance.
+                status ??= new StateTreiStatus
+                {
+                    Id = 1, IsSynced = !unread, LastSyncedHeight = Globals.LastBlock?.Height ?? 0, LastSyncTime = DateTime.UtcNow,
+                };
+                HoldAndWrite(new Known(db, status.WithSnapshotReset(required), unread));
             }
         }
 
@@ -283,8 +297,8 @@ namespace VerifiedXCore.Services
                         HoldAndWrite(new Known(db, new StateTreiStatus
                         {
                             Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow,
-                            SnapshotResetRequired = PendingSnapshotReset(),
-                        }));
+                            SnapshotResetRequired = Held(db)?.Status?.SnapshotResetRequired,
+                        }, ReadResetOnWrite: true));
                 }
                 finally { StateData.RaiseStateAppliedThroughOnRepair(height); }
 
