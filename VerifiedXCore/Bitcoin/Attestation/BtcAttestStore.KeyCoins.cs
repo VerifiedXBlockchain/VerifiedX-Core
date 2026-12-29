@@ -149,6 +149,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             ApplyKeyCoins(d, sums);
         }
 
+        // The market and any higher takeover rate are at least SweepFeeRate. A free coin below
+        // that floor cannot be an input. Include every key used by a fixed payment or exit, even
+        // when it has no free coins, so the plan can still take over stopped payments in key order.
+        internal static List<VaultDepositScriptRow> SweepKeys(string vault, string current, IEnumerable<string> fixedScripts, LiteDatabase? db)
+        {
+            var d = db ?? Db;
+            var free = CoinsByKey(vault, d).Where(k => k.FreeCount != 0).Select(k => k.ScriptHex);
+            var keys = new List<VaultDepositScriptRow>();
+            foreach (var script in free.Concat(fixedScripts).Distinct(StringComparer.Ordinal))
+            {
+                if (script == current) continue;
+                var key = ScriptRow(script, d);
+                if (key != null && key.ScriptHex == script && d.Collation.Compare(key.SmartContractUID, vault) == 0)
+                    keys.Add(key);
+            }
+            return InGenerationOrder(keys);
+        }
+
         internal static List<KeyCoinRow> CoinsByKey(string vault, LiteDatabase? db = null)
         {
             var d = db ?? Db;

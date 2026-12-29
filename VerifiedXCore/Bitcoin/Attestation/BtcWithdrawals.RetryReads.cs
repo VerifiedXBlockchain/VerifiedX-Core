@@ -327,9 +327,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether this is the vault's first key, under which its coins recorded without a script are held (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).</summary>
         internal static bool IsFirstKey(VaultDepositScriptRow key, LiteDatabase? db) =>
-            (KeysOfPlan(key.SmartContractUID, db) is { } keys ? keys.FirstOrDefault()
-                : db == null ? VaultKeyCheckReads.FirstKey(key.SmartContractUID)
-                : BtcAttestStore.FirstScriptRowForVault(key.SmartContractUID, db))?.ScriptHex == key.ScriptHex;
+            (FirstKeyOfPlan(key.SmartContractUID, db) ?? (db == null ? VaultKeyCheckReads.FirstKey(key.SmartContractUID)
+                : BtcAttestStore.FirstScriptRowForVault(key.SmartContractUID, db)))?.ScriptHex == key.ScriptHex;
 
         // ── The block's budget for reading free coins (from Globals.VaultPinBudgetHeight) ──────────────────
 

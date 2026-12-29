@@ -671,17 +671,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             using var applying = new ApplyingPins(vfxHeight, db);
             if (string.IsNullOrEmpty(scUID)) return;
             var (keysVersion, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the keys: a key written or committed after them is read again
-            var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
-            if (keys.Count < 2) return;
+            var (current, several) = BtcAttestStore.EndKey(scUID, newest: true, db);
+            if (current == null || !several) return;
             var outerPlan = _planReads;
-            _planReads = new PlanReads(scUID, db, keysVersion, commits, keys); // the keys it read, for every sweep it builds
-            try { PlanSweepsOfKeys(scUID, keys, vfxHeight, db); }
+            _planReads = new PlanReads(scUID, db, keysVersion, commits, BtcAttestStore.FirstScriptRowForVault(scUID, db));
+            try { PlanSweepsOfKeys(scUID, current, vfxHeight, db); }
             finally { _planReads = outerPlan; }
         }
 
-        private static void PlanSweepsOfKeys(string scUID, List<VaultDepositScriptRow> keys, long vfxHeight, LiteDatabase? db)
+        private static void PlanSweepsOfKeys(string scUID, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
         {
-            var current = keys[^1];
             long? market = null;
             // Its fixed withdrawals, read once for all its replaced keys, and those on each key: a sweep fixed below is on one
             // key's coins, and changes nothing of another's. Read again for each key, a vault of many keys took them all each time.
@@ -694,7 +693,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Before value order a plan needs the same stopped withdrawals for each rate
             // and replaced key. A sweep only adds a moving holder to its own inputs.
             List<TakeableFact>? stopped = null;
-            foreach (var old in keys.Take(keys.Count - 1))
+            foreach (var old in BtcAttestStore.SweepKeys(scUID, current.ScriptHex, onKey.Select(group => group.Key), db))
             {
                 var onIt = onKey[old.ScriptHex].ToList();
                 // What a sweep may take: nothing of a key no withdrawal is fixed on.
@@ -703,10 +702,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     : vfxHeight >= Globals.CoinsInValueOrderHeight
                         ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, fixedRows, coinsOfFixed), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
                         : TakeableAtRate(stopped ??= ReadTakeableFacts(scUID, vfxHeight, db), feeRate, old);
-                // A replaced key with no free coin and no coin a withdrawal holds has nothing a sweep could take: the
-                // same answer as building one, without reading the market (most re-keyed vaults, most of the time).
-                if (onIt.Count == 0
-                    && BtcAttestStore.FreeCoinsInValueOrder(scUID, old.ScriptHex, withScriptless: old.ScriptHex == keys[0].ScriptHex, largestFirst: true, 0, want: 1, most: 1, _ => true, db).Read == 0) continue;
                 var marketRate = market ??= SweepRateAt(vfxHeight, db);
                 // A withdrawal on the replaced key that has gone unconfirmed past the stopped window gives its coins up
                 // at double its own rate, even when that rate is above the market's: otherwise one that never confirms
@@ -773,19 +768,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The keys of the vault a sweep plan (<see cref="PlanSweeps"/>) is for, as it read them, for the sweeps it builds
-        /// (<see cref="IsFirstKey"/>): built one replaced key after another outside a retry pass, each read every key row of the
-        /// vault again. Kept while no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>) nor the store's writes committed (<see cref="BtcAttestStore.Commits"/>), both read before the keys; a sweep's
-        /// fix writes none) and dropped when the plan ends. It lives only in memory, on the thread running the plan.
+        /// The oldest key owns coins recorded without a script, even if the first key a plan visits is a later one.
+        /// Keep it for the plan on this thread until a key is written or the store commits.
         /// </summary>
-        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, long Commits, List<VaultDepositScriptRow> Keys);
+        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, long Commits, VaultDepositScriptRow? First);
 
         [ThreadStatic] private static PlanReads? _planReads;
 
-        /// <summary>The vault's keys as the open sweep plan read them, while none has been written since; null outside one.</summary>
-        private static List<VaultDepositScriptRow>? KeysOfPlan(string scUID, LiteDatabase? db) =>
+        private static VaultDepositScriptRow? FirstKeyOfPlan(string scUID, LiteDatabase? db) =>
             _planReads is { } plan && string.Equals(plan.Vault, scUID, StringComparison.Ordinal) && ReferenceEquals(plan.Db, db)
-            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion && plan.Commits == BtcAttestStore.Commits ? plan.Keys : null;
+            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion && plan.Commits == BtcAttestStore.Commits ? plan.First : null;
 
         /// <summary>
         /// The script of the key a coin is held under (<see cref="BtcAttestStore.ScriptRowOfCoin"/>), looked up once per script in
