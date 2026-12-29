@@ -148,10 +148,11 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// As above for what a contract call names and for a stalled Bitcoin report: the producer kept "names no contract" and "no report" for as
-        /// long as the transaction waited, and never proposed it.
+        /// long as the transaction waited, and never proposed it. The reader of a payment's call answers for whatever fails and only notes it.
         /// </summary>
         [Theory]
         [InlineData(nameof(TransactionUtility.GetSCTXFunctionAndUID))]
+        [InlineData(nameof(SmartContractDeployBinding.ReadPayload))]
         [InlineData("TryParse")]
         public async Task WhatAContractCallOrAReportSays_IsNotReadWithoutMemory(string reader)
         {
@@ -160,6 +161,7 @@ namespace VerifiedXCore.Tests
             {
                 var tx = reader == "TryParse"
                     ? Signed(TransactionType.VBTC_V2_BTC_STALLED_REPORT, 0M, 0, new { Scope = "main" })
+                    : reader == nameof(SmartContractDeployBinding.ReadPayload) ? Signed(TransactionType.TX, 1M, 0, new { Function = "Transfer()", ContractUID = Nft })
                     : Signed(TransactionType.NFT_TX, 0M, 0, new[] { new { Function = "Transfer()", ContractUID = Nft, ToAddress = _other.Address } });
                 var unread = new HashSet<string>();
                 HashSet<string> Read() => CandidateFacts.ReadMissing(new[] { tx }, 60_000, () => 0);
@@ -168,7 +170,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(new[] { tx.Hash }, unread);
 
                 Assert.Empty(Read());
-                if (reader != "TryParse") Assert.Equal((null, "Transfer()"), (CandidateFacts.Of(tx).FormRefusal, CandidateFacts.Of(tx).ScFunction));
+                if (reader == nameof(SmartContractDeployBinding.ReadPayload)) Assert.Equal(("Transfer()", Nft), CandidateFacts.Of(tx).PaymentCall);
+                else if (reader != "TryParse") Assert.Equal((null, "Transfer()"), (CandidateFacts.Of(tx).FormRefusal, CandidateFacts.Of(tx).ScFunction));
             }
             finally { CandidateFacts.ForgetAllForTests(); }
         }

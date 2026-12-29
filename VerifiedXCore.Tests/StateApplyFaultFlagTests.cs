@@ -105,6 +105,7 @@ namespace VerifiedXCore.Tests
         [InlineData("Services/LedgerIntegrityRules.cs", "BodyDigest", 1)]
         [InlineData("Bitcoin/Services/BridgeIntraBlockGuard.cs", "AllocatedLockIds", 1)]
         [InlineData("Bitcoin/Services/BridgeIntraBlockGuard.cs", "UnreadableAllocations", 1)]
+        [InlineData("Bitcoin/Services/BridgeIntraBlockGuard.cs", "ReadData", 1)]
         [InlineData("Bitcoin/Services/BridgeTxRules.cs", "ResolveVfxDestination", 1)]
         [InlineData("Bitcoin/Attestation/BtcCanonicalWithdrawal.cs", "TryDestinationScript", 1)]
         [InlineData("Bitcoin/Attestation/BtcAttestApply.cs", "RegisterVaultIfAny", 1)]
