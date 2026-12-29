@@ -29,7 +29,7 @@ namespace VerifiedXCore.Tests
     /// makes over the copies reads them one at a time. Ordinary contracts, long ones included, are kept as before.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class WalletContractCopyTests : IDisposable
+    public partial class WalletContractCopyTests : IDisposable
     {
         private readonly ITestOutputHelper _out;
         private readonly string _tempRoot;
