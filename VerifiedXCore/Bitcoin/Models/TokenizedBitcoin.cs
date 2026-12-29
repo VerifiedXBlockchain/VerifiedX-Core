@@ -204,17 +204,18 @@ namespace VerifiedXCore.Bitcoin.Models
             && Cut(record.TokenName) == record.TokenName && Cut(record.TokenDescription) == record.TokenDescription;
 
         /// <summary>
-        /// Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form
+        /// Brings the stored record that <paramref name="record"/> was read from, written by an earlier build, to <see cref="NewRecord"/>'s form
         /// (the start pass, once). Only its four texts are written, which nothing changes after a record's insert; its balance,
         /// solvency and published flag, which other work writes meanwhile, are left as the store has them. The write holds only
         /// where a text is still over its bound.
         /// </summary>
-        internal static void KeepBounded(long id)
+        internal static void KeepBounded(TokenizedBitcoin record)
         {
             try
             {
+                if (IsBounded(record)) return;
                 var scs = GetDb();
-                if (scs.FindById(id) is not { } record || IsBounded(record)) return;
+                var id = record.Id;
                 var deposit = VBTCContractV2.RecordedText(record.DepositAddress);
                 var holder = VBTCContractV2.RecordedText(record.RBXAddress);
                 var name = Cut(record.TokenName);

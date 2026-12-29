@@ -89,6 +89,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A record keeps the destinations of its past withdrawals, so many records can be large. A snapshot copies them a few megabytes at a time,
+        /// also over the copy the slot held before, with every entry as it is, and a restore brings them back so.
+        /// </summary>
+        [Fact]
+        public async Task ASnapshotOfVaultsWithLongWithdrawalHistories_HoldsAFewRecordsAtATime_AndCopiesEachWhole()
+        {
+            LocalOwner();
+            const int records = 16, entries = 100, chars = 28_000;
+            for (var i = 0; i < records; i++)
+            {
+                var uid = NewUid();
+                State(uid, "code");
+                VBTCContractV2.GetDb().Insert(new VBTCContractV2
+                {
+                    SmartContractUID = uid, OwnerAddress = _owner, DepositAddress = "tb1qfixture", ValidatorAddressesSnapshot = Holders.ToList(), Balance = i,
+                    WithdrawalHistory = Enumerable.Range(0, entries).Select(n => new VBTCWithdrawalHistory { RequestHash = $"{i}:{n}", BTCDestination = new string((char)('a' + (i + n) % 26), chars), Amount = 0.1M }).ToList(),
+                });
+            }
+            static Dictionary<long, string> Hashes(IEnumerable<LiteDB.BsonDocument> docs) =>
+                docs.ToDictionary(d => d["_id"].AsInt64, d => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(LiteDB.BsonSerializer.Serialize(d))));
+            var before = Hashes(Stored());
+            OpenStoresAgain();
+
+            const int cycles = SnapshotManifest.SlotCount + 1;              // each slot filled, and one filled over what it held
+            var (held, _) = await HeldWhile(async () =>
+            {
+                for (var i = 1; i <= cycles; i++) await StateSnapshotService.UpdateCycleAsync(100 + 10 * i, "tip" + i);
+                return 0;
+            });
+
+            _out.WriteLine($"held at most {held / 1e6:N0} MB over {records} records of {1.0 * entries * chars / 1e6:N1} MB each");
+            Assert.True(held < 80_000_000, $"{held}");                      // the same for 12 records and for 96
+            Assert.Equal(before, Hashes(Stored()));
+            var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 100 + 10 * cycles).SlotId;
+            Assert.Equal(before, Hashes(DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c").FindAll()));
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
+            Assert.Equal(before, Hashes(Stored()));
+        }
+
+        /// <summary>
         /// Records stored under other kinds of ids than this build gives stop neither the start pass, nor the snapshot, nor the contract ids: they stay
         /// and are copied as they are, beside the records of an earlier build, which are brought to their form.
         /// </summary>
@@ -118,6 +159,63 @@ namespace VerifiedXCore.Tests
             BlockRollbackUtility.WipeChainDerivedState();
             Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
             Assert.Equal(3, Stored().Count());
+        }
+
+        /// <summary>Nor do they stop what reads an owner's vaults, the balance scans or the start pass over V1 records: the others are read.</summary>
+        [Fact]
+        public async Task ARecordUnderAnotherKindOfId_KeepsNoneOfTheOthersFromBeingRead()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, "code");
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = new string('N', 5_000), IsPublished = true });
+            foreach (var records in new[] { DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), DbContext.DB_Assets.GetCollection(DbContext.RSRV_BITCOIN_TOKENS) })
+            {
+                records.Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "vbtc:1", ["OwnerAddress"] = _owner });
+                records.Insert(new LiteDB.BsonDocument { ["_id"] = "a text", ["SmartContractUID"] = "vbtc:2", ["OwnerAddress"] = _owner });
+            }
+
+            Assert.Equal(uid, Assert.Single(VBTCContractV2.GetContractsByOwner(_owner)).SmartContractUID);
+            var scanned = new List<string>();
+            await VerifiedXCore.Bitcoin.Services.VBTCService.ScanVBTCV2Balances(record => { scanned.Add(record.SmartContractUID); return Task.FromResult(0M); });
+            await VerifiedXCore.Bitcoin.Bitcoin.CheckTokenizedAddresses(record => { scanned.Add(record.SmartContractUID); return Task.CompletedTask; });
+            Assert.Equal(new[] { uid, uid }, scanned);
+
+            await StartupService.UpdateSCOwnership();
+            Assert.True(TokenizedBitcoin.IsBounded(TokenizedBitcoin.GetDb()!.FindById(1L)));
+            Assert.Equal(3, DbContext.DB_Assets.GetCollection(DbContext.RSRV_BITCOIN_TOKENS).Count());
+            Assert.Empty(WalletRecordPage.Ids(TokenizedBitcoin.GetDb()!, long.MaxValue, out var next));
+            Assert.Null(next);
+        }
+
+        /// <summary>Owners that do something the first time a record's owner is found among them.</summary>
+        private sealed class OwnersThen : HashSet<string>, IReadOnlySet<string>
+        {
+            private Action? _then;
+            public OwnersThen(string owner, Action then) : base(new[] { owner }) => _then = then;
+            bool IReadOnlySet<string>.Contains(string item)
+            {
+                var found = Contains(item);
+                if (found) Interlocked.Exchange(ref _then, null)?.Invoke();
+                return found;
+            }
+        }
+
+        /// <summary>A vault that goes to another owner while its record is looked up is not given as one of the owner before.</summary>
+        [Fact]
+        public void AVaultThatChangesHandsWhileItIsLookedUp_IsNotGivenAsTheFormerOwners()
+        {
+            var (sold, kept) = (NewUid(), NewUid());
+            foreach (var uid in new[] { sold, kept }) VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            var owners = new OwnersThen(_owner, () =>
+            {
+                var record = VBTCContractV2.GetContract(sold)!;
+                record.OwnerAddress = "xSomeoneElse";
+                VBTCContractV2.GetDb().Update(record);
+            });
+
+            Assert.Equal(kept, Assert.Single(VBTCContractV2.GetContractsOf(owners)).SmartContractUID);
         }
 
         /// <summary>

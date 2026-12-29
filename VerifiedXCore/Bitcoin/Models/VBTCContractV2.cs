@@ -141,7 +141,10 @@ namespace VerifiedXCore.Bitcoin.Models
 
         internal static IEnumerable<VBTCContractV2> GetContractsByOwner(string ownerAddress) => GetContractsOf(new HashSet<string>(StringComparer.Ordinal) { ownerAddress });
 
-        /// <summary>The records of these owners, one at a time. Whose it is is read first, so another's record that this build cannot read is passed over.</summary>
+        /// <summary>
+        /// The records of these owners, one at a time. Whose it is is read first, so another's record that this build cannot read is passed over,
+        /// and once more with the record, which can have gone to another owner in between.
+        /// </summary>
         internal static IEnumerable<VBTCContractV2> GetContractsOf(IReadOnlySet<string> owners)
         {
             var contracts = GetDb();
@@ -149,7 +152,8 @@ namespace VerifiedXCore.Bitcoin.Models
             foreach (var id in WalletRecordPage.ScanIds(contracts))
             {
                 var owner = contracts.Query().Where(x => x.Id == id).Select("{ OwnerAddress }").FirstOrDefault()?["OwnerAddress"];
-                if (owner?.IsString == true && owners.Contains(owner.AsString) && contracts.FindById(id) is { } record) yield return record;
+                if (owner?.IsString == true && owners.Contains(owner.AsString)
+                    && contracts.FindById(id) is { OwnerAddress: { } now } record && owners.Contains(now)) yield return record;
             }
         }
 
