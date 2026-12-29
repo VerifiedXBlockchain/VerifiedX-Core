@@ -1461,9 +1461,9 @@ namespace VerifiedXCore.Data
                 }
             }
 
-            // Candidates whose full check found them spending more than their balance beside their sender's other waiting
-            // transactions: they wait for a later proposal, and count for their sender as ones the block did not take.
-            var overspendWaits = new HashSet<string>(StringComparer.Ordinal);
+            // A row left out only because of another transaction stays in the pool. Count it
+            // against the sender's skipped rows in this proposal, just like a combined overspend.
+            var waitsBesideOthers = new HashSet<string>(StringComparer.Ordinal);
 
             // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
@@ -1667,7 +1667,7 @@ namespace VerifiedXCore.Data
                     else
                     {
                         if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)) privateFailed++;
-                        if (sender != null && overspendWaits.Contains(tx.Hash))
+                        if (sender != null && waitsBesideOthers.Contains(tx.Hash))
                             CountLeftOut(sender); // waits beside its sender's other transactions
                         else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
                         {
@@ -1732,6 +1732,7 @@ namespace VerifiedXCore.Data
                         if (!txExist && !queuedTxExist)
                         {
                             var reject = false;
+                            var siblingTaken = false;
 
                             var fromAddress = tx.FromAddress;
                             if (Globals.ABL.Exists(x => x == fromAddress))
@@ -1782,8 +1783,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1821,8 +1821,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1900,7 +1899,7 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE_TOPIC);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
                             }
 
@@ -1913,8 +1912,14 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
+                            }
+
+                            if (siblingTaken && !reject)
+                            {
+                                waitsBesideOthers.Add(tx.Hash);
+                                continue;
                             }
 
                             if (tx.TransactionType == TransactionType.DSTR)
@@ -2039,7 +2044,7 @@ namespace VerifiedXCore.Data
                             if (overspendsBesideTaken)
                             {
                                 LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's transfers this block takes it spends more than the vault holds for it", "TransactionData.ProcessTxPool()");
-                                overspendWaits.Add(tx.Hash);
+                                waitsBesideOthers.Add(tx.Hash);
                                 continue;
                             }
 
@@ -2203,7 +2208,7 @@ namespace VerifiedXCore.Data
                                     if (dblspndChk && !isCraftedIntoBlock && !Globals.MemBlocks.ContainsKey(tx.Hash))
                                     {
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's other waiting transactions it spends more than its balance", "TransactionData.ProcessTxPool()");
-                                        overspendWaits.Add(tx.Hash);
+                                        waitsBesideOthers.Add(tx.Hash);
                                         continue;
                                     }
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
