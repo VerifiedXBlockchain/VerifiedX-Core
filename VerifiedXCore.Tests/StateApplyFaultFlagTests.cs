@@ -111,7 +111,7 @@ namespace VerifiedXCore.Tests
         [InlineData("Bitcoin/Attestation/BtcAttestApply.cs", "RegisterVaultIfAny", 1)]
         [InlineData("Bitcoin/Attestation/BtcVaultKeys.cs", "FirstHeaderFrom", 1)]
         [InlineData("Bitcoin/Attestation/BtcSignerAttendance.cs", "TryRead", 1)]
-        [InlineData("Models/ReserveTransactions.cs", "GetPendingVBTCTransferTotal", 2)]
+        [InlineData("Models/ReserveTransactions.cs", "PendingVBTCTransfers", 2)]
         public void A_reader_that_answers_for_whatever_fails_notes_a_lack_of_memory(string file, string method, int catches)
         {
             var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", Path.Combine(file.Split('/')))));
