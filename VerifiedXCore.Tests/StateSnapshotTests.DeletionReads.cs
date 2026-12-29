@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
             private ILiteEngine _store = null!;
             public int Seeks;
             public int Rows;
-            public int IndexBuilds;
+            public int DeletionIndexCalls;
 
             public static LiteDatabase Open(out DeletionReads reads)
             {
@@ -35,7 +35,10 @@ namespace VerifiedXCore.Tests
             protected override object? Invoke(MethodInfo? method, object?[]? args)
             {
                 object? Run() => method!.Invoke(_store, BindingFlags.DoNotWrapExceptions, null, args, null);
-                if (method!.Name == nameof(ILiteEngine.EnsureIndex)) IndexBuilds++;
+                if (method!.Name == nameof(ILiteEngine.EnsureIndex) && args![0] is string name &&
+                    (name.EndsWith("_scstate", StringComparison.Ordinal) || name.EndsWith("_astate", StringComparison.Ordinal)
+                        || name.EndsWith("_bridgeexits", StringComparison.Ordinal)))
+                    DeletionIndexCalls++;
                 if (method.Name != nameof(ILiteEngine.DeleteMany) || args![0] is not string table
                     || !table.EndsWith("_scstate", StringComparison.Ordinal) || args[1] is not BsonExpression predicate)
                     return Run();
@@ -76,7 +79,8 @@ namespace VerifiedXCore.Tests
                     blocks.Insert(BlockAt(1000));
                     await StateSnapshotService.UpdateAnchorCycleAsync(1000, "canon-1000", slot);
                     Assert.Equal(10_000, store.GetCollection($"s{slot}_scstate").Count());
-                    var builds = reads.IndexBuilds;
+                    var calls = reads.DeletionIndexCalls;
+                    Assert.Equal(2, calls);
 
                     for (int i = 1; i <= 1000; i++)
                     {
@@ -88,7 +92,7 @@ namespace VerifiedXCore.Tests
                     var rolled = StateSnapshotService.GetSlots().Single(s => s.SlotId == slot);
                     Assert.Equal(SnapshotSlotStatus.Valid, rolled.Status);
                     Assert.Equal(2000, rolled.Height);
-                    Assert.Equal(builds, reads.IndexBuilds);
+                    Assert.Equal(calls, reads.DeletionIndexCalls);
                     Assert.Equal(1000, reads.Seeks);
                     Assert.Equal(1000, reads.Rows);
 
