@@ -27,242 +27,83 @@ namespace VerifiedXCore.Controllers
         }
 
         /// <summary>
-        /// Gets VFX and Token Balances
+        /// Gets VFX and token balances. Without after, stream the complete answer for existing wallets.
+        /// With after=0, include the accounts' holdings and the first page of wallet copies. Pass X-Next
+        /// as after for further copies. The account totals repeat on each page.
         /// </summary>
-        /// <returns></returns>
         [HttpGet]
         [Route("GetBalances")]
-        public async Task<string> GetBalances()
+        public async Task GetBalances([FromQuery] long? after = null)
         {
-            var output = "Command not recognized."; // this will only display if command not recognized.
-            var accounts = AccountData.GetAccounts();
-            var rAccounts = ReserveAccount.GetReserveAccounts();
-
-            // Read one copy at a time, keeping its id and only what a token's balance shows (its name, ticker and decimals).
-            var scs = SmartContractMain.SmartContractData.GetSCs().FindAll()
-                    .Where(x => x.Features != null &&
-                        !x.Features.Where(y => y != null && (y.FeatureName == FeatureName.Tokenization || y.FeatureName == FeatureName.TokenizationV2)).Any())
-                    .Select(x => new SmartContractMain
-                    {
-                        SmartContractUID = x.SmartContractUID,
-                        Features = x.Features.Where(f => f != null && f.FeatureName == FeatureName.Token).Select(f => new SmartContractFeatures
-                        {
-                            FeatureName = f.FeatureName,
-                            FeatureFeatures = f.FeatureFeatures is TokenFeature t
-                                ? new TokenFeature { TokenName = t.TokenName, TokenTicker = t.TokenTicker, TokenDecimalPlaces = t.TokenDecimalPlaces }
-                                : f.FeatureFeatures,
-                        }).ToList(),
-                    })
-                    .ToList();
-
-            if (accounts.Count() == 0)
+            Response.ContentType = "text/plain; charset=utf-8";
+            var accounts = AccountData.GetAccounts().FindAll().Select(a => (a.Address, a.Balance, a.LockedBalance)).ToList();
+            if (accounts.Count == 0)
             {
-                return JsonConvert.SerializeObject(new { Success = false, Message = $"No Accounts Found" });
+                await Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = "No Accounts Found" }));
+                return;
             }
-            else
+            var reserves = ReserveAccount.GetReserveAccounts();
+            if (reserves != null) accounts.AddRange(reserves.Select(a => (a.Address, a.AvailableBalance, 0M)));
+
+            // Keep only ids for the extra, zero-balance tokens. Never hold a store cursor over a response write.
+            var copies = SmartContractMain.SmartContractData.GetSCs();
+            var owned = accounts.Select(a => a.Address).Distinct().ToDictionary(a => a, _ => new List<long>());
+            long? next = null;
+            var ids = after.HasValue
+                ? WalletRecordPage.Ids(copies, after.Value, out next)
+                : WalletRecordPage.ScanIds(copies);
+            if (next != null) Response.Headers["X-Next"] = next.ToString();
+            foreach (var id in ids)
             {
-                var accountList = accounts.Query().Where(x => true).ToEnumerable();
-                List<AccountBalance> accountBalanceList = new List<AccountBalance>();
-                foreach (var account in accountList)
-                {
-                    List<TokenAccount> tokenAccounts = new List<TokenAccount>();
-                    var stateAccount = StateData.GetSpecificAccountStateTrei(account.Address);
-                    if (stateAccount != null)
-                    {
-                        AccountBalance accountBalance = new AccountBalance
-                        {
-                            Address = account.Address,
-                            RBXBalance = account.Balance,
-                            RBXLockedBalance = account.LockedBalance,
-                            TokenAccounts = stateAccount.TokenAccounts?.Count > 0 ? stateAccount.TokenAccounts : tokenAccounts
-                        };
-                        accountBalanceList.Add(accountBalance);
-                    }
-                    else
-                    {
-                        AccountBalance accountBalance = new AccountBalance
-                        {
-                            Address = account.Address,
-                            RBXBalance = 0.0M,
-                            RBXLockedBalance = 0.0M,
-                            TokenAccounts = tokenAccounts
-                        };
-                        accountBalanceList.Add(accountBalance);
-                    }
-                }
-
-                if(rAccounts?.Count > 0)
-                {
-                    foreach(var rAccount in rAccounts)
-                    {
-                        List<TokenAccount> tokenAccounts = new List<TokenAccount>();
-                        var stateAccount = StateData.GetSpecificAccountStateTrei(rAccount.Address);
-                        if (stateAccount != null)
-                        {
-                            AccountBalance accountBalance = new AccountBalance
-                            {
-                                Address = rAccount.Address,
-                                RBXBalance = rAccount.AvailableBalance,
-                                TokenAccounts = stateAccount.TokenAccounts?.Count > 0 ? stateAccount.TokenAccounts : tokenAccounts
-                            };
-                            accountBalanceList.Add(accountBalance);
-                        }
-                        else
-                        {
-                            AccountBalance accountBalance = new AccountBalance
-                            {
-                                Address = rAccount.Address,
-                                RBXBalance = 0.0M,
-                                RBXLockedBalance = 0.0M,
-                                TokenAccounts = tokenAccounts
-                            };
-                            accountBalanceList.Add(accountBalance);
-                        }
-                    }
-                }
-
-                if(scs.Any())
-                {
-                    var tokenList = accountBalanceList.Select(x => x.TokenAccounts).FirstOrDefault();
-                    if (tokenList != null)
-                    {
-                        var scStateTrei = SmartContractStateTrei.GetSCST();
-                        if (scStateTrei != null)
-                        {
-                            foreach (var sc in scs)
-                            {
-                                try
-                                {
-                                    if (sc != null)
-                                    {
-                                        var sToken = tokenList.Where(x => x.SmartContractUID == sc.SmartContractUID).FirstOrDefault();
-                                        if (sToken == null)
-                                        {
-                                            var scState = scStateTrei.FindOne(x => x.SmartContractUID == sc.SmartContractUID);
-                                            if (scState != null)
-                                            {
-                                                var sAccount = accounts.FindOne(x => x.Address == scState.OwnerAddress);
-                                                if (sAccount != null)
-                                                {
-                                                    TokenAccount tknAcc = null;
-                                                    var scFeature = sc.Features.Where(x => x.FeatureName == FeatureName.Token).FirstOrDefault();
-                                                    if (scFeature != null)
-                                                    {
-                                                        var scTokenFeature = (TokenFeature)scFeature.FeatureFeatures;
-                                                        tknAcc = new TokenAccount
-                                                        {
-                                                            Balance = 0.0M,
-                                                            DecimalPlaces = scTokenFeature.TokenDecimalPlaces,
-                                                            LockedBalance = 0.0M,
-                                                            SmartContractUID = sc.SmartContractUID,
-                                                            TokenName = scTokenFeature.TokenName,
-                                                            TokenTicker = scTokenFeature.TokenTicker
-                                                        };
-                                                    }
-                                                    else
-                                                    {
-                                                        var scV2Feature = sc.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-                                                        if (scV2Feature != null)
-                                                        {
-                                                            var tv2 = scV2Feature.FeatureFeatures is TokenizationV2Feature tv2Direct
-                                                                ? tv2Direct
-                                                                : JsonConvert.DeserializeObject<TokenizationV2Feature>(scV2Feature.FeatureFeatures.ToString());
-                                                            if (tv2 != null)
-                                                            {
-                                                                tknAcc = new TokenAccount
-                                                                {
-                                                                    Balance = 0.0M,
-                                                                    DecimalPlaces = 8,
-                                                                    LockedBalance = 0.0M,
-                                                                    SmartContractUID = sc.SmartContractUID,
-                                                                    TokenName = tv2.AssetName,
-                                                                    TokenTicker = tv2.AssetTicker
-                                                                };
-                                                            }
-                                                        }
-                                                    }
-
-                                                    if (tknAcc != null)
-                                                    {
-                                                        var nAccBalList = accountBalanceList.Where(x => x.Address == scState.OwnerAddress).FirstOrDefault();
-                                                        if (nAccBalList != null)
-                                                        {
-                                                            if(!nAccBalList.TokenAccounts.Exists(x => x.SmartContractUID == tknAcc.SmartContractUID))
-                                                                nAccBalList.TokenAccounts.Add(tknAcc);
-                                                        }
-                                                    }
-                                                }
-                                                else
-                                                {
-                                                    var rAccount = ReserveAccount.GetReserveAccountSingle(scState.OwnerAddress);
-                                                    if (rAccount != null)
-                                                    {
-                                                        TokenAccount tknAcc = null;
-                                                        var scFeature = sc.Features.Where(x => x.FeatureName == FeatureName.Token).FirstOrDefault();
-                                                        if (scFeature != null)
-                                                        {
-                                                            var scTokenFeature = (TokenFeature)scFeature.FeatureFeatures;
-                                                            tknAcc = new TokenAccount
-                                                            {
-                                                                Balance = 0.0M,
-                                                                DecimalPlaces = scTokenFeature.TokenDecimalPlaces,
-                                                                LockedBalance = 0.0M,
-                                                                SmartContractUID = sc.SmartContractUID,
-                                                                TokenName = scTokenFeature.TokenName,
-                                                                TokenTicker = scTokenFeature.TokenTicker
-                                                            };
-                                                        }
-                                                        else
-                                                        {
-                                                            var scV2Feature = sc.Features.Where(x => x.FeatureName == FeatureName.TokenizationV2).FirstOrDefault();
-                                                            if (scV2Feature != null)
-                                                            {
-                                                                var tv2 = scV2Feature.FeatureFeatures is TokenizationV2Feature tv2Direct
-                                                                    ? tv2Direct
-                                                                    : JsonConvert.DeserializeObject<TokenizationV2Feature>(scV2Feature.FeatureFeatures.ToString());
-                                                                if (tv2 != null)
-                                                                {
-                                                                    tknAcc = new TokenAccount
-                                                                    {
-                                                                        Balance = 0.0M,
-                                                                        DecimalPlaces = 8,
-                                                                        LockedBalance = 0.0M,
-                                                                        SmartContractUID = sc.SmartContractUID,
-                                                                        TokenName = tv2.AssetName,
-                                                                        TokenTicker = tv2.AssetTicker
-                                                                    };
-                                                                }
-                                                            }
-                                                        }
-
-                                                        if (tknAcc != null)
-                                                        {
-                                                            var nAccBalList = accountBalanceList.Where(x => x.Address == scState.OwnerAddress).FirstOrDefault();
-                                                            if (nAccBalList != null)
-                                                            {
-                                                                if (!nAccBalList.TokenAccounts.Exists(x => x.SmartContractUID == tknAcc.SmartContractUID))
-                                                                    nAccBalList.TokenAccounts.Add(tknAcc);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                            }
-                                        }
-
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-
-                                }
-                            }
-                        }
-                    }
-                }
-
-                return JsonConvert.SerializeObject(new { Success = true, Message = $"Accounts Found", AccountBalances = accountBalanceList });
+                var sc = copies.FindById(id);
+                if (sc?.Features == null || !sc.Features.Any(f => f?.FeatureName == FeatureName.Token)
+                    || sc.Features.Any(f => f?.FeatureName == FeatureName.Tokenization || f?.FeatureName == FeatureName.TokenizationV2)) continue;
+                var address = SmartContractStateTrei.GetSmartContractHeader(sc.SmartContractUID)?.OwnerAddress;
+                if (address != null && owned.TryGetValue(address, out var list)) list.Add(id);
             }
+
+            IEnumerable<TokenAccount> Tokens(string address, List<TokenAccount>? balances)
+            {
+                if (after.GetValueOrDefault() == 0 && balances != null)
+                {
+                    foreach (var token in balances)
+                        yield return new TokenAccount
+                        {
+                            SmartContractUID = token.SmartContractUID,
+                            Balance = token.Balance, LockedBalance = token.LockedBalance, DecimalPlaces = token.DecimalPlaces,
+                            TokenName = TokenAccount.Cut(token.TokenName, Services.LedgerIntegrityRules.MaxTokenNameLength),
+                            TokenTicker = TokenAccount.Cut(token.TokenTicker, Services.LedgerIntegrityRules.MaxTokenTickerLength)
+                        };
+                }
+                foreach (var id in owned[address])
+                {
+                    var sc = copies.FindById(id);
+                    if (sc?.Features?.FirstOrDefault(f => f?.FeatureName == FeatureName.Token)?.FeatureFeatures is not TokenFeature token
+                        || balances?.Any(t => t.SmartContractUID == sc.SmartContractUID) == true) continue;
+                    yield return new TokenAccount
+                    {
+                        SmartContractUID = sc.SmartContractUID,
+                        DecimalPlaces = token.TokenDecimalPlaces,
+                        TokenName = TokenAccount.Cut(token.TokenName, Services.LedgerIntegrityRules.MaxTokenNameLength),
+                        TokenTicker = TokenAccount.Cut(token.TokenTicker, Services.LedgerIntegrityRules.MaxTokenTickerLength)
+                    };
+                }
+            }
+
+            var accountBalances = accounts.Select(account =>
+            {
+                var state = StateData.GetSpecificAccountStateTrei(account.Address);
+                return new
+                {
+                    account.Address,
+                    RBXBalance = state == null ? 0M : account.Balance,
+                    RBXLockedBalance = state == null ? 0M : account.LockedBalance,
+                    TokenAccounts = Tokens(account.Address, state?.TokenAccounts)
+                };
+            });
+            await System.Text.Json.JsonSerializer.SerializeAsync(Response.Body,
+                new { Success = true, Message = "Accounts Found", AccountBalances = accountBalances },
+                cancellationToken: HttpContext.RequestAborted);
         }
 
         /// <summary>

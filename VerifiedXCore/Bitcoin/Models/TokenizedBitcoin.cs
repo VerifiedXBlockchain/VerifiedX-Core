@@ -87,20 +87,18 @@ namespace VerifiedXCore.Bitcoin.Models
             }
         }
 
-        public static async Task<List<TokenizedBitcoin>> GetTokenPublishedNoAddressList()
+        internal static IEnumerable<TokenizedBitcoin> PublishedWithoutAddress()
         {
-            List<TokenizedBitcoin> tokenList = new List<TokenizedBitcoin>();
-            var scs = GetDb();
-            if (scs != null)
+            var records = GetDb();
+            foreach (var id in WalletRecordPage.ScanIds(records))
             {
-                tokenList = scs.Find(x => x.IsPublished && x.DepositAddress == null).ToList();
-                if (tokenList.Any())
-                {
-                    return tokenList;
-                }
+                var record = records.FindById(id);
+                if (record is not { IsPublished: true, DepositAddress: null }) continue;
+                record.TokenName = Cut(record.TokenName);
+                record.TokenDescription = Cut(record.TokenDescription);
+                record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress);
+                yield return record;
             }
-
-            return tokenList;
         }
 
         public static async Task<List<TokenizedBitcoin>?> GetTokenPublishedList()
@@ -133,19 +131,35 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
-        public static async Task<List<TokenizedBitcoin>?> GetTokenizedList()
+        /// <summary>Read one record per address and leave the store before checking its balance.</summary>
+        internal static IEnumerable<TokenizedBitcoin> Deposits(LiteDB.ILiteCollection<TokenizedBitcoin> records)
         {
-            var scs = GetDb();
-            if (scs != null)
+            foreach (var id in WalletRecordPage.ScanIds(records))
             {
-                var sc = scs.FindAll().ToList();
-                if (sc.Any())
+                var record = records.FindById(id);
+                if (record?.DepositAddress is not { Length: <= 128 }) continue;
+                yield return new TokenizedBitcoin
                 {
-                    return sc;
-                }
+                    Id = id, SmartContractUID = record.SmartContractUID, RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress),
+                    DepositAddress = record.DepositAddress, Balance = record.Balance
+                };
             }
+        }
 
-            return null;
+        /// <summary>Bound the display fields of old records even while the first startup pass is still running.</summary>
+        internal static IEnumerable<TokenizedBitcoin> DisplayRecords(IEnumerable<long> ids)
+        {
+            var records = GetDb();
+            foreach (var id in ids)
+            {
+                var record = records.FindById(id);
+                if (record == null) continue;
+                record.DepositAddress = VBTCContractV2.RecordedText(record.DepositAddress);
+                record.RBXAddress = VBTCContractV2.RecordedText(record.RBXAddress);
+                record.TokenName = Cut(record.TokenName);
+                record.TokenDescription = Cut(record.TokenDescription);
+                yield return record;
+            }
         }
 
         public static async Task<TokenizedBitcoin?> GetTokenizedBitcoin(string scUID)
@@ -182,7 +196,7 @@ namespace VerifiedXCore.Bitcoin.Models
             TokenName = Cut(scMain.Name),
         };
 
-        private static string? Cut(string? text) => text is { Length: > MaxRecordedNameChars } ? text[..MaxRecordedNameChars] : text;
+        private static string? Cut(string? text) => text == null ? null : TokenAccount.Cut(text, MaxRecordedNameChars);
 
         /// <summary>Whether a record's texts are already in the form <see cref="NewRecord"/> gives them.</summary>
         internal static bool IsBounded(TokenizedBitcoin record) =>
@@ -190,17 +204,18 @@ namespace VerifiedXCore.Bitcoin.Models
             && Cut(record.TokenName) == record.TokenName && Cut(record.TokenDescription) == record.TokenDescription;
 
         /// <summary>
-        /// Brings the record under the store id <paramref name="id"/>, written by an earlier build, to <see cref="NewRecord"/>'s form
+        /// Brings the stored record that <paramref name="record"/> was read from, written by an earlier build, to <see cref="NewRecord"/>'s form
         /// (the start pass, once). Only its four texts are written, which nothing changes after a record's insert; its balance,
         /// solvency and published flag, which other work writes meanwhile, are left as the store has them. The write holds only
         /// where a text is still over its bound.
         /// </summary>
-        internal static void KeepBounded(long id)
+        internal static void KeepBounded(TokenizedBitcoin record)
         {
             try
             {
+                if (IsBounded(record)) return;
                 var scs = GetDb();
-                if (scs.FindById(id) is not { } record || IsBounded(record)) return;
+                var id = record.Id;
                 var deposit = VBTCContractV2.RecordedText(record.DepositAddress);
                 var holder = VBTCContractV2.RecordedText(record.RBXAddress);
                 var name = Cut(record.TokenName);

@@ -323,6 +323,7 @@ namespace VerifiedXCore.Tests
                 DbContext.RSRV_DB_WSTATE_TREI => nameof(DbContext.DB_WorldStateTrei),
                 DbContext.RSRV_DB_PRIVACY => nameof(DbContext.DB_Privacy),
                 DbContext.RSRV_DB_BTC_ATTEST => nameof(DbContext.DB_BtcAttest),
+                DbContext.RSRV_DB_SNAPSHOT => nameof(DbContext.DB_Snapshot),
                 _ => nameof(DbContext.DB_Config),
             })!;
             var db = (LiteDatabase)store.GetValue(null)!;
