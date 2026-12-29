@@ -207,10 +207,16 @@ namespace VerifiedXCore.Tests
                     Volatile.Write(ref back, true);
                     Thread.Sleep(1);
                 };
-                Assert.Equal(demotion.RecordHash, InForce(5_000_000)); // what the late reading saw
-                Assert.Null(reads.BeforeQuery);
-                Volatile.Write(ref done, true);
-                others.ForEach(t => t.Join());
+                try
+                {
+                    Assert.Equal(demotion.RecordHash, InForce(5_000_000)); // what the late reading saw
+                    Assert.Null(reads.BeforeQuery);
+                }
+                finally
+                {
+                    Volatile.Write(ref done, true); // or they would go on asking while the next test runs
+                    others.ForEach(t => t.Join());
+                }
             }
             Assert.True(wrong == 0, $"seen {wrong} time(s) in round {rounds}");
         }
