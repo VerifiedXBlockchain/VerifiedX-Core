@@ -1120,6 +1120,50 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AWholeSlotCopyAndTheBlocksRollingAnotherSlotForwardBothFinishAndRestore()
+        {
+            await WithBlockStore(async () =>
+            {
+                // More than one page of the background copy. The rolled slot
+                // needs space for the rows added since its last block.
+                void AddRows(int first, int count, int height) => WriteAt(height, () =>
+                {
+                    for (var n = first; n < first + count; n++)
+                        ReserveRows().InsertSafe(ReserveRow($"copy-{n:D4}"));
+                });
+
+                AddRows(0, 510, 35);
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                var copy = StateSnapshotService.GetSlots().Single(x => x.Height == 40);
+                var roll = StateSnapshotService.GetSlots().Single(x => x.Height == 50);
+                copy.Status = SnapshotSlotStatus.Invalid;
+                SnapshotManifest.GetManifest()!.Upsert(copy);
+                AddRows(510, 100, 65);
+                await Task.Run(() => BlockPathCycle(70)).WaitAsync(TimeSpan.FromSeconds(20));
+                var background = StateSnapshotService.RebuildCopy;
+                Assert.NotNull(background);
+                Assert.True(await background!.WaitAsync(TimeSpan.FromSeconds(20)));
+                var at70 = StateSnapshotService.GetSlots().Single(x => x.SlotId == roll.SlotId);
+                Assert.Equal(SnapshotSlotStatus.Valid, at70.Status);
+                Assert.Equal(70, at70.Height);
+                Assert.Equal(610, _snap.GetCollection($"s{roll.SlotId}_rsrvtx").Count());
+
+                AddRows(610, 10, 75);
+                await BlockPathCycle(80);
+                var at80 = StateSnapshotService.GetSlots().Single(x => x.SlotId == copy.SlotId);
+                Assert.Equal(SnapshotSlotStatus.Valid, at80.Status);
+                Assert.Equal(80, at80.Height);
+                var expected = LiveReserveRows();
+                Assert.Equal(620, expected.Count);
+                await BlockPathCycle(90);
+                Assert.Contains(StateSnapshotService.GetSlots(), x => x.Height == 90 && x.Status == SnapshotSlotStatus.Valid);
+                Assert.Equal(expected, RestoredReserveRows(copy.SlotId));
+            });
+        }
+
+        [Fact]
         public async Task WhileASlotIsRetaken_TheOthersRollForward_AndKeepTheRecordsItNeeds()
         {
             await WithBlockStore(async () =>
