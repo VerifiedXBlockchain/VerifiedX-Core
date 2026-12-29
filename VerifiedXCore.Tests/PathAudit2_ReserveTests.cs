@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
@@ -650,6 +651,60 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(fromTheHeight ? 1.5M : 0M, VerifiedXCore.Bitcoin.Services.VBTCService.AttestedOwnerSpendable(Vault, _firstBuyer.Address, _height));
             }
             finally { Globals.VaultChangingHandsHeight = prior; }
+        }
+
+        [Fact]
+        public async Task TransfersFallingDueTogether_ReadTheVaultsKeysOnce()
+        {
+            var prior = (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
+            try
+            {
+                (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = (Rule, Rule, Rule);
+                const int keys = 1_000;
+                static string Script(int i) => $"5120{i:x64}";
+                using (StateWriteContext.WritingAt(Rule))
+                {
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                    {
+                        SmartContractUID = _vault, ScriptHex = Script(keys), Generation = keys,
+                        CreatedAtVfxHeight = Rule, WatchFromBitcoinHeight = 1, DepositAddress = "bc1pheld"
+                    });
+                    BtcAttestStore.SaveCoin(new VaultCoinRow
+                    {
+                        Outpoint = new string('d', 64) + ":0", SmartContractUID = _vault, ValueSats = 150_000_000,
+                        ScriptHex = Script(keys), Status = VaultCoinStatus.Unspent
+                    }, null);
+                }
+                var sends = new List<Transaction>();
+                for (int i = 0; i < 20; i++)
+                {
+                    var send = SendVbtc(_recipient.Address, 0.05M, 30);
+                    await Mine(0, send);
+                    Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(send));
+                    sends.Add(send);
+                }
+                using (StateWriteContext.WritingAt(_height))
+                    for (int i = 1; i < keys; i++)
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            SmartContractUID = _vault, ScriptHex = Script(i), Generation = i,
+                            CreatedAtVfxHeight = Rule, RetiredAtVfxHeight = Rule, WatchFromBitcoinHeight = 1
+                        });
+                Assert.Equal(keys, BtcAttestStore.ScriptRowsForVault(_vault).Count);
+                using var counts = CountedAttestStore.Install();
+                Globals.LastBlock = new Block { Height = ++_height, Timestamp = _now + 31 * Hour, Hash = $"b{_height}" };
+                var ends = BtcAttestStore.EndKeyCallsForTests;
+                await ReserveService.Run();
+                var reads = BtcAttestStore.EndKeyCallsForTests - ends;
+                var documents = counts.Documents(BtcAttestStore.Scripts);
+                Console.WriteLine($"20 settlements with {keys} keys, {reads} key end lookups and {documents} key rows");
+                Assert.All(sends, tx => Assert.Equal(ReserveTransactionStatus.Confirmed, StatusOf(tx)));
+                Assert.Equal(1M, Held(_recipient.Address));
+                Assert.Equal(0.5M, VerifiedXCore.Bitcoin.Services.VBTCService.AttestedOwnerSpendable(Vault, _reserve.Address, _height));
+                Assert.Equal(1, reads);
+                Assert.InRange(documents, 1, 4);
+            }
+            finally { (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior; }
         }
 
         /// <summary>
