@@ -58,6 +58,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests only: payments are matched output by output, as before they were worked out once (<see cref="PaymentOutputs"/>).</summary>
         internal static bool PaymentIndexOffForTests;
+        [ThreadStatic] internal static Action<int>? ReportHoldsForTests;
         /// <summary>Tests only: outputs looked at to match payments to rows, on this thread.</summary>
         [ThreadStatic] internal static long OutputsLookedAtForTests;
 
@@ -247,6 +248,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public IReadOnlyCollection<VaultWithdrawalRow> HeldForShortfall()
             {
                 EnsureRead();
+                ReportHoldsForTests?.Invoke(_held.Count);
                 return _held.Values;
             }
             private HashSet<string>? _ownScripts;
@@ -403,6 +405,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public List<VaultWithdrawalRow> WaitingAndFixedAmong(IReadOnlyList<BtcTxOutput> outputs, HashSet<string> fixedAmong) =>
                 Collect(outputs, waiting: true, waitingAmong: null, fixedAmong: fixedAmong);
 
+            // A replacement used to try all fixed rows at each destination in request order.
+            // Keep that charge up to each budget decision even when the amount search skipped them.
+            public int FixedCount(PaymentOutputs figures, VaultWithdrawalRow? before)
+            {
+                var count = 0;
+                foreach (var destination in figures.Destinations)
+                    if (_fixedByAmount!.TryGetValue(destination, out var at))
+                        count += before == null ? at.Count : at.CountBefore(before.RequestVfxHeight, before.Ref);
+                return count;
+            }
+
             private List<VaultWithdrawalRow> Collect(IReadOnlyList<BtcTxOutput> outputs, bool waiting, HashSet<string>? waitingAmong, HashSet<string>? fixedAmong,
                 PaymentOutputs? figures = null, Func<bool>? replaces = null)
             {
@@ -488,7 +501,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             public void Add(VaultWithdrawalRow row)
             {
-                if (row.IsSweep) return; // never paid by a transaction the chain did not fix
                 Remove(row.Ref);
                 var point = new Point
                 {
@@ -496,6 +508,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row),
                     Floor = _booking ? row.MinPayoutShareSats : PayoutFloor(row, _vfxHeight),
                 };
+                // A sweep counts in the ordered walk but has no acceptable amount.
+                if (row.IsSweep) (point.Lowest, point.Highest) = (long.MaxValue, long.MinValue);
                 // A replacement can also pay below the fixed payout. An exit still needs its least share.
                 point.ReplacementFloor = row.IsBridgeExit && !ExitsSettleBySignedPayment(_vfxHeight)
                     ? point.Floor : Math.Min(point.Floor, row.MinPayoutShareSats);
@@ -509,6 +523,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 point.Live = false;
                 if (point.At < 0) { _since.Remove(point); return; }
                 Update(0, _tree.Length, point.At);
+                if (_live != null)
+                    for (int i = point.Rank + 1; i < _live.Length; i += i & -i) _live[i]--;
+            }
+
+            // Allocate the reference order and its live prefix counts only for searches
+            // that also have to reproduce the charge of the ordered walk.
+            private Point[]? _ordered;
+            private int[]? _live;
+            public int Count => _byRef.Count;
+
+            public int CountBefore(long height, string reference)
+            {
+                if (!_built || _since.Count * _since.Count > _tree.Length + 64) Build();
+                if (_ordered == null)
+                {
+                    _ordered = new Point[_tree.Length];
+                    _live = new int[_tree.Length + 1];
+                    foreach (var point in _tree) _ordered[point.Rank] = point;
+                    for (int i = 1; i <= _tree.Length; i++)
+                    {
+                        if (_ordered[i - 1].Live) _live[i]++;
+                        var parent = i + (i & -i);
+                        if (parent < _live.Length) _live[parent] += _live[i];
+                    }
+                }
+                bool Before(Point point) => point.Height != height ? point.Height < height : string.CompareOrdinal(point.Ref, reference) < 0;
+                int lo = 0, hi = _ordered.Length;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (Before(_ordered[mid])) lo = mid + 1;
+                    else hi = mid;
+                }
+                var count = 0;
+                for (; lo > 0; lo -= lo & -lo) count += _live![lo];
+                foreach (var added in _since) if (Before(added)) count++;
+                return count;
             }
 
             private static bool Older(Point a, Point b) =>
@@ -523,6 +574,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 BuildsForTests++;
                 _built = true;
+                _ordered = null;
+                _live = null;
                 var points = _byRef.Values.ToList();
                 points.Sort((a, b) => a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
                 for (var i = 0; i < points.Count; i++) points[i].Rank = i;
@@ -930,6 +983,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                 }
             }
+            int countedFixed = 0;
+            int? totalFixed = null;
+            void CountSkippedBefore(VaultWithdrawalRow? row, bool deciding = false)
+            {
+                if (noneItCouldPay || figures == null || rowsOfVault == null || vfxHeight < Globals.SignedPaymentSettlesHeight
+                    || !ReportBudgeted(vfxHeight, db) || inPlaceOfAnother == false) return;
+                var total = totalFixed ??= rowsOfVault.FixedCount(figures, null);
+                if (total == countedFixed) return;
+                // Away from the boundary a full count can wait until a row is paid or the search ends.
+                if (deciding && _reportBudget!.Used + (long)total - countedFixed < (ReportBudgetForTests ?? PinCoinReadBudget)) return;
+                if (row != null && ItsPaymentIsKept(row, vfxHeight, db)) row = null; // these come after all fixed rows
+                var through = row == null ? total : rowsOfVault.FixedCount(figures, row);
+                if (through == countedFixed || !(inPlaceOfAnother ??= ReplacesPayment(vault, spend.Txid, vfxHeight, db))) return;
+                ChargeReport(vfxHeight, db, through - countedFixed);
+                countedFixed = through;
+            }
+
             long? leftTheVault = null; // read for the first row the transaction could pay
             if (!noneItCouldPay) ChargeReport(vfxHeight, db, PinMatchCharge);
             // Keep request order within each group. A held row with its own payment comes last.
@@ -938,7 +1008,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var row in open)
             {
                 // The report may run out of room within a payment. A fixed or held row must still be tried.
-                if (row.State == VaultWithdrawalState.Waiting && ReportBudgetSpent(vfxHeight, db)) continue;
+                if (row.State == VaultWithdrawalState.Waiting)
+                {
+                    if (ReportBudgetSpent(vfxHeight, db)) continue;
+                    CountSkippedBefore(row, deciding: true);
+                    if (ReportBudgetSpent(vfxHeight, db)) continue;
+                }
                 ChargeReport(vfxHeight, db, 1); // each open row it is tried on
                 // A row whose destination the transaction does not pay is never matched: its share is not worked out (the
                 // row is not saved, so the share it would have had is nowhere).
@@ -949,12 +1024,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ShareOfWaiting(row, leftTheVault ??= CountedAsLost(vault, spend.Txid, inputSats, spend.Outputs, vfxHeight, db, ownScripts, figures), vfxHeight, db, ref figure);
                 var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts)
                     ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ownScripts, ref inPlaceOfAnother);
-                if (paid == null) continue;
+                if (paid == null)
+                {
+                    if (row.State == VaultWithdrawalState.Pinned) countedFixed++;
+                    continue;
+                }
+                CountSkippedBefore(row);
                 _reportMatches?.Remove(key);
                 SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs.ToList(), inputSats, spend.Outputs, paid, report, vfxHeight, db);
                 NoteSettledInReport(row, vault, spend.Txid, db);
                 return true;
             }
+            CountSkippedBefore(null);
             // No row took it: what it was matched against, for a later coin of it in this report.
             var keptAlready = before?.KeptOpen == true;
             if (!noneItCouldPay && rowsOfVault is { Read: true } && _reportMatches != null)

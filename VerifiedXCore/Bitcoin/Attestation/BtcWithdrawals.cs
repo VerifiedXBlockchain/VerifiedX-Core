@@ -861,8 +861,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && HasPaymentInWindow(row.SmartContractUID, height, db);
 
         // A cancel need not price the vault's held rows when no kept payment could settle
-        // this request. Ignoring all awaited credits and the payment itself gives the largest
-        // possible shortfall share. Never rely on the share saved at an earlier height.
+        // this request. The candidate contributes either to backing through a booking or to
+        // the amount paid out. In either case its credit reduces the possible shortfall.
         private static bool CouldPayCancel(VaultWithdrawalRow row, long height, LiteDatabase? db)
         {
             var vault = row.SmartContractUID;
@@ -870,9 +870,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (destination.Length > BtcAttestStore.AddressScriptChars) return true;
             var since = height - BtcAttestRules.RememberedPaymentBlocks;
             var highest = OwedSats(row);
-            var lowest = (SharesShortfall(row, height) ? highest : PayableSats(row)) - BtcCanonicalWithdrawal.DustSats;
+            var shared = SharesShortfall(row, height);
+            var lowest = (shared ? highest : PayableSats(row)) - BtcCanonicalWithdrawal.DustSats;
             var floor = PayoutFloor(row, height);
-            var checkShare = SharesShortfall(row, height);
+            VaultShortfall? withoutBookings = null, exact = null;
+            HashSet<string>? own = null;
+            using var decision = new AwaitedScope();
             foreach (var payment in BtcAttestStore.PaymentsTo(vault, destination, db))
             {
                 if (payment.SeenAtVfxHeight < since || payment.Dropped || payment.ClaimedByRef != null || payment.Outputs == null
@@ -880,18 +883,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var (amount, index) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination))
                 {
                     if (amount > highest || payment.Outputs[index].Sats < floor) continue;
-                    if (amount < lowest && checkShare)
-                    {
-                        checkShare = false;
-                        var owner = OwnerFigure(vault, withBookings: false);
-                        if (owner < 0M)
-                        {
-                            var backing = BtcVaultKeys.BackingSats(vault, db);
-                            if (backing < 0) return true;
-                            lowest -= ShareOf(new VaultShortfall(owner, backing), highest);
-                        }
-                    }
                     if (amount >= lowest) return !PaysOwnVault(row, destination, height, db);
+                    if (!shared) continue;
+                    withoutBookings ??= new VaultShortfall(OwnerFigure(vault, withBookings: false), BtcVaultKeys.BackingSats(vault, db));
+                    if (withoutBookings.Value.Owner is not < 0M) continue;
+                    own ??= OwnScriptsOf(vault, db);
+                    if (PaysOwnVault(row, destination, height, db, own)) return false;
+                    var paidOut = LeftTheVault(vault, payment.InputSats, payment.Outputs, db, own);
+                    if (withoutBookings.Value.BackingSats >= 0 && amount < lowest - ShareOf(withoutBookings.Value, highest, paidOut)) continue;
+                    // Only a smaller payout still in range needs the exact share including other bookings.
+                    exact ??= ShortfallOf(vault, height, db);
+                    var lost = CountedAsLost(vault, payment.Txid, payment.InputSats, payment.Outputs, height, db, own);
+                    if (amount >= lowest - ShareOf(exact.Value, highest, lost)) return true;
                 }
             }
             return false;

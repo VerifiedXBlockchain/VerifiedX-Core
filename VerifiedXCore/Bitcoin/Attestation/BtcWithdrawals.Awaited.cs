@@ -68,39 +68,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 private readonly List<VaultWithdrawalRow> _rows;
                 private readonly FixedByAmount _amounts;
-                private readonly int[] _live;
-                public int Remaining { get; private set; }
+                public int Remaining => _amounts.Count;
 
                 public BookingRows(List<VaultWithdrawalRow> rows, long height)
                 {
                     _rows = rows;
-                    Remaining = rows.Count;
                     _amounts = new FixedByAmount(height, booking: true);
-                    _live = new int[rows.Count + 1];
-                    for (int i = 1; i <= rows.Count; i++)
-                    {
-                        _amounts.Add(rows[i - 1]);
-                        _live[i] = i & -i;
-                    }
-                }
-
-                private int LowerBound(string reference)
-                {
-                    int lo = 0, hi = _rows.Count;
-                    while (lo < hi)
-                    {
-                        int mid = lo + (hi - lo) / 2;
-                        if (string.CompareOrdinal(_rows[mid].Ref, reference) < 0) lo = mid + 1;
-                        else hi = mid;
-                    }
-                    return lo;
-                }
-
-                private int LivePrefix(int count)
-                {
-                    int live = 0;
-                    for (; count > 0; count -= count & -count) live += _live[count];
-                    return live;
+                    foreach (var row in rows) _amounts.Add(row);
                 }
 
                 public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own)
@@ -116,16 +90,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         }
                     }
                     if (first != null && (before == null || string.CompareOrdinal(first, before) < 0))
-                        return (first, LivePrefix(LowerBound(first) + 1));
-                    return (null, before == null ? Remaining : LivePrefix(LowerBound(before)));
+                        return (first, _amounts.CountBefore(0, first) + 1);
+                    return (null, before == null ? Remaining : _amounts.CountBefore(0, before));
                 }
 
-                public void Take(string reference)
-                {
-                    _amounts.Remove(reference);
-                    for (int i = LowerBound(reference) + 1; i < _live.Length; i += i & -i) _live[i]--;
-                    Remaining--;
-                }
+                public void Take(string reference) => _amounts.Remove(reference);
             }
 
             public bool Read(string vault, LiteDatabase? db, long allowance, long units, long work)

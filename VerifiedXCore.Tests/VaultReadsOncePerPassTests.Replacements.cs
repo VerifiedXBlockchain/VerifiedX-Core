@@ -32,6 +32,51 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task AReplacementCountsAnOlderMissBeforeDecidingWhetherToTryAWaitingRow(int room)
+        {
+            var budget = BudgetHeights();
+            var prior = (Globals.SignedPaymentSettlesHeight, BtcWithdrawals.PinBudgetStartsUsedForTests,
+                BtcWithdrawals.PaymentIndexOffForTests);
+            try
+            {
+                await Start();
+                Globals.SignedPaymentSettlesHeight = 1;
+                BudgetFrom(true, reportBudget: BtcWithdrawals.PinMatchCharge + room);
+                async Task<(VaultWithdrawalState State, long Charge)> Run(bool plain)
+                {
+                    BtcWithdrawals.PaymentIndexOffForTests = plain;
+                    BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                    var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                    await OwnerBalanceHeld(vault.Uid, vault.Script);
+                    await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[0]));
+                    BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                    var request = RequestBy(Signers[0], vault.Uid, 15_000, 2);
+                    await ValidThenApply(Next(retry: false), request);
+                    await MineAndReport(Pay(vault.Script, 60_000));
+                    var coin = Assert.Single(BtcAttestStore.FreeCoinsOf(vault.Uid));
+                    var tx = Spending(coin, (Destination, 10_000L), (vault.Script, 45_000L));
+                    SettledByAnother(vault.Uid, tx.GetHash().ToString(), coin.Outpoint, 2);
+                    await MineAndReport(tx);
+                    var row = Row(request, vault.Uid);
+                    if (room == 2) Assert.Equal(tx.GetHash().ToString(), row.SettledTxid);
+                    return (row.State, BtcWithdrawals.ReportBudgetUsedForTests);
+                }
+
+                var indexed = await Run(false);
+                Assert.Equal(await Run(true), indexed);
+                Assert.Equal(room == 1 ? VaultWithdrawalState.Waiting : VaultWithdrawalState.Settled, indexed.State);
+            }
+            finally
+            {
+                (Globals.SignedPaymentSettlesHeight, BtcWithdrawals.PinBudgetStartsUsedForTests,
+                    BtcWithdrawals.PaymentIndexOffForTests) = prior;
+                RestoreBudgetHeights(budget);
+            }
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task AReportFindsTheFirstReplacementByAmountAndLeavesTheLastLinkForSigning(bool exitsEligible)
@@ -46,7 +91,7 @@ namespace VerifiedXCore.Tests
                 (Globals.SignedPaymentSettlesHeight, Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight)
                     = (1, exitsEligible ? 1 : long.MaxValue, 1);
 
-                async Task<(long Reads, long Walk, long Matched, string Outcome)> Report(int count, int links)
+                async Task<(long Reads, long Walk, long Matched, long Charge, string Outcome)> Report(int count, int links)
                 {
                     var vault = await CreateVault(Tip + 1, keyHolders: Signers);
                     await OwnerBalanceHeld(vault.Uid, vault.Script);
@@ -82,7 +127,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(txs[5].GetHash().ToString(), settled.SettledTxid);
                     var payment = new VaultPaymentRow { SmartContractUID = vault.Uid, Txid = txs[0].GetHash().ToString() };
                     Assert.Equal(last[0], BtcWithdrawals.AsSigned(payment, Tip).Txid);
-                    return (reads, walked, matched, string.Join(",", after.Select(r => $"{r.State}/{Array.FindIndex(txs, tx => tx.GetHash().ToString() == r.SettledTxid)}")));
+                    return (reads, walked, matched, BtcWithdrawals.ReportBudgetUsedForTests, string.Join(",", after.Select(r => $"{r.State}/{Array.FindIndex(txs, tx => tx.GetHash().ToString() == r.SettledTxid)}")));
                 }
 
                 var small = await Report(16, 4);
@@ -91,6 +136,7 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawals.PaymentIndexOffForTests = true;
                 var plain = await Report(64, 16);
                 Assert.Equal(large.Outcome, plain.Outcome);
+                Assert.Equal(plain.Charge, large.Charge);
                 Console.WriteLine($"Counts first link {small.Reads}/{longer.Reads}, walked {longer.Walk}/{large.Walk}, matched {longer.Matched}/{large.Matched}, plain {plain.Walk}/{plain.Matched}");
                 Assert.Equal(small.Reads, longer.Reads);
                 Assert.True(large.Matched < plain.Matched / 4);

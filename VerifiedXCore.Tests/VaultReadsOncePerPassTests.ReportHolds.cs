@@ -34,7 +34,12 @@ namespace VerifiedXCore.Tests
                     var tx = Pay(coins.Select(OutPointOf), (Destination, 10_000L), (vault.Script, coins.Sum(c => c.ValueSats) - 15_000));
                     var reads = BtcWithdrawals.AwaitedRowsReadForTests;
                     var lookups = BtcWithdrawals.HeldLookupsForTests;
-                    await MineAndReport(tx);
+                    var observed = new System.Collections.Generic.List<int>();
+                    BtcWithdrawals.ReportHoldsForTests = observed.Add;
+                    try { await MineAndReport(tx); }
+                    finally { BtcWithdrawals.ReportHoldsForTests = null; }
+                    if (!BtcWithdrawals.PaymentIndexOffForTests)
+                        Assert.Equal(Enumerable.Range(1, count), observed.Distinct());
                     reads = BtcWithdrawals.AwaitedRowsReadForTests - reads;
                     var rows = requests.Select(t => Row(t, vault.Uid)).ToList();
                     Assert.All(rows, r => { Assert.Equal(VaultWithdrawalState.Held, r.State); Assert.Equal(tx.GetHash().ToString(), r.HeldForTxid); });

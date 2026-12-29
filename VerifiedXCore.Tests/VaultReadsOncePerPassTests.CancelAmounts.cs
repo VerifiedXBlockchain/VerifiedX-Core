@@ -9,6 +9,47 @@ namespace VerifiedXCore.Tests
 {
     public partial class VaultReadsOncePerPassTests
     {
+        [Fact]
+        public async Task AHeldCancelCreditsTheCandidateBeforeAllowingASmallerPayout()
+        {
+            var budget = BudgetHeights();
+            var prior = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
+                BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests);
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = (1, 1);
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var uid = vault.Uid;
+                await OwnerBalanceHeld(uid, vault.Script);
+                await ValidThenApply(Tip + 1, TransferTo(uid, 1.5M, Signers[0]));
+                var pin = Assert.Single(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned));
+                var coin = BtcAttestStore.Coin(pin.Pins.Single().Inputs.Single())!;
+                await MineAndReport(Spending(coin, (Destination, 39_999_500L), (vault.Script, 149_986_000L), (Elsewhere(), 10_014_000L)));
+                Assert.Equal(14_000, BtcWithdrawals.ShortfallSatsOf(uid, Tip));
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance;
+                var request = RequestBy(Signers[0], uid, 15_000, 2);
+                await ValidThenApply(Next(retry: false), request);
+                var row = Row(request, uid);
+                Assert.NotNull(BtcWithdrawals.HeldSince(row));
+                using (StateWriteContext.WritingAt(Tip))
+                    BtcAttestStore.SavePayment(BookingPayment(uid, 10, 1, Tip, (row.DestinationScriptHex!, 13_453)));
+                Assert.Null(BtcWithdrawals.KeptPaymentThatPaysForTests(row, Tip));
+                var reads = BtcWithdrawals.HeldLookupsForTests;
+                await ValidThenApply(Next(retry: false), Cancel(Signers[0], uid, request.Hash));
+                Assert.Equal(VaultWithdrawalState.Cancelled, Row(request, uid).State);
+                Assert.Equal(reads, BtcWithdrawals.HeldLookupsForTests);
+            }
+            finally
+            {
+                (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
+                    BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = prior;
+                RestoreBudgetHeights(budget);
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
