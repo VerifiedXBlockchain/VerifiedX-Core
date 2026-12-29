@@ -202,6 +202,11 @@ namespace VerifiedXCore.Tests
                 await OwnerBalanceHeld(second.Uid, second.Script);
                 BudgetFrom(true, blockBudget: 300);
                 while (Tip % BtcAttestRules.TakeRetryBlocks >= BtcAttestRules.TakeRetryBlocks - 3) await Apply(Tip + 1);
+                // The first full read must be the wide window. The next three blocks are
+                // ordinary ones, and the third draws the vault by height and name.
+                var draw = Tip + 3;
+                if (string.CompareOrdinal(BtcWithdrawals.TurnOf($"{draw}|{first.Uid}"), BtcWithdrawals.TurnOf($"{draw}|{second.Uid}")) > 0)
+                    (first, second) = (second, first);
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 300;
                 var older = Request(first.Uid, 10_000, 3);
                 await ValidThenApply(Tip + 1, older);
