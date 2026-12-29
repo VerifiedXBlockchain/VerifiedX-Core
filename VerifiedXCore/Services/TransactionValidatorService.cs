@@ -2941,10 +2941,7 @@ namespace VerifiedXCore.Services
                                                             return (txResult, "Topic is larger than the 2800 limit.");
                                                         }
                                                     }
-                                                    catch
-                                                    {
-
-                                                    }
+                                                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                                                 }
                                             }
                                         }

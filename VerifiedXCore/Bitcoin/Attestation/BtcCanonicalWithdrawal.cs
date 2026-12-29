@@ -158,7 +158,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 scriptHex = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(trimmed, FrostDkgAttestation.ConsensusNetwork).ScriptPubKey.ToHex().ToLowerInvariant();
                 return scriptHex.Length > 0;
             }
-            catch { return false; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return false; }
         }
 
         /// <summary>

@@ -1,6 +1,8 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -40,12 +42,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Nor does a rule pass a sale's entries or a token's vote topic this node had no memory to turn into objects, the text read by then: the
-        /// block is left for later here, where the other nodes refuse it.
+        /// Nor does a rule pass a sale's entries, a token's vote topic or a second draw on a bridge lock this node had no memory to turn into
+        /// objects, the text read by then: the block is left for later here, where the other nodes refuse it.
         /// </summary>
         [Theory]
         [InlineData(nameof(LedgerIntegrityRules.SaleEntriesNonNegative))]
         [InlineData(nameof(LedgerIntegrityRules.TokenDocumentLimits))]
+        [InlineData(nameof(BridgeIntraBlockGuard.AllocatedLockIds))]
         public async Task WhatARuleReads_NotReadForWantOfMemory_PassesNoBlock(string rule)
         {
             await Start();
@@ -53,7 +56,19 @@ namespace VerifiedXCore.Tests
             var counted = BlockValidatorService.ConsecutiveTxFailures;
             var sale = new Transaction { TransactionType = TransactionType.NFT_SALE, Data = JObject.FromObject(new { Function = "Sale_Complete()", Transactions = new[] { new { Amount = -1M } } }).ToString() };
             var topic = new Transaction { TransactionType = TransactionType.FTKN_TX, Data = JObject.FromObject(new { Function = "TokenVoteTopicCreate()", TokenVoteTopic = new { TopicName = new string('n', LedgerIntegrityRules.MaxTopicNameLength + 1) } }).ToString() };
-            string? Refusal() => rule == nameof(LedgerIntegrityRules.SaleEntriesNonNegative) ? LedgerIntegrityRules.SaleEntriesNonNegative(sale, null) : LedgerIntegrityRules.TokenDocumentLimits(topic, Globals.PathAuditRulesHeight);
+            var unlocks = new[] { "0xa1", "0xb2" }.Select(burn => new Transaction { TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, Data = JObject.FromObject(new { Function = "VBTCBridgePoolUnlock()", ExitBurnTxHash = burn, Allocations = new[] { new { LockId = "lock-1", UnlockAmount = 1M } } }).ToString() }).ToArray();
+            string? DrawnTwice()
+            {
+                var ofTheBlock = new BridgeIntraBlockGuard.State();
+                BridgeIntraBlockGuard.TryRegister(unlocks[0], ofTheBlock, Globals.BridgeAllocationsArrayHeight);
+                return BridgeIntraBlockGuard.TryRegister(unlocks[1], ofTheBlock, Globals.BridgeAllocationsArrayHeight) is { Ok: false } second ? second.Reason : null;
+            }
+            string? Refusal() => rule switch
+            {
+                nameof(LedgerIntegrityRules.SaleEntriesNonNegative) => LedgerIntegrityRules.SaleEntriesNonNegative(sale, null),
+                nameof(LedgerIntegrityRules.TokenDocumentLimits) => LedgerIntegrityRules.TokenDocumentLimits(topic, Globals.PathAuditRulesHeight),
+                _ => DrawnTwice(),
+            };
             Assert.NotNull(Refusal());
             BlockValidatorService.BlockGuardForTests = _ => Refusal();
             var taken = true;
@@ -61,6 +76,28 @@ namespace VerifiedXCore.Tests
             finally { BlockValidatorService.BlockGuardForTests = null; }
             Assert.False(taken);
             NobodyIsBlamed(block, counted);
+        }
+
+        /// <summary>A rule that finds no feature in a contract's code, as this node had no memory for the digest it looks the code up by, has read nothing.</summary>
+        [Fact]
+        public void ACodeLookedUpWithoutMemory_IsNoted_WhereItsReadersFindNothing()
+        {
+            LedgerIntegrityRules.BodyDigestForTests = () => throw new OutOfMemoryException("this node's own");
+            try
+            {
+                foreach (var findsNothing in new Func<bool>[]
+                {
+                    () => LedgerIntegrityRules.RoyaltyOf("code") == null,
+                    () => !LedgerIntegrityRules.CarriesTokenizationV2("code"),
+                    () => { SmartContractDeployBinding.Validate("code", "uid", "owner", false, out var read); return read == null; },
+                })
+                {
+                    using var watch = NodeStateFaultException.Watching();
+                    Assert.True(findsNothing());
+                    Assert.True(watch.LackedMemory);
+                }
+            }
+            finally { LedgerIntegrityRules.BodyDigestForTests = null; }
         }
 
         /// <summary>The rule that a block creates a contract once does not take a mint it had no memory to read for one that creates nothing.</summary>

@@ -221,7 +221,7 @@ namespace VerifiedXCore.Services
                     if (reader.TokenType == Newtonsoft.Json.JsonToken.Comment)
                         return true;
             }
-            catch { } // not JSON past this point
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); } // not JSON past this point
             return false;
         }
 
@@ -1454,9 +1454,22 @@ namespace VerifiedXCore.Services
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => string.IsNullOrEmpty(body) ? "it is empty" : FactsOf(body).NotTimeless;
 
-        /// <summary>The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by.</summary>
-        public static string BodyDigest(string body) =>
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+        /// <summary>
+        /// The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by. A lack of this node's
+        /// memory is noted here: its readers ask for it before they read the code, and some answer "no such feature" for whatever fails.
+        /// </summary>
+        public static string BodyDigest(string body)
+        {
+            try
+            {
+                BodyDigestForTests?.Invoke();
+                return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+            }
+            catch (OutOfMemoryException ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); throw; }
+        }
+
+        /// <summary>Tests only: runs as a body's digest is worked out.</summary>
+        internal static Action? BodyDigestForTests;
 
         /// <summary>
         /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with

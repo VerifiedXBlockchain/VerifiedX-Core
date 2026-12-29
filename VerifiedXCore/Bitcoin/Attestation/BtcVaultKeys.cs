@@ -1293,7 +1293,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = headers.FindById(h);
                 if (row == null || !row.Active) break;
                 try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
-                catch { break; }
+                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); break; }
                 first = h;
             }
             return first;

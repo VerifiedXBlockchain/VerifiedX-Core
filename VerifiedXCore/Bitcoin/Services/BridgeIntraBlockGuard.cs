@@ -253,7 +253,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (allocs != null)
             {
                 try { read = allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); }
-                catch { read = null; }
+                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); read = null; }
             }
             var ids = (read ?? new()).Select(a => a?.LockId).Append(jobj["LockId"]?.ToString());
             return ids.Select(NormalizeLockId).Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).ToList();
@@ -270,7 +270,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (jobj["Allocations"] is not JArray allocs) return false;
             try { allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); return false; }
-            catch { return true; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return true; }
         }
 
         /// <summary>

@@ -31,7 +31,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var (found, address) = VerifiedXCore.Models.Adnr.GetAddress(destination);
                 return found && IsVfxAddress(address) ? address : null;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>

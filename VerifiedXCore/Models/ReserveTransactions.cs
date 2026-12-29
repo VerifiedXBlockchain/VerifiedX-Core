@@ -251,12 +251,13 @@ namespace VerifiedXCore.Models
                         var amt = jobj["Amount"]?.ToObject<decimal?>();
                         if (amt.HasValue && amt.Value > 0) total += amt.Value;
                     }
-                    catch { }
+                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                 }
                 return total;
             }
             catch (Exception ex)
             {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
                 ErrorLogUtility.LogError(ex.ToString(), "ReserveTransactions.GetPendingVBTCTransferTotal()");
                 return 0M;
             }

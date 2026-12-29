@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Microsoft.CodeAnalysis;
@@ -100,13 +101,54 @@ namespace VerifiedXCore.Tests
         [InlineData("Services/LedgerIntegrityRules.cs", "TokenDocumentLimits", 2)]
         [InlineData("Services/TransactionValidatorService.cs", "EntryLimitRefusal", 1)]
         [InlineData("Services/TransactionValidatorService.cs", "TopicEndDateWrittenWithoutOffset", 1)]
+        [InlineData("Services/LedgerIntegrityRules.cs", "DataHasJsonComment", 1)]
+        [InlineData("Services/LedgerIntegrityRules.cs", "BodyDigest", 1)]
+        [InlineData("Bitcoin/Services/BridgeIntraBlockGuard.cs", "AllocatedLockIds", 1)]
+        [InlineData("Bitcoin/Services/BridgeIntraBlockGuard.cs", "UnreadableAllocations", 1)]
+        [InlineData("Bitcoin/Services/BridgeTxRules.cs", "ResolveVfxDestination", 1)]
+        [InlineData("Bitcoin/Attestation/BtcCanonicalWithdrawal.cs", "TryDestinationScript", 1)]
+        [InlineData("Bitcoin/Attestation/BtcAttestApply.cs", "RegisterVaultIfAny", 1)]
+        [InlineData("Bitcoin/Attestation/BtcVaultKeys.cs", "FirstHeaderFrom", 1)]
+        [InlineData("Bitcoin/Attestation/BtcSignerAttendance.cs", "TryRead", 1)]
+        [InlineData("Models/ReserveTransactions.cs", "GetPendingVBTCTransferTotal", 2)]
         public void A_reader_that_answers_for_whatever_fails_notes_a_lack_of_memory(string file, string method, int catches)
         {
             var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", Path.Combine(file.Split('/')))));
             var found = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => m.Identifier.Text == method)
-                .SelectMany(m => m.DescendantNodes().OfType<CatchClauseSyntax>()).ToList();
+                .SelectMany(m => m.DescendantNodes().OfType<CatchClauseSyntax>()).Where(c => !Rethrows(c) || c.Block.ToString().Contains("IsOutOfMemory")).ToList();
             Assert.Equal(catches, found.Count);
             Assert.All(found, c => Assert.Contains("StateData.IsOutOfMemory(ex)", (c.Filter?.ToString() ?? "") + c.Block));
+        }
+
+        private static bool Rethrows(CatchClauseSyntax c) => c.Block.Statements.LastOrDefault() is ThrowStatementSyntax { Expression: null };
+
+        /// <summary>
+        /// Every catch-all of the ledger's rules, whatever its try reads, notes a lack of memory, or stands in a method known here with why it need
+        /// not: a new one is one or the other.
+        /// </summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void Every_catch_all_of_the_ledger_rules_notes_a_lack_of_memory_or_is_known()
+        {
+            var known = new HashSet<string>
+            {
+                // Contract code: what it takes is the same on every node. BodyDigest notes a lack of memory before it is read, ReadText and the readers of
+                // its text tell a fault of this node, and a feature comes from there as its own type, never as text to parse.
+                "CarriesTokenizationV2", "StoredFeatures", "HasEvolvingFeature", "RoyaltyOf", "RoyaltyIn", "VbtcV2DkgAttestation", "CreatedVaultDepositScript", "VbtcV1Creation",
+                "ParseFacts", "WithinTextLimits", "StoredReadUnitsAsJudged",
+                // They refuse for whatever fails, and the block is asked for again: nothing passes here that other nodes refuse.
+                "V1TransferMultiInput", "MaxTxSizeBytes", "IsHonoredWhitelistEntry",
+                // What this node puts in a block of its own, or reads for its wallet.
+                "ReadsCodeThatCanChange", "MayReadContractCode", "ReadsOnlyCountedBodies", "ContractBodyReadRefusal",
+            };
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root(), "VerifiedXCore", "Services", "LedgerIntegrityRules.cs")));
+            var silent = tree.GetRoot().DescendantNodes().OfType<CatchClauseSyntax>()
+                .Where(c => c.Declaration?.Type.ToString() is null or "Exception" && !Rethrows(c))
+                .Where(c => c.Filter?.ToString() is not { } filter || (!filter.Contains("StateData.Is") && !filter.Contains("JsonException") && !filter.Contains("FaultIsThisNodes")))
+                .Where(c => !c.Block.ToString().Contains("StateData.IsOutOfMemory(ex);"))
+                .Select(c => c.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault()?.Identifier.Text ?? "?").ToHashSet();
+            Assert.True(silent.IsSubsetOf(known), "Answers for a lack of this node's memory without noting it (StateData.IsOutOfMemory(ex);): " + string.Join(", ", silent.Except(known)));
+            Assert.True(known.IsSubsetOf(silent), "No longer there, take it off the list: " + string.Join(", ", known.Except(silent)));
         }
     }
 }
