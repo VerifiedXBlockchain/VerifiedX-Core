@@ -21,9 +21,11 @@ namespace VerifiedXCore.Tests
         public async Task OnlyCallsThatNeedAnExistingContractAreRefusedWhenItIsMissing()
         {
             var prior = SmartContractStateTrei.HeaderReadForTests;
+            var priorHeight = Globals.SaleCompleteContractRulesHeight;
             try
             {
                 await Start();
+                Globals.SaleCompleteContractRulesHeight = Tip + 1;
                 var precheck = new ProposalPrecheck(Tip + 1);
                 var from = Funded();
                 var uid = TokenUid(799);
@@ -49,9 +51,19 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(2, reads);
                 Assert.Null(precheck.DeadReason(AMintAt(1M)));
                 Assert.Null(precheck.DeadReason(AVaultCreation(1)));
+
+                Globals.SaleCompleteContractRulesHeight = Tip + 2;
+                var earlier = new ProposalPrecheck(Tip + 1);
+                foreach (var function in new[] { "Evolve()", "Devolve()" })
+                    Assert.Null(earlier.DeadReason(Call(function, TransactionType.NFT_TX)));
+                foreach (var function in new[] { "Sale_Complete()", "M_Sale_Complete()" })
+                    Assert.Null(earlier.DeadReason(Call(function, TransactionType.NFT_SALE)));
+                Assert.Equal("SC does not exist.", earlier.DeadReason(Call("Sale_Start()", TransactionType.NFT_SALE)));
+                Assert.Equal("SC does not exist.", earlier.DeadReason(Call("ChangeEvolveStateSpecific()", TransactionType.NFT_TX)));
             }
             finally
             {
+                Globals.SaleCompleteContractRulesHeight = priorHeight;
                 SmartContractStateTrei.HeaderReadForTests = prior;
                 RestoreLanes();
             }

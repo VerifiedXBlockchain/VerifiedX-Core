@@ -453,7 +453,7 @@ namespace VerifiedXCore.Data
                 var start = function is "Sale_Start()" or "M_Sale_Start()";
                 var finish = function is "Sale_Complete()" or "M_Sale_Complete()";
                 if (!start && !finish && function != "Sale_Cancel()") return null;
-                if (state == null) return "SC does not exist.";
+                if (state == null) return !finish || _height >= Globals.SaleCompleteContractRulesHeight ? "SC does not exist." : null;
                 if (state.IsToken || (finish ? state.NextOwner : state.Owner) != tx.FromAddress
                     || (start ? state.Locked || state.NextOwner != null : !state.Locked || state.NextOwner == null))
                     return "the sale no longer agrees with the contract";
@@ -493,7 +493,10 @@ namespace VerifiedXCore.Data
                 case "Evolve()":
                 case "Devolve()":
                 case "ChangeEvolveStateSpecific()":
-                    if (state == null) return "SC does not exist.";
+                    // VerifyTX checks a specific state change at every height in a proposal.
+                    if (state == null)
+                        return function == "ChangeEvolveStateSpecific()" || _height >= Globals.SaleCompleteContractRulesHeight
+                            ? "SC does not exist." : null;
                     return state.Locked || state.Minter != tx.FromAddress || state.Owner != tx.ToAddress
                         ? "the change no longer names the minter and owner of an unlocked contract" : null;
             }
