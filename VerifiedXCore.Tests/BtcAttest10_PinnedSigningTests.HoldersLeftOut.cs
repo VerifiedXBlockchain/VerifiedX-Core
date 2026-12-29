@@ -204,6 +204,138 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        private static FrostCeremonyOutcome CannotJustNow(string holder)
+        {
+            var outcome = Withheld(holder);
+            outcome.UnavailableHolders = new List<string> { holder };
+            return outcome;
+        }
+
+        /// <summary>
+        /// A holder that says it cannot give its share just now (its disk did not take the record of it, say): the run goes on without it
+        /// and signs, and the next withdrawal's run asks it again and signs with it.
+        /// </summary>
+        [Fact]
+        public async Task AHolderThatCannotGiveItsShareJustNow_IsAskedAgainInTheNextRun()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000), Pay(vault.Script, 150_001)));
+            await Request(vault.Uid, 0.001M);
+            await Request(vault.Uid, 0.001M);
+            var (me, holder) = (Signers[0].Address, Signers[1].Address);
+            var asked = new List<bool>();
+            var signed = 0;
+            var signature = Convert.ToHexString(new Key().SignTaprootKeySpend(uint256.One, TaprootSigHash.Default).ToBytes()).ToLowerInvariant();
+            BitcoinTransactionService.CeremonyForTests = (sighash, signers, input) =>
+            {
+                asked.Add(signers.Any(v => v.ValidatorAddress == holder));
+                return Task.FromResult(asked.Count == 1 ? CannotJustNow(holder)
+                    : FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = signature, MessageHash = sighash, SignatureValid = true }, "s", input));
+            };
+            BitcoinTransactionService.BroadcastHexForTests = hex =>
+            {
+                signed++;
+                return Task.FromResult<(string?, string?)>((NBitcoin.Transaction.Parse(hex, Network.Main).GetHash().ToString(), null));
+            };
+            try
+            {
+                await AsLeader(me, Signers, async () =>
+                {
+                    await Pass(me);
+                    Assert.Equal(2, signed);
+                    Assert.Equal(new[] { true, false, true }, asked);       // the session it could not sign, the same run without it, the next run
+                });
+            }
+            finally { BitcoinTransactionService.CeremonyForTests = null; FrostSignatureStore.Clear(); }
+        }
+
+        /// <summary>
+        /// Said again within a day, it counts as a share not given, as it does for a holder that failed a session otherwise lately: an hour, then
+        /// twice as long. After a day without fault the first time is free again.
+        /// </summary>
+        [Fact]
+        public async Task AHolderThatSaysSoAgainWithinADay_IsLeftOutAsOneThatGaveNoShare()
+        {
+            await Start();
+            var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            await Request(vault.Uid, 0.001M);
+            var (me, holder) = (Signers[0].Address, Signers[1].Address);
+            Func<FrostCeremonyOutcome>? fails = () => CannotJustNow(holder);
+            var asked = false;
+            BtcWithdrawalSigner.CeremonyForTests = (signers, _) =>
+            {
+                asked = signers.Any(v => v.ValidatorAddress == holder);
+                var outcome = asked && fails != null ? fails() : FrostCeremonyOutcome.Fail(FrostCeremonyFailureCode.Round1InsufficientNonces, "s", "not signed here");
+                return Task.FromResult((false, "", "", "not signed", (FrostCeremonyOutcome?)outcome));
+            };
+            await AsLeader(me, Signers, async () =>
+            {
+                var now = DateTime.UtcNow;
+                HoldersLeftOut.Clock = () => now;
+                async Task<bool> AskedAfter(double hours)
+                {
+                    now += TimeSpan.FromHours(hours);
+                    Assert.Single(await Pass(me));
+                    return asked;
+                }
+                Assert.True(await AskedAfter(0));              // the first time: not held against it
+                Assert.True(await AskedAfter(0));              // again: an hour
+                Assert.False(await AskedAfter(0.9));
+                Assert.True(await AskedAfter(0.2));            // and again: two
+                Assert.False(await AskedAfter(1.9));
+                fails = null;
+                Assert.True(await AskedAfter(0.2));
+                Assert.True(await AskedAfter(25));             // forgotten
+                fails = () => CannotJustNow(holder);
+                Assert.True(await AskedAfter(1));
+                fails = () => Withheld(holder);
+                Assert.True(await AskedAfter(0));              // no share, and no word of why: an hour
+                fails = () => CannotJustNow(holder);
+                Assert.False(await AskedAfter(0.9));
+                Assert.True(await AskedAfter(0.2));            // one named lately is not excused: two
+                Assert.False(await AskedAfter(1.9));
+            });
+        }
+
+        /// <summary>Six of sixteen holders say so one at a time, whenever they are asked: each costs at most two sessions, and the third run signs.</summary>
+        [Fact]
+        public async Task HoldersThatKeepSayingSo_CostAtMostTwoSessionsEach()
+        {
+            await Start();
+            var holders = Signers.Concat(Enumerable.Range(0, 12).Select(_ => NewKey())).ToList();
+            var vault = await CreateVault(Tip + 1, keyHolders: holders);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            await Request(vault.Uid, 0.001M);
+            var me = holders[0].Address;
+            var failing = holders.Skip(1).Take(6).Select(h => h.Address).ToList();
+            var (lost, signed, runs) = (new List<string>(), 0, 0);
+            var signature = Convert.ToHexString(new Key().SignTaprootKeySpend(uint256.One, TaprootSigHash.Default).ToBytes()).ToLowerInvariant();
+            BitcoinTransactionService.CeremonyForTests = (sighash, asked, input) =>
+            {
+                var one = failing.FirstOrDefault(f => asked.Any(v => v.ValidatorAddress == f));
+                if (one != null) lost.Add(one);
+                return Task.FromResult(one != null ? CannotJustNow(one)
+                    : FrostCeremonyOutcome.Ok(new FrostSigningResult { SchnorrSignature = signature, MessageHash = sighash, SignatureValid = true }, "s", input));
+            };
+            BitcoinTransactionService.BroadcastHexForTests = hex =>
+            {
+                signed++;
+                return Task.FromResult<(string?, string?)>((NBitcoin.Transaction.Parse(hex, Network.Main).GetHash().ToString(), null));
+            };
+            try
+            {
+                await AsLeader(me, holders, async () =>
+                {
+                    while (signed == 0 && runs < 10) { runs++; await Pass(me); }
+                    Assert.Equal((1, 3), (signed, runs));
+                    Assert.All(lost.GroupBy(h => h), h => Assert.InRange(h.Count(), 1, 2));
+                });
+            }
+            finally { BitcoinTransactionService.CeremonyForTests = null; FrostSignatureStore.Clear(); }
+        }
+
         /// <summary>A holder that was only slow is left out of that key's signing, not of another's, and for an hour however often.</summary>
         [Fact]
         public async Task AHolderThatWasSlow_IsLeftOutOfThatKeyAlone_ForAnHour()
