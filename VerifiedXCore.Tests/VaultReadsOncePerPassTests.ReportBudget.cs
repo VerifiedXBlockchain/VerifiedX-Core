@@ -1231,11 +1231,13 @@ namespace VerifiedXCore.Tests
                     DestinationScriptHex = "0014" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(20)).ToLowerInvariant(),
                 }).ToList();
                 foreach (var row in rows) BtcAttestStore.SaveWithdrawal(row);
+                // The age page breaks equal heights by the stored tag, using the ref for rows without a tag.
+                var order = rows.OrderBy(r => r.HeldSinceVfxHeight).ThenBy(r => r.RequestVfxHeight)
+                    .ThenBy(r => r.OrderTag, StringComparer.Ordinal).ThenBy(r => r.Ref, StringComparer.Ordinal).Select(r => r.Ref).ToList();
+                Assert.Equal(order.Take(100), BtcAttestStore.HeldInOrder(100).Select(r => r.Ref));
                 var read = BtcAttestStore.HeldRowsReadForTests;
                 await Apply(Tip + 1);
                 Assert.InRange(BtcAttestStore.HeldRowsReadForTests - read, 1, 100);
-                // The rows tried (no longer as they were) are among the 100 held longest, by since when, then when asked, then ref.
-                var order = rows.OrderBy(r => r.HeldSinceVfxHeight).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal).Select(r => r.Ref).ToList();
                 var tried = rows.Where(r => BtcAttestStore.Withdrawal(r.Ref) is { } now && (now.WaitingReason != r.WaitingReason || now.HeldSinceVfxHeight != r.HeldSinceVfxHeight)).Select(r => r.Ref).ToList();
                 Assert.NotEmpty(tried);
                 Assert.All(tried, r => Assert.True(order.IndexOf(r) < 100, $"{r} tried, at {order.IndexOf(r)} of the held order"));
