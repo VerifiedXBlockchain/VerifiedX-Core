@@ -69,16 +69,5 @@ namespace VerifiedXCore.Models
         /// repairs the state. Cleared as IncompleteApply is.
         /// </summary>
         public bool? BurnCutOff { get; set; }
-
-        /// <summary>A change and the invalidation of the snapshots that missed it both failed.
-        /// Stored outside the snapshot database. Only invalidating all slots clears it.</summary>
-        public bool? SnapshotResetRequired { get; set; }
-
-        internal StateTreiStatus WithSnapshotReset(bool required)
-        {
-            var copy = (StateTreiStatus)MemberwiseClone();
-            copy.SnapshotResetRequired = required ? true : null;
-            return copy;
-        }
     }
 }

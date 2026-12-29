@@ -121,25 +121,6 @@ namespace VerifiedXCore.Tests
             Assert.Equal(slot, StateSnapshotService.AnchorDue(height));
         }
 
-        [Fact]
-        public async Task RotationKeepsTheLastFinalSlotWhenLaterStatusReadsFail()
-        {
-            Chain(180);
-            Final(150);
-            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
-            Assert.Equal(new[] { 150L, 160, 170 }, Slots().OrderBy(h => h));
-            var reads = 0;
-            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
-            {
-                if (method == "Query" && name == "state_trei_status" && ++reads == 4)
-                    throw new IOException("The account status stopped answering during rotation.");
-            });
-            await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
-            Assert.InRange(reads, 1, 3);
-            Assert.Equal(new[] { 150L, 170, 180 }, SnapshotManifest.GetManifest()!.FindAll()
-                .Where(slot => slot.Status == SnapshotSlotStatus.Valid).Select(slot => slot.Height).OrderBy(h => h));
-        }
-
         /// <summary>One fine slot is copied whole in the background, for as long as it takes, and another is the one that stays: the third goes on alone.</summary>
         [Fact]
         public async Task WhileAFineSlotIsCopied_AndAnotherOneStays_TheThirdGoesOn()

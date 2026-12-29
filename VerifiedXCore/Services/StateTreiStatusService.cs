@@ -19,7 +19,7 @@ namespace VerifiedXCore.Services
         private const string COLLECTION_NAME = "state_trei_status";
 
         /// <summary>A record as this process knows it, of the state database it belongs to. Unread: made while the stored one could not be read, so what that holds is not in it.</summary>
-        private sealed record Known(LiteDB.LiteDatabase Db, StateTreiStatus? Status, bool Unread = false, bool ReadResetOnWrite = false);
+        private sealed record Known(LiteDB.LiteDatabase Db, StateTreiStatus? Status, bool Unread = false);
 
         /// <summary>The record with a mark that is not written: held while its write is made, and after one that failed until a later one succeeds.</summary>
         private static Known? _held;
@@ -142,7 +142,7 @@ namespace VerifiedXCore.Services
                 var (before, unread) = (Held(db), false);
                 var status = FailedRecord(before != null ? before.Status : Stored(db, out unread), reason);
                 also?.Invoke(status);
-                HoldAndWrite(new Known(db, status, before?.Unread ?? unread, before?.ReadResetOnWrite ?? false));
+                HoldAndWrite(new Known(db, status, before?.Unread ?? unread));
             }
         }
 
@@ -164,9 +164,6 @@ namespace VerifiedXCore.Services
             using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
-            // A repair counts before it is written. If reading the old flag fails,
-            // retry it together with the write instead of losing the repair.
-            if (held.ReadResetOnWrite) status.SnapshotResetRequired ??= StoredSnapshotReset(held.Db);
             BeforeMarkWriteForTests?.Invoke(status);
             ReplaceRecord(held.Db, col, status);
             Written(held.Db, status);
@@ -237,70 +234,6 @@ namespace VerifiedXCore.Services
             return status?.IsSynced == true;
         }
 
-        // An operator can restore even when another field cannot be decoded. Read
-        // just this flag in that case, without replacing the unread status.
-        internal static bool? PendingSnapshotReset()
-        {
-            var db = DbContext.DB_AccountStateTrei;
-            if (db == null) return null;
-            var held = Held(db);
-            if (held != null && ((!held.Unread && !held.ReadResetOnWrite) || held.Status?.SnapshotResetRequired == true))
-                return held.Status?.SnapshotResetRequired;
-            try { return StoredSnapshotReset(db); }
-            catch (Exception ex) when (held == null && Volatile.Read(ref _lastRead) is { Status: { } status } last && ReferenceEquals(last.Db, db))
-            {
-                // The same fallback as Stored. A failed second query cannot turn a
-                // known stop into permission, or hide the copy needed at startup.
-                LogUtility.Log($"Using the last status of this open account store for snapshot reset: {ex.Message}", nameof(PendingSnapshotReset));
-                return status.SnapshotResetRequired;
-            }
-        }
-
-        private static bool? StoredSnapshotReset(LiteDB.LiteDatabase db)
-        {
-            using var own = NodeStateFaultException.ReadingOwnRecord();
-            var stored = db.GetCollection(COLLECTION_NAME).FindById(1);
-            var field = stored?[nameof(StateTreiStatus.SnapshotResetRequired)];
-            return field == null || field.IsNull ? null : field.AsBoolean;
-        }
-
-        // A failed snapshot write says nothing about the live state. Preserve its sync
-        // record and use the same in-memory hold and retry as the other durable marks.
-        internal static void SetSnapshotReset(bool required)
-        {
-            var db = DbContext.DB_AccountStateTrei ?? throw new InvalidOperationException("Account state is unavailable.");
-            lock (_marking)
-            {
-                var (held, unread) = (Held(db), false);
-                var status = held != null ? held.Status : Stored(db, out unread);
-                unread = held?.Unread ?? unread;
-                if (unread)
-                {
-                    // A reset alone must never replace an unreadable record with a
-                    // synthetic failure, or merge a just-cleared stop back into it.
-                    using var own = NodeStateFaultException.ReadingOwnRecord();
-                    var records = db.GetCollection(COLLECTION_NAME);
-                    var stored = records.FindById(1);
-                    if (stored != null)
-                    {
-                        if (required) stored[nameof(StateTreiStatus.SnapshotResetRequired)] = true;
-                        else stored.Remove(nameof(StateTreiStatus.SnapshotResetRequired));
-                        if (!records.Update(stored)) throw new IOException("The state status could not be updated.");
-                        db.Checkpoint();
-                        if (held == null) return;
-                    }
-                    unread = held != null;
-                }
-                // Fresh sync permits copies before the first status record exists. A
-                // failed read, unlike a confirmed absence, gives no such assurance.
-                status ??= new StateTreiStatus
-                {
-                    Id = 1, IsSynced = !unread, LastSyncedHeight = Globals.LastBlock?.Height ?? 0, LastSyncTime = DateTime.UtcNow,
-                };
-                HoldAndWrite(new Known(db, status.WithSnapshotReset(required), unread));
-            }
-        }
-
         /// <summary>
         /// Marks the state trie as fully synced after a successful rebuild.
         /// Called at the END of ResetTreis() after all blocks have been replayed.
@@ -318,11 +251,7 @@ namespace VerifiedXCore.Services
                 try
                 {
                     lock (_marking)
-                        HoldAndWrite(new Known(db, new StateTreiStatus
-                        {
-                            Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow,
-                            SnapshotResetRequired = Held(db)?.Status?.SnapshotResetRequired,
-                        }, ReadResetOnWrite: true));
+                        HoldAndWrite(new Known(db, new StateTreiStatus { Id = 1, IsSynced = true, LastSyncedHeight = height, LastSyncTime = DateTime.UtcNow }));
                 }
                 finally { StateData.RaiseStateAppliedThroughOnRepair(height); }
 
@@ -351,7 +280,6 @@ namespace VerifiedXCore.Services
             {
                 var now = GetStatus() ?? new StateTreiStatus { IsSynced = false };
                 var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = preserveSyncTime ? now.LastSyncTime : DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
-                status.SnapshotResetRequired = PendingSnapshotReset();
                 status.RestoreDestroyed = destroyed;
                 ReplaceRecord(db, db.GetCollection<StateTreiStatus>(COLLECTION_NAME), status);
                 Written(db, status);
@@ -367,7 +295,6 @@ namespace VerifiedXCore.Services
         {
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return;
-            lock (StateSnapshotService.SlotReset) // the same order as a retry while picking a slot
             lock (_marking)
             {
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
@@ -380,7 +307,6 @@ namespace VerifiedXCore.Services
                     LastFailureReason = "A state rebuild started and did not complete.",
                     RestoreDestroyed = CannotBeRead() ? true : GetStatus()?.RestoreDestroyed,
                     RebuildInProgress = true,
-                    SnapshotResetRequired = StateSnapshotService.ResetForRebuild(),
                 };
                 ReplaceRecord(db, col, status);
                 Written(db, status); // a rebuild starts a new record: the marks held in this process go with the old one
@@ -436,7 +362,6 @@ namespace VerifiedXCore.Services
             if (status.SlashDigestOutvoted == null) // nor make this node's slashing state the chain's
                 (status.SlashDigestOutvoted, status.SlashDigestOutvotedAt) = (existing?.SlashDigestOutvoted, existing?.SlashDigestOutvotedAt);
             status.BurnCutOff ??= existing?.BurnCutOff;
-            status.SnapshotResetRequired ??= existing?.SnapshotResetRequired;
             return status;
         }
 
