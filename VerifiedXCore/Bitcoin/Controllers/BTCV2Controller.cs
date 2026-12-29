@@ -239,18 +239,8 @@ namespace VerifiedXCore.Bitcoin.Controllers
         [HttpGet("GetBitcoinTXList/{includeTokens?}")]
         public async Task<string> GetBitcoinTXList(bool? includeTokens)
         {
-            List<BitcoinTransaction>? btcList = null;
-            if(includeTokens == false)
-            {
-                var tokenizeList = await TokenizedBitcoin.GetTokenizedList();
-                if(tokenizeList?.Count() != 0)
-                {
-                    var addressList = tokenizeList.Select(x => x.DepositAddress).ToList();
-                    btcList = BitcoinTransaction.GetAllTXs(addressList);
-                }
-            }
-
-            btcList = BitcoinTransaction.GetAllTXs();
+            // This answer has always returned the full transaction list.
+            var btcList = BitcoinTransaction.GetAllTXs();
 
             if (btcList?.Count() == 0)
                 return JsonConvert.SerializeObject(new { Success = true, Message = $"No TXs Found." });
@@ -650,10 +640,20 @@ namespace VerifiedXCore.Bitcoin.Controllers
         /// </summary>
         /// <returns></returns>
         [HttpGet("GetTokenizedBTCList")]
-        public async Task<string> GetTokenizedBTCList()
+        public async Task GetTokenizedBTCList([FromQuery] long? after = null)
         {
-            var tknzList = TokenizedBitcoin.GetTokenizedList();
-            return JsonConvert.SerializeObject(new { Success = true, Message = "If no tokenized elements TokenizedList will be 'NULL'", TokenizedList = tknzList });
+            // Older wallets expect every record under TokenizedList.Result in one answer.
+            var records = TokenizedBitcoin.GetDb();
+            long? next = null;
+            var ids = after.HasValue
+                ? VerifiedXCore.Data.WalletRecordPage.Ids(records, after.Value, out next)
+                : VerifiedXCore.Data.WalletRecordPage.ScanIds(records);
+            if (next != null) Response.Headers["X-Next"] = next.ToString();
+            var rows = ids.Any() ? TokenizedBitcoin.DisplayRecords(ids) : null;
+            Response.ContentType = "text/plain; charset=utf-8";
+            await System.Text.Json.JsonSerializer.SerializeAsync(Response.Body,
+                new { Success = true, Message = "If no tokenized elements TokenizedList will be 'NULL'", TokenizedList = Task.FromResult(rows) },
+                cancellationToken: HttpContext.RequestAborted);
         }
 
         /// <summary>
