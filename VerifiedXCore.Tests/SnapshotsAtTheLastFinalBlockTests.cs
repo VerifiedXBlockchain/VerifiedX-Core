@@ -121,6 +121,116 @@ namespace VerifiedXCore.Tests
             Assert.Equal(slot, StateSnapshotService.AnchorDue(height));
         }
 
+        [Fact]
+        public async Task RotationReadsTheSlotListOnce()
+        {
+            Chain(200);
+            Final(150);
+            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            var reads = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (method == "Query" && name == DbContext.RSRV_SNAPSHOT_MANIFEST && ++reads == 2)
+                    throw new IOException("A second read of the snapshot manifest failed.");
+            });
+            await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
+            Assert.Equal(1, reads);
+            reads = 0;
+            _ = StateSnapshotService.AnchorDue(200);
+            Assert.Equal(1, reads);
+            reads = 0;
+            Assert.Equal(new[] { 150L, 170, 180 }, Slots().OrderBy(h => h));
+        }
+
+        private static Func<int> FailOneRead(bool finalMark)
+        {
+            var reads = 0;
+            void Watch(string method, string? name)
+            {
+                if (method == "Query" && name == (finalMark ? "rsrv_finality_accepted" : DbContext.RSRV_BLOCKS) && ++reads == 1)
+                    throw new IOException("This cycle could not read the final mark or verify an anchor.");
+            }
+            if (finalMark)
+                DbContext.DB_Config = WatchedStore.InPlaceOf(DbContext.DB_Config, DbContext.RSRV_DB_CONFIG, Watch);
+            else
+                DbContext.DB = WatchedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME, Watch);
+            return () => reads;
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task RotationWaitsForAReadableFinalBlock(bool finalMark, bool background)
+        {
+            Chain(190);
+            Final(150);
+            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            var reads = FailOneRead(finalMark);
+            await StateSnapshotService.UpdateCycleAsync(180, "hash-180", background);
+            Assert.True(reads() > 0);
+            Assert.Equal(new[] { 150L, 160, 170 }, Slots().OrderBy(h => h));
+            await StateSnapshotService.UpdateCycleAsync(190, "hash-190", background);
+            Assert.Equal(new[] { 150L, 170, 190 }, Slots().OrderBy(h => h));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RotationOfAnAnchorWaitsForAReadableFinalBlock(bool finalMark)
+        {
+            Chain(300);
+            Globals.IsChainSynced = true;
+            Final(150);
+            await StateSnapshotService.UpdateCycleAsync(150, "hash-150");
+            await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", SnapshotManifest.AnchorSlot100);
+            var reads = FailOneRead(finalMark);
+            Assert.Equal(0, StateSnapshotService.AnchorDue(200, out var wait));
+            Assert.True(wait);
+            Assert.True(reads() > 0);
+            Assert.Equal(SnapshotManifest.AnchorSlot100, StateSnapshotService.AnchorDue(300));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RotationCanFillAnEmptySlotWhileTheFinalMarkIsUnreadable(bool background)
+        {
+            Chain(180);
+            Final(150);
+            foreach (var tip in new[] { 150, 160 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            var reads = FailOneRead(true);
+            try
+            {
+                await StateSnapshotService.UpdateCycleAsync(170, "hash-170", background);
+                Assert.True(reads() > 0);
+                if (background)
+                {
+                    Assert.Equal(new[] { 150L, 160 }, Slots().OrderBy(h => h));
+                    Assert.Contains(StateSnapshotService.GetSlots(), slot => slot.Status == SnapshotSlotStatus.Updating);
+                }
+                else Assert.Equal(new[] { 150L, 160, 170 }, Slots().OrderBy(h => h));
+            }
+            finally
+            {
+                StateSnapshotService.StopRebuild();
+                StateSnapshotService.ForgetRebuildForTests();
+            }
+        }
+
+        [Fact]
+        public async Task RotationBeforeFinalityDoesNotReadTheMark()
+        {
+            Chain(180);
+            Globals.FinalityEnforceHeight = 200;
+            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            var reads = FailOneRead(true);
+            await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
+            Assert.Equal(0, reads());
+            Assert.Equal(new[] { 160L, 170, 180 }, Slots().OrderBy(h => h));
+        }
+
         /// <summary>One fine slot is copied whole in the background, for as long as it takes, and another is the one that stays: the third goes on alone.</summary>
         [Fact]
         public async Task WhileAFineSlotIsCopied_AndAnotherOneStays_TheThirdGoesOn()
