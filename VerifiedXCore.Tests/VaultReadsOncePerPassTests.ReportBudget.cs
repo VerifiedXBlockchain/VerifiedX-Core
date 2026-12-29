@@ -73,6 +73,58 @@ namespace VerifiedXCore.Tests
             return (rows, reads, outcome);
         }
 
+        [Fact]
+        public async Task AnOutputOutsideThePayableRange_NeedsNoKeyLookup()
+        {
+            await Start();
+            var row = new VaultWithdrawalRow
+            {
+                Ref = "amount", SmartContractUID = "vault", State = VaultWithdrawalState.Waiting,
+                DestinationScriptHex = Destination.ToHex(), AmountSats = 10_000,
+            };
+            var outputs = new List<BtcTxOutput> { new() { ScriptHex = row.DestinationScriptHex, Sats = 12_000 } };
+            var before = BtcAttestStore.ScriptRowCallsForTests;
+            Assert.Null(BtcWithdrawals.PaidOutput(row, outputs, 12_500, Tip + 1, null));
+            Assert.Equal(before, BtcAttestStore.ScriptRowCallsForTests);
+            var matching = new List<BtcTxOutput> { new() { ScriptHex = row.DestinationScriptHex, Sats = 9_500 } };
+            Assert.Same(matching[0], BtcWithdrawals.PaidOutput(row, matching, 10_000, Tip + 1, null));
+            Assert.Equal(before + 1, BtcAttestStore.ScriptRowCallsForTests);
+            var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { row.DestinationScriptHex.ToUpperInvariant() };
+            Assert.Null(BtcWithdrawals.PaidOutput(row, matching, 10_000, Tip + 1, null, own));
+            Assert.Equal(before + 1, BtcAttestStore.ScriptRowCallsForTests);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReportBudget_CanRunOutWithinOnePayment_AndThePassStillSettlesTheSameRequest(bool fromTheHeight)
+        {
+            const int waiting = 12;
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                // The holder check, its void and the first match leave room for two waiting rows.
+                BudgetFrom(fromTheHeight, reportBudget: BtcWithdrawals.PinFixCharge + 2 * BtcWithdrawals.PinMatchCharge + 2);
+                var (rows, outcome, kept, paid, txid, claimedBy) = await PaymentsEachSpendingAHeldCoin(2, waiting);
+                Assert.Equal(VaultWithdrawalState.Settled, paid.State);
+                Assert.Equal(txid, paid.SettledTxid);
+                Assert.Single(outcome.Split('\n').Where(l => l == "Settled|True"));
+                Assert.Equal(1, kept);
+                if (fromTheHeight)
+                {
+                    Assert.Equal(paid.Ref, claimedBy);
+                    Assert.Equal(2, rows);
+                }
+                else
+                {
+                    Assert.Null(claimedBy);
+                    Assert.True(rows >= waiting);
+                }
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

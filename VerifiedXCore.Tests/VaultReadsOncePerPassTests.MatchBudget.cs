@@ -148,6 +148,28 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Theory]
+        [InlineData(0L)]
+        [InlineData(60_000_000L)]
+        public async Task MatchingKeptPayments_UsesTheKeysThatSelectedTheOutputs(long drain)
+        {
+            var prior = DevnetMatchHeights();
+            (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+            try
+            {
+                await Start();
+                long before = -1;
+                var indexed = await ShortVaultShape(12, 16, drain, () => before = BtcWithdrawals.MatchKeyLookupsForTests);
+                Assert.Equal(before, BtcWithdrawals.MatchKeyLookupsForTests);
+                Assert.Contains("Settled|", indexed.Outcome);
+                Assert.Equal(drain > 0, indexed.ShortSats > 0);
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                var walked = await ShortVaultShape(12, 16, drain);
+                Assert.Equal(walked.Outcome, indexed.Outcome);
+            }
+            finally { BtcWithdrawals.PaymentIndexOffForTests = false; RestoreMatchHeights(prior); }
+        }
+
         [Fact]
         public async Task AtDevnetsShareAndPayoutHeights_APaymentSpendingHeldCoinsOfAShortVault_MatchesAsBefore()
         {

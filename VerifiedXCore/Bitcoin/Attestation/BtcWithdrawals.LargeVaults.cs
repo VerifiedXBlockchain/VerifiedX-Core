@@ -318,9 +318,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (ChangedForMark(row, vfxHeight, db, ref figure, out var readKey, out var unitsRead) is not { } changed) return false;
             ChargeChanged(row, readKey, unitsRead, vfxHeight, db);
-            var kept = KeptPaymentsCache.Reduced(changed, row.DestinationScriptHex!, OwnScriptsOf(row.SmartContractUID, db));
+            var own = OwnScriptsOf(row.SmartContractUID, db);
+            var kept = KeptPaymentsCache.Reduced(changed, row.DestinationScriptHex!, own);
             if (counted) ChargeMatch(row.SmartContractUID, PinMatchCharge + OpenPaymentsCharge(row, kept, db));
-            return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref figure);
+            return ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, own, ref figure);
         }
 
         /// <summary>
@@ -559,7 +560,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     work += 1 + 2L * kept.Count;
                     finished++;
-                    if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, ref at)) { current = null; continue; }
+                    if (ClaimRememberedPaymentIndexed(row, kept, vfxHeight, db, own, ref at)) { current = null; continue; }
                     var figureNow = at ?? ShortfallOf(vault, vfxHeight, db);
                     var (shortSats, backing) = (ShortSatsOf(figureNow), figureNow.BackingSats);
                     var (markShort, markBacking) = (shortSats, backing);

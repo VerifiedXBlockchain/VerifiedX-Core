@@ -451,8 +451,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                 // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
                                 ChargeReport(vfxHeight, db, PinMatchCharge);
                                 bool? inPlaceOfAnother = null;
-                                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db)
-                                    ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ref inPlaceOfAnother);
+                                var ownScripts = ReportOwnScripts(coin.SmartContractUID, db);
+                                var paid = PaidOutput(row, spend.Outputs, inputSats, vfxHeight, db, ownScripts)
+                                    ?? PaidInPlaceOfAnother(row, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ownScripts, ref inPlaceOfAnother);
                                 if (paid != null)
                                 {
                                     answered = true;
