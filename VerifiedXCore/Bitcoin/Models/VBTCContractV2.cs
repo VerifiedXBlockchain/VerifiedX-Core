@@ -579,7 +579,10 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
         private static int UpdateFields(System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> set, System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> where) =>
-            GetDb().UpdateManySafe(set, where);
+            UpdateFields(set, DbContext.DB_vBTC.Mapper.GetExpression(where));
+
+        private static int UpdateFields(System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> set, BsonExpression where) =>
+            GetDb().UpdateManySafe(DbContext.DB_vBTC.Mapper.GetExpression(set), where);
 
         /// <summary>
         /// Writes what a vault says of itself (deposit address, validators, FROST group key, threshold, S3C setting, linked
@@ -595,7 +598,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 var snapshot = RecordedValidators(vault.ValidatorAddressesSnapshot);
                 if (RecordsOf(smartContractUID, " AND ($.CreateTxHash = null OR $.CreateTxHash = '') AND ($.FrostPubkeyPackage = null OR $.FrostPubkeyPackage = '')") is not { } these) return false;
-                System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> fields = x => new VBTCContractV2
+                return UpdateFields(x => new VBTCContractV2
                 {
                     DepositAddress = RecordedText(vault.DepositAddress),
                     ValidatorAddressesSnapshot = snapshot,
@@ -606,8 +609,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     TotalRegisteredValidators = snapshot.Count,
                     IsS3C = vault.IsS3C,
                     LinkedContractUID = RecordedLinkedId(vault.LinkedContractUID),
-                };
-                return GetDb().UpdateManySafe(DbContext.DB_vBTC.Mapper.GetExpression(fields), these) > 0;
+                }, these) > 0;
             }
             catch (Exception ex)
             {
