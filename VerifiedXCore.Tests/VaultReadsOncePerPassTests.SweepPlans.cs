@@ -1,0 +1,69 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class VaultReadsOncePerPassTests
+    {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SweepPlan_SkipsEmptyAndSmallKeys_AndKeepsTheOrderOfSiblings(bool valueOrder)
+        {
+            await Start();
+            Globals.CoinsInValueOrderHeight = valueOrder ? 1 : long.MaxValue;
+            using var write = StateWriteContext.WritingAt(Tip);
+            const string vault = "sweep-plan";
+            long height = Tip + 1;
+            void Coin(int index, string? script, long sats) => BtcAttestStore.SaveCoin(new VaultCoinRow
+            {
+                Outpoint = $"{index:x64}:0", SmartContractUID = vault, ScriptHex = script,
+                ValueSats = sats, CreatedInHeight = 1, Status = VaultCoinStatus.Unspent
+            }, null);
+
+            Coin(101, null, 90_000);
+            for (int i = 80; i >= 1; i--)
+            {
+                var key = new VaultDepositScriptRow
+                {
+                    SmartContractUID = vault, ScriptHex = OutputKey(i), Generation = i == 41 ? 40 : i,
+                    SiblingOfScriptHex = i == 41 ? OutputKey(40) : null, RetiredAtVfxHeight = i == 80 ? 0 : 1
+                };
+                BtcAttestStore.SaveScript(key);
+                if (i == 40 || i == 41 || i == 80) Coin(i, key.ScriptHex, 70_000 + i);
+                else if (i % 2 == 0) Coin(i, key.ScriptHex, i == 22 ? 576 : 575);
+            }
+            var keys = BtcAttestStore.ScriptRowsForVault(vault);
+            var rate = BtcWithdrawals.SweepRateAt(height);
+            var expected = new Dictionary<string, (string Script, string Txid)>();
+            var next = new Dictionary<int, int>();
+            foreach (var key in keys.SkipLast(1))
+            {
+                var tx = BtcCanonicalWithdrawal.BuildSweep(key, keys[^1], rate, height, out _, out _);
+                if (tx == null) continue;
+                var n = next.GetValueOrDefault(key.Generation);
+                expected.Add($"sweep:{vault}|g{key.Generation}@{height}#{n}", (key.ScriptHex, tx.Txid));
+                next[key.Generation] = n + 1;
+            }
+            Assert.Equal(new[] { OutputKey(1), OutputKey(41), OutputKey(40) }, expected.Values.Select(p => p.Script));
+
+            using var counts = CountedAttestStore.Install();
+            var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+            BtcWithdrawals.PlanSweeps(vault, height);
+            Assert.Equal(lists, BtcAttestStore.ScriptRowsForVaultCallsForTests);
+            if (valueOrder)
+            {
+                Assert.InRange(counts.Documents(BtcAttestStore.Scripts), 1, 16);
+                Assert.InRange(counts.Queries(BtcAttestStore.Coins), 1, 24);
+            }
+            var sweeps = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Where(r => r.IsSweep).ToList();
+            Assert.Equal(expected.Count, sweeps.Count);
+            foreach (var row in sweeps)
+                Assert.Equal(expected[row.Ref], (row.SweepFromScriptHex, Assert.Single(row.Pins).Txid));
+        }
+    }
+}
