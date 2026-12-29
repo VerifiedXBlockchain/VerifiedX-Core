@@ -13,6 +13,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             [BsonId] public string Id { get; set; } = "";
             public string Vault { get; set; } = "";
+            public string? SweepOrder { get; set; }
             public string KeyLookup { get; set; } = "";
             public string ScriptHex { get; set; } = "";
             public int Generation { get; set; }
@@ -32,6 +33,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Retired = key.RetiredAtVfxHeight > 0;
                 Stranded = key.StrandedSinceVfxHeight > 0;
                 Due = key.RekeyDueSinceVfxHeight > 0;
+                SweepOrder = Retired && !Stranded && Vault == key.SmartContractUID
+                    ? KeyCoinPart(Vault) + "G" + D19(Generation) + (Sibling ? "0" : "1") + KeyCoinPart(ScriptHex)
+                    : null;
             }
 
             internal void Add(KeyCoinRow other)
@@ -146,7 +150,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
             rows.DeleteAll();
             rows.EnsureIndex(r => r.KeyLookup);
+            rows.EnsureIndex(r => r.SweepOrder);
             ApplyKeyCoins(d, sums);
+        }
+
+        // G ends a hex vault name, H passes all its keys. A seek finishes before any
+        // other query starts. The number of other vaults and their old keys is immaterial.
+        private static List<KeyCoinRow> SweepRange(string from, string to, int most, LiteDatabase? db)
+        {
+            const string order = nameof(KeyCoinRow.SweepOrder);
+            return (db ?? Db).GetCollection<KeyCoinRow>(KeyCoins).Query()
+                .Where(DbQuery.Between(order, from, to)).OrderBy(BsonExpression.Create(order)).Limit(most).ToList();
+        }
+
+        internal static string? NextSweepVault(string? after, LiteDatabase? db) =>
+            SweepRange(after == null ? "0" : KeyCoinPart(after) + "H", "ZZ", 1, db).FirstOrDefault()?.Vault;
+
+        internal static KeyCoinRow? NextSweepKey(string vault, string? after, LiteDatabase? db)
+        {
+            var prefix = KeyCoinPart(vault) + "G";
+            var rows = SweepRange(after == null ? prefix : after + "G", prefix + "G", 2, db);
+            if (rows.Count == 0) return null;
+            // The oldest key can have two rows at the same place, one for the coins
+            // recorded before scripts and one for coins that name it. Take both or neither.
+            var first = rows[0];
+            if (rows.Count == 2 && rows[1].SweepOrder == first.SweepOrder) first.Add(rows[1]);
+            return first;
         }
 
         // The market and any higher takeover rate are at least SweepFeeRate. A free coin below

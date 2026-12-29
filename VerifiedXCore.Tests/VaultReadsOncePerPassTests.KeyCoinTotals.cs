@@ -12,6 +12,63 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Fact]
+        public async Task TheCoinsOfEachKey_GiveOneSweepPlaceToBothPartsOfTheFirstKeyAndSkipEmptyVaults()
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
+            var db = BtcAttestStore.Db;
+            void Key(string vault, int n, int generation, bool sibling = false, bool stranded = false) =>
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                {
+                    SmartContractUID = vault, ScriptHex = OutputKey(n), Generation = generation,
+                    SiblingOfScriptHex = sibling ? OutputKey(n - 1) : null, RetiredAtVfxHeight = Tip,
+                    StrandedSinceVfxHeight = stranded ? Tip : 0
+                });
+            void Coin(string vault, int n, int? script, long sats, string? held = null) =>
+                BtcAttestStore.SaveCoin(new VaultCoinRow
+                {
+                    SmartContractUID = vault, Outpoint = $"{n:x64}:0", ValueSats = sats, CreatedInHeight = 1,
+                    ScriptHex = script.HasValue ? OutputKey(script.Value) : null, PinnedToRef = held,
+                    Status = held == null ? VaultCoinStatus.Unspent : VaultCoinStatus.Pinned
+                }, null);
+
+            Coin("z", 1, 1, 10_000);
+            Key("z", 1, 1);
+            Key("b", 2, 1);
+            Coin("b", 2, 2, 330);
+            Coin("b", 3, 2, 10_000, "sweep:1");
+            Key("b", 3, 2, stranded: true);
+            Coin("b", 4, 3, 10_000);
+            Key("a", 4, 12);
+            Coin("a", 5, 4, 10_000, "payment");
+            Coin("a", 6, null, 1_200);
+            Key("a", 5, 2);
+            Key("a", 6, 2, sibling: true);
+            Coin("a", 7, 6, 1_200);
+            Coin("a", 8, 5, 12_000);
+
+            void Check()
+            {
+                Assert.Equal("a", BtcAttestStore.NextSweepVault(null, db));
+                Assert.Equal("z", BtcAttestStore.NextSweepVault("a", db));
+                Assert.Null(BtcAttestStore.NextSweepVault("z", db));
+                Assert.Null(BtcAttestStore.NextSweepKey("b", null, db));
+                var first = BtcAttestStore.NextSweepKey("a", null, db)!;
+                Assert.Equal((OutputKey(6), 2L, 2_400L), (first.ScriptHex, first.FreeCount, first.FreeSats));
+                var second = BtcAttestStore.NextSweepKey("a", first.SweepOrder, db)!;
+                Assert.Equal(OutputKey(5), second.ScriptHex);
+                var third = BtcAttestStore.NextSweepKey("a", second.SweepOrder, db)!;
+                Assert.Equal((OutputKey(4), 1L), (third.ScriptHex, third.HeldCount));
+                Assert.Null(BtcAttestStore.NextSweepKey("a", third.SweepOrder, db));
+            }
+            Check();
+            BtcAttestStore.RebuildKeyCoins(db);
+            Check();
+            Key("b", 3, 2);
+            Assert.Equal("b", BtcAttestStore.NextSweepVault("a", db));
+        }
+
+        [Fact]
         public async Task TheCoinsOfEachKey_AgreeWithAFullCountAfterWritesRestartAndRollback()
         {
             await Start();
@@ -45,7 +102,7 @@ namespace VerifiedXCore.Tests
                     .Where(k => k.SmartContractUID == vault).OrderBy(k => k.Generation)
                     .ThenBy(k => k.SiblingOfScriptHex == null).ThenBy(k => k.ScriptHex, StringComparer.Ordinal).ToList();
                 var coins = db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Where(c => c.SmartContractUID == vault).ToList();
-                var expected = new List<(string, int, bool, bool, bool, long, long, long)>();
+                var expected = new List<(string Script, int Generation, bool Retired, bool Stranded, bool Due, long Free, long Sats, long Held)>();
                 foreach (var key in scripts)
                 {
                     var here = coins.Where(c => (c.ScriptHex ?? scripts[0].ScriptHex) == key.ScriptHex).ToList();
@@ -59,6 +116,16 @@ namespace VerifiedXCore.Tests
                 var actual = BtcAttestStore.CoinsByKey(vault, db)
                     .Select(k => (k.ScriptHex, k.Generation, k.Retired, k.Stranded, k.Due, k.FreeCount, k.FreeSats, k.HeldCount)).ToList();
                 Assert.Equal(expected, actual);
+                string? after = null;
+                foreach (var key in expected.Where(k => k.Retired && !k.Stranded))
+                {
+                    var next = BtcAttestStore.NextSweepKey(vault, after, db);
+                    Assert.NotNull(next);
+                    Assert.Equal((key.Script, key.Free, key.Sats, key.Held),
+                        (next!.ScriptHex, next.FreeCount, next.FreeSats, next.HeldCount));
+                    after = next.SweepOrder;
+                }
+                Assert.Null(BtcAttestStore.NextSweepKey(vault, after, db));
             }
 
             Key(2);
