@@ -25,7 +25,108 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 height == _height && ReferenceEquals(db ?? BtcAttestStore.Db, _store)
                 && _version == BtcAttestStore.WritesVersion && _keys == BtcAttestStore.AllKeysVersion;
 
-            private sealed record Destination(List<VaultWithdrawalRow> Rows, IEnumerator<VaultPaymentRow> Cursor);
+            private sealed class Destination
+            {
+                public readonly IEnumerator<VaultPaymentRow> Cursor;
+                private readonly List<VaultWithdrawalRow> _rows;
+                private BookingRows? _index;
+                private bool _tried;
+                public int Remaining => _index?.Remaining ?? _rows.Count;
+
+                public Destination(List<VaultWithdrawalRow> rows, IEnumerator<VaultPaymentRow> cursor) => (_rows, Cursor) = (rows, cursor);
+
+                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own, int room)
+                {
+                    if (before != null && string.CompareOrdinal(_rows[0].Ref, before) >= 0) return (null, 0);
+                    // The common report has just one payment. Build only for a second search at this address.
+                    if (_tried && _rows.Count > 4 && !PaymentIndexOffForTests)
+                        return (_index ??= new BookingRows(_rows, height)).First(payment, before, height, db, own);
+                    _tried = true;
+                    var tried = 0;
+                    foreach (var row in _rows)
+                    {
+                        if (before != null && string.CompareOrdinal(row.Ref, before) >= 0) break;
+                        if (++tried > room) break;
+                        RowsWalkedForTests++;
+                        if (PaidOutput(row, payment.Outputs, payment.InputSats, height, db, own, atLeastItsOwn: false) != null)
+                            return (row.Ref, tried);
+                    }
+                    return (null, tried);
+                }
+
+                public void Take(string reference)
+                {
+                    if (_index != null) _index.Take(reference);
+                    else _rows.RemoveAt(_rows.FindIndex(r => r.Ref == reference));
+                }
+            }
+
+            // The amount search finds the first eligible reference. The budget still counts every
+            // live row the ordered walk would have tried, including the winner. A Fenwick tree
+            // keeps those prefix counts as payments take rows out of the running.
+            private sealed class BookingRows
+            {
+                private readonly List<VaultWithdrawalRow> _rows;
+                private readonly FixedByAmount _amounts;
+                private readonly int[] _live;
+                public int Remaining { get; private set; }
+
+                public BookingRows(List<VaultWithdrawalRow> rows, long height)
+                {
+                    _rows = rows;
+                    Remaining = rows.Count;
+                    _amounts = new FixedByAmount(height, booking: true);
+                    _live = new int[rows.Count + 1];
+                    for (int i = 1; i <= rows.Count; i++)
+                    {
+                        _amounts.Add(rows[i - 1]);
+                        _live[i] = i & -i;
+                    }
+                }
+
+                private int LowerBound(string reference)
+                {
+                    int lo = 0, hi = _rows.Count;
+                    while (lo < hi)
+                    {
+                        int mid = lo + (hi - lo) / 2;
+                        if (string.CompareOrdinal(_rows[mid].Ref, reference) < 0) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    return lo;
+                }
+
+                private int LivePrefix(int count)
+                {
+                    int live = 0;
+                    for (; count > 0; count -= count & -count) live += _live[count];
+                    return live;
+                }
+
+                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own)
+                {
+                    var destination = _rows[0].DestinationScriptHex!;
+                    string? first = null;
+                    if (payment.Outputs != null && !PaysOwnVault(_rows[0], destination, height, db, own))
+                    {
+                        foreach (var (amount, index) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination))
+                        {
+                            var reference = _amounts.OldestAccepting(amount, payment.Outputs[index].Sats);
+                            if (reference != null && (first == null || string.CompareOrdinal(reference, first) < 0)) first = reference;
+                        }
+                    }
+                    if (first != null && (before == null || string.CompareOrdinal(first, before) < 0))
+                        return (first, LivePrefix(LowerBound(first) + 1));
+                    return (null, before == null ? Remaining : LivePrefix(LowerBound(before)));
+                }
+
+                public void Take(string reference)
+                {
+                    _amounts.Remove(reference);
+                    for (int i = LowerBound(reference) + 1; i < _live.Length; i += i & -i) _live[i]--;
+                    Remaining--;
+                }
+            }
 
             public bool Read(string vault, LiteDatabase? db, long allowance, long units, long work)
             {
@@ -35,6 +136,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     ? report.HeldForShortfall() : HeldRows(vault, _height, db);
                 if (held.Count == 0) return true;
                 bool Fits() => Units <= units && Work <= work && Charge <= allowance;
+                int RowsLeft(int remaining)
+                {
+                    // Fits() holds on entry. If either limit would be crossed, count only
+                    // through the first excess row, even when the search skips a whole prefix.
+                    long available = Math.Min(remaining, work - Work);
+                    long charges = allowance - (Units + PartUnitsPerCharge - 1) / PartUnitsPerCharge;
+                    if ((Work + available) / PartWorkPerCharge > charges)
+                        available = (charges + 1) * PartWorkPerCharge - 1 - Work;
+                    return (int)available;
+                }
                 Units += held.Count;
                 if (!Fits()) return false;
                 var own = OwnScriptsOf(vault, db);
@@ -45,7 +156,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 bool Advance(Destination range)
                 {
-                    while (range.Rows.Count > 0 && range.Cursor.MoveNext())
+                    while (range.Remaining > 0 && range.Cursor.MoveNext())
                     {
                         var payment = range.Cursor.Current;
                         Units += PaymentUnits(payment);
@@ -76,25 +187,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     while (next.TryPeek(out _, out var payment))
                     {
                         same.Clear();
-                        VaultWithdrawalRow? chosen = null;
+                        string? chosen = null;
                         Destination? source = null;
                         while (next.TryPeek(out var range, out var head) && head.Txid == payment.Txid)
                         {
                             same.Add(next.Dequeue());
-                            foreach (var row in range.Rows)
-                            {
-                                if (chosen != null && string.CompareOrdinal(row.Ref, chosen.Ref) >= 0) break;
-                                Work++;
-                                if (!Fits()) return false;
-                                if (PaidOutput(row, payment.Outputs, payment.InputSats, _height, db, own, atLeastItsOwn: false) == null) continue;
-                                chosen = row;
-                                source = range;
-                                break;
-                            }
+                            var room = RowsLeft(range.Remaining);
+                            var (reference, tried) = range.First(payment, chosen, _height, db, own, room);
+                            Work += Math.Min(tried, room + 1L);
+                            if (tried > room) return false;
+                            if (reference != null) (chosen, source) = (reference, range);
                         }
                         if (chosen != null)
                         {
-                            source!.Rows.Remove(chosen);
+                            source!.Take(chosen);
                             Payments.Add(payment.Txid, LeftTheVault(vault, payment.InputSats, payment.Outputs, db, own));
                         }
                         foreach (var range in same)

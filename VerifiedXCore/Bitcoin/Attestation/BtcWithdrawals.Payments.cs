@@ -482,7 +482,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private long[] _minReplacement = Array.Empty<long>(), _maxReplacement = Array.Empty<long>();
             private int[] _oldest = Array.Empty<int>(); // of each span, the place of its oldest live point, -1 for none
 
-            public FixedByAmount(long vfxHeight) => _vfxHeight = vfxHeight;
+            // Held rows are booked by reference alone and have no floor beyond their least share.
+            private readonly bool _booking;
+            public FixedByAmount(long vfxHeight, bool booking = false) => (_vfxHeight, _booking) = (vfxHeight, booking);
 
             public void Add(VaultWithdrawalRow row)
             {
@@ -490,8 +492,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Remove(row.Ref);
                 var point = new Point
                 {
-                    Ref = row.Ref, Height = row.RequestVfxHeight,
-                    Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row), Floor = PayoutFloor(row, _vfxHeight),
+                    Ref = row.Ref, Height = _booking ? 0 : row.RequestVfxHeight,
+                    Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row),
+                    Floor = _booking ? row.MinPayoutShareSats : PayoutFloor(row, _vfxHeight),
                 };
                 // A replacement can also pay below the fixed payout. An exit still needs its least share.
                 point.ReplacementFloor = row.IsBridgeExit && !ExitsSettleBySignedPayment(_vfxHeight)

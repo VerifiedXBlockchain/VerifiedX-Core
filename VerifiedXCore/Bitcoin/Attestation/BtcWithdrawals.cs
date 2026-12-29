@@ -860,6 +860,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
             && height >= Globals.VaultPinBudgetHeight && Matchable(row, height)
             && HasPaymentInWindow(row.SmartContractUID, height, db);
 
+        // A cancel need not price the vault's held rows when no kept payment could settle
+        // this request. Ignoring all awaited credits and the payment itself gives the largest
+        // possible shortfall share. Never rely on the share saved at an earlier height.
+        private static bool CouldPayCancel(VaultWithdrawalRow row, long height, LiteDatabase? db)
+        {
+            var vault = row.SmartContractUID;
+            var destination = row.DestinationScriptHex!;
+            if (destination.Length > BtcAttestStore.AddressScriptChars) return true;
+            var since = height - BtcAttestRules.RememberedPaymentBlocks;
+            var highest = OwedSats(row);
+            var lowest = (SharesShortfall(row, height) ? highest : PayableSats(row)) - BtcCanonicalWithdrawal.DustSats;
+            var floor = PayoutFloor(row, height);
+            var checkShare = SharesShortfall(row, height);
+            foreach (var payment in BtcAttestStore.PaymentsTo(vault, destination, db))
+            {
+                if (payment.SeenAtVfxHeight < since || payment.Dropped || payment.ClaimedByRef != null || payment.Outputs == null
+                    || (db ?? BtcAttestStore.Db).Collation.Compare(payment.SmartContractUID, vault) != 0) continue;
+                foreach (var (amount, index) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination))
+                {
+                    if (amount > highest || payment.Outputs[index].Sats < floor) continue;
+                    if (amount < lowest && checkShare)
+                    {
+                        checkShare = false;
+                        var owner = OwnerFigure(vault, withBookings: false);
+                        if (owner < 0M)
+                        {
+                            var backing = BtcVaultKeys.BackingSats(vault, db);
+                            if (backing < 0) return true;
+                            lowest -= ShareOf(new VaultShortfall(owner, backing), highest);
+                        }
+                    }
+                    if (amount >= lowest) return !PaysOwnVault(row, destination, height, db);
+                }
+            }
+            return false;
+        }
+
         // True when a remembered payment settles the row or the check must wait. No refund in either case.
         private static bool CheckPaymentBeforeRefund(VaultWithdrawalRow row, long height, LiteDatabase? db, bool cancel = false)
         {
@@ -894,6 +931,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = BtcAttestStore.Withdrawal(RefOf(data["WithdrawalRequestHash"]!.ToObject<string>()!, Stored(data["ContractUID"]!.ToObject<string>())!), db);
                 if (row != null && row.State == VaultWithdrawalState.Waiting)
                 {
+                    if (vfxHeight >= Globals.SignedPaymentSettlesHeight && HasRememberedPayment(row, vfxHeight, db)
+                        && !CouldPayCancel(row, vfxHeight, db))
+                    {
+                        Close(row, VaultWithdrawalState.Cancelled, vfxHeight, db, CancelledWhy);
+                        return true;
+                    }
                     // A held row can still be paid by a payment in the window. Only then does the
                     // cancel need to wait for the vault's turn. A report in this block can change the answer.
                     if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && HeldSince(row) != null

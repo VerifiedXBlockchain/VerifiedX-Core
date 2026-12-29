@@ -175,7 +175,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// They do when a shortfall is shared (a young coin is the vault's, it is no shortfall), and not when the surplus pays
         /// back what is owed: a payback becomes spendable at once, and a young deposit could still be undone.
         /// </remarks>
-        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true, bool withSweepFees = true)
+        private static decimal? OwnerFigure(string scUID, LiteDatabase? db = null, bool withYoungCoins = true, bool withSweepFees = true, bool withBookings = true)
         {
             System.Threading.Interlocked.Increment(ref _ownerFigureReads);
             var state = SmartContractStateTrei.GetSmartContractState(scUID);
@@ -186,7 +186,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // same figure without either, which are read from the vault's coins (its recent ones, and every free one of a vault with a
             // replaced key) and were read again after each withdrawal a block fixed.
             if (withYoungCoins && withSweepFees)
-                return (BtcVaultKeys.BackingSats(state.SmartContractUID) + HeldForBookingSats(state.SmartContractUID, height, db)) / BtcAttestBalance.SatsPerBtc
+                return (BtcVaultKeys.BackingSats(state.SmartContractUID) + (withBookings ? HeldForBookingSats(state.SmartContractUID, height, db) : 0)) / BtcAttestBalance.SatsPerBtc
                        + VBTCService.GetOwnerLedgerBalance(state, state.OwnerAddress, height, feesFromHeight: -1) + BtcAttestBalance.OwedBackBtc(scUID, db);
             // The sweep fees kept back from what the owner can spend are not paid yet: until they are, they are no shortfall.
             return VBTCService.AttestedOwnerSpendable(state, state.OwnerAddress, height)
