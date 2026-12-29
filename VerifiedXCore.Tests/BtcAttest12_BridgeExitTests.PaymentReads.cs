@@ -51,8 +51,10 @@ namespace VerifiedXCore.Tests
                     // Set only the prior work for this vault. The block as a whole has plenty of room.
                     const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
                     typeof(BtcWithdrawals).GetMethod("OpenPinBudget", flags)!.Invoke(null, new object?[] { height, null });
+                    using var applying = new BtcWithdrawals.ApplyingPins(height, null);
                     var used = (long)BtcWithdrawals.VaultMatchShare - left;
                     typeof(BtcWithdrawals).GetMethod("ChargeMatch", flags)!.Invoke(null, new object[] { vault.Uid, used });
+                    Assert.Equal(used, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
                     var matches = BtcWithdrawals.ClaimsMatchedForTests;
                     typeof(BtcWithdrawals).GetMethod("TryPinExitCounted", flags)!.Invoke(null, new object?[] { part, height, null, null });
 
