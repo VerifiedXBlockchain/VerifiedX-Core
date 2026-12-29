@@ -423,49 +423,37 @@ namespace VerifiedXCore.Services
         }
 
         private const string AcceptedFinalCollection = "rsrv_finality_accepted";
-        /// <summary>The mark once more, in pages of its own. Written first, so it is behind only until a write of it that failed is made up for by the next: a mark that is damaged is what this says, and is written anew.</summary>
-        private const string AcceptedFinalCopy = "rsrv_finality_accepted_copy";
         private static readonly object AcceptedLock = new();
+        /// <summary>When <see cref="NoteFinal"/> first found the mark damaged, by this node's clock or its tip, whichever is later; null while the mark can be read.</summary>
+        private static long? _markFoundDamaged;
 
-        /// <summary>The mark or its copy, or none; and whether its row is damaged, so that it can never say. Throws when it cannot be read now.</summary>
-        private static (AcceptedFinalRow? Row, bool Damaged) Mark(LiteDatabase db, string collection)
-        {
-            try { return (db.GetCollection<AcceptedFinalRow>(collection).FindById(1), false); }
-            catch (Exception ex) when (StateData.IsRowUnreadable(ex))
-            {
-                ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint is damaged in {collection}: {ex.Message}", "Finality.Mark");
-                return (null, true);
-            }
-        }
-
-        /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
+        /// <summary>
+        /// Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.
+        /// A damaged mark is written anew once a checkpoint is final that was made after the damage was found. What the mark held is
+        /// lost, but it was accepted before then: no block is taken that is stamped more than
+        /// BlockValidatorService.FutureBlockAllowanceSeconds past the clock, or before the block below it, so that checkpoint is higher.
+        /// An older one says nothing: the state may have been restored from before what the mark held.
+        /// </summary>
         internal static void NoteFinal(long height, string hash)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
-                var db = DbContext.DB_Config;
-                if (db == null) return;
+                var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);
+                if (col == null) return;
                 var chainId = ConsensusMessageFormatter.ChainIdAt(height);
                 lock (AcceptedLock)
                 {
-                    var highest = new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" };
-                    void Raise(string collection, AcceptedFinalRow? kept)
+                    AcceptedFinalRow? row = null;
+                    try { row = col.FindById(1); _markFoundDamaged = null; }
+                    catch (Exception ex) when (StateData.IsRowUnreadable(ex))
                     {
-                        if (kept != null && kept.ChainId == chainId && kept.Height >= highest.Height) highest = kept;
-                        else db.GetCollection<AcceptedFinalRow>(collection).Upsert(highest);
+                        _markFoundDamaged ??= Math.Max(TimeUtil.GetTime(), Globals.LastBlock?.Timestamp ?? 0);
+                        if (!(BlockchainData.StoredBlockTimeAt(height) > _markFoundDamaged + BlockValidatorService.FutureBlockAllowanceSeconds)) throw;
                     }
-                    var (mark, damaged) = Mark(db, AcceptedFinalCollection);
-                    if (mark != null && mark.ChainId == chainId && mark.Height > height) highest = mark;
-                    try
-                    {
-                        var copy = Mark(db, AcceptedFinalCopy).Row;
-                        if (damaged && copy == null) return; // what the mark held is not known then, and it may have been higher
-                        Raise(AcceptedFinalCopy, copy);
-                    }
-                    // Whatever is wrong with the copy does not keep a sound mark from being raised.
-                    catch (Exception ex) when (!damaged) { ErrorLogUtility.LogError($"[Finality] the copy of the accepted final checkpoint could not be written: {ex.Message}", "Finality.NoteFinal"); }
-                    Raise(AcceptedFinalCollection, mark);
+                    if (row != null && row.ChainId == chainId && row.Height >= height) return;
+                    col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                    _markFoundDamaged = null;
                 }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
@@ -483,8 +471,7 @@ namespace VerifiedXCore.Services
                 if (AcceptedFinalReadFailsForTests) throw new IOException("test");
                 var db = DbContext.DB_Config;
                 if (db == null) return null;
-                var (row, damaged) = Mark(db, AcceptedFinalCollection);
-                if (damaged && (row = Mark(db, AcceptedFinalCopy).Row) == null) return null;
+                var row = db.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
                 if (row == null || row.Height <= 0) return -1;
                 return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
             }

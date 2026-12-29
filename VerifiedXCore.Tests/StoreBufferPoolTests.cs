@@ -312,11 +312,8 @@ namespace VerifiedXCore.Tests
 
         // ── What this node keeps for itself ──────────────────────────────────────────────
 
-        /// <summary>
-        /// Damages one stored row on the disk, so that the store's engine fails at it from here on, and opens the store again. With
-        /// <paramref name="page"/> the page the row is in is gone, so that no other row can be written in its place either.
-        /// </summary>
-        internal static void DamageOnDisk(string file, string collection, BsonValue id, bool page = false)
+        /// <summary>Damages one stored row on the disk, so that the store's engine fails at it from here on, and opens the store again.</summary>
+        internal static void DamageOnDisk(string file, string collection, BsonValue id)
         {
             var store = typeof(DbContext).GetProperty(file switch
             {
@@ -338,15 +335,12 @@ namespace VerifiedXCore.Tests
             var bytes = File.ReadAllBytes(path);
             var mark = new byte[] { 2 }.Concat(System.Text.Encoding.ASCII.GetBytes("marked\0")).ToArray(); // a text, by this name
             var damaged = 0;
-            for (int at; (at = bytes.AsSpan().IndexOf(mark)) >= 0; damaged++)
-                if (page) bytes.AsSpan(at / 8192 * 8192, 8192).Clear();
-                else bytes[at] = 0x55; // of no type there is
+            for (int at; (at = bytes.AsSpan().IndexOf(mark)) >= 0; damaged++) bytes[at] = 0x55; // of no type there is
             Assert.True(damaged > 0);
             File.WriteAllBytes(path, bytes);
             db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper);
             store.SetValue(null, db);
-            if (page) Assert.ThrowsAny<Exception>(() => db.GetCollection(collection).Upsert(new BsonDocument { ["_id"] = id }));
-            else Assert.Throws<NotSupportedException>(() => db.GetCollection(collection).FindById(id));
+            Assert.Throws<NotSupportedException>(() => db.GetCollection(collection).FindById(id));
         }
 
         /// <summary>Leaves one stored row readable for the engine, with a text where its class has a number: the mapper fails at it from here on.</summary>

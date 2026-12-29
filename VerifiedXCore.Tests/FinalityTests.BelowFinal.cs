@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class FinalityTests
     {
-        /// <summary>This node's mark of the final checkpoint it accepted is no part of the state: with the row damaged, a block that makes a checkpoint final is applied in full, and the mark is written anew.</summary>
+        /// <summary>This node's mark of the final checkpoint it accepted is no part of the state: with the row damaged, a block that makes a checkpoint final is applied in full.</summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
                 await Apply(632, VotesTx(_seats.Take(3).Select(s => Vote(s, 61, 62)).ToArray()));
                 Assert.Equal(610, Finality.AcceptedFinalHeight());
                 await ApplyThrough(641);
-                DamageMark("rsrv_finality_accepted", misshapen);
+                DamageMark(misshapen);
                 StateData.BlockStartFailedAtHeight = -1;
 
                 var block = new Block { Height = 642, Hash = Hex(642), PrevHash = Hex(641), StateRoot = "root642", Timestamp = 1_800_000_642L, Transactions = new List<Transaction> { VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()) } };
@@ -41,72 +41,19 @@ namespace VerifiedXCore.Tests
                 Assert.True(await StateData.UpdateTreis(block));
                 Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
                 Assert.Equal(62, Finality.LastFinal()!.Epoch);
-                Assert.Equal(620, DbContext.DB_Config.GetCollection<Finality.AcceptedFinalRow>("rsrv_finality_accepted").FindById(1).Height);
-                Assert.Equal(620, Finality.AcceptedFinalHeight());
+                Assert.Null(Finality.AcceptedFinalHeight()); // and it is still said that the mark cannot be read
             }
             finally { StateData.BlockStartFailedAtHeight = failed; }
         }
 
-        private static void DamageMark(string collection, bool misshapen)
-        {
-            if (misshapen) StoreBufferPoolTests.Misshape(DbContext.DB_Config, collection, 1, "Height");
-            else StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, collection, 1);
-        }
-
         /// <summary>
-        /// A damaged mark holds back no rollback above the final checkpoint it named, and lets none go below it, also when the state was
-        /// restored from before that checkpoint was final and only the mark knew of it: it is read from its copy, and written anew. With
-        /// both damaged, or without a copy, nobody knows what it held: no rollback then, and nothing lower is written over it.
+        /// A damaged mark is written anew by the first final checkpoint made after the damage was found (at the tip, 641, and a minute for
+        /// blocks ahead of the clock): no mark could name a higher one. Until then nothing is rolled back.
         /// </summary>
         [Theory]
-        [InlineData(false, "the mark")]
-        [InlineData(true, "the mark")]
-        [InlineData(false, "the copy")]
-        [InlineData(true, "the copy")]
-        [InlineData(false, "both")]
-        [InlineData(true, "both")]
-        [InlineData(false, "the mark, which has no copy")]
-        [InlineData(true, "the mark, which has no copy")]
-        public async Task ADamagedMarkOfTheAcceptedFinalCheckpoint_IsReadFromItsCopy_AndNeverLowered(bool misshapen, string damaged)
-        {
-            const string mark = "rsrv_finality_accepted", copy = mark + "_copy";
-            var prior = Globals.FinalityEnforceHeight;
-            try
-            {
-                Globals.FinalityEnforceHeight = 600;
-                await FinalThrough610();
-                // The state as a slot taken at 620 holds it: only the first checkpoint final there.
-                var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
-                var row = checkpoints.FindById(61L)!;
-                row.Final = false;
-                checkpoints.Upsert(row);
-
-                if (damaged.EndsWith("no copy")) DbContext.DB_Config.DropCollection(copy);
-                if (damaged != "the copy") DamageMark(mark, misshapen);
-                if (damaged is "the copy" or "both") DamageMark(copy, misshapen);
-
-                if (damaged is "the mark" or "the copy")
-                {
-                    Assert.Null(Finality.RollbackRefusal(610));
-                    Assert.Contains("block 610 is final", Finality.RollbackRefusal(605));
-                    foreach (var collection in new[] { mark, copy })
-                        Assert.Equal(610, DbContext.DB_Config.GetCollection<Finality.AcceptedFinalRow>(collection).FindById(1).Height);
-                }
-                else
-                {
-                    Assert.Contains("cannot be read", Finality.RollbackRefusal(610));
-                    Assert.Contains("cannot be read", Finality.RollbackRefusal(605));
-                    Assert.Null(Finality.FinalThrough());
-                }
-            }
-            finally { Globals.FinalityEnforceHeight = prior; }
-        }
-
-        /// <summary>With the whole page of the mark or of its copy gone, neither can be written there again. The other is raised by the next final checkpoint all the same, and says what is final.</summary>
-        [Theory]
-        [InlineData("rsrv_finality_accepted")]
-        [InlineData("rsrv_finality_accepted_copy")]
-        public async Task AMarkOrItsCopyThatCannotBeWritten_DoesNotHoldUpTheOther(string gone)
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ADamagedMarkOfTheAcceptedFinalCheckpoint_IsWrittenAnew_ByOneMadeSince(bool misshapen)
         {
             var prior = Globals.FinalityEnforceHeight;
             try
@@ -114,43 +61,72 @@ namespace VerifiedXCore.Tests
                 Globals.FinalityEnforceHeight = 600;
                 await FinalThrough610();
                 await ApplyThrough(641);
-                StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, gone, 1, page: true);
-                await Apply(642, VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()));
-                Assert.Equal(62, Finality.LastFinal()!.Epoch);
-
-                // The state as it was before 620 was final.
-                var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
-                var row = checkpoints.FindById(62L)!;
-                row.Final = false;
-                checkpoints.Upsert(row);
-                Assert.Equal(620, Finality.AcceptedFinalHeight());
-                Assert.Contains("block 620 is final", Finality.RollbackRefusal(615));
-                Assert.Null(Finality.RollbackRefusal(620));
+                DamageMark(misshapen);
+                for (var final = 62L; final <= 71; final++)
+                {
+                    await ApplyThrough(final * 10 + 21);
+                    await Apply(final * 10 + 22, VotesTx(_seats.Take(3).Select(s => Vote(s, final, final + 1)).ToArray()));
+                    Assert.Equal(final, Finality.LastFinal()!.Epoch);
+                    Assert.Equal(final < 71 ? null : 710, Finality.AcceptedFinalHeight());
+                    if (final < 71) Assert.Contains("cannot be read", Finality.RollbackRefusal(final * 10));
+                }
+                Assert.Null(Finality.RollbackRefusal(710));
+                Assert.Contains("block 710 is final", Finality.RollbackRefusal(709));
             }
             finally { Globals.FinalityEnforceHeight = prior; }
         }
 
-        /// <summary>A mark from before there was a copy gets one at the next checkpoint that is final, or when a rollback is asked for.</summary>
+        /// <summary>
+        /// With the state restored from before the checkpoint the mark held, the state's own last final one is lower: it is not written over a
+        /// damaged mark, and nothing is rolled back.
+        /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task AMarkWithoutACopy_GetsOne(bool byRollback)
+        public async Task ADamagedMarkOfTheAcceptedFinalCheckpoint_IsNotLoweredToTheStates(bool misshapen)
         {
             var prior = Globals.FinalityEnforceHeight;
             try
             {
                 Globals.FinalityEnforceHeight = 600;
                 await FinalThrough610();
-                DbContext.DB_Config.DropCollection("rsrv_finality_accepted_copy");
-                if (byRollback) Assert.NotNull(Finality.RollbackRefusal(605));
-                else
-                {
-                    await ApplyThrough(641);
-                    await Apply(642, VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()));
-                }
-                Assert.Equal(byRollback ? 610 : 620, DbContext.DB_Config.GetCollection<Finality.AcceptedFinalRow>("rsrv_finality_accepted_copy").FindById(1).Height);
+                var checkpoints = DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection);
+                var row = checkpoints.FindById(61L)!;
+                row.Final = false;
+                checkpoints.Upsert(row);
+                DamageMark(misshapen);
+                foreach (var target in new[] { 605L, 605L, 620L }) Assert.Contains("cannot be read", Finality.RollbackRefusal(target));
+                Assert.Null(Finality.FinalThrough());
             }
             finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
+        /// <summary>A mark that was written anew and is damaged once more: what counts is when that was found, not the first time.</summary>
+        [Fact]
+        public async Task AMarkDamagedAgain_IsNotLoweredByWhatWasMadeBetween()
+        {
+            var prior = Globals.FinalityEnforceHeight;
+            try
+            {
+                Globals.FinalityEnforceHeight = 600;
+                await FinalThrough610();
+                await ApplyThrough(641);
+                DamageMark(true);
+                Assert.Contains("cannot be read", Finality.RollbackRefusal(620));
+                await ApplyThrough(725);
+                Finality.NoteFinal(720, Hex(720));
+                Assert.Equal(720, Finality.AcceptedFinalHeight());
+                DamageMark(true);
+                Finality.NoteFinal(710, Hex(710));
+                Assert.Null(Finality.AcceptedFinalHeight());
+            }
+            finally { Globals.FinalityEnforceHeight = prior; }
+        }
+
+        private static void DamageMark(bool misshapen)
+        {
+            if (misshapen) StoreBufferPoolTests.Misshape(DbContext.DB_Config, "rsrv_finality_accepted", 1, "Height");
+            else StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, "rsrv_finality_accepted", 1);
         }
 
         /// <summary>Checkpoint 610 (epoch 61) made final at block 632.</summary>
