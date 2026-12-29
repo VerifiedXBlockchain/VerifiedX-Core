@@ -746,15 +746,16 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Empties the wallet's vault records, or a slot's copy of them, a few at a time, as one can be long. Their ids alone are read, so
-        /// a record damaged on disk goes with the others. Each id is tried once: with a damaged key in the index the store finds some of
-        /// them no more, and what is left then goes as in any other collection.
+        /// Empties the wallet's vault records, or a slot's copy of them, one at a time, as one can be long. The first id alone is read, so
+        /// a record damaged on disk goes with the others, and never the next ones: a damaged pointer in the id index can lead back, and a
+        /// read through all of them would then not end. From the first the store cannot delete, what is left goes as in any other collection,
+        /// and again as long as rows go: with a damaged key in the index the store finds some only once others are gone.
         /// </summary>
         internal static void EmptyVaultRecords(ILiteCollection<BsonDocument> col)
         {
-            foreach (var ids in col.Query().Select("{ _id }").ToList().Select(x => x["_id"]).Chunk(8))
-                col.DeleteMany(DbQuery.In("_id", ids));
-            col.DeleteAll();
+            try { while (col.Query().Select("{ _id }").Limit(1).ToList() is { Count: > 0 } first && col.Delete(first[0]["_id"])) { } }
+            catch { } // the next line says so if the store cannot go on
+            while (col.DeleteAll() > 0) { }
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
