@@ -24,7 +24,7 @@ namespace VerifiedXCore.Tests
     /// closely enough for the copy/diff logic while keeping the fixture small.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class StateSnapshotTests : IDisposable
+    public partial class StateSnapshotTests : IDisposable
     {
         private readonly string _livePath;
         private readonly string _snapPath;
@@ -298,6 +298,11 @@ namespace VerifiedXCore.Tests
                 // A slot from an earlier version can still have just the primary index.
                 var oldest = slots.Single(slot => slot.Height == 40).SlotId;
                 Assert.True(Contracts(oldest).DropIndex("SmartContractUID"));
+                var accounts = _snap.GetCollection($"s{oldest}_astate");
+                Assert.True(accounts.DropIndex("Key"));
+                StateSnapshotService.EnsureDeletionIndexes(_snap);
+                AssertContractLookup(oldest);
+                Assert.Equal("Key", accounts.Query().Where(DbQuery.EQ("$.Key", "alice")).GetPlan()["index"]["name"].AsString);
                 using (StateWriteContext.WritingAt(65))
                 {
                     SmartContractStateTrei.DeleteSmartContract(NewContract("sc:gone"));
@@ -1471,6 +1476,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(40_000, locksInSlot.FindById("drawn-later")["UnlockedAmountSats"].AsInt64);
             Assert.NotNull(locksInSlot.FindById("new-at-65"));
             var exitInSlot = Assert.Single(_snap.GetCollection($"s{rolled.SlotId}_bridgeexits").FindAll());
+            var plan = _snap.GetCollection($"s{rolled.SlotId}_bridgeexits").Query().Where(DbQuery.EQ("$._id", failedBurn)).GetPlan();
+            Assert.Equal("_id", plan["index"]["name"].AsString);
             Assert.Equal("re-exit-at-65", exitInSlot["ExitTxHash"].AsString);              // the record written again, not the failed one
             Assert.Equal(2, _snap.GetCollection($"s{rolled.SlotId}_bridgeburns").Count());
             Assert.Equal(1, _snap.GetCollection($"s{rolled.SlotId}_bridgerefunds").Count());

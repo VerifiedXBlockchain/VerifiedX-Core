@@ -713,7 +713,7 @@ namespace VerifiedXCore.Services
             if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), rebuild)) return false;
 
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
-            EnsureContractLookup(spec, dest);
+            EnsureDeletionIndex(spec, dest);
             BsonValue? after = null;
             while (true)
             {
@@ -799,7 +799,7 @@ namespace VerifiedXCore.Services
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
 
             dest.DeleteAll();
-            EnsureContractLookup(spec, dest);
+            EnsureDeletionIndex(spec, dest);
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
             var batch = new List<BsonDocument>(2000);
             foreach (var doc in source.FindAll())
@@ -819,12 +819,21 @@ namespace VerifiedXCore.Services
                 DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag)).DeleteAll();
         }
 
-        // A slot has the same non-unique lookup as the live contract table. Deletion records
-        // carry a contract UID, while the primary key is the row number.
-        private static void EnsureContractLookup(SnapColl spec, ILiteCollection<BsonDocument> dest)
+        // Upgrade existing slots at store open, before any blocks run. A new or retaken table
+        // gets the same index while it is empty, before the first batch of its whole copy.
+        internal static void EnsureDeletionIndexes(LiteDatabase store)
         {
-            if (spec.TombstoneTag == StateTombstone.COLL_SCSTATE)
-                dest.EnsureIndex(nameof(SmartContractStateTrei.SmartContractUID), "$." + spec.KeyField);
+            for (int slot = 1; slot <= SnapshotManifest.AnchorSlot1000; slot++)
+                foreach (var spec in Specs)
+                    if (spec.TombstoneTag != null)
+                        EnsureDeletionIndex(spec, store.GetCollection(SlotCollName(slot, spec.Tag)));
+        }
+
+        private static void EnsureDeletionIndex(SnapColl spec, ILiteCollection<BsonDocument> dest)
+        {
+            // Bridge exits already use the primary index.
+            if (spec.TombstoneTag != null && spec.KeyField != null && spec.KeyField != "_id")
+                dest.EnsureIndex(spec.KeyField, "$." + spec.KeyField);
         }
 
         private static void DiffCopy(SnapColl spec, int slotId, long sinceHeight)
@@ -835,14 +844,13 @@ namespace VerifiedXCore.Services
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
 
-            EnsureContractLookup(spec, dest); // also upgrade slots copied by an earlier build
             // Deletions first: a key deleted and re-created inside the window has a fresh record
             // in the diff below; applying tombstones after the upsert would wrongly remove it.
             var tombstones = StateTombstone.GetTombstones();
             if (tombstones != null && spec.KeyField != null && spec.TombstoneTag != null)
             {
                 foreach (var ts in tombstones.Find(x => x.SourceColl == spec.TombstoneTag && x.Height > sinceHeight))
-                    dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
+                    dest.DeleteMany(DbQuery.EQ("$." + spec.KeyField, ts.Key));
             }
 
             foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))

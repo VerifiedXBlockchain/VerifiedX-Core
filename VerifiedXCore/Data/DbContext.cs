@@ -316,6 +316,7 @@ namespace VerifiedXCore.Data
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
+            Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
@@ -725,6 +726,7 @@ namespace VerifiedXCore.Data
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
             DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
+            Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.EnsureIndexes(DB_BtcAttest);
