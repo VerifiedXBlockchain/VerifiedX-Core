@@ -258,7 +258,8 @@ namespace VerifiedXCore.Tests
             var reserve = AReserve(1M);
             var rows = FillSizes.Select((size, i) => ReserveRow(reserve, 1_000 + i, now - 3000 + i, size)).ToList();
             await FillFromOneReserve(rows);
-            Assert.True(await PeerTakes(Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400)));
+            var recovery = Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400);
+            Assert.True(await PeerTakes(recovery));
             Assert.Equal(rows.Count + 1, TransactionData.GetPool().Count());
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
@@ -271,7 +272,7 @@ namespace VerifiedXCore.Tests
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
             Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
             Assert.Contains(owners.Hash, hashes);
-            Assert.Contains(block.Transactions, t => t.FromAddress == reserve.Address); // its Recover()
+            Assert.Equal(recovery.Hash, Assert.Single(block.Transactions, t => t.FromAddress == reserve.Address).Hash);
         }
 
         /// <summary>
