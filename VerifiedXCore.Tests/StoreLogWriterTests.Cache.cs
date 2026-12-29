@@ -91,22 +91,28 @@ namespace VerifiedXCore.Tests
             var parameters = get.GetParameters();
             var data = Enum.Parse(parameters[1].ParameterType, "Data");
             int loads = 0;
+            var loading = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var publish = new ManualResetEventSlim();
             void Fill(long position, object page)
             {
                 if (position == 0) return;
                 var bytes = (byte[])ValueOf(page, "Array");
                 bytes[(int)ValueOf(page, "Offset")] = (byte)Interlocked.Increment(ref loads);
+                if (loading.TrySetResult(page) && !publish.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Waiting to publish the test page");
             }
             Action<long, object> fill = Fill;
             var factory = Delegate.CreateDelegate(parameters[2].ParameterType, fill.Target, fill.Method);
             object Read(long offset) => get.Invoke(cache, new[] { (object)offset, data, factory })!;
             Invoke(Read(0), "Release");
-            Task<object> reader;
-            lock (Field(cache, "_free"))
+            var reader = Task.Run(() => Read(8192));
+            var candidate = loading.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            lock (candidate)
             {
-                reader = Task.Run(() => Read(8192));
+                publish.Set();
                 Assert.True(SpinWait.SpinUntil(() => ((System.Collections.ICollection)Invoke(cache, "GetPages")).Count == 2, TimeSpan.FromSeconds(5)));
-                type.GetMethod("Extend", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(cache, null);
+                lock (Field(cache, "_free"))
+                    type.GetMethod("Extend", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(cache, null);
             }
             var held = reader.GetAwaiter().GetResult();
             try

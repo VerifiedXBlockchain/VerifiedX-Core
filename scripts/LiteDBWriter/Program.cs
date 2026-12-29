@@ -3,8 +3,8 @@ using Mono.Cecil;
 using Mono.Cecil.Cil;
 using static Mono.Cecil.Cil.OpCodes;
 
-// Bind the two types in LogWriter.cs to the shipped queue. Keep Core's existing lock, WAL
-// and buffer implementations, its page writer, and the exact Stream.FlushToDisk extension.
+// Bind the two types in LogWriter.cs to the shipped queue. Retain the existing page
+// writer and Stream.FlushToDisk. The final patches cover the cache and transaction lifetime.
 const string original = "568896CEF8550BC34B2A815DF326A3B900DA4938EF314D899FC7C55DF1A07CDF";
 if (args.Length != 2) throw new ArgumentException("Supply the previous LiteDB.dll and a separate output file.");
 var input = File.ReadAllBytes(args[0]);
@@ -24,6 +24,7 @@ var drain = Method(queue, "ExecuteQueue");
 var dequeue = Call(drain, "TryDequeue");
 var flush = Call(drain, "FlushToDisk");
 var ensure = Call(Method(queue, "EnqueuePage"), "ENSURE");
+var shares = Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter");
 var page = drain.Body.Variables.Single(v => v.VariableType.Name == "PageBuffer");
 var log = new FieldDefinition("_writer", FieldAttributes.Private | FieldAttributes.InitOnly, writer);
 queue.Fields.Remove(Field(queue, "_task"));
@@ -127,7 +128,7 @@ if (loadCache.OpCode != Ldarg_0 || discard.Previous.OpCode != Ldloc_1 || loadCac
     throw new InvalidDataException("Unexpected dirty page loop.");
 il = dirty.Body.GetILProcessor();
 il.InsertBefore(loadCache, Instruction.Create(Ldloc_1));
-il.InsertBefore(loadCache, Instruction.Create(Ldfld, Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter")));
+il.InsertBefore(loadCache, Instruction.Create(Ldfld, shares));
 il.InsertBefore(loadCache, Instruction.Create(Ldsfld, Field(module.GetType("LiteDB.Constants"), "BUFFER_WRITABLE")));
 il.InsertBefore(loadCache, Instruction.Create(Beq, loadCache));
 il.InsertBefore(loadCache, Instruction.Create(Ldarg_0));
@@ -213,12 +214,13 @@ il.Remove(reset.Previous.Previous);
 il.Remove(reset.Previous);
 il.Remove(reset);
 
-// A page still in use leaves the map at Clear just like any other. Skip the reset
-// and free queue for that buffer. Its outstanding readers keep their own bytes.
 var cache = module.GetType("LiteDB.Engine.MemoryCache");
 var getFree = Method(cache, "GetFreePage");
-PageReads.Protect(Method(cache, "GetReadablePage"), Field(cache, "_free"), Field(cache, "_readable"),
-    Call(Method(cache, "GetWritablePage"), "TryGetValue"), Call(getFree, "Enter"), Call(getFree, "Exit"));
+var tryGet = Call(Method(cache, "GetWritablePage"), "TryGetValue");
+PageReads.Protect(Method(cache, "GetReadablePage"), Field(cache, "_readable"), tryGet, Call(getFree, "Enter"), Call(getFree, "Exit"));
+PageReads.Recycle(Method(cache, "Extend"), Field(cache, "_readable"), shares, tryGet, Call(getFree, "Enter"), Call(getFree, "Exit"));
+// A page still in use leaves the map at Clear just like any other. Skip the reset
+// and free queue for that buffer. Its outstanding readers keep their own bytes.
 var clearCache = Method(cache, "Clear");
 il = clearCache.Body.GetILProcessor();
 var afterCheck = Invocation(clearCache, "ENSURE").Next;
@@ -231,7 +233,7 @@ while (startCheck != afterCheck)
 }
 var resetPage = Invocation(clearCache, "get_Current").Next.Next;
 il.InsertBefore(resetPage, Instruction.Create(Ldloc_2));
-il.InsertBefore(resetPage, Instruction.Create(Ldfld, Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter")));
+il.InsertBefore(resetPage, Instruction.Create(Ldfld, shares));
 il.InsertBefore(resetPage, Instruction.Create(Brtrue, Invocation(clearCache, "MoveNext").Previous));
 
 Release.Pages(Method(disk, "DiscardDirtyPages"));
