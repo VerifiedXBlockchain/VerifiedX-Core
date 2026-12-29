@@ -213,13 +213,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// its deposit address the group key's, and attested by each participant, every one a validator active at the
         /// block the proof names (<see cref="FrostDkgAttestation.Validate"/>, the rule a creation is judged by). The proof
         /// is re-checked rather than trusted: a contract created before the chain checked proofs could carry any text.
+        /// It is read as the contract gives it: a signature that is good can be written longer than a node keeps one.
         /// </summary>
         private static bool AttestedFor(string scUid)
         {
             try
             {
                 if (!FrostDkgGuard.ContractHasAttestedDkgProof(scUid)) return false;
-                var vault = VBTCChainView.GetVault(scUid);
+                var vault = VBTCChainView.GetVaultAsWritten(scUid);
                 if (vault == null) return false;
                 var proofHeight = vault.Feature.ProofBlockHeight;
                 if (proofHeight <= 0 || proofHeight > (Globals.LastBlock?.Height ?? 0)) return false;

@@ -194,6 +194,29 @@ namespace VerifiedXCore.Tests
             Assert.True(HeldClaimResolver.CanBeOffered(offered!), "the next caster does not take it");
         }
 
+        /// <summary>
+        /// A block is stored with its own state root, which its producer may have left out. A caster that is behind takes the copy
+        /// that was committed when the others took the one its producer served, at the size limit too.
+        /// </summary>
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(-61, false)]
+        [InlineData(-62, true)]
+        public async Task ABlockWithoutItsStateRoot_IsTakenBeforeAndAfterItIsCommitted_OrByNobody(int over, bool taken)
+        {
+            await Stand();
+            var block = LargestBlock(over);
+            block.Transactions.Last().Data += new string('y', block.StateRoot.Length - 2);   // what the state root made up; without one the block says "null"
+            block.StateRoot = null!;
+            var served = JsonConvert.SerializeObject(block);
+            block.SetTextsOutsideTheHash();   // as it is before a block is stored
+            var committed = JsonConvert.SerializeObject(block);
+            Assert.Equal(62, committed.Length - served.Length);
+
+            Assert.All(await Taken(served), copy => Assert.Equal(taken, copy != null));
+            Assert.All(await Taken(committed), copy => Assert.Equal(taken, copy != null));
+        }
+
         /// <summary>A certificate its producer put on a block is measured with nobody's copy, so no caster offers the block with it.</summary>
         [Fact]
         public async Task ACertificateItsProducerPutOnABlock_IsNotOfferedWithTheBlock()

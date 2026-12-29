@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
@@ -70,15 +71,189 @@ namespace VerifiedXCore.Tests
 
         private static readonly string[] Holders = { "xVaultFactsHolderA", "xVaultFactsHolderB", "xVaultFactsHolderC" };
 
-        private string StoreVault(IEnumerable<string> snapshot, string deposit = Deposit)
+        private string StoreVault(IEnumerable<string> snapshot, string deposit = Deposit, string proof = "proof")
         {
             var uid = Guid.NewGuid().ToString("N") + ":1786715889";
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
-                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, deposit, snapshot: snapshot),
+                SmartContractUID = uid, ContractData = VbtcTestContracts.VaultContractData(uid, _owner.Address, deposit, snapshot: snapshot, dkgProof: proof),
                 MinterAddress = _owner.Address, OwnerAddress = _owner.Address, SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>(),
             });
             return uid;
+        }
+
+        [Fact]
+        public void AChainViewKeepsAnOrdinaryVaultAndReturnsItsListInTheOriginalOrder()
+        {
+            var listed = Holders.Reverse().ToList();
+            var uid = StoreVault(listed);
+            var first = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(listed, first.ValidatorAddressesSnapshot);
+            Assert.Equal("proof", first.DKGProof);
+            Assert.Same(first, VBTCChainView.GetVault(uid)!.Feature);
+        }
+
+        /// <summary>How often the code of any contract is run while <paramref name="read"/> goes on.</summary>
+        private static int RunsOf(Action read)
+        {
+            var runs = 0;
+            var prior = SmartContractMain.DecompileForTests;
+            SmartContractMain.DecompileForTests = _ => System.Threading.Interlocked.Increment(ref runs);
+            try { read(); }
+            finally { SmartContractMain.DecompileForTests = prior; }
+            return runs;
+        }
+
+        private static FrostDkgAttestation.Proof CeremonyProof(string hash) => new()
+        {
+            ProofType = FrostDkgAttestation.ProofType, ContractUID = "vault", GroupPublicKey = "key", TaprootAddress = Deposit, Owner = "owner", Threshold = 2,
+            Participants = Holders.ToList(), PublicKeyPackageHash = hash,
+            Attestations = Holders.Select(h => new FrostDkgAttestation.Attestation { ValidatorAddress = h, Signature = "c2lnbmVk." + h }).ToList(),
+            Round1Proofs = Holders.ToDictionary(h => h, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) }),
+        };
+
+        /// <summary>
+        /// A vault whose code repeats its holders and spaces out its proof is kept as its key ceremony writes them: each holder once, in the
+        /// canonical order, and the proof as the text of what it parses to. It weighs what any vault of its size does, its readers
+        /// get the same answers, and its code is not run again for them.
+        /// </summary>
+        [Fact]
+        public void AVaultThatRepeatsItsHoldersAndSpacesItsProof_IsKeptAsItsCeremonyWritesIt()
+        {
+            var hash = new string('4', 64);
+            var proof = FrostDkgAttestation.Encode(CeremonyProof(hash));
+            var spaced = string.Concat(proof.Select(c => c + new string(' ', 100)));
+            var uid = StoreVault(Enumerable.Repeat(Holders, 2_000).SelectMany(h => h), proof: spaced);
+            var ordinary = StoreVault(Holders, proof: proof);
+
+            var feature = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(Holders, feature.ValidatorAddressesSnapshot);
+            Assert.Equal(proof, feature.DKGProof);
+            Assert.Equal(Deposit, feature.DepositAddress);
+            Assert.Equal(proof, VBTCChainView.GetVault(ordinary)!.Feature.DKGProof);
+            Assert.Equal(VBTCChainView.KeptForTests(ordinary), VBTCChainView.KeptForTests(uid));
+
+            Assert.Equal(0, RunsOf(() =>
+            {
+                Assert.Same(feature, VBTCChainView.GetVault(uid)!.Feature);
+                Assert.Equal(Holders, VerifiedXCore.Bitcoin.Attestation.BtcWithdrawalSigner.SignersOf(uid));
+            }));
+            Assert.Equal(hash, FrostMPCService.AttestedPackageHash(uid));
+        }
+
+        /// <summary>What a proof parses to besides what its ceremony writes is left out of the kept text, and what its readers take from it stays.</summary>
+        [Fact]
+        public void TheKeptProof_HoldsWhatItsCeremonyWrites_HoweverMuchElseTheTextHolds()
+        {
+            var made = CeremonyProof(new string('4', 64));
+            foreach (var a in made.Attestations) a.Signature = a.Signature.Insert(8, new string(' ', 5_000));
+            made.Round1Proofs!["none"] = new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('5', 50_000), PossessionSignature = "" };
+            var json = JsonConvert.SerializeObject(made).TrimEnd('}') + "}},\"Other\":\"" + new string('o', 50_000) + "\"}";
+            var text = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json));
+            Assert.NotNull(FrostDkgAttestation.ParseProof(text));
+
+            var kept = FrostDkgAttestation.ProofToKeep(text)!;
+            Assert.Equal(FrostDkgAttestation.Encode(CeremonyProof(new string('4', 64))), kept);
+            Assert.True(kept.Length <= FrostDkgAttestation.MostProofChars(Holders.Length));
+
+            // A long text that parses to no proof is none to a reader either way; a short one stays as it is.
+            Assert.Equal("", FrostDkgAttestation.ProofToKeep(new string('p', 10_000)));
+            Assert.Null(FrostDkgAttestation.ParseProof(new string('p', 10_000)));
+            Assert.Equal("proof", FrostDkgAttestation.ProofToKeep("proof"));
+            Assert.Null(FrostDkgAttestation.ProofToKeep(null));
+        }
+
+        /// <summary>More participants or attestations than a ceremony has are still too many in the kept text, so a check that counts them says the same.</summary>
+        [Fact]
+        public void TheKeptProof_StillHasTooManyParticipantsAndAttestations_WhereTheTextHas()
+        {
+            var made = CeremonyProof("");
+            made.Participants = Enumerable.Range(0, 5_000).Select(i => "xParticipant" + i.ToString("D22")).ToList();
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = new string('s', 180) }).ToList();
+            var kept = FrostDkgAttestation.ProofToKeep(FrostDkgAttestation.Encode(made))!;
+            var read = FrostDkgAttestation.ParseProof(kept)!;
+            Assert.Equal(FrostDkgAttestation.MaxParticipants + 1, read.Participants.Count);
+            Assert.Equal(FrostDkgAttestation.MaxParticipants + 1, read.Attestations.Count);
+            Assert.Equal(made.Threshold, read.Threshold);
+        }
+
+        /// <summary>The proof of the largest ceremony, each participant with its signature and its possession proof, is kept as it is, for good.</summary>
+        [Fact]
+        public void TheLargestCeremonysProof_IsKeptAsItIs()
+        {
+            var made = CeremonyProof(new string('4', 64));
+            made.Participants = Enumerable.Range(0, FrostDkgAttestation.MaxParticipants).Select(i => "xParticipant" + i.ToString("D22")).ToList();
+            var signature = VerifiedXCore.Services.SignatureService.CreateSignature("message", _owner.Key, _owner.Pub);
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = signature }).ToList();
+            made.Round1Proofs = made.Participants.ToDictionary(p => p, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) });
+            var proof = FrostDkgAttestation.Encode(made);
+            Assert.Equal(proof, FrostDkgAttestation.ProofToKeep(proof));
+
+            var uid = StoreVault(made.Participants, proof: proof);
+            var kept = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal((proof, Deposit), (kept.DKGProof, kept.DepositAddress));
+            Assert.Equal(made.Participants, kept.ValidatorAddressesSnapshot);
+            Assert.InRange(VBTCChainView.KeptForTests(uid)!.Value, 1, VBTCChainView.MostEntryBytes);
+        }
+
+        /// <summary>
+        /// A vault can name more holders than any ceremony has, in names no address has. It is kept with one name too many, each no longer than
+        /// an address can be, the addresses among them first, and its code is not run again.
+        /// </summary>
+        [Fact]
+        public void AVaultThatNamesMoreThanAnyCeremonyHas_IsKeptWithOneNameTooMany()
+        {
+            var many = Enumerable.Range(0, 12_000).Select(i => "AVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).Append(_owner.Address).ToList();
+            var uid = StoreVault(many);
+            var kept = VBTCChainView.GetVault(uid)!.Feature;
+            Assert.Equal(many.Take(FrostDkgAttestation.MaxParticipants).Select(n => n[..64]).Append(_owner.Address), kept.ValidatorAddressesSnapshot);
+            Assert.InRange(VBTCChainView.KeptForTests(uid)!.Value, 1, VBTCChainView.MostEntryBytes);
+            Assert.Equal(0, RunsOf(() => Assert.Same(kept, VBTCChainView.GetVault(uid)!.Feature)));
+            Assert.Equal(many, VBTCChainView.GetVaultAsWritten(uid)!.Feature.ValidatorAddressesSnapshot);
+        }
+
+        /// <summary>
+        /// A character can take up to six in a proof's text, and none that does is in what a ceremony writes. So the kept text is no longer than
+        /// the largest ceremony's whatever the names, signatures and values are made of, and none of them is taken for a real one.
+        /// </summary>
+        [Theory]
+        [InlineData('\u0001')]
+        [InlineData('"')]
+        [InlineData('\u20AC')]
+        [InlineData('s')]
+        public void TheKeptProof_IsNoLongerThanACeremonys_WhateverItsTextsAreMadeOf(char character)
+        {
+            const int many = FrostDkgAttestation.MaxParticipants + 1;
+            string Text(int length) => new(character, length);
+            var made = CeremonyProof(Text(300));
+            (made.ProofType, made.ContractUID, made.GroupPublicKey, made.TaprootAddress, made.Owner) = (Text(300), Text(300), Text(300), Text(300), Text(300));
+            made.Participants = Enumerable.Range(0, many).Select(i => i.ToString("D4") + Text(60)).ToList();
+            made.Attestations = made.Participants.Select(p => new FrostDkgAttestation.Attestation { ValidatorAddress = p, Signature = Text(600) }).ToList();
+            made.Round1Proofs = made.Participants.ToDictionary(p => p, _ => new FrostDkgAttestation.Round1Proof { ConstantTerm = new string('2', 66), PossessionSignature = new string('3', 128) });
+
+            var kept = FrostDkgAttestation.ProofToKeep(FrostDkgAttestation.Encode(made))!;
+            Assert.InRange(kept.Length, 1, FrostDkgAttestation.MostProofChars(FrostDkgAttestation.MaxParticipants));
+            var read = FrostDkgAttestation.ParseProof(kept)!;
+            Assert.Equal((many, many, made.Threshold), (read.Participants.Count, read.Attestations.Count, read.Threshold));
+            Assert.Equal(character == 's' ? many : 0, read.Round1Proofs!.Count);
+        }
+
+        [Fact]
+        public void AParticipantNameInADiagnostic_Fits64CharactersAndKeepsWholeCharacters()
+        {
+            string? Refusal(string name)
+            {
+                var proof = new FrostDkgAttestation.Proof
+                {
+                    Round1Proofs = new Dictionary<string, FrostDkgAttestation.Round1Proof> { ["other"] = new() }
+                };
+                return FrostDkgAttestation.KeyPossessionRefusal(proof, new[] { name }, "group", "vault", "owner");
+            }
+            const string start = "The key ceremony proof has no valid possession signature from participant ";
+            Assert.Equal(start + Holders[0] + ".", Refusal(Holders[0]));
+            var prefix = new string('p', 63);
+            Assert.Equal(start + prefix + "a.", Refusal(prefix + "ab"));
+            Assert.Equal(start + prefix + ".", Refusal(prefix + "🚀"));
         }
 
         private Transaction StrangersBridgeLock(string uid)

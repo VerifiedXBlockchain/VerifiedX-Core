@@ -370,6 +370,7 @@ namespace VerifiedXCore.Utilities
         /// <param name="reason">Why the transaction was not admitted; empty when it was.</param>
         public static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason)
         {
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
             lock (AdmitLock)
             {
                 // Two deliveries of one transaction can both pass a caller's "not pooled" check before either inserts. The

@@ -188,7 +188,7 @@ namespace VerifiedXCore.Tests
         /// for a transaction naming <paramref name="uid"/> finds no place while another runs, so it is left out, and once the
         /// queue is done the address is brought in line with the state.
         /// </summary>
-        private static async Task BringInLine(string address, string uid)
+        internal static async Task BringInLine(string address, string uid)
         {
             var prior = WalletContractWork.MostWaiting;
             var hold = new SemaphoreSlim(0);
@@ -2010,6 +2010,40 @@ namespace VerifiedXCore.Tests
             var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uids[0]));
             Assert.True((bool)details["Success"]!, details.ToString());
             Assert.Equal(chainFeature.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>
+        /// A vault whose code repeats its validators and pads its proof is shown alike by a node with a record of it and by one without: the
+        /// details and the deposit address with the contract's own proof, and its validators in the order the record keeps them.
+        /// </summary>
+        [Fact]
+        public async Task APaddedVault_IsShownAlikeWithAndWithoutARecordOfIt()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, PaddedVault(uid, 12, 8));
+            var controller = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            var read = SmartContractMain.GenerateSmartContractInMemory(PaddedVault(uid, 12, 8));
+            var onChain = (TokenizationV2Feature)read.Features!.Single(f => f.FeatureName == FeatureName.TokenizationV2).FeatureFeatures;
+            var canonical = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders);
+
+            async Task Shown(bool record)
+            {
+                Assert.Equal(record, VBTCContractV2.GetContract(uid) != null);
+                var details = JObject.Parse(await controller.GetContractDetails(uid));
+                Assert.True((bool)details["Success"]!, details.ToString());
+                Assert.Equal(onChain.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+                var deposit = JObject.Parse(await controller.GetMPCDepositAddress(uid));
+                Assert.True((bool)deposit["Success"]!, deposit.ToString());
+                Assert.Equal(onChain.DKGProof, (string)deposit["DKGProof"]!);
+                var listed = Assert.Single((JArray)JObject.Parse(await controller.GetContractList())["Contracts"]!);
+                Assert.Equal(canonical, listed["ValidatorAddressesSnapshot"]!.ToObject<List<string>>());
+            }
+
+            await Shown(record: false);
+            await VBTCContractV2.SaveSmartContract(read, null, _owner);
+            await Shown(record: true);
+            Assert.Equal(canonical, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
         }
 
         /// <summary>

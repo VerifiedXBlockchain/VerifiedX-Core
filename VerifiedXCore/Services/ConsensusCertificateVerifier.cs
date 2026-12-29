@@ -253,12 +253,17 @@ namespace VerifiedXCore.Services
             return a => a != null && AttestationV2.TryParse(a.Text, out var t) && ReleaseProof.Check(t!, a.CasterAddress, a.Proof, judges.Value);
         }
 
-        /// <summary>The count every collector makes of a list: <see cref="CountV2"/> from the V2 height, <see cref="CountAttestations"/> below it.</summary>
+        /// <summary>
+        /// The count every collector makes of a list: <see cref="CountV2"/> from the V2 height, <see cref="CountAttestations"/> below it.
+        /// Only of signatures no longer than a block is passed on with (<see cref="BlockStaging.TrimCertificate"/>): a longer one can
+        /// verify too, but the certificate would lack it wherever the block arrives. What a block needs is judged as before.
+        /// </summary>
         public static void Count(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationTarget target, int need,
             IDictionary<string, CasterAttestation> counted)
         {
             if (target.IsV2 != ConsensusMessageFormatter.NamesTheChainAt(target.Height))
                 throw new InvalidOperationException($"the attestation target for height {target.Height} is not in the form that height is counted in");
+            list = list?.Where(a => a?.Signature is not { Length: > BlockStaging.MaxAttestationSignatureChars });
             if (target.IsV2)
                 CountV2(list, attestors, target.Expected, target.Judges, need, counted);
             else

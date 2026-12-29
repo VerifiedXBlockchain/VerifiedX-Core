@@ -125,6 +125,7 @@ namespace VerifiedXCore.Controllers
             {
                 aq.IsComplete = true;
                 aq.Attempts = 0;
+                aq.RoomNeeded = null; // asked for again: its beacon is asked whatever room the download waited for
                 aq.NextAttempt = DateTime.UtcNow;
                 aqDB.UpdateSafe(aq);
 
