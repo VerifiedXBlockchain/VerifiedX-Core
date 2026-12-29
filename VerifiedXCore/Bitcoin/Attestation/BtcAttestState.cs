@@ -1168,7 +1168,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// for a new coin). <paramref name="newHeights"/>: a coin now made in another Bitcoin block is added to it, for a caller that
         /// writes several and then calls <see cref="NoteCoinHeights"/> for all of them; without it that is done here.
         /// </summary>
-        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null, List<VaultCoinRow>? newHeights = null)
+        public static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db = null, List<VaultCoinRow>? newHeights = null) =>
+            SaveCoin(coin, previous, db, newHeights, null);
+
+        internal static void SaveCoin(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase? db, List<VaultCoinRow>? newHeights, VaultDepositScriptRow? depositKey)
         {
             var d = db ?? Db;
             coin.Outpoint = coin.Outpoint.ToLowerInvariant();
@@ -1183,7 +1186,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 CountKeyCoin(changes, previous, -1);
                 CountKeyCoin(changes, coin, 1);
                 d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
-                ApplyKeyCoins(d, changes);
+                ApplyKeyCoins(d, changes, depositKey);
             });
             VaultFigures.OnCoinSaved(coin, previous, d);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again

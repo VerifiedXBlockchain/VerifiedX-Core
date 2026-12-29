@@ -357,7 +357,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
                         && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
-                    BtcAttestStore.SaveCoin(created, existing, db, newHeights);
+                    BtcAttestStore.SaveCoin(created, existing, db, newHeights, effect.DepositKey);
                 }
             }
             BtcAttestStore.NoteCoinHeights(newHeights, db);

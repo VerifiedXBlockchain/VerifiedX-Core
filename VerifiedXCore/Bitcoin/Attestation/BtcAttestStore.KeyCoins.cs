@@ -81,7 +81,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // A coin without a script follows the vault's first key, which can change when a sibling
         // arrives. Keep its subtotal apart and combine it with that key only when reading.
-        private static void ApplyKeyCoins(LiteDatabase db, Dictionary<(string Vault, string? Script), KeyCoinRow> changes)
+        private static void ApplyKeyCoins(LiteDatabase db, Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultDepositScriptRow? depositKey = null)
         {
             var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
             foreach (var ((vault, script), delta) in changes)
@@ -92,7 +92,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row == null)
                 {
                     row = new KeyCoinRow { Id = id, Vault = vault, KeyLookup = KeyLookup(db, vault, script) };
-                    var key = script == null ? FirstScriptRowForVault(vault, db) : ScriptRow(script, db);
+                    var key = script == null ? FirstScriptRowForVault(vault, db)
+                        : depositKey?.ScriptHex == script && depositKey.SmartContractUID == vault ? depositKey
+                        : ScriptRow(script, db);
                     if (key != null && (script == null || key.ScriptHex == script) && db.Collation.Compare(vault, key.SmartContractUID) == 0)
                         row.SetKey(key);
                 }
