@@ -153,7 +153,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// same on every node whatever a node keeps in memory. Its code is run for it unless what is kept is as written.
         /// </summary>
         internal static Vault? GetVaultAsWritten(string? scUID) =>
-            string.IsNullOrEmpty(scUID) ? null : FromState(SmartContractStateTrei.GetSmartContractHeader(scUID)?.CodeOnly(), out _, out _, asWritten: true);
+            string.IsNullOrEmpty(scUID) ? null : FromState(SmartContractStateTrei.GetSmartContractHeader(scUID)?.WithoutLedger(), out _, out _, asWritten: true);
 
         /// <summary>
         /// The vault in <paramref name="state"/>, or null when it is none. One the chain watches is what the apply of its creation read, to
