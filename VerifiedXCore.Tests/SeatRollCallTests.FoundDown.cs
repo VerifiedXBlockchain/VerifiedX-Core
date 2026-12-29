@@ -71,6 +71,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Members of the first five are off, and its other two are dishonest. The rungs open now begin with one of those, and the dishonest report that one only. They answer just enough electors
+        /// for it to be replaced, and those that found it up back the list no more. The first five elected can begin all the same: the collector found those that are off down itself.
+        /// </summary>
+        [Theory]
+        [InlineData("0,1,2")]
+        [InlineData("0,1,9")]
+        public async Task WhereTheRungBeginsWithADishonestMember_ThoseThatAreDownDoNotStay(string off)
+        {
+            var ranked = await StoppedCommittee(15, 610);
+            var (gone, liars) = (off.Split(',').Select(int.Parse).ToList(), new[] { 3, 4 });
+            var honest = Enumerable.Range(0, 15).Except(gone).Except(liars).ToList();
+            var seats = liars.Select(rank => Place(ranked, rank)).ToArray();
+            _off.UnionWith(gone.Select(rank => Place(ranked, rank)));
+            _answers = (seat, path, query) =>
+            {
+                if (!seats.Contains(seat)) return null;
+                if (path == "Health") return honest.TakeLast(2).Any(rank => ranked[rank] == Globals.ValidatorAddress) ? null : throw new HttpRequestException("no answer");
+                if (!path.StartsWith("GetElectionSignature/")) return null;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(ReportsDown(_seats[seat], path, query, ranked[(int.Parse(path.Split('/')[2]) - 1) % 5])) };
+            };
+
+            var next = await NextElected(610, 650, null, seats);
+            Assert.True(next != null, "nobody was elected");
+            Assert.InRange(next!.Value.Record.Casters.Count(c => honest.Contains(ranked.IndexOf(c.Address))), 3, 5);
+        }
+
+        /// <summary>
+        /// 0, 1 and 9 are off, 2 and 3 dishonest. The first five are ratified and never begin. The dishonest answer <paramref name="waiting"/> of the honest electors only, which wait for that five
+        /// to begin, and report just 0. Those that wait are asked whom they found down as well: the next five elected does not have 1 in it, and it is elected when the wait is over.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task WhileSomeElectorsWaitForTheFirstFive_ThoseThatAreDownAreReported(int waiting)
+        {
+            _ownMarks = true;
+            var ranked = await StoppedCommittee(15, 310);
+            _casts = seat => seat >= 5;
+            var seats = new[] { 2, 3 }.Select(rank => Place(ranked, rank)).ToArray();
+            _off.UnionWith(new[] { 0, 1, 9 }.Select(rank => Place(ranked, rank)));
+            _answers = (seat, path, query) =>
+            {
+                if (!seats.Contains(seat)) return null;
+                if (path == "Health") return ranked.TakeLast(waiting).Contains(Globals.ValidatorAddress!) ? null : throw new HttpRequestException("no answer");
+                if (path.StartsWith("GetElectionSignature/") && path.EndsWith("/0"))
+                {
+                    var record = VreeService.CurrentView()!.Build(0, Array.Empty<string>());
+                    var signature = SignatureService.CreateSignature(CasterMembershipStore.CanonicalPayload(record), _seats[seat].Key, _seats[seat].Pub);
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(new VreeSignatureAnswer { SignerAddress = _seats[seat].Address, RecordHash = record.RecordHash, Signature = signature })) };
+                }
+                return !path.StartsWith("GetElectionSignature/") ? null : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(ReportsDown(_seats[seat], path, query, ranked[0])) };
+            };
+
+            var first = await NextElected(310, 330, null, seats);
+            Assert.Equal(0, first?.Record.Rung);
+            var next = await NextElected(first!.Value.At + 20, first.Value.At + 240, null, seats);
+            Assert.True(next != null, "nobody was elected");
+            Assert.Equal(new[] { 2, 3, 4, 5, 6 }, next!.Value.Record.Casters.Select(c => ranked.IndexOf(c.Address)).OrderBy(rank => rank));
+        }
+
+        /// <summary>
         /// Three of the first five are off, and the five elected in their places never begin. Their time ends while a rung is collected. Whom the electors reported for it before does not hold any
         /// more. Nor does the list its collector proposed, where one of the five went off and the electors were <paramref name="tooLate"/> to sign: it seats the other four again. The next five are
         /// elected at once.

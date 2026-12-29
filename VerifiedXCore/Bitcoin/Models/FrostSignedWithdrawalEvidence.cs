@@ -209,8 +209,11 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             foreach (var record in db.GetCollection(CollectionName).FindAll().Select(Read).OfType<FrostSignedWithdrawalEvidence>().ToList())
             {
-                if (isLeft(record)) Change(c, record.Id, now => (now.LeftBehind, now.VaultUID) = (true, now.VaultUID ?? record.VaultUID));
+                if (isLeft(record) && !Change(c, record.Id, now => (now.LeftBehind, now.VaultUID) = (true, now.VaultUID ?? record.VaultUID)))
+                    throw new System.IO.IOException($"Could not mark signing record {record.Id} before the rewind.");
             }
+            // Also covers marks already visible on a retry. No row lock is held while the log drains.
+            db.WaitForLog();
         }
 
         private static readonly object Rows = new();
@@ -225,7 +228,8 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 if (c.FindById(id) is not { } now) return false;
                 change(now);
-                return c.Update(now);
+                if (!c.Update(now)) throw new System.IO.IOException($"Could not update signing record {id}.");
+                return true;
             }
         }
 
@@ -287,8 +291,10 @@ namespace VerifiedXCore.Bitcoin.Models
                     rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
                     rec.Timestamp = TimeUtil.GetTime();
                     if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
-                    if (rec.Id == 0) c.Insert(rec); else c.Update(rec);
+                    if (rec.Id == 0) c.Insert(rec);
+                    else if (!c.Update(rec)) return false;
                 }
+                DbContext.DB_vBTC.WaitForLog();
                 return true;
             }
             catch (Exception ex)
@@ -349,42 +355,30 @@ namespace VerifiedXCore.Bitcoin.Models
         public static int NotePinReleased(string scUID, string withdrawalRequestHash, string? btcTxId)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return 0;
-            try
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var txid = (btcTxId ?? string.Empty).Trim();
+            var n = 0;
+            foreach (var r in c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
             {
-                var c = Coll();
-                if (c == null) return 0;
-                var txid = (btcTxId ?? string.Empty).Trim();
-                var n = 0;
-                foreach (var r in c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
-                {
-                    if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (r.PinReleasedAt > 0) continue;
-                    if (Change(c, r.Id, now => now.PinReleasedAt = TimeUtil.GetTime())) n++;
-                }
-                return n;
+                if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
+                if (r.PinReleasedAt > 0) continue;
+                if (Change(c, r.Id, now => now.PinReleasedAt = TimeUtil.GetTime())) n++;
             }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"FrostSignedWithdrawalEvidence.NotePinReleased failed for {scUID}/{withdrawalRequestHash}: {ex.Message}", "FrostSignedWithdrawalEvidence");
-                return 0;
-            }
+            DbContext.DB_vBTC.WaitForLog();
+            return n;
         }
 
-        /// <summary>Marks every record this validator holds for one payment as released by its operator; returns how many.</summary>
+        /// <summary>Marks every record this validator holds for one payment as released by its operator. A failed store cannot report a successful release.</summary>
         public static int ReleaseByOperator(string scUID, string reference)
         {
-            try
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var n = 0;
+            foreach (var r in ForPayment(scUID, reference, throwIfUnreadable: true))
             {
-                var c = Coll();
-                if (c == null) return 0;
-                var n = 0;
-                foreach (var r in ForPayment(scUID, reference))
-                {
-                    if (Change(c, r.Id, now => now.OperatorReleased = true)) n++;
-                }
-                return n;
+                if (Change(c, r.Id, now => now.OperatorReleased = true)) n++;
             }
-            catch { return 0; }
+            DbContext.DB_vBTC.WaitForLog();
+            return n;
         }
 
         /// <summary>

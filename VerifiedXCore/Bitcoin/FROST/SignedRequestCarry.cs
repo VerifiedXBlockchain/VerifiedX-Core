@@ -370,7 +370,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     foreach (var row in c.FindAll().Where(r => r.KeptUpTo > kept).ToList())
                     {
                         (row.KeptUpTo, row.HeldAt) = (kept, TimeUtil.GetTime());
-                        c.Update(row);
+                        if (!c.Update(row)) throw new System.IO.IOException($"Could not retain {row.TxHash} at height {kept}.");
                     }
             foreach (var block in removed)
             {
@@ -397,7 +397,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                                 if (moved >= 0 || row.Id == 0) row.MovedGeneration = moved;
                                 row.KeptUpTo = Math.Min(row.Id == 0 ? long.MaxValue : row.KeptUpTo, keptUpTo ?? block.Height - 1);
                             }
-                            if (row.Id == 0) c.Insert(row); else c.Update(row);
+                            if (row.Id == 0) c.Insert(row);
+                            else if (!c.Update(row)) throw new System.IO.IOException($"Could not hold {hash} before the rewind.");
                         }
                         held++;
                         var line = $"{keep.Name} in block {block.Height} goes with the block; it is held.";
@@ -406,6 +407,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                     }
                 }
             }
+            // The caller can remove the blocks as soon as Hold returns. Include earlier holds moved back to the new height.
+            DbContext.DB_vBTC.WaitForLog();
             return held;
         }
 

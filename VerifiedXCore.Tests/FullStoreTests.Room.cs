@@ -135,7 +135,7 @@ namespace VerifiedXCore.Tests
                 var asked = Enumerable.Range(0, 400).Select(i => Task.Run(() => Ask(host, path, $"10.{i / 250 + 20}.{i % 250}.1"))).ToList();
                 try
                 {
-                    Until(() => room.NowForTests is { Rooms: 75, Waiting: 325 }, $"{room.NowForTests}");
+                    Until(() => room.NowForTests is { Rooms: 83, Waiting: 317 }, $"{room.NowForTests}"); // each its first: see StoreRoom.Most
                     for (var i = 0; i < 50; i++)
                     {
                         Assert.NotNull(SmartContractStateTrei.GetSmartContractState(Vault));
@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
                     }
                     Assert.True(await Judge(block, forTask: true));
                     Assert.True(await Judge(block, forTask: false));
-                    Assert.InRange(room.NowForTests.Rooms, 75, 90);
+                    Assert.InRange(room.NowForTests.Rooms, 83, 90);
                     Assert.True(StateTreiStatusService.IsSynced());
                 }
                 finally
@@ -152,7 +152,7 @@ namespace VerifiedXCore.Tests
                     await Task.WhenAll(asked);
                 }
                 // Those that had room, or came to it beside the block, are answered; the others were told what a full store says.
-                Assert.InRange(asked.Count(a => a.Result.Status == HttpStatusCode.OK), 75, 400);
+                Assert.InRange(asked.Count(a => a.Result.Status == HttpStatusCode.OK), 83, 400);
                 Assert.Equal((0, 0), room.NowForTests);
             }
             finally { ThreadPool.SetMinThreads(workers, io); }
@@ -239,7 +239,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 var room = RoomIn(DbContext.DB_Config);
-                var asked = Enumerable.Range(0, 75).Select(_ => Task.Run(() => { using var request = StoreRoom.ForARequest("10.1.0.1"); CasterMembershipStore.GetSince(-1); })).ToList();
+                var asked = Enumerable.Range(0, 75).Select(_ => Task.Run(() => { using var request = StoreRoom.ForARequest("10.1.0.0/24"); CasterMembershipStore.GetSince(-1); })).ToList();
                 try
                 {
                     Until(() => room.NowForTests.Rooms == 75, $"{room.NowForTests}");
@@ -272,8 +272,8 @@ namespace VerifiedXCore.Tests
             using var a = new Asked("a", rows, inside: () => { go.Wait(); Assert.Equal(3, rows.Count()); });
             using var b = new Asked("b", rows);
             Until(() => room.NowForTests.Rooms == 2, "both open");
-            using var waits = new Asked("c", rows);
-            Until(() => room.NowForTests.Waiting == 1, "the third waits");
+            using var waits = new Asked("b", rows);
+            Until(() => room.NowForTests.Waiting == 1, "the second of one that has a room waits");
             go.Set();
             Assert.Null(a.Outcome());
 
@@ -314,12 +314,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal((0, 0), room.NowForTests);
         }
 
+        /// <summary>
+        /// A caller that holds no room finds one beyond the share, up to half way to what writes and inner look-ups may take, whatever another
+        /// has taken; its next one does not, and many callers leave the rest.
+        /// </summary>
+        [Fact]
+        public void WhoHoldsNoRoom_FindsOneBeyondTheShare_AndOnlyOne()
+        {
+            var (_, rows, room) = Fresh();
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs) = (2, 6, 0);
+            var many = new[] { "many", "many", "many", "a", "a", "b", "c" }.Select(caller =>
+            {
+                var asked = new Asked(caller, rows);
+                return (asked, refused: asked.Outcome() != null);
+            }).ToList();
+            Assert.Equal(new[] { false, false, true, false, true, false, true }, many.Select(m => m.refused));
+            Assert.Equal((4, 0), room.NowForTests);
+            using (StoreRoom.ForARequest("d")) rows.Insert(new BsonDocument { ["_id"] = 10 });
+            many.ForEach(m => m.asked.Dispose());
+            Assert.Equal((0, 0), room.NowForTests);
+        }
+
         /// <summary>One caller with many requests keeps no other's waiting behind them, and does not fill the line.</summary>
         [Fact]
         public void TheCallerWithTheFewestRooms_IsNext_AndNoneFillsTheLine()
         {
             var (store, rows, room) = Fresh();
-            (StoreRoom.MostOfRequests, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs) = (3, 8, 60_000);
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs) = (3, 3, 8, 60_000);
             var many = Enumerable.Range(0, 3).Select(_ => new Asked("many", rows)).ToList();
             many.ForEach(m => Assert.Null(m.Outcome()));
             for (var i = 1; i <= 4; i++)
@@ -370,7 +391,7 @@ namespace VerifiedXCore.Tests
         public void ARequestWaitsNoLongerThanItMay_AndIsToldWhatAFullStoreSays()
         {
             var (store, rows, room) = Fresh();
-            (StoreRoom.MostOfRequests, StoreRoom.RequestWaitMs) = (1, 300);
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.RequestWaitMs) = (1, 1, 300);
             using var a = new Asked("a", rows);
             Assert.Null(a.Outcome());
             var took = Stopwatch.StartNew();
