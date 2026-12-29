@@ -58,16 +58,39 @@ namespace VerifiedXCore.Tests
         [InlineData("Ask(h, VreeElection.BlockAt);", true)]
         [InlineData("Func<long, Block?> at = GetBlockByHeight;", true)]
         [InlineData("at = BlockchainData.GetBlockByHeight;", true)]
-        [InlineData("Ask(h, x => BlockchainData.GetBlockByHeight(x));", false)] // a call of its own, seen as one
+        [InlineData("Ask(h, x => BlockchainData.GetBlockByHeight(x));", true)] // what is used of the block is seen no better than without the lambda
+        [InlineData("Ask(h, x => { return (BlockAt(x))!; });", true)]
+        [InlineData("Ask(h, (Func<long, Block?>)BlockchainData.GetBlockByHeight);", true)]
+        [InlineData("Ask(h, (BlockchainData.GetBlockByHeight));", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight;", true)]
+        [InlineData("Func<long, Block?> At() => BlockchainData.GetBlockByHeight;", true)]
+        [InlineData("var all = new Func<long, Block?>[] { GetBlockByHeight };", true)]
+        [InlineData("var all = new List<Func<long, Block?>> { GetBlockByHeight };", true)]
+        [InlineData("Ask(h, given ?? GetBlockByHeight);", true)]
+        [InlineData("Ask(h, h > 0 ? given : GetBlockByHeight);", true)]
+        [InlineData("var time = BlockAt.Invoke(h)?.Timestamp;", true)]
+        [InlineData("Ask(h, at: BlockAt);", true)]
         [InlineData("Ask(h, BlockchainData.StoredBlockTimeAt);", false)]
         [InlineData("Ask(BlockchainData.GetBlockByHeight(h));", false)]
+        [InlineData("Ask(h, x => BlockchainData.GetBlockByHeight(x)?.Transactions);", false)]
+        [InlineData("Log(nameof(BlockchainData.GetBlockByHeight));", false)]
+        [InlineData("Ask(h, BlockAt: given);", false)]
+        [InlineData("BlockAt = given;", false)]
         public void ALookUpHandedOn_IsFound(string code, bool found) =>
             Assert.Equal(found ? new[] { "M" } : Array.Empty<string>(), LookUpsHandedOn($"class C {{ void M(long h) {{ {code} }} }}"));
 
+        /// <summary>The members with a look-up that is not called there, or is all a lambda does.</summary>
         private static IEnumerable<string> LookUpsHandedOn(string text) =>
             CSharpSyntaxTree.ParseText(text).GetRoot().DescendantNodes().OfType<IdentifierNameSyntax>().Where(n => n.Identifier.Text is "GetBlockByHeight" or "GetBlockByHash" or "BlockAt")
                 .Select(n => n.Parent is MemberAccessExpressionSyntax of && of.Name == n ? (ExpressionSyntax)of : n)
-                .Where(e => e.Parent is ArgumentSyntax or EqualsValueClauseSyntax || e.Parent is AssignmentExpressionSyntax given && given.Right == e).Select(MemberOf);
+                .Where(e => e.Parent switch
+                {
+                    InvocationExpressionSyntax call => Outermost(call).Parent is LambdaExpressionSyntax or ReturnStatementSyntax { Parent.Parent: LambdaExpressionSyntax },
+                    NameColonSyntax or NameEqualsSyntax => false,
+                    AssignmentExpressionSyntax given => given.Right == e,
+                    ArgumentSyntax { Parent.Parent: InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.Text: "nameof" } } } => false,
+                    _ => true,
+                }).Select(MemberOf);
 
         private static List<string> FoundInTheSource(Func<string, IEnumerable<string>> members)
         {
@@ -103,7 +126,20 @@ namespace VerifiedXCore.Tests
         [InlineData("return BlockchainData.GetBlocks().Query().Where(x => x.Height == h).FirstOrDefault()?.Hash == other;", true)]
         [InlineData("var parent = BlockAt(h); return parent == null || parent.Hash != other;", true)]
         [InlineData("return VreeElection.BlockAt(h)?.Hash == other;", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is not { } b || b.Hash != other;", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is Block b && b.Hash == other;", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is not Block b || b.Hash != other;", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is var b && b?.Hash == other;", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is not { Hash: \"\" };", true)]
+        [InlineData("return BlockchainData.GetBlockByHeight(h) is { Hash: var held } b && b != null && held == other;", true)]
+        [InlineData("Block? b = null; while (h-- > 0) { if (b?.Hash == other) return; b = BlockchainData.GetBlockByHeight(h); }", true)]
+        [InlineData("tip = BlockchainData.GetBlockByHeight(h); return tip?.Hash == other;", true)]
         [InlineData("return bitcoin.BlockAt(h)?.Hash == other;", false)]
+        [InlineData("if (BlockchainData.GetBlockByHeight(h) is { Hash: var held } b && held == other) Take(b);", false)]
+        [InlineData("if (BlockchainData.GetBlockByHeight(h) is not Block b || b.Hash != other) return; Take(b);", false)]
+        [InlineData("_kept = BlockchainData.GetBlockByHeight(h); return _kept?.Hash == other;", false)]        // a field: used elsewhere
+        [InlineData("given = BlockchainData.GetBlockByHeight(h); return given?.Hash == other;", false)]        // the caller's
+        [InlineData("Block? b = null; while (h-- > 0) { if (b != null) Take(b); b = BlockchainData.GetBlockByHeight(h); if (b?.Hash == other) return; }", false)]
         [InlineData("return BlockchainData.GetBlockByHeight(h) is { } b && b.Hash == other && b.Timestamp > 0;", false)]
         [InlineData("return BlockchainData.GetBlockByHeight(h) is { Hash: var held, Timestamp: > 0 } && held == other;", false)]
         [InlineData("Block? b; b = BlockchainData.GetBlockByHeight(h); if (b?.Hash == other) Take(b);", false)]
@@ -114,7 +150,7 @@ namespace VerifiedXCore.Tests
         [InlineData("var txs = BlockchainData.GetBlockByHeight(h)?.Transactions;", false)]
         [InlineData("var hash = BlockchainData.StoredBlockHashAt(h);", false)]
         public void AReadForTheHashAlone_IsFoundHoweverItIsWritten(string code, bool found) =>
-            Assert.Equal(found ? new[] { "M" } : Array.Empty<string>(), ReadForAlone($"class C {{ void M(long h, string other, Block tip) {{ {code} }} }}", "Hash"));
+            Assert.Equal(found ? new[] { "M" } : Array.Empty<string>(), ReadForAlone($"class C {{ Block? _kept; void M(long h, string other, Block tip, out Block? given) {{ {code} }} }}", "Hash"));
 
         [Theory]
         [InlineData("return BlockchainData.GetBlockByHeight(h)?.Timestamp ?? 0;", true)]
@@ -135,6 +171,7 @@ namespace VerifiedXCore.Tests
         private static IEnumerable<string> ReadForAlone(string text, string field) =>
             CSharpSyntaxTree.ParseText(text).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>().Where(ReadsAWholeBlock)
                 .Where(call => Takes(call, field) || Matched(call)?.Subpatterns is { Count: > 0 } parts && parts.All(p => p.NameColon?.Name.Identifier.Text == field)
+                        && (Named(PatternOf(call)) is not { } named || NothingElseIsUsed(call, named, field, orNothing: true))
                     || (LocalOf(call) is { } local && NothingElseIsUsed(call, local, field)))
                 .Select(MemberOf);
 
@@ -183,31 +220,61 @@ namespace VerifiedXCore.Tests
             };
         }
 
-        /// <summary>The <c>{ ... }</c> a read is matched with, or null.</summary>
-        private static PropertyPatternClauseSyntax? Matched(ExpressionSyntax read) =>
-            Outermost(read).Parent is IsPatternExpressionSyntax { Pattern: RecursivePatternSyntax pattern } ? pattern.PropertyPatternClause : null;
+        /// <summary>The pattern a read is matched with, or null: of <c>is not</c> the one after the <c>not</c>.</summary>
+        private static PatternSyntax? PatternOf(ExpressionSyntax read)
+        {
+            var pattern = (Outermost(read).Parent as IsPatternExpressionSyntax)?.Pattern;
+            while (pattern is UnaryPatternSyntax or ParenthesizedPatternSyntax) pattern = pattern is UnaryPatternSyntax not ? not.Pattern : ((ParenthesizedPatternSyntax)pattern).Pattern;
+            return pattern;
+        }
 
-        /// <summary>The local a read is kept in: declared with it, given it later, or named by a <c>{ }</c> pattern.</summary>
+        /// <summary>The <c>{ ... }</c> a read is matched with, or null.</summary>
+        private static PropertyPatternClauseSyntax? Matched(ExpressionSyntax read) => (PatternOf(read) as RecursivePatternSyntax)?.PropertyPatternClause;
+
+        /// <summary>The local a pattern names, or null.</summary>
+        private static string? Named(PatternSyntax? pattern) => (pattern switch
+        {
+            RecursivePatternSyntax { Designation: SingleVariableDesignationSyntax local } => local,
+            DeclarationPatternSyntax { Designation: SingleVariableDesignationSyntax local } => local,
+            VarPatternSyntax { Designation: SingleVariableDesignationSyntax local } => local,
+            _ => null,
+        })?.Identifier.Text;
+
+        /// <summary>The local a read is kept in: declared with it, given it later, or named by a pattern that asks nothing of the block.</summary>
         private static string? LocalOf(ExpressionSyntax read)
         {
             read = Outermost(read);
             return read.Parent switch
             {
                 EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax { Parent.Parent: LocalDeclarationStatementSyntax } local } => local.Identifier.Text,
-                AssignmentExpressionSyntax { Left: IdentifierNameSyntax local } given when given.Right == read => local.Identifier.Text,
-                IsPatternExpressionSyntax { Pattern: RecursivePatternSyntax { Designation: SingleVariableDesignationSyntax local } pattern } when pattern.PropertyPatternClause?.Subpatterns.Count is null or 0 => local.Identifier.Text,
+                AssignmentExpressionSyntax { Left: IdentifierNameSyntax local } given when given.Right == read && IsTheMembersOwn(local) => local.Identifier.Text,
+                IsPatternExpressionSyntax when Matched(read)?.Subpatterns.Count is null or 0 => Named(PatternOf(read)),
                 _ => null,
             };
         }
 
-        /// <summary>Every use of the local after the read, in the block that declares it or (declared elsewhere) in the whole member.</summary>
-        private static bool NothingElseIsUsed(ExpressionSyntax read, string local, string field)
+        /// <summary>Whether a name is a local of its member or a parameter it was given by value. A field or an <c>out</c> one is used where these tests do not look.</summary>
+        private static bool IsTheMembersOwn(IdentifierNameSyntax name) => name.Ancestors().OfType<MemberDeclarationSyntax>().First().DescendantNodes().Any(n => n switch
+        {
+            VariableDeclaratorSyntax { Parent.Parent: not BaseFieldDeclarationSyntax } local => local.Identifier.Text == name.Identifier.Text,
+            SingleVariableDesignationSyntax local => local.Identifier.Text == name.Identifier.Text,
+            ParameterSyntax given => given.Identifier.Text == name.Identifier.Text && !given.Modifiers.Any(m => m.IsKind(SyntaxKind.OutKeyword) || m.IsKind(SyntaxKind.RefKeyword)),
+            _ => false,
+        });
+
+        /// <summary>
+        /// Every use of the local after the read, or before it in a loop they share, in the block that declares it or (declared elsewhere) in
+        /// the whole member. With <paramref name="orNothing"/> it need not be used at all.
+        /// </summary>
+        private static bool NothingElseIsUsed(ExpressionSyntax read, string local, string field, bool orNothing = false)
         {
             var declaredIn = read.Ancestors().OfType<BlockSyntax>().FirstOrDefault(b => b.Statements.OfType<LocalDeclarationStatementSyntax>().Any(s => s.Declaration.Variables.Any(v => v.Identifier.Text == local)));
             var scope = (SyntaxNode?)declaredIn ?? read.Ancestors().OfType<MemberDeclarationSyntax>().First();
+            var loop = read.Ancestors().TakeWhile(a => a != scope).LastOrDefault(a => a is ForStatementSyntax or CommonForEachStatementSyntax or WhileStatementSyntax or DoStatementSyntax);
             var uses = scope.DescendantNodes().OfType<IdentifierNameSyntax>()
-                .Where(n => n.Identifier.Text == local && n.SpanStart > read.Span.End && !(n.Parent is MemberAccessExpressionSyntax m && m.Name == n) && !(n.Parent is AssignmentExpressionSyntax given && given.Left == n)).ToList();
-            return uses.Any(n => Takes(n, field)) && uses.All(n => Takes(n, field) || ComparedWithNull(n));
+                .Where(n => n.Identifier.Text == local && (n.SpanStart > read.Span.End || loop?.Span.Contains(n.Span) == true)
+                    && !(n.Parent is MemberAccessExpressionSyntax m && m.Name == n) && !(n.Parent is AssignmentExpressionSyntax given && given.Left == n)).ToList();
+            return (orNothing || uses.Any(n => Takes(n, field))) && uses.All(n => Takes(n, field) || ComparedWithNull(n));
         }
 
         private static bool ComparedWithNull(ExpressionSyntax use) => use.Parent switch

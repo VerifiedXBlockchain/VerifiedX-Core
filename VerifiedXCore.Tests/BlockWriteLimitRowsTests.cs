@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
             .Where(d => d != null).Distinct()!;
 
         /// <summary>Every row of the chain's state, by its place, as text, with the units one of its size counts for.</summary>
-        private static Dictionary<(string, string), (string Text, long Units)> State()
+        internal static Dictionary<(string, string), (string Text, long Units)> State()
         {
             var names = StateData.StateCollections().ToHashSet(StringComparer.Ordinal);
             var all = new Dictionary<(string, string), (string, long)>();

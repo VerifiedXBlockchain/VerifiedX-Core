@@ -281,7 +281,7 @@ namespace VerifiedXCore.Utilities
                 return evidence;
             if (VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
                 return signedFor;
-            return null;
+            return VerifiedXCore.Services.TransactionRatingService.SecondCallBackRefusal(tx);
         }
 
         /// <summary>
