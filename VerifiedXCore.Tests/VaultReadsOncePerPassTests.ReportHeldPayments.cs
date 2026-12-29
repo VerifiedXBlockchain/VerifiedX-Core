@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using Xunit;
@@ -89,6 +90,7 @@ namespace VerifiedXCore.Tests
         public async Task OneReport_AReconfirmedPaymentGivesTheNextPaymentToTheOtherHold()
         {
             var limits = BudgetHeights();
+            var failedAt = StateData.BlockStartFailedAtHeight;
             var prior = (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight);
             try
             {
@@ -97,14 +99,21 @@ namespace VerifiedXCore.Tests
                 (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
                 var height = Tip + 1;
                 var uid = (await CreateVault(height, keyHolders: Signers)).Uid;
-                var address = BookingAddress(11);
+                var address = Convert.ToHexString(Destination.ToBytes()).ToLowerInvariant();
                 using var write = StateWriteContext.WritingAt(height);
                 var first = BookingPayment(uid, 31, 100, Tip, (address, 13_600));
                 first.Dropped = true;
                 BtcAttestStore.SavePayment(first);
                 foreach (var reference in new[] { "a", "b" })
                 {
-                    var row = HeldForBooking(uid, reference, address, 15_000);
+                    Assert.True(VBTCWithdrawalRequest.Save(new VBTCWithdrawalRequest
+                    {
+                        RequestorAddress = Minter.Address, OriginalRequestTime = 1, OriginalSignature = reference,
+                        OriginalUniqueId = reference, Timestamp = 1, SmartContractUID = uid, Amount = 0.00015M,
+                        BTCDestination = BtcDest, FeeRate = 1, TransactionHash = reference, Status = VBTCWithdrawalStatus.Requested
+                    }, true));
+                    var row = HeldForBooking(uid, $"{reference}|{uid}", address, 15_000);
+                    (row.RequestHash, row.Requester, row.RequestVfxHeight, row.FeeRate) = (reference, Minter.Address, Tip, 1);
                     row.HeldForTxid = reference == "a" ? first.Txid : 33.ToString("x64");
                     row.HeldUntilVfxHeight = height + BtcAttestRules.HeldForBookingBlocks + 1;
                     row.Pins.Add(new VaultPin { Txid = reference, DestinationSats = 14_000, Dead = true });
@@ -114,14 +123,19 @@ namespace VerifiedXCore.Tests
                 // the order for the second spend, without either hold being written in between.
                 var again = SpendForBooking(uid, 31, height, address, 13_600);
                 var second = SpendForBooking(uid, 32, height, address, 14_000);
+                StateData.BlockStartFailedAtHeight = -1;
                 BtcWithdrawals.OnCoinsChanged(new[] { again, second }, new Transaction { Hash = "report" }, height);
+                Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
                 Assert.False(BtcAttestStore.Payment(first.Txid, uid)!.Dropped);
-                Assert.Equal(VaultWithdrawalState.Held, BtcAttestStore.Withdrawal("a")!.State);
-                Assert.Equal(second.Txid, BtcAttestStore.Withdrawal("b")!.SettledTxid);
+                Assert.False(VBTCWithdrawalRequest.GetByTransactionHash("a", uid)!.IsCompleted);
+                Assert.Equal(second.Txid, VBTCWithdrawalRequest.GetByTransactionHash("b", uid)!.BTCTxHash);
+                Assert.Equal(VaultWithdrawalState.Held, BtcAttestStore.Withdrawal($"a|{uid}")!.State);
+                Assert.Equal(second.Txid, BtcAttestStore.Withdrawal($"b|{uid}")!.SettledTxid);
             }
             finally
             {
                 (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = prior;
+                StateData.BlockStartFailedAtHeight = failedAt;
                 RestoreBudgetHeights(limits);
             }
         }
