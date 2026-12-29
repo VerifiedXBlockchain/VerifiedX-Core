@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
@@ -11,6 +12,28 @@ namespace VerifiedXCore.Tests
 {
     public partial class ProducerBlockRoomTests
     {
+        [Fact]
+        public async Task SenderRoom_APeerWithAFullSenderStillTakesTheBlockAndFreesItsPlaces()
+        {
+            await Start();
+            var sender = Funded();
+            var payments = Enumerable.Range(0, 200).Select(i => Pay(sender, i)).ToArray();
+            var pool = TransactionData.GetPool();
+            foreach (var tx in payments.Take(SenderWaitingLimit.Places))
+                Pooled(tx);
+            Assert.Equal(150, pool.Count(x => x.FromAddress == sender.Address));
+            Assert.False(await PeerTakes(payments[150]));
+            Assert.False(InPool(payments[150]));
+
+            var block = NextBlock(null, null, payments);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            Assert.Equal(block.Height, Tip);
+            Assert.Equal(0, pool.Count(x => x.FromAddress == sender.Address));
+            var next = Pay(sender, 200);
+            Assert.True(await PeerTakes(next));
+            Assert.True(InPool(next));
+        }
+
         private async Task SecondWaitsForAnotherProposal(Transaction first, Transaction second)
         {
             Assert.True(await PeerTakes(first));
