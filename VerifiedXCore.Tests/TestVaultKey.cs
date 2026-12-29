@@ -119,7 +119,8 @@ namespace VerifiedXCore.Tests
         private static string Base64Json(object value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(value)));
 
         /// <summary>Puts the vault's contract in chain state. <paramref name="packageHash"/>: the hash its proof names, when not the key's own.</summary>
-        public TestVaultKey OnChain(ProofOf proof = ProofOf.AttestedHash, string? packageHash = null)
+        /// <param name="snapshot">The holders its body names, when not the key's own.</param>
+        public TestVaultKey OnChain(ProofOf proof = ProofOf.AttestedHash, string? packageHash = null, IEnumerable<string>? snapshot = null)
         {
             packageHash ??= HashOf(PubkeyPackage);
             var text = proof switch
@@ -134,7 +135,7 @@ namespace VerifiedXCore.Tests
             SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
             {
                 SmartContractUID = Uid, MinterAddress = "xOwner", OwnerAddress = "xOwner", Nonce = 0,
-                ContractData = VbtcTestContracts.VaultContractData(Uid, "xOwner", "tb1p" + Uid, GroupKey, snapshot: Holders, dkgProof: text),
+                ContractData = VbtcTestContracts.VaultContractData(Uid, "xOwner", "tb1p" + Uid, GroupKey, snapshot: snapshot?.ToList() ?? Holders, dkgProof: text),
             });
             return this;
         }
