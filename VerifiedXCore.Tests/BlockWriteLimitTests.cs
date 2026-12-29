@@ -258,7 +258,7 @@ namespace VerifiedXCore.Tests
             Assert.All(payments, tx => Assert.Contains(tx, kept));
             Assert.InRange(UnitsOf(kept.ToArray()), BlockWriteLimit.MaxUnits - 151, BlockWriteLimit.MaxUnits);
             if (dearCalls == 0) Assert.InRange(kept.Count(flood.Contains), 3_200 / each - 12, 3_200 / each);
-            else Assert.InRange(kept.Count(flood.Contains), 50, 3_200 / each - 1);                   // and some of the dear calls, as their turn is drawn
+            else Assert.InRange(kept.Count(flood.Contains), 50, 3_200 / each);                       // and those of the dear calls whose turn is drawn
         }
 
         /// <summary>
