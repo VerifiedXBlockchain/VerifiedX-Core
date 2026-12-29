@@ -776,7 +776,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Whether a transaction moves vBTC V2 to another holder (single or multi), as GetDebits reads it.</summary>
-        private static bool IsVbtcTransfer(Transaction tx)
+        internal static bool IsVbtcTransfer(Transaction tx)
         {
             if (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER) return true;
             if (!IsFunctionDispatchType(tx.TransactionType)) return false;

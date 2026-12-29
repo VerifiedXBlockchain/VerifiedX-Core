@@ -54,6 +54,8 @@ namespace VerifiedXCore.Data
         /// <summary>The token entry its apply credits (SameBlockDebitGuard.TokenCreditOf), read at <see cref="ReadAt"/>.</summary>
         public SameBlockDebitGuard.DebitKey? TokenCredit { get; }
         internal string? CallRecipient { get; }
+        internal Bitcoin.Attestation.BtcPaymentBooking.BookingDebit? Booking { get; }
+        internal bool IsVaultTransfer { get; }
         internal (string Address, string Uid)? TokenEntry { get; }
         /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize, TransactionData.NoProducerTakes).</summary>
         public string? FormRefusal { get; }
@@ -108,6 +110,9 @@ namespace VerifiedXCore.Data
             Groups = MempoolSizeUtility.GroupsOf(tx, height);
             CreationInText = Safe(() => LedgerIntegrityRules.CreationNamedInText(tx), null);
             Dispatched = Safe(() => LedgerIntegrityRules.DispatchedCall(tx.Data, height), (null, null));
+            if (tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED && Bitcoin.Attestation.BtcPaymentBooking.Active(height))
+                Booking = Safe(() => Bitcoin.Attestation.BtcPaymentBooking.ReadDebit(tx.Data), null);
+            IsVaultTransfer = Safe(() => SameBlockDebitGuard.IsVbtcTransfer(tx), false);
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK)
                 LockId = Safe(() => ConsensusData.ParseObjectNoDates(tx.Data, height)["LockId"]?.ToObject<string?>(), null);
             if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE)

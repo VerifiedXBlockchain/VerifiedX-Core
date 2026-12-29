@@ -87,7 +87,11 @@ namespace VerifiedXCore.Data
             if (tx == null)
                 return null;
             if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
-                return facts.FormRefusal; // otherwise judged by their own rules
+            {
+                if (facts.FormRefusal != null || facts.Booking is not { } booking || _height < Globals.VaultMinimumPositionHeight
+                    || _tip != CandidateFacts.TipNow() || !booking.Applies()) return facts.FormRefusal;
+                return VaultDebitRefusal(booking.Uid, booking.Holder, booking.Amount, transfer: false, shield: false, booking: true);
+            }
             if (facts.FormRefusal is { } tooLarge)
                 return tooLarge; // a Recover() larger than a wallet writes one
             // Text written as a date that no date can hold: the full check refuses it in a mempool and a proposal at every height.
@@ -158,8 +162,7 @@ namespace VerifiedXCore.Data
                 if (reason != null) return reason;
             }
             if (CreditRefused(tx, facts)) return "the vault has no room for another holder";
-            if (ExceedsVaultBalance(tx, facts))
-                return "its sender's vBTC balance does not cover the debit";
+            if (VaultDebitRefusal(tx, facts) is { } debit) return debit;
             // A bridge transaction whose Allocations the block's guard cannot read, or that names a lock it does not draw on, is
             // evicted by the producer's own loop before any claim (TransactionData.ProcessTxPool).
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && (facts.BridgeUnreadable ?? facts.BridgeNamesLockNotDrawn) is { } bridge)
@@ -212,41 +215,57 @@ namespace VerifiedXCore.Data
             return null;
         }
 
-        // A non-owner spends only its ledger balance. Owners can also have deposits. Leave those
-        // inputs to VerifyTX while still checking every other input, including the last one.
-        private bool ExceedsVaultBalance(Transaction tx, CandidateFacts facts)
+        private string? VaultDebitRefusal(Transaction tx, CandidateFacts facts)
         {
-            if (facts.OverContractsNamed || !VaultLedgerStore.IsHolder(tx.FromAddress)) return false;
+            if (facts.OverContractsNamed || !VaultLedgerStore.IsHolder(tx.FromAddress)) return null;
             var shield = tx.TransactionType == TransactionType.VBTC_V2_SHIELD;
             var withdrawal = tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST;
             if (withdrawal && facts.Dispatched.Function is not ("VBTCWithdrawalRequest()" or Bitcoin.Services.VBTCService.MultiWithdrawalFunction))
-                return false;
-            if (!withdrawal && !shield && tx.TransactionType is not (TransactionType.VBTC_V2_TRANSFER or TransactionType.VBTC_V2_BRIDGE_LOCK)
-                && !(tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE && LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)
-                    && facts.Dispatched.Function == "TransferVBTCV2()"))
-                return false;
+                return null;
+            if (!withdrawal && !shield && tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK && !facts.IsVaultTransfer)
+                return null;
             var limit = withdrawal ? Bitcoin.Services.VBTCService.MaxMultiWithdrawalInputs : Bitcoin.Services.VBTCService.MaxMultiTransferInputs;
             var inputs = 0;
-            foreach (var (key, amount) in facts.Debits)
+            // A single call can name several vaults. The guard sums only this transaction's entries for each ledger key here.
+            foreach (var group in facts.Debits.Where(d => d.Key.Kind == SameBlockDebitGuard.LedgerKind.VbtcV2
+                && d.Key.Holder == tx.FromAddress).GroupBy(d => d.Key))
             {
-                if (key.Kind != SameBlockDebitGuard.LedgerKind.VbtcV2 || key.Holder != tx.FromAddress) continue;
-                if (++inputs > limit) return false;
-                // A shield uses vbtc_uid rather than the ordinary contract fields. It can also
-                // use a locally recorded owner. Only judge a non-owner under both readings.
-                if (shield && !_references.ContainsKey(key.ContractUid))
-                {
-                    var fields = SmartContractStateTrei.ProposalReference(key.ContractUid);
-                    _references[key.ContractUid] = (LedgerIntegrityRules.ReferenceSpelling(key.ContractUid, fields?.Uid), fields);
-                }
-                if (!_references.TryGetValue(key.ContractUid, out var reference) || reference.Refusal != null
-                    || reference.Fields is not { } vault || string.IsNullOrEmpty(vault.Owner) || vault.Owner == tx.FromAddress) continue;
-                if (shield && Bitcoin.Models.VBTCContractV2.GetContract(key.ContractUid)?.OwnerAddress == tx.FromAddress) continue;
-                var balance = vault.Moved
-                    ? VaultLedgerStore.Entries().FindById(VaultLedgerStore.EntryId(key.ContractUid, tx.FromAddress))?.Balance ?? 0M
-                    : EmbeddedBalance(key.ContractUid, tx.FromAddress, shield);
-                if (balance < amount) return true;
+                if (++inputs > limit) return null;
+                if (VaultDebitRefusal(group.Key.ContractUid, tx.FromAddress, group.Sum(d => d.Amount), facts.IsVaultTransfer, shield, false) is { } why)
+                    return why;
             }
-            return false;
+            return null;
+        }
+
+        private string? VaultDebitRefusal(string uid, string holder, decimal amount, bool transfer, bool shield, bool booking)
+        {
+            if (!VaultLedgerStore.IsHolder(holder) || amount <= 0M) return null;
+            if ((shield || booking) && !_references.ContainsKey(uid))
+            {
+                var fields = SmartContractStateTrei.ProposalReference(uid);
+                _references[uid] = (LedgerIntegrityRules.ReferenceSpelling(uid, fields?.Uid), fields);
+            }
+            if (!_references.TryGetValue(uid, out var reference) || reference.Refusal != null
+                || reference.Fields is not { } vault || vault.Uid != uid || string.IsNullOrEmpty(vault.Owner)) return null;
+
+            // A watched owner's transfer has a minimum, but no minimum remainder. No deposit balance is needed.
+            var owner = vault.Owner == holder;
+            decimal? balance = null;
+            if (!owner)
+            {
+                balance = vault.Moved
+                    ? VaultLedgerStore.Entries().FindById(VaultLedgerStore.EntryId(uid, holder))?.Balance ?? 0M
+                    : EmbeddedBalance(uid, holder, false);
+                // The shield's transparent balance can use a local owner and counts a row naming both sides twice.
+                // The block's position rule always uses the committed ledger balance.
+                if (!booking && (!shield || Bitcoin.Models.VBTCContractV2.GetContract(uid)?.OwnerAddress != holder)
+                    && (shield && !vault.Moved ? EmbeddedBalance(uid, holder, true) : balance) < amount)
+                    return "its sender's vBTC balance does not cover the debit";
+            }
+            if (_height < Globals.VaultMinimumPositionHeight || !Watched(uid)) return null;
+            if (!owner && holder.StartsWith("xRBX"))
+                balance -= ReserveTransactions.GetPendingVBTCTransferTotal(holder, uid);
+            return BtcVaultLedger.WatchedPositionRefusal(uid, vault.Owner, holder, balance, amount, transfer);
         }
 
         private readonly Dictionary<string, bool> _inProgress = new(StringComparer.Ordinal);
@@ -287,6 +306,11 @@ namespace VerifiedXCore.Data
                     if (string.IsNullOrEmpty(uid) || string.IsNullOrEmpty(recipient)) continue;
                     if (!asked.TryGetValue(uid, out var recipients)) asked[uid] = recipients = new(StringComparer.Ordinal);
                     recipients.Add(recipient);
+                }
+                if (facts.Booking is { } booking)
+                {
+                    if (!asked.TryGetValue(booking.Uid, out var requesters)) asked[booking.Uid] = requesters = new(StringComparer.Ordinal);
+                    requesters.Add(booking.Holder);
                 }
                 foreach (var (key, _) in facts.Debits)
                 {

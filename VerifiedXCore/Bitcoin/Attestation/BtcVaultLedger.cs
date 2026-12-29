@@ -172,16 +172,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (height < Globals.VaultMinimumPositionHeight || amount <= 0M || !BtcAttestBalance.IsAttestedVault(scUID)) return null;
             var contract = SmartContractStateTrei.GetSmartContractState(scUID);
             if (contract == null) return null;
-            if (string.Equals(holder, contract.OwnerAddress, StringComparison.Ordinal))
+            return WatchedPositionRefusal(contract.SmartContractUID, contract.OwnerAddress, holder, available, amount, isTransfer);
+        }
+
+        // The producer has the owner in its header. It need not load a watched contract again for each holder.
+        internal static string? WatchedPositionRefusal(string scUID, string owner, string holder, decimal? available, decimal amount, bool isTransfer)
+        {
+            if (string.Equals(holder, owner, StringComparison.Ordinal))
                 return isTransfer && amount < MinPositionBtc
-                    ? $"A transfer on vault {contract.SmartContractUID} moves at least {MinPositionBtc} vBTC; this one moves {amount}."
+                    ? $"A transfer on vault {scUID} moves at least {MinPositionBtc} vBTC; this one moves {amount}."
                     : null;
             if (available == null) return null;
             if (amount < MinPositionBtc && amount != available.Value)
-                return $"A holder on vault {contract.SmartContractUID} moves at least {MinPositionBtc} vBTC or all it has ({available.Value}); this moves {amount}.";
+                return $"A holder on vault {scUID} moves at least {MinPositionBtc} vBTC or all it has ({available.Value}); this moves {amount}.";
             var left = available.Value - amount;
             if (left > 0M && left < MinPositionBtc)
-                return $"A holder on vault {contract.SmartContractUID} keeps nothing or at least {MinPositionBtc} vBTC; moving {amount} of {available.Value} leaves {left}.";
+                return $"A holder on vault {scUID} keeps nothing or at least {MinPositionBtc} vBTC; moving {amount} of {available.Value} leaves {left}.";
             return null;
         }
 
