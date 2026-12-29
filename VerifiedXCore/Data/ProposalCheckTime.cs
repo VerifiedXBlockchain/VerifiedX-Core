@@ -100,10 +100,19 @@ namespace VerifiedXCore.Data
             Func<Transaction, bool> open, Func<bool> stop, Action<long> selection, bool markedPayments = false)
         {
             using var rest = rows.GetEnumerator();
+            // A sender can miss its turn before the time queues are needed.
+            // Remember that sender for the rest of this pass, including any queued turns.
+            HashSet<string>? skippedSenders = null;
+            bool BehindSkipped(Transaction tx) => skippedSenders != null &&
+                TransactionData.SenderOf(tx) is { } sender && skippedSenders.Contains(sender);
             while (!markedPayments && !_spent)
             {
-                if (!rest.MoveNext()) yield break;
-                yield return rest.Current;
+                if (!rest.MoveNext() || stop()) yield break;
+                var turn = rest.Current;
+                if (BehindSkipped(turn.Tx)) continue;
+                yield return turn;
+                if (open(turn.Tx) && TransactionData.SenderOf(turn.Tx) is { } sender)
+                    (skippedSenders ??= new(StringComparer.Ordinal)).Add(sender);
             }
             if (stop()) yield break;
 
@@ -131,7 +140,7 @@ namespace VerifiedXCore.Data
             {
                 if (stop()) { selection(TransactionData.ProposalMilliseconds() - started); yield break; }
                 var (tx, byPrice) = rest.Current;
-                if (!open(tx)) continue;
+                if (!open(tx) || BehindSkipped(tx)) continue;
                 var row = new Turn(tx, byPrice, position++);
                 if (TransactionData.SenderOf(tx) is { } sender)
                 {

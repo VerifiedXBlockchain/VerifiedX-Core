@@ -13,9 +13,13 @@ namespace VerifiedXCore.Tests
     public partial class ProducerBlockRoomTests
     {
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task SkippingOneSenderStillOffersTheNextSenderInOrder(bool registrations)
+        [InlineData(false, -1)]
+        [InlineData(true, -1)]
+        [InlineData(false, 0)]
+        [InlineData(true, 0)]
+        [InlineData(false, 1)]
+        [InlineData(true, 1)]
+        public async Task SkippingOneSenderStillOffersTheNextSenderInOrder(bool registrations, int spendAfter)
         {
             try
             {
@@ -30,12 +34,14 @@ namespace VerifiedXCore.Tests
                 };
                 var rows = new[] { Row(first, 0), Row(first, 1), Row(first, 2), Row(second, 3), Row(third, 4) };
                 var time = new ProposalCheckTime(MempoolSizeUtility.Lane.Rest);
-                time.Took(rows[0], CandidateFacts.Of(rows[0]), MempoolSizeUtility.ProposalTimeMs);
+                void SpendShare() => time.Took(rows[0], CandidateFacts.Of(rows[0]), MempoolSizeUtility.ProposalTimeMs);
+                if (spendAfter == 0) SpendShare();
                 var open = rows.ToHashSet();
                 var offers = new List<Transaction>();
                 foreach (var turn in time.Order(rows.Select(t => (t, !registrations)), open.Contains, () => false, _ => { }))
                 {
                     offers.Add(turn.Tx);
+                    if (offers.Count == spendAfter) SpendShare();
                     if (turn.Tx != rows[0]) open.Remove(turn.Tx);
                 }
                 Assert.Equal(new[] { rows[0], rows[3], rows[4] }, offers);
