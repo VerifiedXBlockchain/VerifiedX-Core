@@ -1024,9 +1024,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             int countedFixed = 0;
             int? totalFixed = null;
+            // A hold can name this very spend. Keep that one answer until the decision to save it.
+            (VaultPaymentRow? Row, long Version)? current = null;
+            Func<VaultWithdrawalRow, VaultPaymentRow?>? readForHold = null;
+            VaultPaymentRow? ReadForHold(VaultWithdrawalRow held)
+            {
+                var version = BtcAttestStore.WritesVersion;
+                var payment = BtcAttestStore.Payment(held.HeldForTxid ?? "", held.SmartContractUID, db);
+                if (held.HeldForTxid == spend.Txid && held.SmartContractUID == vault) current = (payment, version);
+                return payment;
+            }
+
             bool HasPayment(VaultWithdrawalRow candidate) =>
                 rowsOfVault != null && !PaymentIndexOffForTests && rowsOfVault.Of(db)
-                    ? rowsOfVault.HasOwnPayment(candidate) : ItsPaymentIsKept(candidate, vfxHeight, db);
+                    ? rowsOfVault.HasOwnPayment(candidate, readForHold ??= ReadForHold) : ItsPaymentIsKept(candidate, vfxHeight, db);
 
             void CountSkippedBefore(VaultWithdrawalRow? row, bool deciding = false)
             {
@@ -1100,7 +1111,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             _reportKept?.Add(key); // kept below, or found kept and open
             if (ReportBudgeted(vfxHeight, db)) rowsOfVault?.NoteKept(spend.Outputs);
-            var kept = BtcAttestStore.Payment(spend.Txid, vault, db);
+            var kept = current is { } read && read.Version == BtcAttestStore.WritesVersion
+                ? read.Row : BtcAttestStore.Payment(spend.Txid, vault, db);
             if (kept != null)
             {
                 // Confirmed again after a Bitcoin rewind dropped it: claimable again, as of this confirmation.

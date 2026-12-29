@@ -38,7 +38,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (group.Pending.Count == 0 && group.Answers.Count == 0) _byPayment.Remove(id);
             }
 
-            internal bool HasOwnPayment(VaultWithdrawalRow row)
+            internal bool HasOwnPayment(VaultWithdrawalRow row, Func<VaultWithdrawalRow, VaultPaymentRow?>? read = null)
             {
                 if (row.State != VaultWithdrawalState.Held) return false;
                 if (_byPayment == null)
@@ -49,7 +49,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!_paymentOf.TryGetValue(row.Ref, out var id)) return ItsPaymentIsKept(row, _vfxHeight, _db);
                 var group = _byPayment[id];
                 if (group.Answers.TryGetValue(row.Ref, out var paid)) return paid;
-                var payment = BtcAttestStore.Payment(row.HeldForTxid ?? "", row.SmartContractUID, _db);
+                var payment = read == null ? BtcAttestStore.Payment(row.HeldForTxid ?? "", row.SmartContractUID, _db) : read(row);
                 foreach (var reference in group.Pending)
                     group.Answers[reference] = IsKeptFor(_held[reference], payment, _vfxHeight, _db);
                 group.Pending.Clear();

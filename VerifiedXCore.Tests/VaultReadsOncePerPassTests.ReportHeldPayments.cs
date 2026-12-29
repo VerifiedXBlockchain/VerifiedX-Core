@@ -28,6 +28,14 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task OneReport_UsesTheReadForOrderingWhenTheSamePaymentIsConfirmedAgain()
+        {
+            await Start();
+            var counts = await ReportWithHeldPayments(16, 1, sameDestination: true, confirmAgain: true);
+            Assert.Equal(1, counts.PaymentReads);
+        }
+
+        [Fact]
         public async Task OneReport_ExtendsOnlyEarlierWaitsPaidAtTheRequiredShare()
         {
             var limits = BudgetHeights();
@@ -128,7 +136,7 @@ namespace VerifiedXCore.Tests
                 Assert.False(view.HasOwnPayment(first));
                 Assert.True(view.HasOwnPayment(second));
                 view.Drop();
-                Assert.Equal(new[] { "second" }, view.HeldForShortfall().Where(view.HasOwnPayment).Select(r => r.Ref));
+                Assert.Equal(new[] { "second" }, view.HeldForShortfall().Where(r => view.HasOwnPayment(r)).Select(r => r.Ref));
             }
             finally { Globals.SignedPaymentSettlesHeight = prior; }
         }
@@ -149,7 +157,7 @@ namespace VerifiedXCore.Tests
             };
         }
 
-        private async Task<(long HeldLookups, long PaymentReads)> ReportWithHeldPayments(int holds, int spends, bool sameDestination)
+        private async Task<(long HeldLookups, long PaymentReads)> ReportWithHeldPayments(int holds, int spends, bool sameDestination, bool confirmAgain = false)
         {
             var limits = BudgetHeights();
             var prior = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
@@ -161,7 +169,8 @@ namespace VerifiedXCore.Tests
                 var height = Tip + 1;
                 using var write = StateWriteContext.WritingAt(height);
                 var address = BookingAddress(1);
-                var original = BookingPayment(uid, 1, 100, Tip, (address, 14_000));
+                var original = BookingPayment(uid, 1, 100, Tip, (address, confirmAgain ? 18_000 : 14_000));
+                original.Dropped = confirmAgain;
                 BtcAttestStore.SavePayment(original);
                 var rows = Enumerable.Range(1, holds).Select(n => HeldForBooking(uid, $"{uid}-hold-{n:D2}", address, 15_000)).ToList();
                 foreach (var row in rows)
@@ -173,13 +182,14 @@ namespace VerifiedXCore.Tests
 
                 // The new payments exceed what any of these rows is owed. All stay unclaimed.
                 var effects = Enumerable.Range(1, spends).Select(n =>
-                    SpendForBooking(uid, 100 * holds + n, height, sameDestination ? address : BookingAddress(n + 1), 18_000)).ToList();
+                    SpendForBooking(uid, confirmAgain ? 1 : 100 * holds + n, height, sameDestination ? address : BookingAddress(n + 1), 18_000)).ToList();
                 var before = (BtcWithdrawals.HeldLookupsForTests, BtcAttestStore.PaymentReadsForTests);
                 BtcWithdrawals.OnCoinsChanged(effects, new Transaction { Hash = (500 + holds).ToString("x64") }, height);
                 var lookups = BtcWithdrawals.HeldLookupsForTests - before.HeldLookupsForTests;
                 var reads = BtcAttestStore.PaymentReadsForTests - before.PaymentReadsForTests;
                 foreach (var effect in effects)
                     Assert.Null(Assert.IsType<VaultPaymentRow>(BtcAttestStore.Payment(effect.Txid, uid)).ClaimedByRef);
+                if (confirmAgain) Assert.False(BtcAttestStore.Payment(original.Txid, uid)!.Dropped);
                 foreach (var row in rows)
                 {
                     var after = BtcAttestStore.Withdrawal(row.Ref)!;
