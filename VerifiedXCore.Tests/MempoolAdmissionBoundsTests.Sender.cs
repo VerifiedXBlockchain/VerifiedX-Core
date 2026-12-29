@@ -74,11 +74,13 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false, 0)]
-        [InlineData(false, 1)]
-        [InlineData(true, 0)]
-        [InlineData(true, 1)]
-        public void SenderRoom_ExactBytesAndOneOverAcrossReopenAndExpiry(bool group, int excess)
+        [InlineData(false, 0, false)]
+        [InlineData(false, 1, false)]
+        [InlineData(true, 0, false)]
+        [InlineData(true, 0, true)]
+        [InlineData(true, 1, false)]
+        [InlineData(true, 1, true)]
+        public void SenderRoom_ExactBytesAndOneOverAcrossReopenAndExpiry(bool group, int excess, bool firstAlreadyWaiting)
         {
             var pool = TransactionData.GetPool();
             var next = Send(1M, TransactionRating.B, "");
@@ -97,21 +99,26 @@ namespace VerifiedXCore.Tests
             pool.Insert(pad);
             Assert.Equal(left, pool.FindAll().Sum(SenderWaitingLimit.Measure));
 
+            if (firstAlreadyWaiting)
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(next, pool, out var firstReason), firstReason);
+            var already = firstAlreadyWaiting ? 1 : 0;
+            var alreadyCharged = firstAlreadyWaiting ? SenderWaitingLimit.Measure(next) : 0;
+
             bool Admit(out string why) => group
                 ? MempoolEvictionUtility.TryAdmitTransfersTogether(entering, pool, out why)
                 : MempoolEvictionUtility.TryAdmitAndInsert(next, pool, out why);
 
             Assert.Equal(excess == 0, Admit(out var reason));
             if (excess != 0) Assert.Contains("bytes", reason);
-            Assert.Equal(27 + (excess == 0 ? entering.Length : 0), pool.Count());
+            Assert.Equal(27 + (excess == 0 ? entering.Length : already), pool.Count());
             DbContext.CloseDB();
             SenderWaitingLimit.KeepOnly(Array.Empty<string>());
             DbContext.Initialize();
             pool = TransactionData.GetPool();
             Assert.Equal(excess == 0, Admit(out reason));
             if (excess != 0) Assert.Contains("bytes", reason);
-            Assert.Equal(27 + (excess == 0 ? entering.Length : 0), pool.Count());
-            Assert.Equal(excess == 0 ? SenderWaitingLimit.MaximumBytes : left, pool.FindAll().Sum(SenderWaitingLimit.Measure));
+            Assert.Equal(27 + (excess == 0 ? entering.Length : already), pool.Count());
+            Assert.Equal(excess == 0 ? SenderWaitingLimit.MaximumBytes : left + alreadyCharged, pool.FindAll().Sum(SenderWaitingLimit.Measure));
 
             MempoolEvictionUtility.CleanupMempool();
             Assert.False(pool.Exists(x => x.Hash == pad.Hash));
