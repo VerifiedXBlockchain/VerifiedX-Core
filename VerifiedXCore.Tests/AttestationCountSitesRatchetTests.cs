@@ -64,7 +64,7 @@ namespace VerifiedXCore.Tests
             ("Services/OwnKeyAlarm.cs", "VerifySignature(", 1, "the own-key alarm: a block certificate's entry by this node's own key, before it silences the node, not a certificate count"),
             ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
             ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
-            ("Services/VreeService.cs", "VerifySignature(", 3, "electors' and validators' answers and a collector's request, not attestations"),
+            ("Services/VreeService.cs", "VerifySignature(", 4, "electors' and validators' answers, their reports of who is down and a collector's request, not attestations"),
         };
 
         private static readonly string[] Calls =

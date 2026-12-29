@@ -104,6 +104,78 @@ namespace VerifiedXCore.Tests
             BtcAttestStore.SaveScript(key);
         }
 
+        private static string NewAddress() => AccountData.GetHumanAddress("04" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64)).ToLowerInvariant());
+
+        /// <summary>
+        /// A key's row can name far more holders than a key ceremony has, and in names of any length. The index and the sets of holders keep the
+        /// addresses among them alone, and answer for each as the rows do: also for one that comes last.
+        /// </summary>
+        [Fact]
+        public void AVeryLongListOfNames_IsAnsweredAsTheRowsDo_AndOnlyItsAddressesAreKept()
+        {
+            var db = BtcAttestStore.Db;
+            var (last, first, beside, few, nobody) = (NewAddress(), NewAddress(), NewAddress(), NewAddress(), NewAddress());
+            var made = Enumerable.Range(0, 23_000).Select(i => "x" + i.ToString("D5").Replace('0', 'a') + new string('y', 28)).ToArray();
+            Save(Key("aa", "v1", 100, 250, made.Prepend(first).Append(last).ToArray()));
+            Save(Key("bb", "v1", 250, 0, few, beside));                                                // the key made after it
+            Save(Key("cc", "v2", 300, 0, new string('z', 1_100_000), last));                           // few names, one of them long
+            Save(Key("dd", "v3", 120, 180, made.Append(few).ToArray()));
+            var named = Key("ee", "v4", 130);                                                          // no names, and a key's text of any length
+            named.GroupKeyHex = new string('a', 1_100_000);
+            Save(named);
+
+            var heights = new long[] { 0, 99, 100, 101, 119, 121, 180, 181, 249, 250, 251, 252, 299, 300, 301, 10_000 };
+            foreach (var address in new[] { last, first, beside, few, nobody })
+                foreach (var from in heights)
+                    foreach (var until in heights)
+                        Assert.Equal(KeyHolderIndexOracle.Scan(address, from, until), BtcVaultKeys.FirstBlockNotListing(address, from, until));
+            Assert.Equal(251, BtcVaultKeys.FirstBlockNotListing(last, 101, 10_000));                   // held until the key it is last of is retired
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing(last, 301, 10_000));
+
+            var index = BtcVaultKeys.KeyHolderIndex.Of(db);
+            Assert.True(new[] { last, first, beside, few }.ToHashSet().SetEquals(index.Listing.Keys));
+
+            foreach (var script in new[] { "aa", "cc" })
+                BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = script + ":0", SmartContractUID = "v1", ValueSats = 50_000, Status = VaultCoinStatus.Unspent, ScriptHex = script }, null);
+            VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.ForgetForTests();
+            try
+            {
+                Assert.True(new[] { last, first, beside, few }.ToHashSet().SetEquals(VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.RecordedHolders()));
+                Assert.True(new[] { last, first }.ToHashSet().SetEquals(VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.LiveHolders()));
+            }
+            finally { VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.ForgetForTests(); }
+        }
+
+        /// <summary>The check for long lists of names answers as the full check of an address does.</summary>
+        [Fact]
+        public void TheCheckForLongListsOfNames_AnswersAsTheFullOne()
+        {
+            var random = new Random(1);
+            var passed = 0;
+            for (var i = 0; i < 3_000; i++)
+            {
+                var address = NewAddress();
+                var spoiled = address.ToCharArray();
+                spoiled[random.Next(spoiled.Length)] = "0OIl1xyzRB9".ToCharArray()[random.Next(11)];
+                foreach (var name in new[] { address, new string(spoiled), address[..^1], address + "1", "1" + address, new string('z', 26 + i % 10), new string('1', 26 + i % 10), "" })
+                {
+                    var full = VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(name);
+                    Assert.Equal(full, VerifiedXCore.Utilities.AddressValidateUtility.IsAddressAmongNames(name));
+                    if (full) passed++;
+                }
+            }
+            Assert.True(passed >= 3_000);
+        }
+
+        /// <summary>A key of the largest ceremony keeps every name its row has, whatever the names are.</summary>
+        [Fact]
+        public void TheLargestCeremonysHolders_AreAllKept()
+        {
+            var names = Enumerable.Range(0, VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants).Select(i => $"xHolder{i:D4}").ToArray();
+            Save(Key("aa", "v1", 100, 0, names));
+            Assert.True(names.ToHashSet().SetEquals(BtcVaultKeys.KeyHolderIndex.Of(BtcAttestStore.Db).Listing.Keys));
+        }
+
         /// <summary>
         /// Keys of one first block, re-keys in one block, a key recorded retired, a key recorded without holders, chained and
         /// gapped keys: the index answers as the scan at every step, and is built again after each kind of write.

@@ -102,7 +102,11 @@ namespace VerifiedXCore.Tests
                 var tx = new Transaction
                 {
                     Timestamp = TimeUtil.GetTime(), FromAddress = AccountData.GetHumanAddress(pub), ToAddress = "averyveryverylongregisteredname1.vfx",
-                    Amount = 0.0M, Fee = 0.00001M, Nonce = 0, TransactionType = type, Data = "{}",
+                    Amount = 0.0M, Fee = 0.00001M, Nonce = 0, TransactionType = type,
+                    // A contract-calling kind's Data as a wallet writes it: the function and the contract it calls.
+                    Data = TransactionData.TakesAContractCall(type)
+                        ? Newtonsoft.Json.JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "0123456789abcdef0123456789abcdef:1" } })
+                        : "{}",
                 };
                 tx.Build();
                 tx.Signature = SignatureService.CreateSignature(tx.Hash, key, pub);
