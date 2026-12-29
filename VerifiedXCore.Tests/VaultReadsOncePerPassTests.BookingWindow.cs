@@ -389,5 +389,54 @@ namespace VerifiedXCore.Tests
                 RestoreBudgetHeights(limits);
             }
         }
+
+        [Theory]
+        [InlineData(12, 0)]
+        [InlineData(13, 1)]
+        public async Task BookingWindow_AStoppedLookupNeverReplacesTheCompleteAssignment(int room, int assigned)
+        {
+            var limits = BudgetHeights();
+            var prior = Globals.SignedPaymentSettlesHeight;
+            try
+            {
+                await Start();
+                Globals.SignedPaymentSettlesHeight = 1;
+                // 21 stored rows, two units for their outputs and two held rows cost
+                // 13 charges. The 20th row comparison takes the charge to 14.
+                BudgetFrom(true, blockBudget: (14 + room) * 10);
+                var uid = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                var height = Tip + 1;
+                var script = BookingAddress(1);
+                using var write = StateWriteContext.WritingAt(height);
+                foreach (var reference in new[] { "a", "b" })
+                    BtcAttestStore.SaveWithdrawal(HeldForBooking(uid, reference, script, 51_000));
+                for (int n = 1; n <= 21; n++)
+                    BtcAttestStore.SavePayment(BookingPayment(uid, n, n, height, (script, n == 1 || n == 21 ? 50_000 : 30_000)));
+                var waiting = new VaultWithdrawalRow { SmartContractUID = uid, Ref = "retry", DestinationScriptHex = script, State = VaultWithdrawalState.Waiting };
+                foreach (var cold in new[] { true, false })
+                {
+                    BtcWithdrawals.OnBlockStart(height);
+                    Assert.False(BtcWithdrawals.HeldForVaultTurn(waiting, height, null));
+                    Assert.Equal(14, BtcWithdrawals.VaultMatchUsedForTests(uid));
+                    if (cold)
+                    {
+                        BtcAttestStore.NoteWritten();
+                        KeptPaymentsCache.ForgetAll();
+                    }
+                    var choices = new List<string>();
+                    BtcWithdrawals.BookingChosenForTests = (reference, _) => choices.Add(reference);
+                    try { Assert.True(BtcWithdrawals.HeldForVaultTurn(waiting, height, null)); }
+                    finally { BtcWithdrawals.BookingChosenForTests = null; }
+                    Assert.Equal(new[] { "a" }.Take(assigned), choices);
+                    Assert.Equal(14 + room + 1, BtcWithdrawals.VaultMatchUsedForTests(uid));
+                    Assert.Equal(new[] { 1, 21 }.Select(n => n.ToString("x64")), BtcWithdrawals.AwaitedPayments(uid, height, null).Keys);
+                }
+            }
+            finally
+            {
+                Globals.SignedPaymentSettlesHeight = prior;
+                RestoreBudgetHeights(limits);
+            }
+        }
     }
 }

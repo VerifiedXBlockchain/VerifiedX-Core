@@ -21,7 +21,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         throw new InvalidOperationException("Unlimited report payment lookup stopped.");
                     _bookings = bookings;
                 }
-                foreach (var row in _bookings.Added) _bookings.Insert(row, this);
+                foreach (var row in _bookings.Added) _bookings.Assign(row, this);
                 _bookings.Added.Clear();
                 return _bookings.Read.Payments;
             }
@@ -46,7 +46,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // payment order. Each displacement strictly increases the ref.
                 // No payment leaves the total until a hold or payment changes,
                 // at which point the report rebuilds the assignment.
-                public void Insert(VaultWithdrawalRow row, ReportOpenRows report)
+                public void Assign(VaultWithdrawalRow row, ReportOpenRows report)
                 {
                     while (!string.IsNullOrEmpty(row.DestinationScriptHex))
                     {

@@ -18,11 +18,21 @@ namespace VerifiedXCore.Tests
                 await Start();
                 Globals.SweepAndStepAgreeHeight = 1;
                 var vault = await VaultOfKeys(1);
-                await MineAndReport(Pay(vault.Script, 100_000));
                 await AddKey(vault.Uid);
+                // Supply the coin after the rekey, which would otherwise pin it in a sweep.
+                using var write = StateWriteContext.WritingAt(Tip);
+                BtcAttestStore.SaveCoin(new VaultCoinRow
+                {
+                    SmartContractUID = vault.Uid, ScriptHex = vault.Script.ToHex(), ValueSats = 100_000,
+                    Outpoint = $"{1:x64}:0", Status = VaultCoinStatus.Unspent,
+                }, null);
+                var current = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                Assert.Equal(vault.Script.ToHex(), Assert.Single(BtcAttestStore.SweepCoins(vault.Uid, current.ScriptHex, null)).ScriptHex);
                 using var counts = CountedAttestStore.Install();
+                var before = BtcAttestStore.ScriptRowOfCoinCallsForTests;
                 Assert.True(BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1) > 0);
-                Assert.True(counts.Documents(BtcAttestStore.Coins) > 0);
+                Assert.Equal(1, BtcAttestStore.ScriptRowOfCoinCallsForTests - before);
+                Assert.Equal(1, counts.Documents(BtcAttestStore.Coins));
                 Assert.Equal(0, counts.OverlappingQueries);
                 Assert.Equal(0, counts.OpenReaders);
             }
