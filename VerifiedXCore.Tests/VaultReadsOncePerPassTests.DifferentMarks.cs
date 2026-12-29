@@ -11,10 +11,11 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(true, false)]
-        [InlineData(true, true)]
-        public async Task DifferentMarks_ShareTheKeyReads_AndFinishTheSameAcrossARestart(bool smallShare, bool crowdedScript)
+        [InlineData(false, false, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(true, true, true)]
+        public async Task DifferentMarks_ShareTheKeyReads_AndFinishTheSameAcrossARestart(bool smallShare, bool crowdedScript, bool otherVaults)
         {
             var prior = DevnetMatchHeights();
             var large = BtcWithdrawals.LargeVaultUnitsForTests;
@@ -38,7 +39,9 @@ namespace VerifiedXCore.Tests
                 KeptAtHeight(vault, 1, Tip, last, 4_000);
                 KeptAtHeight(vault, 2, Tip, "0014" + new string('d', 40), 5_000);
                 if (crowdedScript)
-                    for (var n = 3; n <= 5; n++) KeptAtHeight(vault, n, Tip, last, 4_000 + n);
+                    for (var n = 3; n <= 5; n++) KeptAtHeight(vault, n, Tip, otherVaults ? OutputKey(n) : last, 4_000 + n);
+                // The other vaults' links sort first. Their misses alone exhaust the small part.
+                if (otherVaults) LinkedPayments(vault, last, 40, 0);
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
                 BtcWithdrawals.LargeVaultUnitsForTests = 1;
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
@@ -103,6 +106,7 @@ namespace VerifiedXCore.Tests
                         if (part == 1 && crowdedScript)
                         {
                             Assert.Equal(1L, counts.KeyPaymentQueries);
+                            if (otherVaults) Assert.Equal(40L + 1, counts.Documents(KeyLinks));
                             Assert.Equal(all.Count, rows.Last().MatchMark!.KeyRows);
                             Assert.Equal(height - 1, rows.Last().MatchMark!.UptoHeight);
                             Assert.Equal(0L, Newtonsoft.Json.Linq.JObject.FromObject(rows.Last().MatchMark!)["RecheckHeight"]?.ToObject<long>());
@@ -110,6 +114,9 @@ namespace VerifiedXCore.Tests
                         }
                         if (part == 2 && crowdedScript)
                         {
+                            // Resume the same key set through the ordered payment index, without repeating the links.
+                            Assert.Equal(0L, counts.KeyPaymentQueries);
+                            Assert.Equal(all, (rows.Last().MatchMark!.KeyRows, rows.Last().MatchMark!.KeyStamp));
                             var resumed = Newtonsoft.Json.Linq.JObject.FromObject(rows.Last().MatchMark!);
                             Assert.True(resumed["RecheckHeight"]?.ToObject<long?>() > 0);
                             Assert.False(string.IsNullOrEmpty(resumed["RecheckId"]?.ToObject<string>()));

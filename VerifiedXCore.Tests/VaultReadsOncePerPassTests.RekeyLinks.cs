@@ -65,7 +65,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task RekeyLinks_TheNextPartReadsTheSameKeyWithoutAPartialAnswer()
+        public async Task RekeyLinks_OnlyAPartWithEnoughRoomCanReturnThePayment()
         {
             await Start();
             var vault = (await VaultOfKeys(1)).Uid;
