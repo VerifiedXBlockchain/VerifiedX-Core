@@ -643,6 +643,20 @@ namespace VerifiedXCore.Bitcoin.Services
             return pins.Values.Select(ToInfo).ToList();
         }
 
+        /// <summary>Only the observed pin can be cleared. Another can take its place while the release reaches disk.</summary>
+        internal static void ReleaseObservedPin(ContractPinInfo observed, string reason)
+        {
+            var request = observed.WithdrawalRequestHash;
+            if (!_contractPins.TryGetValue(observed.ScUID, out var pins) || !pins.TryGetValue(request, out var pin)
+                || pin.BtcTxId != observed.BtcTxId || !pin.Outpoints.SequenceEqual(observed.Outpoints)) return;
+
+            FrostSignedWithdrawalEvidence.NotePinReleased(observed.ScUID, request, pin.BtcTxId);
+            // Keep the per-contract map. Another withdrawal can be added to it immediately after this removal.
+            if (pins.TryRemove(new KeyValuePair<string, ContractOutpointPin>(request, pin)))
+                LogUtility.Log($"[FROST Dedup] Cleared contract outpoint pin for {observed.ScUID} (tx {pin.BtcTxId}, withdrawal {request}): {reason}",
+                    "FrostWithdrawalSigningTracker.ReleaseObservedPin");
+        }
+
         /// <summary>
         /// Clears every pin on the contract (operator override) — call ONLY after observing on-chain that
         /// the pinned txs are resolved. The pin has no time-based expiry: a signed, unbroadcast tx stays

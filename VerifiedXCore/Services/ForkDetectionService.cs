@@ -51,6 +51,8 @@ namespace VerifiedXCore.Services
         private static long _stalledAtHeight = -1;
         private static DateTime _nextAttemptUtc = DateTime.MinValue;
         private static int _attempts = 0;
+        /// <summary>The peers a search for a branch asked in vain before the electors' next turn ended it: the next search begins with the others.</summary>
+        private static readonly HashSet<string> _askedInVain = new();
 
         /// <summary>Surfaced on the Health endpoint: None | Suspected | Resolving | Unresolved.</summary>
         public static string ForkStatusText { get; private set; } = "None";
@@ -184,7 +186,7 @@ namespace VerifiedXCore.Services
             // Every majority peer is a candidate reference, casters (committee members) first. This used to take the first
             // one and retry it forever: at the mainnet fork (7,414,815) that peer served a stale block from GetBlock while
             // GetBlockHash reported the majority hash, and the node never tried the peers that would have worked.
-            var references = ReferenceOrder(verdict.MajorityPeers, CasterIps());
+            var references = ReferenceOrder(verdict.MajorityPeers, CasterIps()).OrderBy(_askedInVain.Contains).ToList();
             var inconsistent = new List<string>();
 
             LogUtility.Log(
@@ -201,6 +203,7 @@ namespace VerifiedXCore.Services
                 if (divergenceHeight < 0)
                 {
                     LogUtility.Log($"[{caller}] FORK-RESOLVE: no common ancestor found with {majorityPeer} (unresponsive or foreign chain); trying the next majority peer.", "ForkDetection");
+                    _askedInVain.Add(majorityPeer);
                     continue;
                 }
                 KnownDivergenceHeight = divergenceHeight;
@@ -227,14 +230,17 @@ namespace VerifiedXCore.Services
                     || string.IsNullOrEmpty(remoteBlock.Hash) || remoteBlock.Hash != remoteHashAtDivergence)
                 {
                     inconsistent.Add(majorityPeer);
+                    _askedInVain.Add(majorityPeer);
                     LogUtility.Log($"[{caller}] FORK-RESOLVE: {majorityPeer} did not serve a block at divergence h={divergenceHeight} matching its hash {Short(remoteHashAtDivergence)} (got {Short(remoteBlock?.Hash)}); trying the next majority peer.", "ForkDetection");
                     continue;
                 }
 
+                _askedInVain.Clear();
                 await ResolveWithBlocksAsync(caller, myTip, verdict, stalled, majorityPeer, divergenceHeight, depth, localBlock, remoteBlock);
                 return;
             }
 
+            _askedInVain.Clear();
             ForkStatusText = "Unresolved";
             LastRecoveryResult = "remote-block-unavailable";
             LogUtility.Log($"[{caller}] FORK-RESOLVE: no majority peer served a consistent block ({references.Count} tried, {inconsistent.Count} inconsistent). Retrying in {ForkResolutionUtility.NextBackoffSeconds(_attempts)}s.", "ForkDetection");

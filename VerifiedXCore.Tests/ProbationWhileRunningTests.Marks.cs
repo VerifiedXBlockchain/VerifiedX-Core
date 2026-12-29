@@ -490,29 +490,30 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             await TakeBlocks(1);
-            var again = StateTreiStatusService.WriteAgainMs;
+            var (again, timers) = (StateTreiStatusService.WriteAgainMs, Globals.StopAllTimers);
             try
             {
                 StateTreiStatusService.WriteAgainMs = 300_000;
+                NodeShutdown.ResetForTests();
                 Globals.ValidatorAddress = "";
                 if (held == "the end of a repair") StateTreiStatusService.SetRebuildStarted(); else StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
-                await Settings.InitiateStartupUpdate();
+                Assert.True(await Settings.RecordStartAsync());
                 Assert.False(Settings.GetSettings()!.CorrectShutdown);
                 StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("the disk");
                 if (held == "the end of a repair") StateTreiStatusService.SetSynced(Globals.LastBlock.Height); else if (held != "nothing") Mark(held);
                 if (storageIsBack) StateTreiStatusService.BeforeMarkWriteForTests = null;
 
-                await Settings.InitiateShutdownUpdate();
+                Assert.Equal(goodStop, await NodeShutdown.CloseAsync("a test"));
                 Assert.Equal(goodStop, Settings.GetSettings()!.CorrectShutdown);
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StartAgain();
-                Settings.TakeBlocksAgain();
                 Assert.Equal(held != "the end of a repair" && !storageIsBack, StateTreiStatusService.IsSynced());        // what the next start reads
                 Assert.Equal(storageIsBack, StateTreiStatusService.NeedsRepair());
             }
             finally
             {
-                Settings.TakeBlocksAgain();
+                NodeShutdown.ResetForTests();
+                Globals.StopAllTimers = timers;
                 StateTreiStatusService.BeforeMarkWriteForTests = null;
                 StateTreiStatusService.WriteAgainMs = again;
                 StateTreiStatusService.SetSynced(Globals.LastBlock.Height);

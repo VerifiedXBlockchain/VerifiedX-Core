@@ -545,6 +545,66 @@ namespace VerifiedXCore.Tests
             Assert.Contains(signed.Withdrawals.Txid, why);
         }
 
+        [Fact]
+        public async Task ASigningRecordThatCouldNotBeUpdatedDoesNotReportSuccess()
+        {
+            using var node = new Carrying(this);
+            var (vault, _, _) = await AHoldersBurn(keyHolders: Signers);
+            var reference = new string('a', 64);
+            var txid = new string('b', 64);
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, reference, txid, null));
+            FrostSignedWithdrawalEvidence.BeforeRecordForTests = () => FrostSignedWithdrawalEvidence.Delete(vault, reference);
+            try { Assert.False(FrostSignedWithdrawalEvidence.Record(vault, reference, txid, null)); }
+            finally { FrostSignedWithdrawalEvidence.BeforeRecordForTests = null; }
+            Assert.Empty(FrostSignedWithdrawalEvidence.GetAll());
+        }
+
+        [Theory]
+        [InlineData("record")]
+        [InlineData("mark")]
+        [InlineData("pin")]
+        [InlineData("operator")]
+        public async Task SigningEvidenceChangesWaitForTheLog(string write)
+        {
+            using var node = new Carrying(this);
+            var (vault, _, _) = await AHoldersBurn(keyHolders: Signers);
+            var reference = new string('a', 64);
+            var txid = new string('b', 64);
+            var coins = new[] { new string('c', 64) + ":0" };
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, reference, txid, coins));
+            bool Write()
+            {
+                switch (write)
+                {
+                    case "record": return FrostSignedWithdrawalEvidence.Record(vault, reference, txid, coins.Append("other:0"));
+                    case "pin": return FrostSignedWithdrawalEvidence.NotePinReleased(vault, reference, txid) == 1;
+                    case "operator": return FrostSignedWithdrawalEvidence.ReleaseByOperator(vault, reference) == 1;
+                    case "mark":
+                        FrostSignedWithdrawalEvidence.NoteLeftBehind(0, row => row.BtcTxId == txid);
+                        return true;
+                    default: throw new ArgumentOutOfRangeException(nameof(write));
+                }
+            }
+            Assert.True(await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC, () => Task.FromResult(Write())));
+            var saved = Assert.Single(FrostSignedWithdrawalEvidence.GetAll());
+            if (write == "record") Assert.Contains("other:0", saved.Outpoints);
+            if (write == "pin") Assert.True(saved.PinReleasedAt > 0);
+            if (write == "operator") Assert.True(saved.OperatorReleased);
+            if (write == "mark") Assert.True(saved.LeftBehind);
+        }
+
+        [Fact]
+        public async Task HoldingAnExitWaitsForTheLogBeforeRewind()
+        {
+            using var node = new Carrying(this);
+            var (vault, lockId, burn) = await AHoldersBurn();
+            await Mine(HoldersExit(burn, (lockId, vault, 0.004M)));
+            var removed = AppliedBlocks.Where(b => b.Height == Tip).ToList();
+            Assert.Equal(1, await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC,
+                () => Task.FromResult(SignedRequestCarry.Hold(removed))));
+            Assert.Single(HeldExits());
+        }
+
         /// <summary>A share for a transaction signed before is recorded again while a rewind marks the record of the first: the mark stays, and so does what else is noted on it meanwhile.</summary>
         [Fact]
         public async Task ARecordWrittenAgainWhileARewindMarksIt_KeepsTheMark()

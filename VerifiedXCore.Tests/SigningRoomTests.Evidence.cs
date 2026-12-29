@@ -56,5 +56,18 @@ namespace VerifiedXCore.Tests
             }
             finally { DbContext.DB_vBTC = store; }
         }
+
+        [Fact]
+        public async Task RoundTwoWaitsForTheEvidenceWriteBeforeReleasingTheShare()
+        {
+            var vault = await WatchedVaultWithAWithdrawal();
+            var start = await Taken(StartOf(vault.Uid, vault.Script, vault.Request.Hash, vault.Pinned, Signers[0]));
+            await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC, async () =>
+            {
+                await ShareGiven(start, Signers[0]);
+                return true;
+            });
+            Assert.NotEmpty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, vault.Request.Hash, throwIfUnreadable: true));
+        }
     }
 }

@@ -408,6 +408,7 @@ namespace VerifiedXCore.Services
 
             txRequest.TransactionStatus = TransactionStatus.Pending;
 
+            using var send = NodeShutdown.BeginSend();
             if (!await TransactionData.AddToPool(txRequest)) return false;
             if (account.IsValidating == true && (account.Balance - (newTxn.Fee + newTxn.Amount) < ValidatorService.ValidatorRequiredAmount()))
             {
@@ -444,6 +445,7 @@ namespace VerifiedXCore.Services
 
         public static async Task SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
         {
+            using var send = NodeShutdown.BeginSend();
             await AdmitBeforeRecording(txRequest);
             if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
             {
@@ -469,6 +471,7 @@ namespace VerifiedXCore.Services
 
         public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
         {
+            using var send = NodeShutdown.BeginSend();
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
                 await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
