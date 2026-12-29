@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -112,6 +113,30 @@ namespace VerifiedXCore.Tests
             var second = CallBack(another);
             Assert.True(await PeerTakes(second));
             Assert.Equal(Sorted(first, second), Pooled());
+        }
+
+        /// <summary>Each is rated before any of them waits, as ones that arrive at the same moment are.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OfCallBacksOfOnePaymentThatComeTogether_OneWaits(bool ofThisWallet)
+        {
+            var (payment, another) = (PendingPayment('a'), PendingPayment('b'));
+            var together = new[] { CallBack(payment), CallBack(payment, 1), CallBack(payment.ToUpperInvariant(), 2), CallBack(another, 3) };
+            foreach (var tx in together) Assert.Equal(TransactionRating.A, tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx));
+
+            var (taken, why) = (new List<bool>(), new List<string>());
+            foreach (var tx in together)
+            {
+                var reason = "";
+                taken.Add(ofThisWallet ? await TransactionData.AddToPool(tx) : MempoolEvictionUtility.TryAdmitAndInsert(tx, TransactionData.GetPool(), out reason));
+                if (reason != "") why.Add(reason);
+            }
+
+            Assert.Equal(new[] { true, false, false, true }, taken);
+            Assert.Equal(Sorted(together[0], together[3]), Pooled());
+            Assert.Equal(ofThisWallet ? 0 : 2, why.Count(reason => reason.Contains("already waiting")));
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(together[0], TransactionData.GetPool()));   // the one that waits, arriving again
         }
 
         [Fact]

@@ -437,10 +437,13 @@ namespace VerifiedXCore.Services
 
         }
 
+        private static InvalidOperationException PoolRefusal() =>
+            new InvalidOperationException(TransactionData.MempoolRefusedPrefix + ". It was not sent.");
+
         private static async Task AdmitBeforeRecording(Transaction tx)
         {
             if (!await TransactionData.AddToPool(tx))
-                throw new InvalidOperationException(TransactionData.MempoolRefusedPrefix + ". It was not sent.");
+                throw PoolRefusal();
         }
 
         public static async Task SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
@@ -469,37 +472,30 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        /// <param name="onlyIfPooled">Return false on refusal. Callers that do not check a result get an exception instead.</param>
+        public static async Task<bool> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false, bool onlyIfPooled = false)
         {
             using var send = NodeShutdown.BeginSend();
-            if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
+            var taken = await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
             {
-                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
-                {
-                    await AdmitBeforeRecording(txRequest);
-                    await TransactionData.AddTxToWallet(txRequest, true);
-                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                    else
-                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                    return true;
-                });
+                if (!await TransactionData.AddToPool(txRequest)) return false;
+                await TransactionData.AddTxToWallet(txRequest, true);
+                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                else
+                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                return true;
+            });
+            if (!taken)
+            {
+                if (onlyIfPooled) return false;
+                throw PoolRefusal();
+            }
+            if (!string.IsNullOrEmpty(Globals.ValidatorAddress))
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
-            }
             else
-            {
-                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
-                {
-                    await AdmitBeforeRecording(txRequest);
-                    await TransactionData.AddTxToWallet(txRequest, true);
-                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                    else
-                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                    return true;
-                });
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            }
+            return true;
         }
     }
 }

@@ -196,6 +196,7 @@ namespace VerifiedXCore.Tests
                         AvailableBalance = 100M, LockedBalance = 2M,
                     };
                     await ReserveAccount.SaveReserveAccount(account);
+                    Assert.False(await WalletService.SendReserveTransaction(tx, account, onlyIfPooled: true));
                     var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendReserveTransaction(tx, account));
                     Assert.True(TransactionData.IsMempoolRefusal(refusal.Message));
                     var saved = ReserveAccount.GetReserveAccountSingle(account.Address)!;
