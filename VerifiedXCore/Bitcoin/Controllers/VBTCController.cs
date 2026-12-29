@@ -2868,14 +2868,25 @@ namespace VerifiedXCore.Bitcoin.Controllers
             JsonConvert.SerializeObject(new { Success = false, Message = TransactionData.WasSubmitted(hash) ? AlreadySubmitted(hash) : otherwise });
 
         /// <summary>Records a raw vBTC transaction that waits in this node's mempool in its wallet, and sends it.</summary>
-        private static Task SendRawVbtc(Transaction tx, bool keepsReserveBalance = false) => TransactionData.SendSubmitted(tx, async () =>
+        internal static Task SendRawVbtc(Transaction tx, bool keepsReserveBalance = false) => TransactionData.SendSubmitted(tx, async () =>
         {
+            // A reserve of this wallet: recorded and its balance written as this node's own reserve sends are (OwnReserveSend), so a
+            // reconcile between the two, which counted the recorded row already, is worked out again after the write.
+            if (tx.FromAddress.StartsWith("xRBX") && keepsReserveBalance && ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
+            {
+                await TransactionData.OwnReserveSend(tx.FromAddress, async () =>
+                {
+                    await TransactionData.AddTxToWallet(tx, true);
+                    if (TransactionData.BeforeOwnBalanceWriteForTests is { } beforeWrite) await beforeWrite();
+                    ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
+                    return true;
+                });
+                return;
+            }
             await TransactionData.AddTxToWallet(tx, true);
             // Externally-keyed xRBX senders have neither an Account nor a local ReserveAccount row: no local balance to keep.
             if (!tx.FromAddress.StartsWith("xRBX"))
                 await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
-            else if (keepsReserveBalance && ReserveAccount.GetReserveAccountSingle(tx.FromAddress) != null)
-                ReserveAccount.UpdateOnlyBalance(tx.FromAddress, tx.Fee + tx.Amount);
         });
 
         /// <summary>

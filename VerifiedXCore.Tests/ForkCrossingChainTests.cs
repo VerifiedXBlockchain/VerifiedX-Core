@@ -23,12 +23,17 @@ namespace VerifiedXCore.Tests
     public class ForkCrossingChainTests : MembershipChainTestBase
     {
         private readonly long _priorVree = Globals.VreeActivationHeight;
+        // A fork correction approves the certified block's hash for its height (ForkCorrectionService.ApproveCertified); the
+        // approved hashes outlive the test, and a later test's block at that height was refused as not the approved one.
+        private readonly KeyValuePair<long, string>[] _priorApproved = Globals.CasterApprovedBlockHashDict.ToArray();
         private CasterMembershipRecord _anchor = null!;
         private CasterMembershipRecord _election = null!;
 
         public override void Dispose()
         {
             Globals.VreeActivationHeight = _priorVree;
+            Globals.CasterApprovedBlockHashDict.Clear();
+            foreach (var (height, hash) in _priorApproved) Globals.CasterApprovedBlockHashDict[height] = hash;
             base.Dispose();
         }
 

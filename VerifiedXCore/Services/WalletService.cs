@@ -141,30 +141,8 @@ namespace VerifiedXCore.Services
                 }
             }
 
-            if (reserveAccountList.Count > 0)
-            {
-                foreach (var account in reserveAccountList)
-                {
-                    bool save = false;
-                    var stateAccount = StateData.GetSpecificAccountStateTrei(account.Address);
-                    if (stateAccount == null) continue;
-
-                    if (stateAccount.Balance != account.AvailableBalance)
-                    {
-                        account.AvailableBalance = stateAccount.Balance;
-                        save = true;
-                    }
-
-                    if (stateAccount.LockedBalance != account.LockedBalance)
-                    {
-                        account.LockedBalance = stateAccount.LockedBalance;
-                        save = true;
-                    }
-
-                    if (save) { reserveDb.UpdateSafe(account); }
-                    save = false;
-                }
-            }
+            // Include payments still in the pool after a restart, even if cleanup removes nothing.
+            await TransactionData.ReconcileReserveWallets(reserveAccountList.Select(x => x.Address));
         }
 
         /// <summary>
@@ -483,30 +461,30 @@ namespace VerifiedXCore.Services
         {
             if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
                 {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
+                    await TransactionData.AddToPool(txRequest);
+                    await TransactionData.AddTxToWallet(txRequest, true);
+                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                    else
+                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                    return true;
+                });
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
             else
             {
-                await TransactionData.AddToPool(txRequest);
-                await TransactionData.AddTxToWallet(txRequest, true);
-                if(txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
                 {
-                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                }
-                else
-                {
-                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                }
+                    await TransactionData.AddToPool(txRequest);
+                    await TransactionData.AddTxToWallet(txRequest, true);
+                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                    else
+                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                    return true;
+                });
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
         }
