@@ -16,6 +16,42 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class VaultReadsOncePerPassTests
     {
+        [Fact]
+        public async Task ACancelWithoutAPaymentInTheWindow_RefundsTheHeldRequestInItsOwnBlock()
+        {
+            var prior = BudgetHeights();
+            var used = (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests);
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await OwnerBalanceHeld(vault.Uid, vault.Script);
+                await ValidThenApply(Tip + 1, TransferTo(vault.Uid, 0.01M, Signers[1]));
+                var before = await SpendableOf(vault.Uid, Signers[1]);
+                BudgetFrom(true);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = BtcWithdrawals.PinCoinReadBudget;
+                BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance;
+                var request = RequestBy(Signers[1], vault.Uid, 10_000, 2);
+                await ValidThenApply(Next(retry: false), request);
+                Assert.NotNull(BtcWithdrawals.HeldSince(Row(request, vault.Uid)));
+                Assert.False(BtcWithdrawals.HasPaymentInWindow(vault.Uid, Tip + 1, null));
+                Assert.True(await SpendableOf(vault.Uid, Signers[1]) < before);
+                await ValidThenApply(Next(retry: false), Cancel(Signers[1], vault.Uid, request.Hash));
+                var row = Row(request, vault.Uid);
+                Assert.Equal(VaultWithdrawalState.Cancelled, row.State);
+                Assert.Null(row.CancelRequestedAtVfxHeight);
+                Assert.Null(row.SettledTxid);
+                Assert.Equal(before, await SpendableOf(vault.Uid, Signers[1]));
+                await Apply(Next(retry: false));
+                Assert.Equal(before, await SpendableOf(vault.Uid, Signers[1]));
+            }
+            finally
+            {
+                (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests) = used;
+                RestoreBudgetHeights(prior);
+            }
+        }
+
         private static async Task<decimal> SpendableOf(string vault, V who) =>
             (await VBTCService.TryGetAvailableTransparentVbtcBalance(vault, who.Address)).availableBalance;
 

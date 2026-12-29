@@ -98,6 +98,10 @@ namespace VerifiedXCore.Tests
                 }
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
                 while (Tip % BtcAttestRules.TakeRetryBlocks != 3) await Apply(Tip + 1);
+                // Keep one payment to a different address on each otherwise empty vault. A cancel
+                // without any payment in the window is refunded immediately and never enters the queue.
+                if (keptToTheAddress == 0) KeptAtHeight(attacker.Uid, 1, Tip, "51", 1_000);
+                KeptAtHeight(honest.Uid, 1, Tip, "51", 1_000);
                 // 200 requests on the attacker's vault and one honest one, held (the blocks' budgets spent), then all their cancels taken.
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
                 var flood = Enumerable.Range(0, 200).Select(_ => RequestBy(Signers[0], attacker.Uid, 100_000, 5)).ToArray();
@@ -159,6 +163,7 @@ namespace VerifiedXCore.Tests
                         Outputs = new List<BtcTxOutput> { new() { ScriptHex = Destination.ToHex(), Sats = 546 } },
                     });
                 (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight) = (1, 1, 1);
+                KeptAtHeight(honest.Uid, 1, Tip, "51", 1_000);
                 Assert.False(BtcWithdrawals.IsLargeVault(attacker.Uid, Tip + 1, null));
                 while (Tip % BtcAttestRules.TakeRetryBlocks != 1) await Apply(Tip + 1);
                 BtcWithdrawals.PinBudgetStartsUsedForTests = 1_000_000;
@@ -170,6 +175,7 @@ namespace VerifiedXCore.Tests
                 await ValidThenApply(Tip + 1, flood.Select(t => Cancel(Signers[0], attacker.Uid, t.Hash)).ToArray());
                 await ValidThenApply(Tip + 1, Cancel(Signers[1], honest.Uid, mine.Hash));
                 (BtcWithdrawals.ClosesStartUsedForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null);
+                Assert.Equal(Tip, Row(mine, honest.Uid).CancelRequestedAtVfxHeight);
                 var at = Tip + 1;
                 while (at - Tip < before && ((string.CompareOrdinal(BtcWithdrawals.TurnOf($"{at}|{honest.Uid}"), BtcWithdrawals.TurnOf($"{at}|{attacker.Uid}")) > 0) != costlyFirst
                     || at % BtcAttestRules.TakeRetryBlocks == 0)) at++;

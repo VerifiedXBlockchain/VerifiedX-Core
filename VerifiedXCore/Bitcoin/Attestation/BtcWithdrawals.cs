@@ -891,10 +891,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = BtcAttestStore.Withdrawal(RefOf(data["WithdrawalRequestHash"]!.ToObject<string>()!, Stored(data["ContractUID"]!.ToObject<string>())!), db);
                 if (row != null && row.State == VaultWithdrawalState.Waiting)
                 {
-                    // From Globals.WithdrawalMatchBudgetHeight a held row has not been matched to every payment Bitcoin shows for its
-                    // vault (the block's budget held it back): one may pay it. Its cancel is only taken here, and it is closed at its
-                    // vault's turn among the held rows, matched first (ResolveCancelTaken): settled if a payment pays it, else refunded.
-                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && HeldSince(row) != null)
+                    // A held row can still be paid by a payment in the window. Only then does the
+                    // cancel need to wait for the vault's turn. A report in this block can change the answer.
+                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && HeldSince(row) != null
+                        && HasPaymentInWindow(row.SmartContractUID, vfxHeight, db))
                     {
                         row.CancelRequestedAtVfxHeight = vfxHeight;
                         BtcAttestStore.SaveWithdrawal(row, db);
@@ -924,7 +924,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// What mining a cancel of the withdrawal does, for the wallet's answers before it is mined: closed and refunded at once; or, from
-        /// Globals.WithdrawalMatchBudgetHeight for a withdrawal the block's budget holds back, taken and closed at its vault's turn a
+        /// Globals.WithdrawalMatchBudgetHeight for a held withdrawal with a payment in the window, taken and closed at its vault's turn a
         /// block or a few later, paid instead of refunded when Bitcoin already shows a payment of it (ApplyCancel).
         /// </summary>
         public static string CancelOutcome(string? scUID, string? requestHash)
@@ -933,7 +933,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (height < Globals.WithdrawalMatchBudgetHeight) return "When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held.";
             var held = BtcVaultView.Row(scUID, requestHash) is { } row && HeldSince(row) != null;
             return held
-                ? "This withdrawal is held back by its block's budget. When the cancel is mined it is taken, and the withdrawal is closed at its vault's turn among the held ones, a block or a few later: paid by the payment if Bitcoin already shows one for it, and then not refunded; otherwise its vBTC is returned in full. No vote is held."
+                ? "This withdrawal is held back by its block's budget. If the vault has no recent payment to check, the vBTC is returned when the cancel is mined. Otherwise the withdrawal is closed at its vault's turn. A matching payment settles it. If none matches, the vBTC is returned in full. No vote is held."
                 : "When the cancel is mined, the node checks for a Bitcoin payment before returning the vBTC. A matching payment settles the withdrawal. If the check has to wait, the withdrawal is closed at its vault's turn. No vote is held.";
         }
 

@@ -29,6 +29,8 @@ namespace VerifiedXCore.Tests
             {
                 await ValidThenApply(Next(retry: false), mine);
                 Assert.Equal(BtcWithdrawals.PinBudgetWaitingReason, Row(mine, vault.Uid).WaitingReason);
+                // A payment to another address keeps the cancel pending until the next match.
+                KeptAtHeight(vault.Uid, 1, Tip, "51", 1_000);
                 // Its cancel taken in a block whose start had no room to try it.
                 await ValidThenApply(Next(retry: false), Cancel(Signers[1], vault.Uid, mine.Hash));
             }

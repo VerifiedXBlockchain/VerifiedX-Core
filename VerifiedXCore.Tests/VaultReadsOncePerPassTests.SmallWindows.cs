@@ -136,16 +136,18 @@ namespace VerifiedXCore.Tests
                     var rows = expiring.SelectMany(v => Enumerable.Range(0, 7).Select(_ => Request(v, 10_000, 2))).ToArray();
                     await ValidThenApply(expiry - VBTCWithdrawalRequest.EXPIRY_BLOCKS - 1 + i, rows);
                 }
-                // Record the two cancels before the first expiry. The following blocks start empty.
+                // One immediate refund and one cancel with a payment to check before the first expiry.
                 var a = RequestBy(Signers[0], empty.Uid, 10_000, 2);
                 var b = RequestBy(Signers[0], small.Uid, 10_000, 2);
                 BtcWithdrawals.PinBudgetStartsUsedForTests = budget;
                 await ValidThenApply(expiry - 2, a, b);
+                KeptAtHeight(small.Uid, 1, Tip, "51", 501);
                 await ValidThenApply(expiry - 1, Cancel(Signers[0], empty.Uid, a.Hash), Cancel(Signers[0], small.Uid, b.Hash));
                 BtcWithdrawals.PinBudgetStartsUsedForTests = null;
-                Assert.Equal(expiry - 1, Row(a, empty.Uid).CancelRequestedAtVfxHeight);
+                Assert.Null(Row(a, empty.Uid).CancelRequestedAtVfxHeight);
+                Assert.Equal(VaultWithdrawalState.Cancelled, Row(a, empty.Uid).State);
                 Assert.Equal(expiry - 1, Row(b, small.Uid).CancelRequestedAtVfxHeight);
-                foreach (var uid in expiring.Append(small.Uid)) KeptAtHeight(uid, 1, Tip, "51", 501);
+                foreach (var uid in expiring) KeptAtHeight(uid, 1, Tip, "51", 501);
                 var counts = CountedAttestStore.Install();
                 var closed = 0;
                 for (var i = 0; i < blocks; i++)
