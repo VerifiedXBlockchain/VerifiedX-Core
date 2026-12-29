@@ -16,18 +16,20 @@ namespace VerifiedXCore.Tests
     /// <summary>
     /// A measurement of the block path. A block carries one election record (Block.MembershipRecord; a run carries no
     /// election), and judging it (VreeElection.JudgeCarried) verifies its signatures and shows each to the evidence watcher.
-    /// The record here ratifies with every signature it needs (342 at 512 electors), and the store is full, all of it one
-    /// other elector's texts. Two cases:
+    /// The record here ratifies with every signature it needs (342 at 512 electors), the decided texts are full, all of them one
+    /// other elector's, and every elector's share of the undecided texts is full. Two cases:
     /// <list type="bullet">
     /// <item>No signer's text is held: every signature's text takes the place of one of that elector's.</item>
     /// <item>Every signer's lone text is already held (kept on an undecided reading, holding no room, as on a restarted
     /// node): every signature runs the ratify path, and the epoch's room rises.</item>
     /// </list>
-    /// The large cases use rows of a realistic size (each row's record names 256 casters, SlashingEvidence.MaxRecordCasters).
+    /// The large cases use rows of the size an election's record gives (five casters, VreeElection.RungSize), and of the largest
+    /// a record in evidence may have (256 casters, SlashingEvidence.MaxRecordCasters).
     /// The carried record itself is the harness's election record, the size its committee gives.
     ///
     /// The small cases run in the normal suite (the harness's electorate, a 512-row store). The large cases, 512 electors
-    /// against 36,864 rows (the store's ceiling), are a measurement and run only when asked: set VFX_TIMING=1.
+    /// against 36,864 decided rows and 32,768 undecided ones (the store's ceiling), are a measurement and run only when asked:
+    /// set VFX_TIMING=1.
     /// </summary>
     public partial class SlashingEvidenceTests
     {
@@ -37,25 +39,29 @@ namespace VerifiedXCore.Tests
         [Fact]
         public Task JudgingACarriedRecord_WhoseSignersTextsAreHeld_Small() => JudgeACarriedRecordInAFullStore(electors: 0, rows: 512, floor: 64, heldFirst: true);
 
-        [Fact]
-        public Task JudgingACarriedRecord_InAFullStore_512Electors_AtTheCeiling()
+        [Theory]
+        [InlineData(VreeElection.RungSize)]
+        [InlineData(SlashingEvidence.MaxRecordCasters)]
+        public Task JudgingACarriedRecord_InAFullStore_512Electors_AtTheCeiling(int casters)
         {
             if (Environment.GetEnvironmentVariable("VFX_TIMING") != "1") return Task.CompletedTask;
-            return JudgeACarriedRecordInAFullStore(electors: 512, rows: 36_864, floor: null, heldFirst: false, realisticRows: true);
+            return JudgeACarriedRecordInAFullStore(electors: 512, rows: 36_864, floor: null, heldFirst: false, casters);
         }
 
-        [Fact]
-        public Task JudgingACarriedRecord_WhoseSignersTextsAreHeld_512Electors_AtTheCeiling()
+        [Theory]
+        [InlineData(VreeElection.RungSize)]
+        [InlineData(SlashingEvidence.MaxRecordCasters)]
+        public Task JudgingACarriedRecord_WhoseSignersTextsAreHeld_512Electors_AtTheCeiling(int casters)
         {
             if (Environment.GetEnvironmentVariable("VFX_TIMING") != "1") return Task.CompletedTask;
-            return JudgeACarriedRecordInAFullStore(electors: 512, rows: 36_864, floor: null, heldFirst: true, realisticRows: true);
+            return JudgeACarriedRecordInAFullStore(electors: 512, rows: 36_864, floor: null, heldFirst: true, casters);
         }
 
         /// <param name="electors">The electorate to make up with bonded validators (0: the harness's own).</param>
         /// <param name="rows">The store's rows, all of one elector, in epochs whose room adds up to the rows less the carried epoch's.</param>
         /// <param name="heldFirst">Every signer's lone text for the record is kept first, on a restarted node, at a block the chain moved through.</param>
-        /// <param name="realisticRows">The heavy elector's rows hold a record naming 256 casters (otherwise a stub).</param>
-        private async Task JudgeACarriedRecordInAFullStore(int electors, int rows, int? floor, bool heldFirst, bool realisticRows = false)
+        /// <param name="casters">The casters named by the record each row holds (0: a stub).</param>
+        private async Task JudgeACarriedRecordInAFullStore(int electors, int rows, int? floor, bool heldFirst, int casters = 0)
         {
             EvidenceWatcher.ElectionTextsFloorForTests = floor;
             var restore = SchemeTwo();
@@ -98,11 +104,11 @@ namespace VerifiedXCore.Tests
                 var epochs = rows / 64;
                 var roomLeft = rows - carriedRoom;
                 var body = "{}";
-                if (realisticRows)
+                if (casters > 0)
                 {
                     var big = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(unsigned))!;
                     big.Signatures = new List<RecordSignature>();
-                    big.Casters = Enumerable.Range(0, SlashingEvidence.MaxRecordCasters)
+                    big.Casters = Enumerable.Range(0, casters)
                         .Select(i => new CasterInfo { Address = "x" + Hash(90_000 + i)[..33], PeerIP = $"10.{i / 250}.{i % 250}.7", PublicKey = "04" + Hash(91_000 + i) + Hash(92_000 + i) }).ToList();
                     body = JsonConvert.SerializeObject(big);
                 }
@@ -113,17 +119,29 @@ namespace VerifiedXCore.Tests
                     var cap = e == 0 ? roomLeft - roomLeft / epochs * (epochs - 1) : roomLeft / epochs;
                     for (var rung = 0; rung < 64; rung++)
                     {
-                        docs.Add(new BsonDocument
+                        docs.Add(BsonMapper.Global.ToDocument(new EvidenceWatcher.WatchedElection
                         {
-                            ["_id"] = $"{heavy.Address}|timing|{e}|{rung}", ["Signer"] = heavy.Address, ["EffectiveFromHeight"] = effective, ["Record"] = body,
-                            ["Signature"] = "x", ["Payload"] = "x", ["Rung"] = rung, ["Ratified"] = false, ["Judged"] = true, ["Epoch"] = Hash(50_000 + e), ["EpochCap"] = cap,
-                        });
+                            Key = $"{heavy.Address}|timing|{e}|{rung}", Signer = heavy.Address, EffectiveFromHeight = effective, Record = body, Signature = "x", Payload = "x", Rung = rung,
+                            Judged = true, Epoch = Hash(50_000 + e), EpochCap = cap, KeptAt = 64L * e + rung, Undecided = false, RecordSeq = 0, Electors = epoch.Electors.Count,
+                        }));
                         if (docs.Count == docs.Capacity) { store.InsertBulk(docs); docs.Clear(); }
                     }
                 }
+                // Every elector's share of the undecided texts, for an older epoch.
+                foreach (var elector in epoch.Electors.Keys)
+                    for (var rung = 0; rung < EvidenceWatcher.MaxUndecidedTextsPerSigner; rung++)
+                    {
+                        docs.Add(BsonMapper.Global.ToDocument(new EvidenceWatcher.WatchedElection
+                        {
+                            Key = $"{elector}|undecided|{rung}", Signer = elector, EffectiveFromHeight = effective - 1, Record = body, Signature = "x", Payload = "x", Rung = rung,
+                            Judged = true, Epoch = Hash(60_000), KeptAt = rung, Undecided = true, RecordSeq = 0, Electors = epoch.Electors.Count,
+                        }));
+                        if (docs.Count == docs.Capacity) { store.InsertBulk(docs); docs.Clear(); }
+                    }
                 if (docs.Count > 0) store.InsertBulk(docs);
+                var undecided = epoch.Electors.Count * EvidenceWatcher.MaxUndecidedTextsPerSigner;
                 EvidenceWatcher.ForgetForTests();   // as after a restart: the store is counted again on the first text
-                Assert.Equal(rows, EvidenceWatcher.ElectionTextsHeldForTests());
+                Assert.Equal(rows + undecided, EvidenceWatcher.ElectionTextsHeldForTests());
 
                 var payload = CasterMembershipStore.CanonicalPayload(unsigned);
                 var signatures = signers.Select(v => new RecordSignature { SignerAddress = v.Address, Signature = SignatureService.CreateSignature(payload, v.Key, v.Pub) })
@@ -147,7 +165,9 @@ namespace VerifiedXCore.Tests
                         }
                         setup.Stop();
                         setupMs = setup.ElapsedMilliseconds;
-                        Assert.All(signers, v => Assert.Equal(1, DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection).Count(Query.EQ("Signer", v.Address))));
+                        Assert.Equal((rows, undecided), EvidenceWatcher.ElectionTextsCountedForTests());
+                        Assert.Equal(signers.Count, DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection)
+                            .Count(x => x.Epoch == ConsensusMessageFormatter.NormalizeHash(unsigned.EpochHash)));
                     }
                     var record = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(unsigned))!;
                     record.Signatures = signatures;
@@ -159,7 +179,7 @@ namespace VerifiedXCore.Tests
                     verdict = VreeElection.JudgeCarried(block);
                     clock.Stop();
                     Console.WriteLine($"[timing] JudgeCarried{(heldFirst ? " (every signer's lone text held)" : " (first text after a restart: the store counted from every row)")}: {epoch.Electors.Count} electors, {signers.Count} signatures, "
-                        + $"{rows} rows held{(realisticRows ? $" of {body.Length:N0} bytes" : "")}: {clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, verdict {verdict}"
+                        + $"{rows} decided and {undecided} undecided rows held{(casters > 0 ? $" of {body.Length:N0} bytes" : "")}: {clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, verdict {verdict}"
                         + (heldFirst ? $"; seeing the lone texts first took {setupMs} ms" : ""));
                     if (!heldFirst)
                     {
@@ -175,13 +195,15 @@ namespace VerifiedXCore.Tests
                         var nextVerdict = VreeElection.JudgeCarried(block);
                         clock.Stop();
                         Assert.Equal(VreeElection.CarriedVerdict.Valid, nextVerdict);
-                        Console.WriteLine($"[timing] JudgeCarried (the store's count held): {epoch.Electors.Count} electors, {signers.Count} signatures, {rows} rows held: "
+                        Console.WriteLine($"[timing] JudgeCarried (the store's count held): {epoch.Electors.Count} electors, {signers.Count} signatures, {rows} decided and {undecided} undecided rows held: "
                             + $"{clock.ElapsedMilliseconds} ms, {EvidenceWatcher.ElectionRowsReadForTests - before} rows read whole, verdict {nextVerdict}");
                     }
                 });
                 Assert.Equal(VreeElection.CarriedVerdict.Valid, verdict);
-                Assert.Equal(rows, EvidenceWatcher.ElectionTextsHeldForTests());
-                Assert.Equal(signers.Count, signers.Count(v => DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection).Exists(Query.EQ("Signer", v.Address))));
+                // The held texts went through the ratify path (each left its signer's undecided share); the decided ones stay full.
+                Assert.Equal((rows, heldFirst ? undecided - signers.Count : undecided), EvidenceWatcher.ElectionTextsCountedForTests());
+                var ratified = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection).Find(x => x.Ratified).Select(x => x.Signer).ToHashSet();
+                Assert.Superset(signers.Select(v => v.Address).ToHashSet(), ratified);
             }
             finally
             {
