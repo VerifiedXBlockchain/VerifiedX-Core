@@ -104,6 +104,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(expected, actual);
                 Assert.Equal(links, counts.Documents(KeyLinks));
                 Assert.Equal(2, counts.KeyPaymentQueries);
+                Assert.Equal(key + "|g", counts.LastKeyLinkEnd);
                 Assert.Equal(1, counts.DistinctScripts);
                 Assert.Equal(expected.Length, counts.Documents(BtcAttestStore.Payments));
                 Assert.Equal(0, counts.OpenReaders);

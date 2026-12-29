@@ -87,6 +87,14 @@ namespace VerifiedXCore.Tests
                 var coins = BtcAttestStore.FreeCoinsOf(uid);
                 Assert.Equal(50, coins.Count);
                 var requests = coins.Select(_ => Request(uid, 15_000, 10)).ToArray();
+                // A waiting row to this destination makes each reported payment
+                // work out the current shortfall, but is too large for it to settle.
+                var waiting = Request(uid, 2_000_000, 10);
+                if (booked)
+                {
+                    await ValidThenApply(Next(retry: false), waiting);
+                    Assert.Equal(VaultWithdrawalState.Waiting, Row(waiting, uid).State);
+                }
                 var old = OutputKey(801);
                 using (StateWriteContext.WritingAt(Tip))
                 {
@@ -104,7 +112,7 @@ namespace VerifiedXCore.Tests
                             {
                                 SmartContractUID = uid, ScriptHex = old, Outpoint = $"{90000 + i:x64}:0",
                                 Status = VaultCoinStatus.Unspent, ValueSats = 330, BacksNothing = true,
-                                CreatedInHeight = Checkpoint, CreditedAtVfxHeight = 1
+                                CreatedInHeight = Checkpoint - BtcDepositMaturity.MostRequired, CreditedAtVfxHeight = 1
                             }, null);
                         db.Commit();
                     }
@@ -131,8 +139,11 @@ namespace VerifiedXCore.Tests
                     return;
                 }
                 var payments = coins.Select(c => Spending(c, (Destination, 14_000L), (vault.Script, 5_000L))).ToArray();
+                var figures = BtcWithdrawals.OwnerFigureReads;
                 await MineAndReport(payments);
                 Check("payments");
+                Assert.True(BtcWithdrawals.OwnerFigureReads >= figures + payments.Length);
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(waiting, uid).State);
                 var bookings = requests.Select((request, i) =>
                 {
                     var txid = payments[i].GetHash().ToString();

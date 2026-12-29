@@ -12,6 +12,46 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Fact]
+        public async Task HeldAmountsAndLocks_RollBackTogetherWhenAValueCannotBeWritten()
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
+            const string uid = "one-coin";
+            var key = OutputKey(1);
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow
+            {
+                SmartContractUID = uid, ScriptHex = key, Generation = 1,
+                RetiredAtVfxHeight = 5, StrandedSinceVfxHeight = 7
+            });
+            var coin = new VaultCoinRow { SmartContractUID = uid, ScriptHex = key, Outpoint = "stored:0",
+                Status = VaultCoinStatus.Pinned, ValueSats = 1_600 };
+            var writes = 0;
+            DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(DbContext.DB_BtcAttest, DbContext.RSRV_DB_BTC_ATTEST, (method, name) =>
+            {
+                if (name == BtcAttestStore.HeldByKey && method == "Upsert" && ++writes == 2)
+                    throw new System.IO.IOException("Could not write the count by value.");
+            });
+            Assert.Throws<System.IO.IOException>(() => BtcAttestStore.SaveCoin(coin, null));
+            Assert.Null(BtcAttestStore.Coin(coin.Outpoint));
+            Assert.Equal(0, BtcVaultKeys.StrandedSats(uid));
+            BtcAttestStore.SaveCoin(coin, null);
+            var prior = (Globals.RetiredKeyHealthHeight, Globals.CoinBacksHeight, Globals.SweepAndStepAgreeHeight);
+            try
+            {
+                (Globals.RetiredKeyHealthHeight, Globals.CoinBacksHeight, Globals.SweepAndStepAgreeHeight) = (10, 40, 20);
+                using var scope = VaultFigureReads.Open();
+                Assert.Null(BtcVaultKeys.StrandedLockRefusal(uid, 30));
+                // Together the two coins pay for the first sweep. Neither alone does.
+                BtcAttestStore.SaveCoin(new VaultCoinRow { SmartContractUID = uid, Outpoint = "early:0",
+                    Status = VaultCoinStatus.Unspent, ValueSats = 1_600, BacksNothing = true }, null);
+                Assert.Equal(3_200, BtcVaultKeys.StrandedSats(uid));
+                Assert.NotNull(BtcVaultKeys.StrandedLockRefusal(uid, 30));
+                Assert.Null(BtcVaultKeys.StrandedLockRefusal(uid, 40));
+            }
+            finally { (Globals.RetiredKeyHealthHeight, Globals.CoinBacksHeight, Globals.SweepAndStepAgreeHeight) = prior; }
+        }
+
+        [Fact]
         public async Task HeldAmountsAndLocks_FollowCoinsAndTheFirstKey_AfterEveryWriteAndRestore()
         {
             await Start();
@@ -100,6 +140,11 @@ namespace VerifiedXCore.Tests
                 Check();
                 BtcAttestStore.RebuildHeldByKey();
                 Check();
+                var derived = BtcAttestStore.Db.GetCollection(BtcAttestStore.HeldByKey);
+                derived.DeleteAll();
+                BtcAttestStore.EnsureHeldByKey(BtcAttestStore.Db);
+                Check();
+                derived.DeleteAll();
                 using var counts = CountedAttestStore.Install();
                 Check();
                 VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
