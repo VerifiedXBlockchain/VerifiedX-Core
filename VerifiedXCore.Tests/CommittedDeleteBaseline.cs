@@ -42,7 +42,7 @@ namespace VerifiedXCore.Tests
             ["Services/SlashingEvidence.cs"] = 4,
             ["Services/SmartContractService.cs"] = 8,
             ["Services/StartupService.cs"] = 9,
-            ["Services/StateSnapshotService.cs"] = 9,
+            ["Services/StateSnapshotService.cs"] = 11,
             ["Services/StateTreiStatusService.cs"] = 1,
             ["Services/TransactionValidatorService.cs"] = 1,
             ["Services/ValidatorService.cs"] = 6,
