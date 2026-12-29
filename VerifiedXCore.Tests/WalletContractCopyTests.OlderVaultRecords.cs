@@ -161,6 +161,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3, Stored().Count());
         }
 
+        /// <summary>Nor do they stop what reads an owner's vaults, the balance scans or the start pass over V1 records: the others are read.</summary>
+        [Fact]
+        public async Task ARecordUnderAnotherKindOfId_KeepsNoneOfTheOthersFromBeingRead()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, "code");
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = new string('N', 5_000), IsPublished = true });
+            foreach (var records in new[] { DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), DbContext.DB_Assets.GetCollection(DbContext.RSRV_BITCOIN_TOKENS) })
+            {
+                records.Insert(new LiteDB.BsonDocument { ["SmartContractUID"] = "vbtc:1", ["OwnerAddress"] = _owner });
+                records.Insert(new LiteDB.BsonDocument { ["_id"] = "a text", ["SmartContractUID"] = "vbtc:2", ["OwnerAddress"] = _owner });
+            }
+
+            Assert.Equal(uid, Assert.Single(VBTCContractV2.GetContractsByOwner(_owner)).SmartContractUID);
+            var scanned = new List<string>();
+            await VerifiedXCore.Bitcoin.Services.VBTCService.ScanVBTCV2Balances(record => { scanned.Add(record.SmartContractUID); return Task.FromResult(0M); });
+            await VerifiedXCore.Bitcoin.Bitcoin.CheckTokenizedAddresses(record => { scanned.Add(record.SmartContractUID); return Task.CompletedTask; });
+            Assert.Equal(new[] { uid, uid }, scanned);
+
+            await StartupService.UpdateSCOwnership();
+            Assert.True(TokenizedBitcoin.IsBounded(TokenizedBitcoin.GetDb()!.FindById(1L)));
+            Assert.Equal(3, DbContext.DB_Assets.GetCollection(DbContext.RSRV_BITCOIN_TOKENS).Count());
+            Assert.Empty(WalletRecordPage.Ids(TokenizedBitcoin.GetDb()!, long.MaxValue, out var next));
+            Assert.Null(next);
+        }
+
+        /// <summary>Owners that do something the first time a record's owner is found among them.</summary>
+        private sealed class OwnersThen : HashSet<string>, IReadOnlySet<string>
+        {
+            private Action? _then;
+            public OwnersThen(string owner, Action then) : base(new[] { owner }) => _then = then;
+            bool IReadOnlySet<string>.Contains(string item)
+            {
+                var found = Contains(item);
+                if (found) Interlocked.Exchange(ref _then, null)?.Invoke();
+                return found;
+            }
+        }
+
+        /// <summary>A vault that goes to another owner while its record is looked up is not given as one of the owner before.</summary>
+        [Fact]
+        public void AVaultThatChangesHandsWhileItIsLookedUp_IsNotGivenAsTheFormerOwners()
+        {
+            var (sold, kept) = (NewUid(), NewUid());
+            foreach (var uid in new[] { sold, kept }) VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            var owners = new OwnersThen(_owner, () =>
+            {
+                var record = VBTCContractV2.GetContract(sold)!;
+                record.OwnerAddress = "xSomeoneElse";
+                VBTCContractV2.GetDb().Update(record);
+            });
+
+            Assert.Equal(kept, Assert.Single(VBTCContractV2.GetContractsOf(owners)).SmartContractUID);
+        }
+
         /// <summary>
         /// A restore from a slot an earlier build filled holds one of its records at a time and puts each back small, but for those under ids no
         /// contract on the chain can have, which stay out. A vault made here and not mined yet comes back with all it needs, and an owner longer
