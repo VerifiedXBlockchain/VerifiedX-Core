@@ -31,6 +31,12 @@ namespace VerifiedXCore.Models
         public int NoticeAttempts { get; set; }
 
         /// <summary>
+        /// Set on a download that waits for room in the node's asset storage: the shortest of its assets there was no room for, in
+        /// bytes. Its beacon is not asked again before the node has room for that.
+        /// </summary>
+        public long? RoomNeeded { get; set; }
+
+        /// <summary>
         /// How many passes an accepted download gets before it is parked: the sender of an NFT names the beacon its assets
         /// come from, so a download that never completes is not retried for ever.
         /// </summary>

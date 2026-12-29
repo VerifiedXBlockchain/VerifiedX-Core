@@ -471,8 +471,9 @@ namespace VerifiedXCore.Services
         /// saved with the time of the next one, so the wait between attempts grows and holds across restarts. A download
         /// still missing files after <see cref="AssetQueue.MaxDownloadAttempts"/> attempts, or one whose asset this node
         /// refuses (its kind or its length), is parked: it is not attempted again on its own until the owner asks for the
-        /// download again. One refused only for want of room is tried again every <see cref="NoRoomRetry"/>, without counting
-        /// an attempt: parked, it stayed parked after the room was freed.
+        /// download again. One refused only for want of room is looked at again every <see cref="NoRoomRetry"/>, without counting
+        /// an attempt: parked, it stayed parked after the room was freed. Its beacon is asked again only once the node has the
+        /// room it lacked (<see cref="AssetQueue.RoomNeeded"/>), so one that waits for long costs no beacon anything.
         /// </summary>
         internal static TimeSpan NoRoomRetry = TimeSpan.FromMinutes(30);
 
@@ -497,6 +498,13 @@ namespace VerifiedXCore.Services
                     if (aq.IsDownloaded)
                         continue;
 
+                    if (aq.RoomNeeded is long needed && !BeaconClient.HasRoomFor(aq.SmartContractUID, needed))
+                    {
+                        aq.NextAttempt = DateTime.UtcNow.Add(NoRoomRetry);
+                        aqDB.UpdateSafe(aq);
+                        continue;
+                    }
+
                     aq.Attempts += 1;
                     aq.LastAttempt = DateTime.UtcNow;
                     aq.NextAttempt = DateTime.UtcNow.AddSeconds(AssetQueue.GetNextAttemptInterval(aq.Attempts));
@@ -504,7 +512,7 @@ namespace VerifiedXCore.Services
                     aqDB.UpdateSafe(aq);
                     var refused = false;
                     var skipped = new HashSet<string>(StringComparer.Ordinal);
-                    var noRoom = new HashSet<string>(StringComparer.Ordinal);
+                    var noRoom = new Dictionary<string, long>(StringComparer.Ordinal);
                     //attempt to get file again. call out to beacon
                     var assetList = AssetNames(aq.MediaListJson);
                     var missingBefore = (assetList ?? new List<string>()).Count(a => !System.IO.File.Exists(NFTAssetFileUtility.NFTAssetPath(a, aq.SmartContractUID)));
@@ -537,7 +545,7 @@ namespace VerifiedXCore.Services
                                 P2PClient.NoteBeaconFailed(beacon.IPAddress);
                             if (rsp.Refused)
                             {
-                                if (rsp.NoRoom) noRoom.Add(asset);
+                                if (rsp.NoRoom) noRoom[asset] = rsp.RoomNeeded;
                                 else refused = true;
                                 SCLogUtility.Log($"Asset download of {aq.SmartContractUID} parked: {asset} was refused ({rsp.Description}).", "ClientCallService.DownloadAcceptedAssetsAsync()");
                             }
@@ -578,11 +586,12 @@ namespace VerifiedXCore.Services
                         aq.NextAttempt = DateTime.UtcNow;
                         DownloadTurn.Restore(aq, downloadPrior);
                     }
-                    else if (!refused && missing.Count > 0 && missing.All(noRoom.Contains))
+                    else if (!refused && missing.Count > 0 && missing.All(noRoom.ContainsKey))
                     {
                         // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
                         aq.NextAttempt = DateTime.UtcNow.Add(NoRoomRetry);
+                        aq.RoomNeeded = missing.Min(a => noRoom[a]);
                         SCLogUtility.Log($"Asset download of {aq.SmartContractUID} waits for room in the node's asset storage; tried again at {aq.NextAttempt:u}.", "ClientCallService.DownloadAcceptedAssetsAsync()");
                     }
                     else if (refused)
