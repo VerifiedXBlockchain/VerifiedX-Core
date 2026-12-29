@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore;
 using VerifiedXCore.Data;
@@ -48,16 +49,31 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(DbContext.RSRV_DB_VBTC)]
         [InlineData(DbContext.RSRV_DB_SNAPSHOT)]
-        public void AnInvalidFreeListNamesTheStoreAndPreservesItsFiles(string file)
+        public async Task AnInvalidFreeListNamesTheStoreAndPreservesItsFiles(string file)
         {
             var path = Path.Combine(_tempRoot, file);
             Assert.Null(DbContext.FreePageWarning(path, -1));
             Assert.Null(DbContext.FreePageWarning(path, 1));
-            var warning = DbContext.FreePageWarning(path, 0);
+            using (var db = new LiteDatabase(path))
+                db.GetCollection("kept").Insert(new BsonDocument { ["_id"] = 1, ["note"] = "first" });
+
+            // Use a healthy file. Substitute only the number reported by the
+            // startup query, leaving the actual page list untouched.
+            using (var opened = new LiteDatabase(DbContext.OpenEngine(path, reportedHeadForTests: 0)))
+                Assert.Equal("first", opened.GetCollection("kept").FindById(1)["note"].AsString);
+
+            var log = Path.Combine(_tempRoot, Globals.IsTestNet ? "RBXTest" : "RBX",
+                Globals.IsTestNet ? "DatabasesTestNet" : "Databases", "errorlog.txt");
+            // The error logger queues the append before returning.
+            await Utilities.LogFile.AppendAsync(log, Environment.NewLine, source: null);
+            var warning = Assert.Single(File.ReadLines(log).Where(line => line.Contains("DbContext.OpenEngine()")));
             Assert.Contains(file, warning);
             Assert.DoesNotContain(_tempRoot, warning);
             Assert.Contains("Do not delete", warning);
             Assert.Contains("recovery", warning);
+            Assert.True(File.Exists(path));
+            using var reopened = new LiteDatabase(path);
+            Assert.Equal("first", reopened.GetCollection("kept").FindById(1)["note"].AsString);
         }
 
         [Fact]

@@ -240,7 +240,7 @@ namespace VerifiedXCore.Data
             ? $"The free page list in {Path.GetFileName(file)} points to the header. Stop the node and keep the database, its log and all backups. Do not delete the files. Contact support for recovery before restarting."
             : null;
 
-        private static LiteEngine OpenEngine(string file)
+        internal static LiteEngine OpenEngine(string file, int? reportedHeadForTests = null)
         {
             var engine = new LiteEngine(new EngineSettings { Filename = file });
             try
@@ -248,7 +248,7 @@ namespace VerifiedXCore.Data
                 using var info = engine.Query("$database", new LiteDB.Query());
                 if (!info.Read() || !info.Current["freeEmptyPageID"].IsInt32)
                     throw new InvalidDataException("The store did not report its first free page.");
-                if (FreePageWarning(file, info.Current["freeEmptyPageID"].AsInt32) is { } warning)
+                if (FreePageWarning(file, reportedHeadForTests ?? info.Current["freeEmptyPageID"].AsInt32) is { } warning)
                     ErrorLogUtility.LogError(warning, "DbContext.OpenEngine()");
             }
             catch (Exception ex)
