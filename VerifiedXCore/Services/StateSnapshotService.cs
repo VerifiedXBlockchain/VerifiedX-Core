@@ -181,14 +181,14 @@ namespace VerifiedXCore.Services
 
         // Serialize the reset with publishing a slot. A copy already under way also
         // loses its generation, even if the snapshot store refuses the very first write.
-        private static readonly object _slotReset = new();
+        internal static readonly object SlotReset = new();
         // Reopening the same files in this process must not forget a mark the account
         // store could not accept. A different data directory has its own snapshots.
         private static (string? Root, bool TestNet)? _unwrittenReset;
 
         internal static void RetakeAfterMissedChange()
         {
-            lock (_slotReset)
+            lock (SlotReset)
             {
                 try { ResetSlots(); }
                 catch (Exception ex)
@@ -214,9 +214,26 @@ namespace VerifiedXCore.Services
             db.Checkpoint(); // persist the invalidations before clearing the separate account-store mark
         }
 
+        // The rebuild may replace even an unreadable status. If the reset field itself
+        // cannot be read, discard the copies before replacing it, or carry the stop.
+        internal static bool? ResetForRebuild()
+        {
+            try { return StateTreiStatusService.PendingSnapshotReset(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not read the snapshot reset requirement before rebuilding: {ex.Message}", nameof(ResetForRebuild));
+                try { ResetSlots(); return null; }
+                catch (Exception reset)
+                {
+                    ErrorLogUtility.LogError($"Could not invalidate snapshots before rebuilding: {reset.Message}", nameof(ResetForRebuild));
+                    return true;
+                }
+            }
+        }
+
         private static bool SlotsAvailable(out int generation)
         {
-            lock (_slotReset)
+            lock (SlotReset)
             {
                 generation = Volatile.Read(ref _stateGeneration);
                 try
@@ -257,6 +274,10 @@ namespace VerifiedXCore.Services
             }
             return slots.OrderBy(x => x.SlotId).ToList();
         }
+
+        // For startup probation only. A recorded copy is reason to keep a failure
+        // even when the account status cannot be queried. It grants no use of the slot.
+        internal static bool HasRecordedSlot() => ReadSlots().Any(IsUsable);
 
         public static bool HasValidSlot() => GetSlots().Any(IsUsable);
 
@@ -923,7 +944,7 @@ namespace VerifiedXCore.Services
 
         private static void FinishSlot(SnapshotManifest slot, long height, string? hash, int generation, long rebuildsBefore)
         {
-            lock (_slotReset)
+            lock (SlotReset)
             {
                 if (generation != Volatile.Read(ref _stateGeneration)) return;
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, hash);

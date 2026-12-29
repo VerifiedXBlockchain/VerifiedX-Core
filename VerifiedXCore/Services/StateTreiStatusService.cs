@@ -267,6 +267,23 @@ namespace VerifiedXCore.Services
                 var (held, unread) = (Held(db), false);
                 var status = held != null ? held.Status : Stored(db, out unread);
                 unread = held?.Unread ?? unread;
+                if (unread)
+                {
+                    // A reset alone must never replace an unreadable record with a
+                    // synthetic failure, or merge a just-cleared stop back into it.
+                    using var own = NodeStateFaultException.ReadingOwnRecord();
+                    var records = db.GetCollection(COLLECTION_NAME);
+                    var stored = records.FindById(1);
+                    if (stored != null)
+                    {
+                        if (required) stored[nameof(StateTreiStatus.SnapshotResetRequired)] = true;
+                        else stored.Remove(nameof(StateTreiStatus.SnapshotResetRequired));
+                        if (!records.Update(stored)) throw new IOException("The state status could not be updated.");
+                        db.Checkpoint();
+                        if (held == null) return;
+                    }
+                    unread = held != null;
+                }
                 // Fresh sync permits copies before the first status record exists. A
                 // failed read, unlike a confirmed absence, gives no such assurance.
                 status ??= new StateTreiStatus
@@ -343,6 +360,7 @@ namespace VerifiedXCore.Services
         {
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return;
+            lock (StateSnapshotService.SlotReset) // the same order as a retry while picking a slot
             lock (_marking)
             {
                 var col = db.GetCollection<StateTreiStatus>(COLLECTION_NAME);
@@ -355,7 +373,7 @@ namespace VerifiedXCore.Services
                     LastFailureReason = "A state rebuild started and did not complete.",
                     RestoreDestroyed = CannotBeRead() ? true : GetStatus()?.RestoreDestroyed,
                     RebuildInProgress = true,
-                    SnapshotResetRequired = PendingSnapshotReset(),
+                    SnapshotResetRequired = StateSnapshotService.ResetForRebuild(),
                 };
                 ReplaceRecord(db, col, status);
                 Written(db, status); // a rebuild starts a new record: the marks held in this process go with the old one

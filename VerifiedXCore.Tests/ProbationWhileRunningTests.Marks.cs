@@ -321,6 +321,46 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task AStartupStatusQueryFailureKeepsTheImproperShutdownForTheNextStart()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            await StateSnapshotService.UpdateCycleAsync(Globals.LastBlock.Height, Globals.LastBlock.Hash);
+            Assert.True(StateSnapshotService.HasValidSlot());
+            var (resyncing, readAgain) = (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs);
+            bool readable = false;
+            try
+            {
+                StateTreiStatusService.ReadAgainMs = 5;
+                DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+                {
+                    if (!readable && method == "Query" && name == "state_trei_status")
+                        throw new IOException("The status table cannot be read during startup.");
+                });
+                StartAgain();
+                StateData.NoteStateAppliedThrough(-1);
+                StartupService.SetLastBlock();
+                StateTreiStatusService.SetFailed("Improper shutdown");
+                Globals.IsResyncing = true;
+                await StartupService.DownloadBlocksOnStart();
+                readable = true;
+                Assert.True(StateTreiStatusService.WriteBeforeStop());
+                Globals.IsResyncing = resyncing;
+                await TakeBlocks(BlockValidatorService.STATE_PROBATION_BLOCKS + 1);
+                Assert.True(StateTreiStatusService.NeedsRepair());
+                Assert.False(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                readable = true;
+                (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs) = (resyncing, readAgain);
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
         /// <summary>The operator's own restore replaces a record that cannot be read, with the state.</summary>
         [Fact]
         public async Task ARestoreTheOperatorAskedFor_ReplacesARecordThatCannotBeRead()

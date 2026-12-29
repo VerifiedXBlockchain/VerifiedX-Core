@@ -1459,7 +1459,7 @@ namespace VerifiedXCore.Services
                         // It may say the state is good, or hold a mark that leaves the choice to the operator: nothing is restored.
                         ConsoleWriterService.Output("[STARTUP] ERROR: This node's record of its state cannot be read. Nothing is restored, and its state counts as one that misses writes until the record reads or the state is rebuilt ('rebuildstate').");
                         ErrorLogUtility.LogError("[STARTUP] The record of the state cannot be read; not restored automatically.", "StartupService.DownloadBlocksOnStart");
-                        if (StateSnapshotService.HasValidSlot()) StateTreiStatusService.KeepFailureForTheNextStart();
+                        if (StateSnapshotService.HasRecordedSlot()) StateTreiStatusService.KeepFailureForTheNextStart();
                     }
                     else if (treiStatus?.SlashDigestOutvoted is { } outvoted)
                     {

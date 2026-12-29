@@ -230,6 +230,62 @@ namespace VerifiedXCore.Tests
             Assert.True(saved.SnapshotResetRequired);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARebuildCanReplaceAStatusWhoseQueryFailsWithoutRevivingOldCopies(bool cannotInvalidate)
+        {
+            for (long h = 1; h <= 50; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(50);
+            await StateSnapshotService.UpdateCycleAsync(40, "hash-40");
+            Assert.True(StateSnapshotService.HasValidSlot());
+            StateTreiStatusService.SetSnapshotReset(true);
+            bool readable = false;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+            {
+                if (!readable && method == "Query" && name == "state_trei_status")
+                    throw new IOException("The status table cannot be read before the rebuild.");
+            });
+            if (cannotInvalidate)
+            {
+                DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+                {
+                    if (!readable && method == "Upsert" && name == DbContext.RSRV_SNAPSHOT_MANIFEST)
+                        throw new IOException("The snapshot table cannot be marked before the rebuild.");
+                });
+            }
+            StateTreiStatusService.SetRebuildStarted();
+            readable = true;
+            var status = StateTreiStatusService.GetStatus()!;
+            Assert.True(status.RebuildInProgress);
+            Assert.Equal(cannotInvalidate ? true : (bool?)null, status.SnapshotResetRequired);
+            Assert.Null(StateSnapshotService.PickSlotForRestore(50));
+            Assert.DoesNotContain(SnapshotManifest.GetManifest()!.FindAll(), slot => slot.Status == SnapshotSlotStatus.Valid);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void RetryingTheResetKeepsTheStoredSyncRecord(bool required)
+        {
+            StateTreiStatusService.SetSynced(51);
+            if (!required) StateTreiStatusService.SetSnapshotReset(true);
+            var prior = StateTreiStatusService.GetStatus()!;
+            var reads = 0;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+            {
+                if (method == "Query" && name == "state_trei_status" && ++reads == 1)
+                    throw new IOException("The first status query failed.");
+            });
+            StateTreiStatusService.SetSnapshotReset(required);
+            Assert.True(reads > 1);
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            var saved = StateTreiStatusService.GetStatus()!;
+            Assert.Equal((prior.IsSynced, prior.LastSyncedHeight, prior.LastSyncTime), (saved.IsSynced, saved.LastSyncedHeight, saved.LastSyncTime));
+            Assert.Equal(required ? true : (bool?)null, saved.SnapshotResetRequired);
+        }
+
         [Fact]
         public void AnEmptyTableIsCheckedAtBothEndsOfEachIndex()
         {
