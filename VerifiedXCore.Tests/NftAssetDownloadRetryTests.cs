@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -35,6 +36,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorMaxAsset = BeaconClient.MaxAssetBytes;
         private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
         private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
+        private readonly Func<string, long> _priorFreeDisk = AssetStorage.FreeDiskBytes;
         private readonly Func<string, string, string, Task<bool>> _priorReady = ClientCallService.BeaconFileReady;
         private readonly Beacon _beacon = new();
         private readonly List<string> _contracts = new();
@@ -87,6 +89,7 @@ namespace VerifiedXCore.Tests
             BeaconClient.MaxAssetBytes = _priorMaxAsset;
             BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
             BeaconClient.MinFreeDiskBytes = _priorMinFree;
+            AssetStorage.FreeDiskBytes = _priorFreeDisk;
             AssetStorage.ForgetCount();
             Globals.CustomPath = _priorCustomPath;
             // Finishing a download tells the beacon it was taken, which remembers the beacon the test made up.
@@ -285,6 +288,36 @@ namespace VerifiedXCore.Tests
             Assert.All(waiting, w => Assert.Equal(length, new FileInfo(NFTAssetFileUtility.CreateNFTAssetPath("art.png", w.Contract)).Length));
             Assert.All(waiting, w => Assert.True(Row(w.Id).IsDownloaded));
             Assert.Equal(requestsOnce + waiting.Length, _beacon.Requests);
+        }
+
+        /// <summary>
+        /// The disk's free space is the bound, and falls as the file is written, by some more than its bytes where the file system takes room ahead of
+        /// them. A file whose length the beacon does not announce arrives where it fits. Where it does not, its beacon is asked a few times at
+        /// the most and then no more, and it arrives once the disk has room for it.
+        /// </summary>
+        [Theory]
+        [InlineData(30, 0)]
+        [InlineData(100, 0)]
+        [InlineData(100, 3)]
+        public async Task ADownloadBoundedByTheFreeDisk_ArrivesWhereItFits_AndElseStopsAskingUntilItDoes(int lengthMiB, int aheadMiB)
+        {
+            (_beacon.Length, _beacon.Announced) = (lengthMiB * MiB, false);
+            var (id, contract) = Accepted();
+            var path = NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract);
+            var disk = 40L * MiB;
+            AssetStorage.FreeDiskBytes = _ => disk - Directory.GetFiles(Path.GetDirectoryName(path)!).Sum(f => new FileInfo(f).Length + aheadMiB * MiB);
+
+            for (var pass = 0; pass < 8; pass++) await PassWhenDue();
+            var asked = _beacon.Requests;
+            for (var pass = 0; pass < 4; pass++) await PassWhenDue();
+            Assert.Equal(asked, _beacon.Requests);
+            Assert.Equal(lengthMiB < 40, Row(id).IsDownloaded);
+            Assert.InRange(asked, 1, 1 + aheadMiB);
+
+            disk = 110L * MiB;
+            await PassWhenDue();
+            Assert.True(Row(id).IsDownloaded);
+            Assert.Equal(lengthMiB * MiB, new FileInfo(path).Length);
         }
 
         /// <summary>A download of two assets gets the shorter one once there is room for that, and then waits for the room the longer one needs.</summary>

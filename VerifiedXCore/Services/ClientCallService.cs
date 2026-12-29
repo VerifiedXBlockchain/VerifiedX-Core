@@ -591,7 +591,8 @@ namespace VerifiedXCore.Services
                         // No room to keep it: taken once room is freed, so tried again later; this pass is not counted.
                         aq.Attempts = Math.Max(0, aq.Attempts - 1);
                         aq.NextAttempt = DateTime.UtcNow.Add(NoRoomRetry);
-                        aq.RoomNeeded = missing.Min(a => noRoom[a]);
+                        var lacked = missing.Min(a => noRoom[a]);
+                        aq.RoomNeeded = aq.RoomNeeded is long before && missing.Count == missingBefore ? Math.Max(lacked, before + AssetQueue.MoreRoomEachTime) : lacked;
                         SCLogUtility.Log($"Asset download of {aq.SmartContractUID} waits for room in the node's asset storage; tried again at {aq.NextAttempt:u}.", "ClientCallService.DownloadAcceptedAssetsAsync()");
                     }
                     else if (refused)

@@ -512,6 +512,7 @@ namespace VerifiedXCore.Beacon
                         {
                             created = true;
                             await fileStream.WriteAsync(head.AsMemory(0, read), deadline.Token);
+                            storage.Wrote(read);
                             // Counted as it is written, whatever length was announced: reading stops at the first byte
                             // past the bound, what was written is deleted below, and the asset is refused.
                             long written = read;
@@ -525,6 +526,7 @@ namespace VerifiedXCore.Beacon
                                 if (!storage.Cover(written))
                                     return NoRoom(written);
                                 await fileStream.WriteAsync(buffer.AsMemory(0, n), deadline.Token);
+                                storage.Wrote(written);
                             }
                         }
                         File.Move(partial, saveArea, overwrite: true);
@@ -533,7 +535,11 @@ namespace VerifiedXCore.Beacon
                     }
                     finally
                     {
-                        if (created) File.Delete(partial);
+                        if (created)
+                        {
+                            storage.Wrote(0);
+                            File.Delete(partial);
+                        }
                     }
 
                     Console.WriteLine("File downloaded successfully!");
