@@ -302,7 +302,7 @@ namespace VerifiedXCore.Data
             }
             if (_height < Globals.VaultMinimumPositionHeight || !Watched(uid)) return null;
             if (!owner && holder.StartsWith("xRBX"))
-                balance -= ReserveTransactions.GetPendingVBTCTransferTotal(holder, uid);
+                balance -= TransfersOnTheirWay(holder).Where(x => x.Uid == uid).Sum(x => x.Amount);
             return BtcVaultLedger.WatchedPositionRefusal(uid, vault.Owner, holder, balance, amount, transfer);
         }
 
@@ -460,7 +460,7 @@ namespace VerifiedXCore.Data
         private sealed record TokenState(Models.SmartContracts.TokenDetails Details, HashSet<string>? Banned);
         private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HashSet<string> Used, int Purchases, List<string> Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, string> _codes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string?> _codes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<(string Hash, string? Uid, decimal Amount)>> _onTheirWay = new(StringComparer.Ordinal);
 
         /// <summary>The reserve's vBTC transfers that have not settled, read once a proposal however many more of its transfers wait.</summary>
@@ -478,8 +478,8 @@ namespace VerifiedXCore.Data
         private string? StoredCodeRefusal(Transaction tx, CandidateFacts facts)
         {
             if (facts.RuleCall is not (var function, { Length: > 0 } uid)) return null;
-            if (!_codes.TryGetValue(uid, out var code)) _codes[uid] = code = LedgerIntegrityRules.StoredCodeDigest(uid);
-            if (code.Length == 0) return null;
+            if (!_codes.TryGetValue(uid, out var code)) _codes[uid] = code = LedgerIntegrityRules.StoredCode(uid);
+            if (code == null) return null; // no such contract: its function's own rule tells
             return LedgerIntegrityRules.KnownEvolutionRefusal(tx, function, code, _height)
                 ?? (VerifiedXCore.Trillium.ContractAdmissionReads.CarriedUnitsOf(tx.Hash, _height) is { } carried
                     ? LedgerIntegrityRules.KnownReadRefusal(tx, function, uid, code, carried, _height) : null);

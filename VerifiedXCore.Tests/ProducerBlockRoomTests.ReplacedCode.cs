@@ -127,9 +127,35 @@ namespace VerifiedXCore.Tests
             var token = TokenUid(900);
             Token(token);
             list.Add(Transfer(Holder(token), token, AKey().Address, Now));
+            foreach (var type in new[] { TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST })
+                list.Add(OnAVault(type));
             list.Add(Pay(Funded(), 0));
             list.Add(Recover(AReserve()));
             return list;
+        }
+
+        /// <summary>A holder's transfer, bridge lock or withdrawal request on a vault of its own that the chain does not watch.</summary>
+        private static Transaction OnAVault(TransactionType type)
+        {
+            var (holder, uid) = (Funded(), NewContractUid());
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, OwnerAddress = AKey().Address, ContractData = VbtcTestContracts.VbtcV2ContractData,
+                SCStateTreiTokenizationTXes = new() { new() { FromAddress = "+", ToAddress = holder.Address, Amount = 0.002M } },
+            });
+            var to = type == TransactionType.VBTC_V2_TRANSFER ? AKey().Address : holder.Address;
+            return Sign(new Transaction
+            {
+                FromAddress = holder.Address, ToAddress = to, Amount = 0.0M, Nonce = 0, TransactionType = type,
+                Data = type switch
+                {
+                    TransactionType.VBTC_V2_TRANSFER => JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = holder.Address, ToAddress = to, Amount = 0.001M }),
+                    TransactionType.VBTC_V2_BRIDGE_LOCK => JsonConvert.SerializeObject(new { Function = "VBTCBridgeLock()", ContractUID = uid, LockId = Guid.NewGuid().ToString("N"),
+                        Amount = 0.001M, AmountSats = 100_000L, EvmDestination = "0x" + new string('1', 40) }),
+                    _ => JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = uid, BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                        Amount = 0.001M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
+                },
+            }, holder);
         }
 
         /// <summary>The node restarted: what it kept in memory of the code and of the transactions is gone.</summary>
@@ -166,7 +192,9 @@ namespace VerifiedXCore.Tests
         [InlineData("Evolve()", 15, false)]
         [InlineData("Evolve()", 60, false)]
         [InlineData("Evolve()", 60, true)]
+        [InlineData("Devolve()", 15, false)]
         [InlineData("Devolve()", 60, false)]
+        [InlineData("ChangeEvolveStateSpecific()", 15, false)]
         [InlineData("ChangeEvolveStateSpecific()", 60, false)]
         public async Task EvolutionsOfContractsThatNoLongerEvolve_TakeNoOthersPlace(string function, int waiting, bool restarted)
         {
@@ -238,6 +266,50 @@ namespace VerifiedXCore.Tests
                 Globals.EvolveRulesHeight = 1;
                 Replace(uid, CodeOf(uid, minter, evolving: true, "again"));
                 Assert.All(calls, tx => Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(tx)));
+            }
+            finally { RestoreReplaced(); }
+        }
+
+        /// <summary>
+        /// The owner's Update() was judged here as any transaction is, or it stored no code at all: the evolutions that waited leave the pool with
+        /// no read of any code, not even one, and the full check gives the same reason.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AfterAnUpdateThisNodeJudged_TheEvolutionsItMadeInvalidLeaveUnread(bool empty)
+        {
+            try
+            {
+                await StartWithCodeRules();
+                var (minter, owner) = (Funded(), Funded());
+                var uid = NewContractUid();
+                Store(uid, CodeOf(uid, minter, evolving: true), minter, owner);
+                var calls = EvolutionCalls.Select((f, i) => ContractCall(f, uid, CodeOf(uid, minter, evolving: true, "evolved " + i), minter, owner)).ToList();
+                foreach (var tx in calls)
+                {
+                    var (ok, why) = await TransactionValidatorService.VerifyTX(tx);
+                    Assert.True(ok, why);
+                }
+                var plain = empty ? "" : CodeOf(uid, minter, evolving: false);
+                if (!empty)
+                {
+                    var (taken, why) = await TransactionValidatorService.VerifyTX(ContractCall("Update()", uid, plain, owner, owner));
+                    Assert.True(taken, why);
+                }
+                Replace(uid, plain);
+
+                var runs = CountRuns();
+                var reasons = calls.Select(tx => new ProposalPrecheck(Tip + 1).DeadReason(tx)).ToList();
+                Assert.Empty(runs);
+                foreach (var (tx, reason) in calls.Zip(reasons))
+                {
+                    var (valid, why) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1);
+                    Assert.False(valid);
+                    Assert.Equal(why, reason);
+                }
+                // A contract that is not there: its own rule tells, not this one.
+                Assert.NotEqual(reasons[0], new ProposalPrecheck(Tip + 1).DeadReason(ContractCall("Evolve()", NewContractUid(), CodeOf(uid, minter, evolving: true), minter, owner)));
             }
             finally { RestoreReplaced(); }
         }
@@ -517,7 +589,7 @@ namespace VerifiedXCore.Tests
                             {
                                 if (!known) LedgerIntegrityRules.ForgetStoredFeatureReads(); // nothing read of any code
                                 var quick = new ProposalPrecheck(Tip + 1).DeadReason(tx);
-                                if (!known) Assert.Null(quick);
+                                if (!known) Assert.Equal(sort == "none" && EvolutionCalls.Contains(function), quick != null); // no code to read, so no read is needed
                                 if (known && EvolutionCalls.Contains(function) && sort is "plain" or "longer") Assert.NotNull(quick);
                                 var (valid, reason) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1);
                                 var fits = UnitsAlone(tx) <= Globals.MaxBlockContractReadWork / 10 * 9;

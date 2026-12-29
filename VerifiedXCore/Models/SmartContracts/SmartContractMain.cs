@@ -1307,9 +1307,13 @@ namespace VerifiedXCore.Models.SmartContracts
         }
 
         /// <summary>Keeps what the contract-body rule read of a carried body, or why its code cannot be read, for <see cref="ReadCarriedInMemory"/>.</summary>
-        internal static void KeepCarried(string scText, SmartContractMain? read, string? why) =>
-            VerifiedXCore.Trillium.ContractReadWork.KeepCarried(VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(scText),
+        internal static void KeepCarried(string scText, SmartContractMain? read, string? why)
+        {
+            var digest = VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(scText);
+            VerifiedXCore.Trillium.ContractReadWork.KeepCarried(digest,
                 new(read, why == null ? null : Short(why), VerifiedXCore.Services.ContractClock.BlockTime, VerifiedXCore.Services.ContractClock.HeightNow()));
+            if (why == null) VerifiedXCore.Services.LedgerIntegrityRules.NoteCarriedRead(digest, read);
+        }
 
         /// <summary>Why a budgeted read of a body failed in the block being judged, other than by a limit, the units it counted and whether the code was handed the chain height.</summary>
         private sealed record FailedInBlock(string Why, VerifiedXCore.Trillium.ContractReadUnits Units, bool HeightHanded);

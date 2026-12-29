@@ -173,7 +173,12 @@ namespace VerifiedXCore.Tests
             Assert.Null(new ProposalPrecheck(_height + 1).DeadReason(Second()));
             await Mine(0, SendVbtc(_recipient.Address, 1.0M, 30));
             Assert.Contains("already pending", await Refusal(Second()));
-            Assert.NotNull(new ProposalPrecheck(_height + 1).DeadReason(Second()));
+            // However many wait, the transfers on their way are read once a proposal.
+            var (db, counted) = CountedStore.InPlaceOf(DbContext.DB_Reserve, DbContext.RSRV_DB_RESERVE);
+            DbContext.DB_Reserve = db;
+            var quick = new ProposalPrecheck(_height + 1);
+            for (var i = 0; i < 5; i++) Assert.NotNull(quick.DeadReason(Second()));
+            Assert.Single(counted.Plans, p => p.StartsWith(DbContext.RSRV_RESERVE_TRANSACTIONS + ":", StringComparison.Ordinal));
             await Mine(31);
             Assert.Null(new ProposalPrecheck(_height + 1).DeadReason(Second()));
         }

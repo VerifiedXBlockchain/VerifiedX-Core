@@ -1099,6 +1099,7 @@ namespace VerifiedXCore.Services
         {
             _storedFeatureReads.Clear();
             _storedReads.Clear();
+            _carriedEvolving.Clear();
             SmartContractMain.ForgetRefusedReads();
             _bodyFacts.Clear();
         }
@@ -1158,7 +1159,7 @@ namespace VerifiedXCore.Services
                 CountStoredRead(units, onceKey, ((KeptRoyalty?)null, false), ofTheCode: !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)); // the work a failed read spent counts too
                 return (null, false);
             }
-            var answer = (ComparedRoyalty(RoyaltyIn(decompiled)), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+            var answer = (ComparedRoyalty(RoyaltyIn(decompiled)), Evolves(decompiled));
             CountStoredRead(units, onceKey, answer);
 
             var readAt = ContractClock.HeightHandedSince(mark);
@@ -1182,28 +1183,54 @@ namespace VerifiedXCore.Services
         /// <summary>The key a block keeps the features of a stored body under (<see cref="CountStoredRead"/>).</summary>
         private static string FeaturesKey(string bodyDigest) => "features|" + bodyDigest;
 
-        /// <summary>The digest of the code stored for the contract <paramref name="uid"/>; empty when there is no such contract, or no code.</summary>
-        internal static string StoredCodeDigest(string? uid) =>
-            !string.IsNullOrEmpty(uid) && SmartContractStateTrei.GetSmartContractHeader(uid) is { ContractData: { Length: > 0 } code } ? BodyDigest(code) : "";
+        /// <summary>
+        /// Whether a body some transaction carried has the Evolving feature, by its digest: an owner's Update() was read before it was mined, so
+        /// this node can tell of the code it stored without reading it again (<see cref="KnownEvolving"/>).
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, bool> _carriedEvolving = new(16_384, StringComparer.Ordinal);
+
+        internal static void NoteCarriedRead(string digest, SmartContractMain? read) => _carriedEvolving.Set(digest, Evolves(read));
+
+        private static bool Evolves(SmartContractMain? read) => read?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true;
+
+        /// <summary>The digest of the code stored for the contract <paramref name="uid"/>, empty when it has none; null when there is no such contract.</summary>
+        internal static string? StoredCode(string? uid) =>
+            string.IsNullOrEmpty(uid) || SmartContractStateTrei.GetSmartContractHeader(uid) is not { } contract ? null
+            : contract.ContractData is { Length: > 0 } code ? BodyDigest(code) : "";
+
+        /// <summary><see cref="StoredCode"/>, empty also when there is no such contract.</summary>
+        internal static string StoredCodeDigest(string? uid) => StoredCode(uid) ?? "";
+
+        /// <summary>Whether this node knows of the code with this digest that every read of it is alike whenever it runs.</summary>
+        private static bool AlwaysReadsAlike(string digest) =>
+            _bodyFacts.TryGet(digest, out var facts) && facts.Fault == null
+            && (facts.NeverRuns || (facts.NotTimelessWithConversions == null && !facts.TakesHeight));
+
+        /// <summary>
+        /// Whether the code with this digest has the Evolving feature, by an earlier read of it, stored or carried (no code has none); null
+        /// where this node has read neither, or the code can answer otherwise later.
+        /// </summary>
+        private static bool? KnownEvolving(string digest) =>
+            digest.Length == 0 ? false
+            : KnownRead(digest, FeaturesKey(digest))?.Answer is ValueTuple<KeptRoyalty?, bool> stored ? stored.Item2
+            : AlwaysReadsAlike(digest) && _carriedEvolving.TryGet(digest, out var carried) ? carried : null;
 
         /// <summary>
         /// The last counted read, kept under <paramref name="key"/>, of the code with this digest, where every read of it is alike whenever
         /// it runs; null where this node has read neither the code nor its text, or the code can answer otherwise later.
         /// </summary>
         private static (VerifiedXCore.Trillium.ContractReadUnits Units, object? Answer)? KnownRead(string digest, string key) =>
-            _bodyFacts.TryGet(digest, out var facts) && facts.Fault == null
-            && (facts.NeverRuns || (facts.NotTimelessWithConversions == null && !facts.TakesHeight))
-            && _storedReads.TryGet(key, out var read) ? read : null;
+            AlwaysReadsAlike(digest) && _storedReads.TryGet(key, out var read) ? read : null;
 
         /// <summary>
         /// For a producer's look that reads no code: why <see cref="EvolutionNeedsAnEvolvingContract"/> refuses <paramref name="tx"/>, whose
-        /// payload names <paramref name="function"/> and a contract with the stored code <paramref name="digest"/>, when an earlier read of that
-        /// code found no Evolving feature; else null, and the full check tells.
+        /// payload names <paramref name="function"/> and a contract with the stored code <paramref name="digest"/> (<see cref="StoredCode"/>), when
+        /// that code is known to have no Evolving feature; else null, and the full check tells.
         /// </summary>
         internal static string? KnownEvolutionRefusal(Transaction tx, string? function, string digest, long height) =>
             height >= Globals.EvolveRulesHeight && function != null && EvolutionFunctions.Contains(function)
             && ContractFunctionTypes.Contains(tx.TransactionType) && JudgedRewriteType(tx, height)
-            && KnownRead(digest, FeaturesKey(digest))?.Answer is ValueTuple<KeptRoyalty?, bool> { Item2: false } ? NotEvolvingMessage : null;
+            && KnownEvolving(digest) == false ? NotEvolvingMessage : null;
 
         /// <summary>
         /// For a producer's look that reads no code: why <paramref name="tx"/>, whose own bodies count <paramref name="carried"/> units, fits no
@@ -1237,7 +1264,7 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrEmpty(body)) return false;
             try
             {
-                return SmartContractMain.ReadCarriedInMemory(body)?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true;
+                return Evolves(SmartContractMain.ReadCarriedInMemory(body));
             }
             catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return false; }
         }
