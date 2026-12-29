@@ -259,7 +259,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Why a booking names no vault the chain watches, or null.</summary>
         private static string? VaultRefusal(string scUID, LiteDatabase? db) =>
-            string.IsNullOrEmpty(scUID) || BtcAttestStore.ScriptRowForVault(scUID, db) is not { } key || !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
+            string.IsNullOrEmpty(scUID) ||
+            (db == null ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, db)) is not { } key ||
+            !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
                 ? $"no vault {scUID} is watched (a booking names the vault's UID exactly)" : null;
 
         /// <summary>The payment a booking names: kept by the chain as made for nothing open, not taken since, still within its window. Why there is none, or null.</summary>

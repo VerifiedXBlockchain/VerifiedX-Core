@@ -391,7 +391,12 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(1)]
         [InlineData(1700)]
-        public async Task BookingWindow_AHundredBookingsAlongsideHolds(int count)
+        public Task BookingWindow_AHundredBookingsAlongsideHolds(int count) => CheckBookings(count, retired: 0);
+
+        [Fact]
+        public Task BookingWindow_AHundredBookingsShareTheCurrentKeyInEachPass() => CheckBookings(1, retired: 1000);
+
+        private async Task CheckBookings(int count, int retired)
         {
             var limits = BudgetHeights();
             var prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
@@ -427,10 +432,43 @@ namespace VerifiedXCore.Tests
                         row.RequestVfxHeight = Tip;
                         BtcAttestStore.SaveWithdrawal(row);
                     }
+                if (retired > 0)
+                {
+                    using var write = StateWriteContext.WritingAt(Tip);
+                    var current = BtcAttestStore.ScriptRowForVault(uid)!;
+                    current.Generation = retired + 1;
+                    BtcAttestStore.SaveScript(current);
+                    for (int n = 1; n <= retired; n++)
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            SmartContractUID = uid, ScriptHex = OutputKey(n), Generation = n, RetiredAtVfxHeight = Tip
+                        });
+                }
                 using var counts = CountedAttestStore.Install();
                 KeptPaymentsCache.ForgetAll();
                 var timer = System.Diagnostics.Stopwatch.StartNew();
-                await ValidThenApply(Next(retry: false), bookings);
+                var height = Next(retry: false);
+                if (retired == 0) await ValidThenApply(height, bookings);
+                else
+                {
+                    var ends = BtcAttestStore.EndKeyCallsForTests;
+                    var histories = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                    using (VaultFigureReads.Open())
+                    using (VaultKeyCheckReads.Open())
+                        foreach (var tx in bookings)
+                        {
+                            var (ok, why) = await Verify(tx, height);
+                            Assert.True(ok, why);
+                        }
+                    var checking = BtcAttestStore.EndKeyCallsForTests - ends;
+                    ends = BtcAttestStore.EndKeyCallsForTests;
+                    await Apply(height, bookings);
+                    var applying = BtcAttestStore.EndKeyCallsForTests - ends;
+                    Console.WriteLine($"{retired} retired keys. End reads checking {checking}, applying {applying}");
+                    Assert.InRange(checking, 1, 5);
+                    Assert.InRange(applying, 1, 5);
+                    Assert.Equal(histories, BtcAttestStore.ScriptRowsForVaultCallsForTests);
+                }
                 Console.WriteLine($"100 bookings alongside {count} holds: {counts.Queries(BtcAttestStore.Payments)} queries, {counts.Documents(BtcAttestStore.Payments)} rows, {counts.OverlappingQueries} overlaps, {timer.ElapsedMilliseconds} ms");
                 Assert.Equal(0, counts.OverlappingQueries);
                 Assert.Equal(0, counts.KeyPaymentQueries);
