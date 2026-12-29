@@ -4,12 +4,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         // A bounded cache may forget a vault's version. During a budgeted report
         // only an actual payment write can restart its assignment for this reason.
-        internal static void NoteReportPaymentWritten(string vault, LiteDB.LiteDatabase? db)
+        internal static void NoteReportPaymentWritten(VaultPaymentRow payment, LiteDB.LiteDatabase? db)
         {
-            if (_reportBudget == null || _reportOpenRowsByVault == null || _reportOpenRowsByVault.Count == 0) return;
-            if (_reportOpenRowsByVault.TryGetValue(VaultKeyOf(db ?? BtcAttestStore.Db, vault), out var rows))
+            if (_reportOpenRowsByVault == null || _reportOpenRowsByVault.Count == 0) return;
+            if (_reportOpenRowsByVault.TryGetValue(VaultKeyOf(db ?? BtcAttestStore.Db, payment.SmartContractUID), out var rows))
                 foreach (var open in rows)
-                    if (open.Of(db)) open.PaymentWritten();
+                    if (open.Of(db)) open.PaymentWritten(payment.Id);
         }
 
         internal sealed partial class ReportOpenRows
@@ -19,7 +19,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private ReportBookings? _bookings;
             private long _bookingSteps;
             internal long BookingStepsForTests => _bookingSteps;
-            internal void PaymentWritten() => _bookings = null;
+            internal void PaymentWritten(string id)
+            {
+                if (_reportBudget != null) _bookings = null;
+                ChangedPayment(id);
+            }
 
             internal IReadOnlyDictionary<string, long> Awaited()
             {

@@ -1890,7 +1890,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (began) store.Rollback();
                 throw;
             }
-            BtcWithdrawals.NoteReportPaymentWritten(row.SmartContractUID, db);
+            BtcWithdrawals.NoteReportPaymentWritten(row, db);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }

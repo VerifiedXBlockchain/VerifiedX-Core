@@ -77,6 +77,62 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task HeldPaymentAnswers_FollowThePaymentAndTheSavedHold()
+        {
+            var prior = Globals.SignedPaymentSettlesHeight;
+            try
+            {
+                await Start();
+                Globals.SignedPaymentSettlesHeight = 1;
+                var uid = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                var address = BookingAddress(12);
+                using var write = StateWriteContext.WritingAt(Tip);
+                var payment = BookingPayment(uid, 12, 100, Tip, (address, 14_000));
+                var first = HeldForBooking(uid, "first", address, 15_000);
+                var second = HeldForBooking(uid, "second", address, 15_000);
+                var smaller = HeldForBooking(uid, "smaller", address, 12_000);
+                foreach (var row in new[] { first, second, smaller })
+                {
+                    row.HeldForTxid = payment.Txid;
+                    BtcAttestStore.SaveWithdrawal(row);
+                }
+                var view = new BtcWithdrawals.ReportOpenRows(uid, null, Tip);
+                void Check(bool paid)
+                {
+                    var reads = BtcAttestStore.PaymentReadsForTests;
+                    foreach (var row in view.HeldForShortfall())
+                        Assert.Equal(paid && row.Ref != "smaller", view.HasOwnPayment(row));
+                    Assert.Equal(1, BtcAttestStore.PaymentReadsForTests - reads);
+                }
+                void SaveAndCheck(bool paid)
+                {
+                    BtcAttestStore.SavePayment(payment);
+                    view.PaymentWritten(payment.Id);
+                    Check(paid);
+                }
+
+                Check(false);
+                SaveAndCheck(true);
+                payment.Dropped = true;
+                SaveAndCheck(false);
+                payment.Dropped = false;
+                payment.ClaimedByRef = "other";
+                SaveAndCheck(false);
+                payment.ClaimedByRef = null;
+                SaveAndCheck(true);
+
+                first.HeldForTxid = 99.ToString("x64");
+                BtcAttestStore.SaveWithdrawal(first);
+                view.RowSaved(first, null);
+                Assert.False(view.HasOwnPayment(first));
+                Assert.True(view.HasOwnPayment(second));
+                view.Drop();
+                Assert.Equal(new[] { "second" }, view.HeldForShortfall().Where(view.HasOwnPayment).Select(r => r.Ref));
+            }
+            finally { Globals.SignedPaymentSettlesHeight = prior; }
+        }
+
         private static BtcCoinEffect SpendForBooking(string uid, int number, long height, string script, long sats)
         {
             var payment = BookingPayment(uid, number, 101, height, (script, sats));
