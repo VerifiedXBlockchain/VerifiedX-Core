@@ -127,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var holders = new HashSet<string>(StringComparer.Ordinal);
             if (scripts != null)
                 foreach (var key in scripts.FindAll())
-                    holders.UnionWith(BtcVaultKeys.Holders(key));
+                    holders.UnionWith(BtcVaultKeys.HoldersToKeep(BtcVaultKeys.Holders(key)));
             _recorded = (holders, keys, DateTime.UtcNow);
             return holders;
         }
@@ -147,7 +147,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (BtcAttestStore.Db != null)
                 foreach (var key in BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
                     if (BtcVaultKeys.HeldUnder(key) > 0)
-                        holders.UnionWith(BtcVaultKeys.Holders(key));
+                        holders.UnionWith(BtcVaultKeys.HoldersToKeep(BtcVaultKeys.Holders(key)));
             _live = (holders, DateTime.UtcNow);
             return holders;
         }
