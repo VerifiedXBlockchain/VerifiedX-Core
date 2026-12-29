@@ -125,7 +125,12 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 var answer = await QueryServer(s, address);
                 if (!answer.Ok || of == null || of[s.Label].Has(askedAt, answer.Value.Tip)) return answer;
                 // Another machine of that name, or put back since. What was found in the blocks it does not have is not taken for it again.
-                if (answer.Value.Tip is { } last) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, last.Height);
+                if (answer.Value.Tip is { } last)
+                {
+                    CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, last.Height);
+                    // It is not behind, but has other blocks than the history, or too many since: the next look asks for that anew.
+                    if (last.Height >= of[s.Label].Height) ForgetHistory(address, s.Label);
+                }
                 return (false, default);
             });
             allowance?.TookABalance(Environment.TickCount64 - began);
@@ -283,6 +288,13 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                 _histories[address] = history;
             }
             return history;
+        }
+
+        private static void ForgetHistory(string address, string server)
+        {
+            lock (_histories)
+                if (_histories.TryGetValue(address, out var kept) && kept.Server == server)
+                    _histories.Remove(address);
         }
 
         private static void Refused(string address, string server)

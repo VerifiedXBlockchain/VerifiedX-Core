@@ -229,12 +229,15 @@ namespace VerifiedXCore.Tests
             Assert.Equal((Left, 1), (await OwnerNeeds(0.9M, _vault), _server.Histories));
         }
 
-        /// <summary>Two blocks come while a history is kept: its last block and that of the balance name none in common. That holds one check up, and the next asks for the history anew.</summary>
+        /// <summary>Two blocks come while a history is kept: its last block and that of the balance name none in common. That holds one check up, and the next asks for the history anew, also when the vault has a deep withdrawal besides.</summary>
         [Theory]
-        [InlineData(1)]
-        [InlineData(2)]
-        public async Task TwoBlocksThatComeMeanwhile_HoldUpOneCheckAtMost(int confirmations)
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(1, true)]
+        [InlineData(2, true)]
+        public async Task TwoBlocksThatComeMeanwhile_HoldUpOneCheckAtMost(int confirmations, bool another)
         {
+            if (another) Completed(Withdrawal(1, 20));
             var withdrawal = Withdrawal(10, confirmations);
             Completed(withdrawal);
             _server.Balance = 90_000_000;
