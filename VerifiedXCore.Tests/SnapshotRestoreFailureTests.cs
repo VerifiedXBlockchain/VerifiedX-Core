@@ -100,6 +100,66 @@ namespace VerifiedXCore.Tests
             Assert.True(StateTreiStatusService.IsSynced());
         }
 
+        [Fact]
+        public void AnEmptyTableIsCheckedAtBothEndsOfEachIndex()
+        {
+            const string table = VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE;
+            var pool = DbContext.DB_Privacy.GetCollection(table);
+            pool.EnsureIndex("Height");
+            pool.EnsureIndex("ByName", LiteDB.BsonExpression.Create("LOWER($.Name)"));
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "first", ["Height"] = 1, ["Name"] = "Alice" });
+            var reads = new List<(string Key, int Order)>();
+            bool cleared = false;
+            DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY,
+                (method, name) => { if (method == "DeleteMany" && name == table) cleared = true; },
+                onQuery: (name, query) =>
+                {
+                    if (cleared && name == table && query.OrderBy != null)
+                        reads.Add((query.OrderBy.Source, query.Order));
+                });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(cleared);
+            Assert.Empty(DbContext.DB_Privacy.GetCollection(table).FindAll());
+            foreach (var key in new[] { "$._id", "$.Height", "LOWER($.Name)" })
+            {
+                Assert.Contains((key, LiteDB.Query.Ascending), reads);
+                Assert.Contains((key, LiteDB.Query.Descending), reads);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATableStillContainingARowAfterClearStopsTheRepairBeforeReplay(bool restore)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore) await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+            Globals.LastBlock = AddBlock(46);
+            const string name = VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE;
+            var pool = DbContext.DB_Privacy.GetCollection(name);
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "left", ["Height"] = 46 });
+            pool.EnsureIndex("Height");
+            var clears = 0;
+            DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY, (method, table) =>
+            {
+                if (method == "DeleteMany" && table == name) clears++;
+            }, keepRowsOnClear: name);
+            int replayed = 0;
+            StateData.ApplyStepForTests = _ => replayed++;
+            try
+            {
+                var ok = restore ? await SnapshotRestoreUtility.TryRestoreAsync(46) : await BlockRollbackUtility.ResetTreis();
+                Assert.Equal(1, clears);
+                Assert.False(ok);
+                Assert.Equal(0, replayed);
+                Assert.NotNull(DbContext.DB_Privacy.GetCollection(name).FindById("left"));
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.Contains(name, StateTreiStatusService.GetStatus()!.LastFailureReason);
+            }
+            finally { StateData.ApplyStepForTests = null; }
+        }
+
         [Theory]
         [InlineData(false, true, false)]
         [InlineData(false, false, true)]
