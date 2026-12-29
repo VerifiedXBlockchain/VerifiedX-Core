@@ -396,6 +396,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _reportSettledAloneByRef = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
                 _reportBudget = OpenReportBudget(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight
                 ReportBudgetUsedForTests = 0;
+                ReportFiguresForTests = default;
                 var outerHeight = _reportHeight;
                 _reportHeight = vfxHeight;
                 var openRows = _reportOpenRows = new Dictionary<string, ReportOpenRows>(StringComparer.Ordinal); // AttributeSpend: each vault's open rows, read once

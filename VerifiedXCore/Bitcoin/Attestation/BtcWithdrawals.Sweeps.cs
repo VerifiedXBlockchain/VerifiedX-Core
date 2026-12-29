@@ -141,6 +141,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The same backing figure as the owner's: Bitcoin under a stranded retired key backs no claim (BtcVaultKeys.BackingSats).
             // So does what the vault's held withdrawals wait for count in both.
             var awaited = AwaitedPayments(scUID, vfxHeight, db);
+            if (ReportBudgeted(vfxHeight, db)) ChargeFigure(_reportBudget!, payments: awaited.Count);
             // Equal totals can cover different payments. CountedAsLost needs to know which
             // ones already contribute to the backing. Transaction IDs are hexadecimal.
             var stamp = awaited.Count == 0 ? null : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

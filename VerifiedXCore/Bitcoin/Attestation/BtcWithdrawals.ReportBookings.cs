@@ -2,18 +2,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
 {
     public static partial class BtcWithdrawals
     {
+        // A bounded cache may forget a vault's version. During a budgeted report
+        // only an actual payment write can restart its assignment for this reason.
+        internal static void NoteReportPaymentWritten(string vault, LiteDB.LiteDatabase? db)
+        {
+            if (_reportBudget == null || _reportOpenRowsByVault == null || _reportOpenRowsByVault.Count == 0) return;
+            if (_reportOpenRowsByVault.TryGetValue(VaultKeyOf(db ?? BtcAttestStore.Db, vault), out var rows))
+                foreach (var open in rows)
+                    if (open.Of(db)) open.PaymentWritten();
+        }
+
         internal sealed partial class ReportOpenRows
         {
             // Spending a coin can put another withdrawal on hold. Later coins must see
             // its effect on backing, including a change of which payments count.
             private ReportBookings? _bookings;
-            internal long BookingStepsForTests { get; private set; }
+            private long _bookingSteps;
+            internal long BookingStepsForTests => _bookingSteps;
+            internal void PaymentWritten() => _bookings = null;
 
             internal IReadOnlyDictionary<string, long> Awaited()
             {
                 var held = HeldForShortfall();
                 if (held.Count == 0) return NoBookings;
-                var version = (KeptPaymentsCache.ChangedVersion(_vault, _db), BtcAttestStore.AllKeysVersion, BtcAttestStore.ScriptsVersion);
+                var budget = _reportBudget;
+                var counted = budget != null && budget.Height == _vfxHeight && Of(budget.Db);
+                var version = (counted ? default : KeptPaymentsCache.ChangedVersion(_vault, _db), BtcAttestStore.AllKeysVersion, BtcAttestStore.ScriptsVersion);
                 if (_bookings == null || _bookings.Version != version)
                 {
                     var set = PaymentsSeenSince(_vault, _vfxHeight - BtcAttestRules.RememberedPaymentBlocks, _vfxHeight, _db);
@@ -22,8 +36,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         throw new InvalidOperationException("Unlimited report payment lookup stopped.");
                     _bookings = bookings;
                 }
+                var before = _bookingSteps;
                 foreach (var row in _bookings.Added) _bookings.Assign(row, this);
                 _bookings.Added.Clear();
+                if (counted && _bookingSteps != before) ChargeFigure(budget!, steps: _bookingSteps - before);
                 return _bookings.Read.Payments;
             }
 
@@ -63,7 +79,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         string? displaced = null;
                         for (int i = start; i < payers.Length; i++)
                         {
-                            report.BookingStepsForTests++;
+                            report._bookingSteps++;
                             var at = payers[i];
                             var winner = Assigned.GetValueOrDefault(at);
                             if (winner != null && string.CompareOrdinal(winner, row.Ref) <= 0) continue;

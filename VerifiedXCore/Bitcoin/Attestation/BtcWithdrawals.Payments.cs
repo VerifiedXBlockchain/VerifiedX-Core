@@ -718,12 +718,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// fixed row it pays would be paid again by its own transaction. A transaction that spends a held coin is still matched to the
         /// coin's holders, which would otherwise be voided though it paid them.
         /// </summary>
-        private sealed class ReportBudget { public LiteDatabase? Db; public long Height; public long Used; }
+        private sealed class ReportBudget
+        {
+            public LiteDatabase? Db;
+            public long Height;
+            public long Used;
+            public long BookingSteps;
+            public long AwaitedPayments;
+        }
         [ThreadStatic] private static ReportBudget? _reportBudget;
         /// <summary>Tests only: a smaller report budget.</summary>
         internal static int? ReportBudgetForTests;
         /// <summary>Tests only: the work the last report's coin changes counted (<see cref="ReportBudget"/>), on this thread.</summary>
         [ThreadStatic] internal static long ReportBudgetUsedForTests;
+
+        [ThreadStatic] internal static (long Steps, long Payments, long Units) ReportFiguresForTests;
 
         private static ReportBudget? OpenReportBudget(long vfxHeight, LiteDatabase? db) =>
             vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight >= Globals.CoinsInValueOrderHeight && vfxHeight >= Globals.VaultPinBudgetHeight
@@ -735,7 +744,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool ReportBudgetSpent(long vfxHeight, LiteDatabase? db) =>
             ReportBudgeted(vfxHeight, db) && _reportBudget!.Used >= (ReportBudgetForTests ?? PinCoinReadBudget);
 
-        private static void ChargeReport(long vfxHeight, LiteDatabase? db, int units)
+        // Count two assignment steps or payments per unit across the report, carrying
+        // the odd item forward. Finish the current figure at the coin that needs it.
+        private static void ChargeFigure(ReportBudget budget, long steps = 0, int payments = 0)
+        {
+            var before = (budget.BookingSteps + budget.AwaitedPayments) / 2;
+            budget.BookingSteps += steps;
+            budget.AwaitedPayments += payments;
+            var units = (budget.BookingSteps + budget.AwaitedPayments) / 2;
+            ChargeReport(budget.Height, budget.Db, units - before);
+            ReportFiguresForTests = (budget.BookingSteps, budget.AwaitedPayments, units);
+        }
+
+        private static void ChargeReport(long vfxHeight, LiteDatabase? db, long units)
         {
             if (!ReportBudgeted(vfxHeight, db)) return;
             _reportBudget!.Used += units;
