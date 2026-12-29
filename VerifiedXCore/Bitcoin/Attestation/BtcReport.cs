@@ -315,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             if (string.IsNullOrWhiteSpace(data)) { reason = "a Bitcoin report carries no data"; return false; }
             try { report = JsonConvert.DeserializeObject<BtcReport>(data, Canonical); }
-            catch (Exception ex) { reason = $"the Bitcoin report does not parse: {ex.Message}"; return false; }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { reason = $"the Bitcoin report does not parse: {ex.Message}"; return false; } // that one is this node's own, and the answer is kept
             if (report == null) { reason = "the Bitcoin report does not parse"; return false; }
             report.Headers ??= new List<string>();
             report.Events ??= new List<BtcReportEvent>();
