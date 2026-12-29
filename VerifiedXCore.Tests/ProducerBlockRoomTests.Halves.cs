@@ -85,6 +85,28 @@ namespace VerifiedXCore.Tests
                 Data = JsonConvert.SerializeObject(new { Function = "Nothing()" }) }, by, times, Now - 30);
         }
 
+        /// <summary>Withdrawal requests of <paramref name="count"/> holders of a new vault, one each.</summary>
+        private static List<Transaction> WithdrawalsOf(string vault, int count)
+        {
+            var holders = Enumerable.Range(0, count).Select(_ => Funded()).ToList();
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = vault, OwnerAddress = Funded().Address, ContractData = VbtcTestContracts.VbtcV2ContractData,
+                SCStateTreiTokenizationTXes = holders.Select(h => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = h.Address, Amount = 0.0011M }).ToList()
+            });
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow
+            {
+                ScriptHex = Guid.NewGuid().ToString("N"), SmartContractUID = vault, KeyUID = vault, CreatedAtVfxHeight = Tip,
+                Holders = holders.Take(13).Select(h => h.Address).ToList(), HealthyHolders = 13, MinSigners = 9
+            });
+            return holders.Select(h => Sign(new Transaction
+            {
+                FromAddress = h.Address, ToAddress = h.Address, Amount = 0.0M, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault,
+                    BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = 0.001M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
+            }, h, Now - 60)).ToList();
+        }
+
         /// <summary>
         /// 44 contract transactions, half at the smallest fee and half at fifty times it (small mints, a heavy one and a vault
         /// creation of about 200 KB each), beside more rows that read no code than the rest lane's part holds and a full payments
@@ -201,24 +223,7 @@ namespace VerifiedXCore.Tests
                 ClockStandsStill();
                 ContractReadRules();
                 await Start();
-                var vault = TokenUid(3100);
-                var holders = Enumerable.Range(0, 160).Select(_ => Funded()).ToList();
-                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
-                {
-                    SmartContractUID = vault, OwnerAddress = Funded().Address, ContractData = VbtcTestContracts.VbtcV2ContractData,
-                    SCStateTreiTokenizationTXes = holders.Select(h => new SmartContractStateTreiTokenizationTX { FromAddress = "+", ToAddress = h.Address, Amount = 0.0011M }).ToList()
-                });
-                BtcAttestStore.SaveScript(new VaultDepositScriptRow
-                {
-                    ScriptHex = Guid.NewGuid().ToString("N"), SmartContractUID = vault, KeyUID = vault, CreatedAtVfxHeight = Tip,
-                    Holders = holders.Take(13).Select(h => h.Address).ToList(), HealthyHolders = 13, MinSigners = 9
-                });
-                var withdrawals = holders.Select(h => Sign(new Transaction
-                {
-                    FromAddress = h.Address, ToAddress = h.Address, Amount = 0.0M, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
-                    Data = JsonConvert.SerializeObject(new { Function = "VBTCWithdrawalRequest()", ContractUID = vault,
-                        BTCAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Amount = 0.001M, FeeRate = 10, UniqueId = Guid.NewGuid().ToString("N") }),
-                }, h, Now - 60)).ToList();
+                var withdrawals = WithdrawalsOf(TokenUid(3100), 160);
                 var others = new HashSet<string>();
                 await PeersTopUp(others, 270, 1_100, "reserve");
                 await PoolWhileLive(withdrawals);
@@ -501,6 +506,69 @@ namespace VerifiedXCore.Tests
                 Assert.All(pairs, p => Assert.True(chosen.Contains(p.Transfer.Hash) || !chosen.Contains(p.Mint.Hash)));
             }
             finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Withdrawals and rows that read no code, more than the part holds: one small sale that waits beside them takes its own
+        /// place and no more. The withdrawals use neither half up, so the others have the places they have without the sale.
+        /// </summary>
+        [Fact]
+        public async Task OneWaitingReader_TakesNoPlacesFromTheOthersBesideWithdrawals()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                await PoolWhileLive(WithdrawalsOf(TokenUid(3200), 260));
+
+                var without = (await Proposed()).Count(t => others.Contains(t.Hash));
+                var sale = AnEmptySale(1M);
+                Assert.True(await PeerTakes(sale));
+                var with = await Proposed();
+
+                Assert.Contains(with, t => t.Hash == sale.Hash);
+                Assert.InRange(with.Count(t => others.Contains(t.Hash)), without - 3, without + 3);
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// Rows can use the lane's time or checks up and take little room, or none: three heavy mints at the smallest fee that take
+        /// half a second each to check, or more rows that read no code than the lane has checks, all refused for now. Each kind
+        /// has half the lane's time and checks as it has half its room, so the other kind's rows are in.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OneKindsChecks_DoNotUseUpTheOtherKindsHalf(bool slowReaders)
+        {
+            var priorChecks = MempoolSizeUtility.MaxCandidatesCheckedPerBlock;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, slowReaders ? 300 : 200, 1_100, slowReaders ? "reserve" : "shop");
+                var readers = Enumerable.Range(0, slowReaders ? 3 : 20).Select(_ => slowReaders ? AHeavyMintAt(1M) : AMintAt(1M)).ToList();
+                foreach (var m in readers) Assert.True(await PeerTakes(m));
+                if (slowReaders) SlowChecksOf(readers, 500);
+                else
+                {
+                    TransactionData.FullCheckRefusalForTests = t => others.Contains(t.Hash) ? "refused for now" : null;
+                    MempoolSizeUtility.MaxCandidatesCheckedPerBlock = 4 * 200; // the lane's part of them: fewer than the refused rows
+                    Assert.True(others.Count > 200);
+                }
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.InRange(readers.Count(m => chosen.Contains(m.Hash)), slowReaders ? 1 : readers.Count, readers.Count);
+                if (slowReaders) Assert.InRange(others.Count(chosen.Contains), 0.9 * RestPart / 660, others.Count); // nearly all the part holds
+            }
+            finally { MempoolSizeUtility.MaxCandidatesCheckedPerBlock = priorChecks; RestoreLanes(); }
         }
 
         /// <summary>

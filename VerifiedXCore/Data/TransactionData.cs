@@ -1309,7 +1309,7 @@ namespace VerifiedXCore.Data
             var readAsCreated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // by approved rows of types that create nothing
             void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
             bool Approved(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
-            void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf, cut.IsReader);
+            void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf, cut.HalfOf);
 
             string lastDeadReason = "";
             var waitsForItsOwnReason = false; // set by Precheck with a Waits verdict: it cannot go in for a reason of its own
@@ -1585,10 +1585,10 @@ namespace VerifiedXCore.Data
 
             // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
             // what all lanes left) and each fits the room. Each is offered once. With halves (the rest lane's own part), what fits
-            // no more in half the part beside its own kind waits for the pass after it: the readers are one kind, the others the
-            // other. Withdrawals are held to neither half: they keep their turns beside the readers in the whole part. A row waits
-            // for that pass too while an earlier one of its sender waits, in whichever lane: a kind's half may have room for a
-            // sender's second transaction when the first has found none.
+            // no more in half the part's room, full checks and time beside its own kind waits for the pass after it: the readers
+            // are one kind, the others the other. Withdrawals are held to neither half and use neither up: they keep their turns
+            // in the whole part. A row waits for that pass too while an earlier one of its sender waits, in whichever lane: a
+            // kind's half may have room for a sender's second transaction when the first has found none.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart, bool halves = false)
             {
                 // Starting the iterator can sort a whole lane before it yields the first row.
@@ -1629,8 +1629,8 @@ namespace VerifiedXCore.Data
                     // Give a better-paid reader first use of shared room. The other two kinds can
                     // still use the rest of their own part while the cheaper readers wait with it.
                     var size = cut.SizeOf(tx);
-                    bool? halfOf = halves && !ReferenceEquals(tx, atFirstPlace) && tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST
-                        ? cut.IsReader(tx) : null;
+                    var halfOf = halves && !ReferenceEquals(tx, atFirstPlace) ? cut.HalfOf(tx) : null;
+                    if (budget.HalfSpent(halfOf)) continue;
                     if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, ahead, halfOf))
                     {
                         // Only the sender's first waiting reader can reserve that room. Give it one block
@@ -1686,6 +1686,7 @@ namespace VerifiedXCore.Data
                     {
                         var elapsed = ProposalMilliseconds() - started;
                         budget.TookWithoutACheck(lane, elapsed);
+                        budget.TookOfHalf(cut.HalfOf(tx), elapsed, checkedInFull: false);
                         if (ahead) budget.TookAhead(elapsed, checkedInFull: false);
                         time?.Took(tx, facts, elapsed);
                         continue;
@@ -1724,6 +1725,7 @@ namespace VerifiedXCore.Data
                     Recount();
                     var checkedMs = ProposalMilliseconds() - started;
                     budget.TookCandidate(lane, checkedMs);
+                    budget.TookOfHalf(cut.HalfOf(tx), checkedMs, checkedInFull: true);
                     if (ahead) budget.TookAhead(checkedMs, checkedInFull: true);
                     time?.Took(tx, facts, checkedMs);
                 }
