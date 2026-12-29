@@ -834,9 +834,18 @@ namespace VerifiedXCore.Services
         public static string? RotationEpochHash(CasterMembershipRecord term, Func<long, string?> hashAt)
         {
             var at = hashAt(RotationOpensAt(term));
-            if (term.ChangeType != DrawnTermChangeType || string.IsNullOrEmpty(at)) return at;
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_DRAWN_ROTATION|" + at.ToLowerInvariant()))).ToLowerInvariant();
+            return term.ChangeType != DrawnTermChangeType || string.IsNullOrEmpty(at) ? at : DrawnRotationHash(at);
         }
+
+        private static string DrawnRotationHash(string opensHash) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("VFX_DRAWN_ROTATION|" + opensHash.ToLowerInvariant()))).ToLowerInvariant();
+
+        /// <summary>
+        /// Whether <paramref name="epochHash"/> is one this chain gives an election for its block at <paramref name="height"/> (<see cref="ElectionEpoch.BondHeight"/>):
+        /// an emergency election's, for a stall there, or a rotation's that opens there (<see cref="RotationEpochHash"/>).
+        /// </summary>
+        internal static bool IsForThisChainsBlock(string epochHash, long height) =>
+            HashAt(height) is { Length: > 0 } at && (ConsensusMessageFormatter.NormalizeHash(at) == epochHash || ConsensusMessageFormatter.NormalizeHash(DrawnRotationHash(at)) == epochHash);
 
         /// <summary>The reach set of a caster: the eligible set minus its own committee, as of its tip.</summary>
         public static ElectionEpoch? ReachSetFor(long tipHeight, string tipHash, HashSet<string> committee)
@@ -1377,7 +1386,7 @@ namespace VerifiedXCore.Services
         /// BlockValidatorService.FutureBlockAllowanceSeconds ahead of the clock, far below <see cref="ElectSeconds"/>: no block
         /// time opens a rung for a block the chain moved through. A stall also reads as opening the epochs of the blocks next to
         /// it whose next two blocks reach past it (at most two on each side), with the rungs its length opened. The stand is
-        /// also read as this node saw it: from when it took E - 1 as its tip to when it took E (<see cref="NoteArrival"/>, while
+        /// also read as this node saw it: from E - 1's time, or from when it took E - 1 as its tip if that was earlier, to when it took E (<see cref="NoteArrival"/>, while
         /// synced, within the window, since this process started), if it took E - 1 on time; the longer reading counts, so
         /// producers that stamp the blocks after a stall at its start hide it only from a node that did not take E - 1 on time.
         /// A node that took E - 1 on time and E late for its own reasons (its link or its download stalled) reads its own lag as
@@ -1459,10 +1468,11 @@ namespace VerifiedXCore.Services
             // when it took E - 1 on time, within the most a producer may stamp ahead of the clock of E - 1's own time: one that
             // took it later was catching up (whatever it counted itself as), and its times say nothing of the stall. Then the
             // reading is the blocks' alone, so undecided. Stamping E - 1 early only makes it look taken late; E's own arrival is
-            // not gated, so a stall the producers after it stamp short is still read from when this node took E.
+            // not gated, so a stall the producers after it stamp short is still read from when this node took E. Counted from E - 1's
+            // own time where that is the earlier: rule 6 reads the age from it, and a rung opens a minute.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
                 && (stalledTime == null || tookStall - stalledTime <= BlockValidatorService.FutureBlockAllowanceSeconds)
-                ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
+                ? Math.Min(tookNext - Math.Min(tookStall, stalledTime ?? tookStall), SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
             if ((stalledTime == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
             stood = Math.Max(stalledTime != null && arrived != null ? arrived.Value - stalledTime.Value : 0, seen ?? 0);
             fromBlockTimesAlone = seen == null;
