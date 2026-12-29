@@ -406,13 +406,19 @@ namespace VerifiedXCore.Tests
             }) { IsBackground = true };
             other.Start();
             open.Wait();
-            await NodeShutdown.ExitAsync(0, "test");
-            await Ended();
-            Assert.False(_markAtTheEnd);
-            end.Set();
-            other.Join();
-            Assert.True(closed.Wait(10_000));
-            NodeShutdown.StoresClosedForTests = null;
+            try
+            {
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.False(_markAtTheEnd);
+            }
+            finally
+            {
+                end.Set();
+                other.Join();
+                Assert.True(closed.Wait(10_000));
+                NodeShutdown.StoresClosedForTests = null;
+            }
         }
 
         [Fact]
@@ -1312,6 +1318,26 @@ namespace VerifiedXCore.Tests
             Assert.True(await first);
         }
 
+        [Fact]
+        public async Task ACheckpointWriteThatFailsAfterTheBudget_LeavesTheMarkUnset()
+        {
+            NodeShutdown.Limit = TimeSpan.FromSeconds(4);
+            using var finished = new ManualResetEventSlim();
+            DbContext.DB_Peers = WatchedStore.InPlaceOf(DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME, (call, _) =>
+            {
+                if (call != "Checkpoint") return;
+                Thread.Sleep(2300);
+                finished.Set();
+                throw new IOException("late write failed");
+            });
+            Pay(7M);
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(finished.Wait(5_000));
+            Assert.False(_markAtTheEnd);
+            Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -1334,9 +1360,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(1)]
-        [InlineData(2)]
-        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count)
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(1, true)]
+        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count, bool explicitRead)
         {
             await Start();
             StateTreiStatusService.SetSynced(Tip);
@@ -1358,6 +1385,7 @@ namespace VerifiedXCore.Tests
                 {
                     foreach (var (db, _) in stores)
                     {
+                        if (explicitRead) Assert.True(db.BeginTrans());
                         var cursor = db.GetCollection("at_exit").FindAll().GetEnumerator();
                         cursors.Add(cursor);
                         Assert.True(cursor.MoveNext());
@@ -1365,7 +1393,11 @@ namespace VerifiedXCore.Tests
                     reading.SetResult(true);
                     Assert.True(release.Wait(20_000));
                 }
-                finally { foreach (var cursor in cursors) cursor.Dispose(); }
+                finally
+                {
+                    foreach (var cursor in cursors) cursor.Dispose();
+                    if (explicitRead) foreach (var (db, _) in stores) db.Rollback();
+                }
             }, TaskCreationOptions.LongRunning);
 
             try

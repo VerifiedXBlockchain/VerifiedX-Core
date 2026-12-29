@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
@@ -375,10 +376,30 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private T Write<T>(Func<T> write)
+        // Between the first write and the end of an explicit transaction there
+        // may be no call in progress and nothing in the log for WaitForLog yet.
+        private readonly ThreadLocal<bool?> _transactionWritten = new();
+        private int _uncommitted;
+        internal bool HasUncommittedWrite => Volatile.Read(ref _uncommitted) != 0;
+
+        private void EndPendingWrite()
+        {
+            if (_transactionWritten.Value == true) Interlocked.Decrement(ref _uncommitted);
+            _transactionWritten.Value = null;
+        }
+
+        private T Write<T>(Func<T> write, bool changesData = true)
         {
             Services.NodeShutdown.BeginStoreWrite();
-            try { return WriteInRoom(write); }
+            try
+            {
+                if (changesData && _transactionWritten.IsValueCreated && _transactionWritten.Value == false)
+                {
+                    _transactionWritten.Value = true;
+                    Interlocked.Increment(ref _uncommitted);
+                }
+                return WriteInRoom(write);
+            }
             finally { Services.NodeShutdown.EndStoreWrite(); }
         }
 
@@ -422,13 +443,19 @@ namespace VerifiedXCore.Data
         private bool Begin()
         {
             var began = _store.BeginTrans();
-            if (began && _changed != null) _changed.Value = false;
+            if (began)
+            {
+                // A failed operation may already have rolled back an earlier transaction.
+                EndPendingWrite();
+                _transactionWritten.Value = false;
+                if (_changed != null) _changed.Value = false;
+            }
             return began;
         }
 
         public bool BeginTrans()
         {
-            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(Begin);
+            if (Work.Live is not { Caller: { } caller } || _transaction.Value != null) return Write(Begin, changesData: false);
             var room = Enter(caller, write: true);
             var began = false;
             try { return began = Found(Begin()); }
@@ -445,7 +472,12 @@ namespace VerifiedXCore.Data
         private bool End(Func<bool> transaction)
         {
             Services.NodeShutdown.BeginStoreWrite();
-            try { return transaction(); }
+            try
+            {
+                var ended = transaction();
+                EndPendingWrite();
+                return ended;
+            }
             finally
             {
                 try
@@ -496,6 +528,31 @@ namespace VerifiedXCore.Data
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
+
+        // Only at exit. The bundled engine uses TryCheckpoint after a commit.
+        // Its public Checkpoint can wait a full minute behind a single reader.
+        private const BindingFlags PrivateField = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        internal static ILiteEngine EngineAtExit(LiteDatabase db) =>
+            typeof(LiteDatabase).GetField("_engine", PrivateField)?.GetValue(db) as ILiteEngine
+                ?? throw new MissingFieldException("LiteDatabase", "_engine");
+
+        internal static bool MoveLogIfIdle(ILiteEngine engine)
+        {
+            if (engine is StoreRoom room) engine = room._store;
+            if (engine is not LiteEngine)
+            {
+                engine.Checkpoint();
+                return true;
+            }
+
+            var wal = typeof(LiteEngine).GetField("_walIndex", PrivateField)?.GetValue(engine);
+            var move = wal?.GetType().GetMethod("TryCheckpoint", Type.EmptyTypes)?.CreateDelegate<Func<int>>(wal);
+            if (move == null) throw new MissingMethodException("LiteDB TryCheckpoint is unavailable.");
+            // A zero result can also mean there was nothing to move.
+            return move() != 0 || wal!.GetType().GetProperty("CurrentReadVersion")?.GetValue(wal) is 0;
+        }
+
         public void WaitForLog() => ((ILogWait)_store).WaitForLog();
         public long Rebuild(RebuildOptions options) => _store.Rebuild(options);
         public void Dispose()
@@ -504,6 +561,7 @@ namespace VerifiedXCore.Data
             finally
             {
                 _revision?.Changed(); // a retained handle cannot serve a cached answer after close
+                _transactionWritten.Dispose();
                 _changed?.Dispose();
             }
         }

@@ -68,7 +68,7 @@ namespace VerifiedXCore.Tests
             ["Services/MembershipHistorySwitch.cs"] = 1,
             ["Services/MonitorLoop.cs"] = 1,
             ["Services/MonitoringService.cs"] = 1,
-            ["Services/NodeShutdown.cs"] = 8, // the exit, store close, bounded checkpoint wait and signal handlers
+            ["Services/NodeShutdown.cs"] = 7, // the exit, the store close and signal handlers
             ["Services/PortCheckCacheService.cs"] = 1,
             ["Services/SeatNotices.cs"] = 1,
             ["Services/StartupService.cs"] = 8,

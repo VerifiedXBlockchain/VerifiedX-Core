@@ -421,13 +421,14 @@ namespace VerifiedXCore.Services
             }
 
             // Startup checkpoints every store. An open reader can hold the exclusive lock
-            // out for a minute, so give all checkpoints together at most two seconds and
-            // leave at least half the remaining time for the final log waits and mark.
+            // out for a minute. Only start moves within the first two seconds or
+            // half the time left, whichever comes first.
+            var rooms = stores.Select(store => StoreRoom.EngineAtExit(store.Db)).OfType<StoreRoom>().ToList();
             var remaining = wait - elapsed.Elapsed;
             if (failed == null && remaining > TimeSpan.Zero)
             {
                 var budget = TimeSpan.FromMilliseconds(Math.Min(2000, remaining.TotalMilliseconds / 2));
-                MoveLogs(stores, budget);
+                failed = MoveLogs(stores, budget);
             }
             BeforeTheMarkForTests?.Invoke();
             // Repeat only the log waits, never the checkpoints. The outer deadline still
@@ -436,7 +437,7 @@ namespace VerifiedXCore.Services
             {
                 lock (LastLogWait)
                 {
-                    if (_activeStoreWrites != 0)
+                    if (_activeStoreWrites != 0 || rooms.Any(room => room.HasUncommittedWrite))
                     {
                         // Recheck the shutdown deadline even if the last writer never returns.
                         Monitor.Wait(LastLogWait, 100);
@@ -450,7 +451,6 @@ namespace VerifiedXCore.Services
                     catch (Exception ex) { failed ??= $"{store.Name}: {ex.Message}"; }
                 }
                 AfterLogWaitsForTests?.Invoke();
-                if (_checkpoints is { IsCompletedSuccessfully: true } finished) failed ??= finished.Result;
                 if (failed != null)
                 {
                     // Before the start was recorded, the mark may still be the clean one of the run before.
@@ -470,38 +470,30 @@ namespace VerifiedXCore.Services
             return "the stores did not close in time";
         }
 
-        // The process leaves its stores open. A checkpoint still waiting when the
-        // budget expires may finish, but no further store is started after that.
-        private static Task<string?>? _checkpoints;
-
-        private static void MoveLogs(List<(string Name, LiteDB.LiteDatabase Db)> stores, TimeSpan budget)
+        // Don't start more moves once the shared budget expires. Finish any
+        // write already under way so its result always precedes the clean mark.
+        private static string? MoveLogs(List<(string Name, LiteDB.LiteDatabase Db)> stores, TimeSpan budget)
         {
             var clock = Stopwatch.StartNew();
-            var settings = DbContext.DB_Settings;
-            var moves = Task.Run(() =>
+            foreach (var store in stores)
             {
-                foreach (var store in stores)
+                if (clock.Elapsed >= budget)
                 {
-                    // The last write still needs settings, so never queue for its exclusive lock.
-                    if (ReferenceEquals(store.Db, settings)) continue;
-                    if (clock.Elapsed >= budget) break;
-                    try { store.Db.Checkpoint(); }
-                    catch (LiteDB.LiteException ex) when (ex.ErrorCode == LiteDB.LiteException.LOCK_TIMEOUT)
-                    {
-                        ErrorLogUtility.LogError($"{store.Name}: leaving the log for startup. {ex.Message}", "NodeShutdown.CloseStores()");
-                    }
-                    catch (Exception ex)
-                    {
-                        var reason = $"{store.Name}: {ex.Message}";
-                        ErrorLogUtility.LogError(reason, "NodeShutdown.CloseStores()");
-                        return reason;
-                    }
+                    ErrorLogUtility.LogError("Checkpoint time ended. Remaining logs will be moved at startup.", "NodeShutdown.CloseStores()");
+                    break;
                 }
-                return (string?)null;
-            });
-            _checkpoints = moves;
-            if (!moves.Wait(budget))
-                ErrorLogUtility.LogError("Checkpoint time ended. Remaining logs will be moved at startup.", "NodeShutdown.CloseStores()");
+                try
+                {
+                    if (!StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(store.Db)))
+                        LogUtility.Log($"{store.Name}: leaving the busy store's log for startup.", "NodeShutdown.CloseStores()");
+                }
+                catch (LiteDB.LiteException ex) when (ex.ErrorCode == LiteDB.LiteException.LOCK_TIMEOUT)
+                {
+                    ErrorLogUtility.LogError($"{store.Name}: leaving the log for startup. {ex.Message}", "NodeShutdown.CloseStores()");
+                }
+                catch (Exception ex) { return $"{store.Name}: {ex.Message}"; }
+            }
+            return null;
         }
 
         private static async Task WaitForOwnProofsAsync()
@@ -550,10 +542,6 @@ namespace VerifiedXCore.Services
         /// <summary>Tests: as before any exit was asked for. The block lock an exit took is given back.</summary>
         internal static void ResetForTests()
         {
-            // Unlike a real exit, the fixture disposes its stores and starts again.
-            if (_checkpoints != null && !_checkpoints.Wait(TimeSpan.FromSeconds(10)))
-                throw new TimeoutException("The shutdown checkpoint did not finish.");
-            _checkpoints = null;
             lock (Gate)
             {
                 (_exit, _closing) = (null, null);
