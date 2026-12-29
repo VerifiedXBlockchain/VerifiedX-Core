@@ -232,15 +232,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (onChain) return OnChainRefusal(booking, request, one, row!, payment, vfxHeight, out plan, db);
 
             // It pays the request: its destination, the amount less what a request there now leaves for the vault's fees.
-            var draft = new VaultWithdrawalRow
-            {
-                Ref = BtcWithdrawals.RefOf(request.Hash, scUID), SmartContractUID = scUID, RequestHash = request.Hash, Requester = request.FromAddress,
-                AmountSats = (long)(one.Amount * BtcAttestBalance.SatsPerBtc), FeeRate = one.FeeRate, RequestVfxHeight = vfxHeight, State = VaultWithdrawalState.Waiting,
-            };
-            if (!BtcCanonicalWithdrawal.TryDestinationScript(one.BtcAddress, out var script))
+            if (DraftOf(request, one, scUID, vfxHeight, db) is not { } draft)
                 return "the booked request's destination is not a Bitcoin address on this network";
-            draft.DestinationScriptHex = script;
-            draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, vfxHeight, db);
             if (BtcWithdrawals.PaidOutput(draft, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) == null) // nothing is fixed for it here to hold the payout to
                 return $"payment {booking.Txid} does not pay withdrawal request {request.Hash}'s destination and amount";
 
@@ -248,6 +241,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = draft };
             return null;
+        }
+
+        /// <summary>The row <paramref name="request"/> would have on the vault, mined at the height; null when its destination is no Bitcoin address.</summary>
+        private static VaultWithdrawalRow? DraftOf(Transaction request, OneVault one, string scUID, long vfxHeight, LiteDatabase? db)
+        {
+            var draft = new VaultWithdrawalRow
+            {
+                Ref = BtcWithdrawals.RefOf(request.Hash, scUID), SmartContractUID = scUID, RequestHash = request.Hash, Requester = request.FromAddress,
+                AmountSats = (long)(one.Amount * BtcAttestBalance.SatsPerBtc), FeeRate = one.FeeRate, RequestVfxHeight = vfxHeight, State = VaultWithdrawalState.Waiting,
+            };
+            if (!BtcCanonicalWithdrawal.TryDestinationScript(one.BtcAddress, out var script)) return null;
+            draft.DestinationScriptHex = script;
+            draft.ShortfallShareSats = BtcWithdrawals.ShortfallShare(scUID, draft.AmountSats, vfxHeight, db);
+            return draft;
         }
 
         /// <summary>Why a booking names no vault the chain watches, or null.</summary>
@@ -445,18 +452,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The kept payments of <paramref name="scUID"/> that pay <paramref name="request"/> and could book it once their
         /// holders vouch for it: what a validator holding the request after a rewind sends a booking for. The payment this
         /// validator's own signing record names for the request comes first; two requests for one destination and amount
-        /// match each other's payment too, and only the one the holders signed for it will be vouched for.
+        /// match each other's payment too, and only the one the holders signed for it will be vouched for. Each is judged in
+        /// full (<see cref="Refusal"/>) when it is its turn; one that does not pay what the request asks for, or none while its
+        /// requester does not hold that, is left out before.
         /// </summary>
-        public static List<VaultPaymentRow> BookablePayments(Transaction request, string scUID, long vfxHeight)
+        /// <param name="unclaimed">The vault's payments to look through (<see cref="UnclaimedPaymentsOf"/>).</param>
+        public static IEnumerable<VaultPaymentRow> BookablePayments(Transaction request, string scUID, long vfxHeight, IReadOnlyList<VaultPaymentRow> unclaimed)
         {
+            var made = unclaimed.Where(p => request.Timestamp <= p.ReportTimestamp).ToList();
+            if (made.Count == 0 || OneVaultRequest(request, scUID) is not { } one || DraftOf(request, one, scUID, vfxHeight, null) is not { } draft)
+                return Enumerable.Empty<VaultPaymentRow>();
+            var paying = made.Where(p => BtcWithdrawals.PaidOutput(draft, p.Outputs, p.InputSats, vfxHeight, null, atLeastItsOwn: false) != null).ToList();
+            if (paying.Count == 0 || CannotCover(request, one, scUID, vfxHeight) != null) return Enumerable.Empty<VaultPaymentRow>();
             var signedHere = FrostSignedWithdrawalEvidence.AllFor(request.Hash)
                 .Where(e => string.Equals(FROST.FrostSigningAuthorization.VaultOf(e.ScUID), scUID, StringComparison.Ordinal))
                 .Select(e => e.BtcTxId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            return BtcAttestStore.PaymentsOf(scUID).Where(p => p.ClaimedByRef == null && !p.Dropped)
-                .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = RequestText(request) }, vfxHeight, out _, requireAttestations: false) == null)
-                .OrderBy(p => signedHere.Contains(BtcWithdrawals.AsSigned(p, vfxHeight).Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
-                .ToList();
+            return paying.OrderBy(p => signedHere.Contains(BtcWithdrawals.AsSigned(p, vfxHeight).Txid) ? 0 : 1).ThenBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal)
+                .Where(p => Refusal(new BtcPaymentBooking { ContractUID = scUID, Txid = p.Txid, Request = RequestText(request) }, vfxHeight, out _, requireAttestations: false) == null);
         }
+
+        /// <summary>The vault's kept payments a booking at <paramref name="vfxHeight"/> may name (<see cref="PaymentRefusal"/>).</summary>
+        public static List<VaultPaymentRow> UnclaimedPaymentsOf(string scUID, long vfxHeight) =>
+            BtcAttestStore.PaymentsOfSeenSince(scUID, vfxHeight - BtcAttestRules.RememberedPaymentBlocks).Where(p => p.ClaimedByRef == null && !p.Dropped).ToList();
 
         /// <summary>
         /// Why <paramref name="payment"/> cannot be booked for a request that is on this chain (version 2), with <paramref name="raise"/>
