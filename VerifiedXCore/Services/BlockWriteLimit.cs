@@ -466,8 +466,7 @@ namespace VerifiedXCore.Services
                 {
                     if (next.GetValueOrDefault(sender) != place) continue;
                     var units = unitsOf(tx);
-                    // As many as a block may carry are looked past at most: each is counted from the rows it writes.
-                    if (smallOnly && units > UnitsOfASmallCall && aside.Count < Globals.MaxTransactionsPerBlock) { aside.Add((tx, sender, place, at)); continue; }
+                    if (smallOnly && units > UnitsOfASmallCall) { aside.Add((tx, sender, place, at)); continue; }
                     if (units <= left && (spent + units <= most || spent == 0))
                     {
                         taken.Add(tx);

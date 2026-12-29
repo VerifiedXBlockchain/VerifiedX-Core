@@ -243,12 +243,13 @@ namespace VerifiedXCore.Tests
         /// of every sender's after the other, and what a sender sent after one comes after it.
         /// </summary>
         [Theory]
-        [InlineData(0)]
-        [InlineData(40)]
-        public void APoolFullOfPaymentsThatWriteALargeRow_HoldsBackNoOtherPayment(int dearCalls)
+        [InlineData(Globals.MaxTransactionsPerBlock, 0)]
+        [InlineData(Globals.MaxTransactionsPerBlock, 40)]
+        [InlineData(8_500, 0)]                                                                                           // as many as wait at most, with the rest
+        public void APoolFullOfPaymentsThatWriteALargeRow_HoldsBackNoOtherPayment(int large, int dearCalls)
         {
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "full", Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000) });
-            var flood = Enumerable.Range(0, Globals.MaxTransactionsPerBlock).Select(s => Tx(TransactionType.TX, "flood" + s, to: "full")).ToList();
+            var flood = Enumerable.Range(0, large).Select(s => Tx(TransactionType.TX, "flood" + s, to: "full")).ToList();
             var each = UnitsOf(flood[0]);
             Assert.InRange(each, BlockWriteLimit.UnitsOfASmallCall + 1, 30);
             var payments = Enumerable.Range(0, 1_400).Select(i => Pay("p" + i)).ToList();
