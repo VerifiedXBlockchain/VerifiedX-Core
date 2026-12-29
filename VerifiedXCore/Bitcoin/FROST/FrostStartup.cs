@@ -4310,14 +4310,18 @@ namespace VerifiedXCore.Bitcoin.FROST
                 // signed on a chain this node has left: a rewind took the request with its fixed transaction, and the
                 // request was mined again and fixed on what coins were free then. Unless the two spend a common coin, both
                 // could confirm, so that one is judged as on a vault the chain does not watch: no second transaction while
-                // the first can still pay.
+                // the first can still pay. Nor is one judged that the chain took for an equal payment of the vault: what was signed for
+                // that one may pay this one instead, and then its signers, whatever they signed for this one, sign nothing for it.
                 if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyRow(scUID) != null)
                 {
+                    if (SignedRequestCarry.OwedAnothersPayment(scUID, requestedTxId) is { } owedAlready)
+                        return (false, $"Transaction {owedAlready}, which this validator signed for an equal payment of this vault that another transaction settled, can still confirm or has, and pays this one then; refusing to sign another");
                     var fixedInState = VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.TxidsFixedFor(scUID, withdrawalRequestHash, requestedTxId);
                     var requestedCoins = (requestedOutpoints ?? Enumerable.Empty<string>()).Select(o => (o ?? "").Trim().ToLowerInvariant()).Where(o => o.Length > 0).ToHashSet(StringComparer.Ordinal);
                     records = records.Where(e => !IsRequested(e)
                         && !fixedInState.Contains(e.BtcTxId, StringComparer.OrdinalIgnoreCase)
-                        && !e.Outpoints.Any(requestedCoins.Contains)).ToList();
+                        && !e.Outpoints.Any(requestedCoins.Contains)
+                        && !SignedRequestCarry.IsSpentOnAnother(scUID, e.BtcTxId, withdrawalRequestHash)).ToList();
                     if (records.Count == 0)
                         return (true, "");
                     allRecords = records;

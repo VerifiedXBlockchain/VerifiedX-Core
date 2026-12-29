@@ -38,6 +38,8 @@ namespace VerifiedXCore.Bitcoin.Models
         ///. The record itself is kept: it still answers for the signing.
         /// </summary>
         public long PinReleasedAt { get; set; }
+        /// <summary>The transaction was signed on a chain this node has left since: the chain it went back to had not fixed it (<see cref="NoteLeftBehind"/>).</summary>
+        public bool LeftBehind { get; set; }
 
         public const string CollectionName = "rsrv_frost_signed_evidence";
 
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Bitcoin.Models
             c.EnsureIndex(x => x.VaultUID, false);
             c.EnsureIndex(x => x.BtcTxId, false);
             c.EnsureIndex("RequestInAnySpelling", SpellingIndexExpression);
+            c.EnsureIndex("LeftChain", LeftChainIndexExpression);
             return c;
         }
 
@@ -169,6 +172,47 @@ namespace VerifiedXCore.Bitcoin.Models
             var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
             return c.Find(DbQuery.EQ(nameof(BtcTxId), btcTxId.Trim().ToLowerInvariant())).ToList().Where(e => e.IsOfVault(scUID))
                 .Select(e => e.WithdrawalRequestHash.ToLowerInvariant()).Distinct(StringComparer.Ordinal).OrderBy(h => h, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>The index on a record of a transaction signed on a chain this node has left, by its vault; null for every other.</summary>
+        internal const string LeftChainIndexExpression = "IIF($.LeftBehind = true, $.VaultUID, null)";
+
+        /// <summary>The records of a vault's transactions signed on a chain this node has left. Throws when they cannot be read.</summary>
+        public static List<FrostSignedWithdrawalEvidence> LeftBehindOf(string vault)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            return c.Find(DbQuery.EQ(LeftChainIndexExpression, vault)).ToList().Where(e => e.LeftBehind && e.VaultUID == vault).ToList();
+        }
+
+        /// <summary>
+        /// Before a rewind, marks the records written since <paramref name="since"/> of which <paramref name="isLeft"/> says, for a vault and a transaction, that the
+        /// chain the node goes back to has not fixed it. Throws when the store cannot be read or written; a record of it that does not read is told and passed over.
+        /// </summary>
+        internal static void NoteLeftBehind(long since, Func<string, string, bool> isLeft)
+        {
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var db = DbContext.DB_vBTC;
+            FrostSignedWithdrawalEvidence? Read(BsonDocument stored)
+            {
+                try
+                {
+                    var record = db.Mapper.ToObject<FrostSignedWithdrawalEvidence>(stored);
+                    if (record.LeftBehind || record.Timestamp < since || string.IsNullOrEmpty(record.BtcTxId)) return null;
+                    record.VaultUID ??= Attestation.BtcVaultKeys.VaultOf(record.ScUID);
+                    return string.IsNullOrEmpty(record.VaultUID) ? null : record; // not of a vault the chain watches
+                }
+                catch (Exception ex)
+                {
+                    LogUtility.Log($"Signing record {stored["_id"]} does not read, so it is not marked: {ex.Message}", "FrostSignedWithdrawalEvidence.NoteLeftBehind()");
+                    return null;
+                }
+            }
+            foreach (var record in db.GetCollection(CollectionName).FindAll().Select(Read).OfType<FrostSignedWithdrawalEvidence>().ToList())
+            {
+                if (!isLeft(record.VaultUID!, record.BtcTxId)) continue;
+                record.LeftBehind = true;
+                c.Update(record);
+            }
         }
 
         private bool IsOfVault(string scUID) =>

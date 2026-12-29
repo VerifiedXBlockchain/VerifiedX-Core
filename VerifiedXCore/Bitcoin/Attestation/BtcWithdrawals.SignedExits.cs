@@ -1,0 +1,156 @@
+using LiteDB;
+using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    /// <summary>
+    /// From <see cref="Globals.SignedExitPaymentSettlesHeight"/>: a Bitcoin payment signed for a bridge exit on a chain that was left
+    /// settles that exit's part by its key holders' word (<see cref="BtcPaymentBooking.ExitVersion"/>), as one signed for a withdrawal
+    /// does. And parts of exits take part in what withdrawals that pay one address the same amount already do: taken by each
+    /// other's payments, each is settled once.
+    /// </summary>
+    public static partial class BtcWithdrawals
+    {
+        private static bool ExitsSettleBySignedPayment(long vfxHeight) => vfxHeight >= Globals.SignedExitPaymentSettlesHeight;
+
+        /// <summary>
+        /// The highest fee rate the chain's own raises can have reached for an exit: from <paramref name="signedRate"/>, the highest its
+        /// holder asked for, or the rate every exit starts at if that is more, doubled for each transaction a part may have after
+        /// its first (<see cref="MaxPins"/>), and never past the cap.
+        /// </summary>
+        internal static long MostExitFeeRate(long signedRate) =>
+            Math.Min(BtcCanonicalWithdrawal.MaxFeeRate, Math.Clamp(signedRate, ExitFeeRate, BtcCanonicalWithdrawal.MaxFeeRate) << (MaxPins - 1));
+
+        /// <summary>
+        /// Whether a kept payment pays a row its destination and amount, whatever its fee: that is judged by what was signed for. The row
+        /// is left with the share of its vault's shortfall it is judged with, and an exit's part is paid its share of the
+        /// holder's least payout.
+        /// </summary>
+        internal static bool PaidWhateverItsFee(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db)
+        {
+            VaultShortfall? figure = null;
+            long? leftTheVault = null;
+            return PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault);
+        }
+
+        /// <summary>As above for each of many rows of the vault, nothing written in between: its figures are read once, for the first row the payment could pay.</summary>
+        private static bool PaidWhateverItsFee(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, ref long? leftTheVault)
+        {
+            if (!CouldPay(row, payment.Outputs)) return false;
+            leftTheVault ??= CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db);
+            figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);
+            row.ShortfallShareSats = Math.Max(row.ShortfallShareSats, ShareLeftUnpaid(row, figure.Value, leftTheVault.Value)); // ShareOfVouched
+            return PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) != null;
+        }
+
+        /// <summary>
+        /// Whether a payment signed for a settled row may be owed to an equal withdrawal or exit part in its place: the payment that settled the row
+        /// was then signed for that one, and taken for this by what it pays, or because the chain had fixed this one on that very transaction.
+        /// </summary>
+        internal static bool MayBeOwedInstead(VaultWithdrawalRow row, long vfxHeight) =>
+            ExitsSettleBySignedPayment(vfxHeight) && row.State == VaultWithdrawalState.Settled && !row.IsSweep;
+
+        /// <summary>
+        /// The open withdrawal or exit part of the vault that <paramref name="payment"/>, signed for <paramref name="settled"/>, is owed to
+        /// (<see cref="MayBeOwedInstead"/>): the one a payment would be matched to first of those it pays, whatever its fee. Null when there is none.
+        /// </summary>
+        internal static VaultWithdrawalRow? OwedInstead(VaultWithdrawalRow settled, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db)
+        {
+            if (!MayBeOwedInstead(settled, vfxHeight)) return null;
+            VaultShortfall? figure = null;
+            long? leftTheVault = null;
+            foreach (var row in BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Waiting, db)
+                .Concat(BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Pinned, db)).Concat(HeldRows(settled.SmartContractUID, vfxHeight, db))
+                .Where(r => CouldPay(r, payment.Outputs)).OrderBy(r => ItsPaymentIsKept(r, vfxHeight, db)).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
+                if (PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault)) return row;
+            return null;
+        }
+
+        // ── For the node's own rules (SignedRequestCarry, FrostStartup): who a payment was signed for, and whom it paid ─────────────────
+
+        /// <summary>The withdrawal or exit part of the vault that a Bitcoin transaction settled, or null.</summary>
+        internal static VaultWithdrawalRow? SettledBy(string vault, string txid) =>
+            BtcAttestStore.WithdrawalsPinnedBy(vault, txid).FirstOrDefault(r => r.State == VaultWithdrawalState.Settled && !r.IsSweep && r.SettledTxid == txid);
+
+        /// <summary>What validators sign the payments of a withdrawal or an exit's part under; null when the exit is not on this chain any more.</summary>
+        internal static string? SignedUnder(VaultWithdrawalRow row) =>
+            !row.IsBridgeExit ? row.RequestHash : VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "") is { } exit ? ExitSigningReference(exit, row.SmartContractUID) : null;
+
+        /// <summary>
+        /// The withdrawal or exit parts on this chain that a signing record's reference may name: an exit's names its burn, or only a part of the burn's id where the exit was
+        /// on a chain below <see cref="Globals.BridgeExitFullReferenceHeight"/>, wherever it is now.
+        /// </summary>
+        internal static IEnumerable<VaultWithdrawalRow> RowsSignedFor(string signingReference, string vault)
+        {
+            var burnFrom = FROST.FrostSigningAuthorization.BtcExitPrefix.Length;
+            return (!signingReference.StartsWith(FROST.FrostSigningAuthorization.BtcExitPrefix, StringComparison.OrdinalIgnoreCase) ? new[] { RefOf(signingReference.Trim().ToLowerInvariant(), vault) }
+                    : signingReference.LastIndexOf('_') is var burnTo && burnTo > burnFrom ? VBTCBridgeBtcExitState.FindByBurnHashPrefix(signingReference[burnFrom..burnTo]).Select(exit => ExitRefOf(exit, vault))
+                    : Enumerable.Empty<string>()).Select(reference => BtcAttestStore.Withdrawal(reference)).OfType<VaultWithdrawalRow>();
+        }
+
+        /// <summary>
+        /// Whether a payment made for the one could settle the other of two withdrawals or exit parts of a vault: they pay one address, and amounts that differ by no more
+        /// than what each may be paid less by (its share of the vault's shortfall, and the least output Bitcoin relays).
+        /// </summary>
+        internal static bool PaidAlike(VaultWithdrawalRow one, VaultWithdrawalRow other) =>
+            one.SmartContractUID == other.SmartContractUID && one.Ref != other.Ref && !one.IsSweep && !other.IsSweep && one.DestinationScriptHex == other.DestinationScriptHex
+            && PayableSats(one) - BtcCanonicalWithdrawal.DustSats <= other.AmountSats && PayableSats(other) - BtcCanonicalWithdrawal.DustSats <= one.AmountSats;
+
+        /// <summary>
+        /// The exit on this chain that a signing record's reference names, or null: one of a burn that has none here now, or from before
+        /// exits are signed for under their whole burn id (<see cref="ExitSigningReference(VBTCBridgeBtcExitState, string)"/>).
+        /// </summary>
+        internal static VBTCBridgeBtcExitState? ExitSignedFor(string signingReference, string scUID)
+        {
+            var burnFrom = FROST.FrostSigningAuthorization.BtcExitPrefix.Length;
+            var burnTo = signingReference.LastIndexOf('_');
+            return burnTo > burnFrom && LiveExitOf(signingReference[burnFrom..burnTo]) is { } exit && NamedByWholeBurn(exit)
+                && string.Equals(ExitSigningReference(exit, scUID), signingReference, StringComparison.OrdinalIgnoreCase) ? exit : null;
+        }
+
+        /// <summary>
+        /// Whether validators may have signed one of an exit part's transactions, as they do once the block that fixed it is deep enough and
+        /// final (<see cref="MaySignExit"/>); one that paid the part was signed. With no final block at all the state does not say.
+        /// </summary>
+        internal static bool MayBeSigned(VaultWithdrawalRow part, VaultPin pin)
+        {
+            if (pin.Dead) return false;
+            if (pin.ByUnfixedPayment == true || part.State == VaultWithdrawalState.Settled && part.SettledTxid == pin.Txid) return true;
+            // A node that is started to go back to a block has not loaded its last one yet.
+            var tip = Globals.LastBlock is { Height: >= 0 } last ? last.Height : BlockchainData.GetHeight();
+            return tip >= pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks
+                && (Finality.BitcoinActRefusal(pin.PinnedAtVfxHeight) == null || Finality.LastFinal() == null);
+        }
+
+        /// <summary>What an exit to Bitcoin asks of each vault, in satoshis; null when it does not read.</summary>
+        internal static Dictionary<string, long>? ExitPartsAsked(Transaction tx)
+        {
+            try
+            {
+                var allocations = ConsensusData.ParseObjectNoDates(tx.Data)["Allocations"]?.ToObject<List<PoolUnlockAllocation>>();
+                return allocations == null || allocations.Any(a => a == null) ? null : PartsOf(allocations).ToDictionary(p => p.Vault, p => p.Sats, StringComparer.Ordinal);
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or OverflowException) { return null; }
+        }
+
+        /// <summary>The burn an exit to Bitcoin pays, as the casters follow one: its id as spelled there, its destination, and its burner (empty when the exit names none). Null when it does not read.</summary>
+        internal static (string BurnId, string Destination, string Burner)? BurnOfExit(Transaction tx)
+        {
+            try
+            {
+                var data = ConsensusData.ParseObjectNoDates(tx.Data);
+                return data["BaseBurnTxHash"]?.ToObject<string>() is { Length: > 0 } burn && data["BtcDestination"]?.ToObject<string>() is { Length: > 0 } destination
+                    ? (burn, destination, data["BaseBurner"]?.ToObject<string>() ?? "") : null;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or ArgumentException or OverflowException) { return null; }
+        }
+
+        /// <summary>Whether an exit of this burn waits in this node's mempool.</summary>
+        internal static bool ExitInMempool(string burn) =>
+            TransactionData.GetPool().Find(t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC).ToList().Any(t => ExitBurnOf(t) == BurnKey(burn));
+    }
+}
