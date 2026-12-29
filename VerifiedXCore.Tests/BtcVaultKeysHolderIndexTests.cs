@@ -116,10 +116,10 @@ namespace VerifiedXCore.Tests
             var made = Enumerable.Range(0, 23_000).Select(i => "x" + i.ToString("D5").Replace('0', 'a') + new string('y', 28)).ToArray();
             Save(Key("aa", "v1", 100, 250, made.Prepend(first).Append(last).ToArray()));
             Save(Key("bb", "v1", 250, 0, few, beside));                                                // the key made after it
-            Save(Key("cc", "v2", 300, 0, new string('z', 800_000), last));                             // few names, one of them long
+            Save(Key("cc", "v2", 300, 0, new string('z', 1_100_000), last));                           // few names, one of them long
             Save(Key("dd", "v3", 120, 180, made.Append(few).ToArray()));
             var named = Key("ee", "v4", 130);                                                          // no names, and a key's text of any length
-            named.GroupKeyHex = new string('a', 1_000_000);
+            named.GroupKeyHex = new string('a', 1_100_000);
             Save(named);
 
             var heights = new long[] { 0, 99, 100, 101, 119, 121, 180, 181, 249, 250, 251, 252, 299, 300, 301, 10_000 };
