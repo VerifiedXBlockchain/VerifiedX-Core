@@ -2202,9 +2202,10 @@ namespace VerifiedXCore.Data
                                     (bool, string) txVerify;
                                     var registration = tx.TransactionType is TransactionType.ADNR or TransactionType.DSTR ? CandidateFacts.Of(tx) : null;
                                     receipts.FrozenPaymentUid = null;
+                                    receipts.CarriedReadUnits = null;
                                     using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
                                         txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx, proposalReceipts: receipts);
-                                    if (!reading.Fits(ref txVerify))
+                                    if (!reading.Fits(ref txVerify, receipts.CarriedReadUnits))
                                     {
                                         Interlocked.Increment(ref _leftForReadsForTests);
                                         continue; // stays in the pool for a later block

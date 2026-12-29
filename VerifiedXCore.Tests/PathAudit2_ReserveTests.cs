@@ -162,6 +162,22 @@ namespace VerifiedXCore.Tests
 
         // ── A delayed vBTC transfer and a change of the vault's owner ───────────────────────────────────────
 
+        /// <summary>
+        /// A reserve has one vBTC transfer of a vault on its way at a time. A second that waited in the pool when the first was mined leaves
+        /// it by the producer's quick check, as the full check refuses it; once the first has settled one is taken again.
+        /// </summary>
+        [Fact]
+        public async Task ASecondVbtcTransferOfAReserve_IsRefusedByTheQuickCheckToo_WhileTheFirstIsPending()
+        {
+            Transaction Second() => SendVbtc(_recipient.Address, 0.5M, 72);
+            Assert.Null(new ProposalPrecheck(_height + 1).DeadReason(Second()));
+            await Mine(0, SendVbtc(_recipient.Address, 1.0M, 30));
+            Assert.Contains("already pending", await Refusal(Second()));
+            Assert.NotNull(new ProposalPrecheck(_height + 1).DeadReason(Second()));
+            await Mine(31);
+            Assert.Null(new ProposalPrecheck(_height + 1).DeadReason(Second()));
+        }
+
         private async Task SendAsOwner_ThenTheVaultChangesHands(Transaction send)
         {
             // As the vault's owner the reserve sends 1 vBTC, to take effect in three days. Only a pending row is written.

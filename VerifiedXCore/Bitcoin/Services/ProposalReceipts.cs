@@ -18,6 +18,9 @@ namespace VerifiedXCore.Bitcoin.Services
         // give the same refusal, so the producer cannot recover this from the message.
         internal string? FrozenPaymentUid { get; set; }
 
+        /// <summary>The units the current check counted for the bodies its transaction carries; null when it did not come to them.</summary>
+        internal long? CarriedReadUnits { get; set; }
+
         // A proposal checks its candidates in sequence. Only reuse the sender window at the same parent.
         internal (long Height, string Hash, Dictionary<string, long> Latest)? ValidatorWindow { get; set; }
 

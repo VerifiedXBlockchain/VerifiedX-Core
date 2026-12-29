@@ -141,6 +141,14 @@ namespace VerifiedXCore.Data
                             return "its sender's token balance does not cover the debit";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
+                // The sender became a validator since: what it sends may no longer touch the bonded stake.
+                if (ValidatorBond.SpendRefusal(tx, _height) is { } bonded)
+                    return bonded;
+                // (The full check asks a voter's balance except while this node downloads blocks.)
+                if (tx.TransactionType == TransactionType.VOTE && facts.Dispatched.Function == "TopicVote()"
+                    && (from?.Balance ?? 0M) - (tx.Amount + tx.Fee) < ValidatorService.ValidatorRequiredAmount()
+                    && Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
+                    return "its sender no longer holds the balance a vote needs";
             }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
             if (ClockRules.ProducerRefusal(tx, facts.Clock) is { } byTheClock)
@@ -156,12 +164,24 @@ namespace VerifiedXCore.Data
             if (facts.TokenEntry is { } entryToCredit && TokenEntryFull(entryToCredit.Address, entryToCredit.Uid, from))
                 return "the recipient has no room for another token";
             if (ContractRefusal(tx, facts, from) is { } unavailable) return unavailable;
+            if (StoredCodeRefusal(tx, facts) is { } byTheStoredCode) return byTheStoredCode;
             if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request
                 && _requestKeys.ReuseError(tx.FromAddress, request.Id, request.Vaults, tx.Hash, _height) is { } reused)
                 return reused;
             if (facts.WithdrawalKey is { } pending && _height < Globals.VbtcWithdrawalConcurrencyHeight
                 && EarlyWithdrawalBlocked(tx, facts, pending.Vaults))
                 return "a withdrawal is already in progress or its requester is still in cooldown";
+            // Nobody is debited for Bitcoin the key holders of a watched vault can no longer sign for (BtcWithdrawals.Refusal).
+            if (facts.WithdrawalKey is { } drawn && facts.Dispatched.Function is "VBTCWithdrawalRequest()" or Bitcoin.Services.VBTCService.MultiWithdrawalFunction
+                && BtcAttestRules.Recording(_height))
+                foreach (var source in drawn.Vaults)
+                    if (!string.IsNullOrEmpty(source) && Watched(source) && (_signing ??= new BtcVaultKeys.CannotSignAt(_height)).Refusal(source) is { } cannotSign)
+                        return cannotSign;
+            // A reserve has one vBTC transfer of a vault on its way at a time; another was mined since this one came.
+            if (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER && tx.FromAddress?.StartsWith("xRBX") == true
+                && facts.Dispatched is (not Bitcoin.Services.VBTCService.MultiTransferFunction, { Length: > 0 } sent)
+                && ReserveTransactions.GetPendingVBTCTransferTotal(tx.FromAddress, sent, tx.Hash) > 0)
+                return "a transfer of the reserve from this vault is already on its way";
             if (facts.Completion is { Vault: { Length: > 0 } vault, Hash: { Length: > 0 } hash })
             {
                 // A missing row still goes through verification, which also reports the store gap.
@@ -439,7 +459,23 @@ namespace VerifiedXCore.Data
 
         private sealed record TokenState(Models.SmartContracts.TokenDetails Details, HashSet<string>? Banned);
         private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, (HashSet<string> Used, int Purchases, int Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (HashSet<string> Used, int Purchases, List<string> Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _codes = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Why the full check refuses <paramref name="tx"/> for the stored code of the contract it names, where an earlier read of that code
+        /// tells: an evolution of a contract that has no Evolving feature, or reads that fit no block any more. An owner can replace the code
+        /// while calls that name it wait. Nothing is run to ask: the code's digest is read once a proposal for each contract.
+        /// </summary>
+        private string? StoredCodeRefusal(Transaction tx, CandidateFacts facts)
+        {
+            if (facts.RuleCall is not (var function, { Length: > 0 } uid)) return null;
+            if (!_codes.TryGetValue(uid, out var code)) _codes[uid] = code = LedgerIntegrityRules.StoredCodeDigest(uid);
+            if (code.Length == 0) return null;
+            return LedgerIntegrityRules.KnownEvolutionRefusal(tx, function, code, _height)
+                ?? (VerifiedXCore.Trillium.ContractAdmissionReads.JudgedBefore(tx.Hash)?.Carried is { } carried
+                    ? LedgerIntegrityRules.KnownReadRefusal(tx, function, uid, code, carried, _height) : null);
+        }
 
         private string? ContractRefusal(Transaction tx, CandidateFacts facts, AccountStateTrei? from)
         {
@@ -468,12 +504,14 @@ namespace VerifiedXCore.Data
                         var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
                             .OrderBy(x => x.Id).Select(x => new { x.PurchaseKeys, x.CancelledSaleBuyers }).FirstOrDefault();
                         _purchaseKeys[uid] = history = (new HashSet<string>(row?.PurchaseKeys ?? new(), StringComparer.Ordinal),
-                            row?.PurchaseKeys?.Count ?? 0, row?.CancelledSaleBuyers?.Count ?? 0);
+                            row?.PurchaseKeys?.Count ?? 0, row?.CancelledSaleBuyers ?? new());
                     }
                     if (history.Used.Contains(key)) return "the purchase key was already used";
+                    if (start && _height >= Globals.SaleListingKeyHeight && facts.Sale.Buyer is { } buyer && history.Cancelled.Contains(buyer))
+                        return "an earlier sale of the contract to this buyer was cancelled";
                     if (start && history.Purchases >= BtcVaultLedger.MaxPurchaseKeys && (_height >= Globals.NftPurchaseKeyCapHeight || Watched(uid)))
                         return "the contract has no room for another purchase key";
-                    if (start && _height >= Globals.SaleBuyerCapHeight && history.Cancelled >= BtcVaultLedger.MaxCancelledSaleBuyers && Watched(uid))
+                    if (start && _height >= Globals.SaleBuyerCapHeight && history.Cancelled.Count >= BtcVaultLedger.MaxCancelledSaleBuyers && Watched(uid))
                         return "the vault has no room for another cancelled buyer";
                 }
                 return null;
