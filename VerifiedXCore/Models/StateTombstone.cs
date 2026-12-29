@@ -32,7 +32,7 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>Restore validation cannot tell that a deletion was missed. If its record
-        /// cannot be saved, every slot needs a full copy. Block processing can continue.</summary>
+        /// cannot be saved, every slot needs a full copy. If that mark also fails, replay the block.</summary>
         public static void Record(string sourceColl, string key)
         {
             try
@@ -51,7 +51,11 @@ namespace VerifiedXCore.Models
             {
                 ErrorLogUtility.LogError($"Failed to record tombstone {sourceColl}/{key}: {ex.Message}", "StateTombstone.Record");
                 try { Services.StateSnapshotService.InvalidateAbove(-1); }
-                catch (Exception invalidateEx) { ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "StateTombstone.Record"); }
+                catch (Exception invalidateEx)
+                {
+                    StateData.NoteApplyStepFailed(StateWriteContext.StampHeight, new System.IO.IOException("The deletion and snapshot invalidation were not recorded.", invalidateEx));
+                    ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "StateTombstone.Record");
+                }
             }
         }
     }
