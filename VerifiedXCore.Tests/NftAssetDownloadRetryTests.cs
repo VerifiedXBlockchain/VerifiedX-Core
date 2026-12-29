@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -35,6 +36,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorMaxAsset = BeaconClient.MaxAssetBytes;
         private readonly long _priorMaxStored = BeaconClient.MaxStoredAssetBytes;
         private readonly long _priorMinFree = BeaconClient.MinFreeDiskBytes;
+        private readonly Func<string, long> _priorFreeDisk = AssetStorage.FreeDiskBytes;
         private readonly Func<string, string, string, Task<bool>> _priorReady = ClientCallService.BeaconFileReady;
         private readonly Beacon _beacon = new();
         private readonly List<string> _contracts = new();
@@ -44,6 +46,7 @@ namespace VerifiedXCore.Tests
         {
             public bool Fail;
             public int Length = 3;
+            public Dictionary<string, int> Lengths = new();     // of files with a length of their own, by name
             public bool Announced = true;
             public int Requests;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -51,7 +54,7 @@ namespace VerifiedXCore.Tests
                 Interlocked.Increment(ref Requests);
                 if (Fail)
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
-                var body = new byte[Length];
+                var body = new byte[Lengths.TryGetValue(Path.GetFileName(request.RequestUri!.AbsolutePath), out var own) ? own : Length];
                 Array.Fill(body, (byte)'a');
                 var content = Announced ? (HttpContent)new ByteArrayContent(body) : new StreamContent(new UnannouncedStream(body));
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
@@ -86,6 +89,7 @@ namespace VerifiedXCore.Tests
             BeaconClient.MaxAssetBytes = _priorMaxAsset;
             BeaconClient.MaxStoredAssetBytes = _priorMaxStored;
             BeaconClient.MinFreeDiskBytes = _priorMinFree;
+            AssetStorage.FreeDiskBytes = _priorFreeDisk;
             AssetStorage.ForgetCount();
             Globals.CustomPath = _priorCustomPath;
             // Finishing a download tells the beacon it was taken, which remembers the beacon the test made up.
@@ -231,6 +235,114 @@ namespace VerifiedXCore.Tests
             await PassWhenDue();
             Assert.Equal(1, _beacon.Requests);
             Assert.True(File.Exists(NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract)));
+        }
+
+        private const int MiB = 1024 * 1024;
+
+        /// <summary>The node keeps <paramref name="bytes"/> more of assets than its folder holds now.</summary>
+        private void RoomFor(long bytes, string contract)
+        {
+            var contractFolder = Path.GetDirectoryName(NFTAssetFileUtility.CreateNFTAssetPath("x", contract))!;
+            BeaconClient.MaxStoredAssetBytes = AssetStorage.Counted(Path.GetDirectoryName(contractFolder)!) + bytes;
+            AssetStorage.ForgetCount();
+        }
+
+        /// <summary>
+        /// Downloads that wait for room do not ask their beacon again, whether it has the file or for the file itself, however long they
+        /// wait, also across a restart. With some room freed, but not what they lack, one whose length the beacon does not announce asks once more:
+        /// the node knows of it only that it did not fit before. Once there is room, they arrive.
+        /// </summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, true)]
+        [InlineData(1, false)]
+        public async Task DownloadsThatWaitForRoom_DoNotAskTheirBeaconAgain_UntilThereIsRoomForThem(int roomMiB, bool announced)
+        {
+            const int length = 8 * MiB;
+            (_beacon.Length, _beacon.Announced) = (length, announced);
+            var checks = 0;
+            ClientCallService.BeaconFileReady = (_, _, _) => { checks++; return Task.FromResult(true); };
+            var waiting = new[] { Accepted(), Accepted(), Accepted() };
+            void Room(int mib) => RoomFor(mib * MiB, waiting[0].Contract);
+
+            Room(roomMiB);
+            await PassWhenDue();
+            var (checksOnce, requestsOnce) = (checks, _beacon.Requests);
+            Assert.InRange(checksOnce, 0, waiting.Length);
+            for (var pass = 0; pass < 10; pass++) await PassWhenDue();
+            Restart();
+            for (var pass = 0; pass < 10; pass++) await PassWhenDue();
+            Assert.Equal((checksOnce, requestsOnce), (checks, _beacon.Requests));
+            Assert.All(waiting, w => Assert.Equal((0, false), (Row(w.Id).Attempts, Row(w.Id).IsDownloaded)));
+
+            if (roomMiB > 0)
+            {
+                Room(length / MiB - 3);
+                for (var pass = 0; pass < 5; pass++) await PassWhenDue();
+                if (!announced) (checksOnce, requestsOnce) = (checksOnce + waiting.Length, requestsOnce + waiting.Length);
+                Assert.Equal((checksOnce, requestsOnce), (checks, _beacon.Requests));
+            }
+
+            Room(4 * length / MiB);
+            foreach (var _ in waiting) await PassWhenDue(); // a pass each: the beacon does not take the notice of the first, and is not asked again in that pass
+            Assert.All(waiting, w => Assert.Equal(length, new FileInfo(NFTAssetFileUtility.CreateNFTAssetPath("art.png", w.Contract)).Length));
+            Assert.All(waiting, w => Assert.True(Row(w.Id).IsDownloaded));
+            Assert.Equal(requestsOnce + waiting.Length, _beacon.Requests);
+        }
+
+        /// <summary>
+        /// The disk's free space is the bound, and falls as the file is written, by some more than its bytes where the file system takes room ahead of
+        /// them. A file whose length the beacon does not announce arrives where it fits. Where it does not, its beacon is asked a few times at
+        /// the most and then no more, and it arrives once the disk has room for it.
+        /// </summary>
+        [Theory]
+        [InlineData(30, 0)]
+        [InlineData(100, 0)]
+        [InlineData(100, 3)]
+        public async Task ADownloadBoundedByTheFreeDisk_ArrivesWhereItFits_AndElseStopsAskingUntilItDoes(int lengthMiB, int aheadMiB)
+        {
+            (_beacon.Length, _beacon.Announced) = (lengthMiB * MiB, false);
+            var (id, contract) = Accepted();
+            var path = NFTAssetFileUtility.CreateNFTAssetPath("art.png", contract);
+            var disk = 40L * MiB;
+            AssetStorage.FreeDiskBytes = _ => disk - Directory.GetFiles(Path.GetDirectoryName(path)!).Sum(f => new FileInfo(f).Length + aheadMiB * MiB);
+
+            for (var pass = 0; pass < 8; pass++) await PassWhenDue();
+            var asked = _beacon.Requests;
+            for (var pass = 0; pass < 4; pass++) await PassWhenDue();
+            Assert.Equal(asked, _beacon.Requests);
+            Assert.Equal(lengthMiB < 40, Row(id).IsDownloaded);
+            Assert.InRange(asked, 1, 1 + aheadMiB);
+
+            disk = 110L * MiB;
+            await PassWhenDue();
+            Assert.True(Row(id).IsDownloaded);
+            Assert.Equal(lengthMiB * MiB, new FileInfo(path).Length);
+        }
+
+        /// <summary>A download of two assets gets the shorter one once there is room for that, and then waits for the room the longer one needs.</summary>
+        [Fact]
+        public async Task ADownloadThatWaitsForRoom_GetsItsShorterAsset_OnceThereIsRoomForThat()
+        {
+            (_beacon.Lengths["long.png"], _beacon.Lengths["short.png"]) = (16 * MiB, 4 * MiB);
+            var (id, contract) = Accepted();
+            var row = Row(id);
+            row.MediaListJson = JsonConvert.SerializeObject(new List<string> { "long.png", "short.png" });
+            Queue().Update(row);
+            bool Has(string name) => File.Exists(NFTAssetFileUtility.CreateNFTAssetPath(name, contract));
+
+            RoomFor(1 * MiB, contract);
+            for (var pass = 0; pass < 7; pass++) await PassWhenDue();
+            Assert.Equal((2, false, false), (_beacon.Requests, Has("long.png"), Has("short.png")));
+
+            RoomFor(8 * MiB, contract);
+            for (var pass = 0; pass < 7; pass++) await PassWhenDue();
+            Assert.Equal((4, false, true), (_beacon.Requests, Has("long.png"), Has("short.png")));
+            Assert.Equal(0, Row(id).Attempts);
+
+            RoomFor(32 * MiB, contract);
+            await PassWhenDue();
+            Assert.Equal((5, true, true), (_beacon.Requests, Has("long.png"), Row(id).IsDownloaded));
         }
 
         /// <summary>

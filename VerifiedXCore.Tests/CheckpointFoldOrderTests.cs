@@ -75,6 +75,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, (await ApplyCheckpoint(Gate + Epoch)).Listed);
         }
 
+        /// <summary>A fold only takes work off the checkpoint: one that cannot be read on this node is left to it, and the blocks until then are applied in full.</summary>
+        [Fact]
+        public async Task AFoldTheStoreCannotRead_LeavesTheApplyWhole()
+        {
+            void Written(long height) => At(height, () => StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Address($"at {height}"), Balance = 1M, StateRoot = "root" }));
+            await Apply(Gate + 1);
+            await Apply(Gate + 2);
+            Written(Gate + 2);
+            var folds = CheckpointAccumulator.FoldsForTests;
+            await Apply(Gate + 3);
+            Assert.Equal(folds + 1, CheckpointAccumulator.FoldsForTests);
+            Written(Gate + 3);
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_BTC_ATTEST, CheckpointAccumulator.FoldsCollection,
+                DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.FoldsCollection).FindAll().Last()["_id"]);
+            var failed = StateData.BlockStartFailedAtHeight;
+            await Apply(Gate + 4);
+            Assert.Equal(folds + 1, CheckpointAccumulator.FoldsForTests); // none was made
+            Assert.Equal(failed, StateData.BlockStartFailedAtHeight);
+        }
+
         /// <summary>
         /// Two reserve accounts that are each other's recovery account: one Recover() a block sends all their contracts to the
         /// other, beside transfers over 25 vaults (35,000 contracts and 370 transfers a block, at 1/48, for 24 blocks). The folds

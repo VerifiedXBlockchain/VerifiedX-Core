@@ -73,11 +73,6 @@ namespace VerifiedXCore.Services
             public string Signer { get; set; } = "";
             /// <summary>The record's effective height: the text is forgotten once it is outside the window.</summary>
             public long EffectiveFromHeight { get; set; }
-            /// <summary>The record without signatures, as JSON, as the evidence carries it.</summary>
-            public string Record { get; set; } = "";
-            public string Signature { get; set; } = "";
-            /// <summary>The text the signature was verified over.</summary>
-            public string Payload { get; set; } = "";
             /// <summary>The record's rung: at an elector's cap in an epoch, a lower rung takes the place of its highest (<see cref="MaxElectionRungsPerElector"/>).</summary>
             public int Rung { get; set; }
             /// <summary>The record ratified (two thirds of its electorate signed it), so its epoch opened whatever this node's blocks say.</summary>
@@ -96,11 +91,32 @@ namespace VerifiedXCore.Services
             public long? KeptAt { get; set; }
             /// <summary>
             /// Kept on a reading this node could not decide (VreeElection.NeverOpenedRefusal's undecided: no usable arrival times
-            /// of its own, and the block times read no such rung), and not ratified since. In a full store such texts give way
-            /// first, and a decided text of the same signer may take the place of one. A row kept before this field has none (the
-            /// store reads a missing field as null) and is read as undecided.
+            /// of its own, and the block times read no such rung), and neither ratified nor read as opened since. Such a text is
+            /// in its signer's own share of the undecided texts (<see cref="MaxUndecidedTextsPerSigner"/>), apart from the decided
+            /// ones. A row kept before this field has none (the store reads a missing field as null) and is read as undecided.
             /// </summary>
             public bool? Undecided { get; set; }
+            /// <summary>
+            /// The record's sequence number, which with the next field tells the newer of two epochs. An undecided row kept before
+            /// this field is given both from its record as the store opens (<see cref="BringToThisVersion"/>).
+            /// </summary>
+            public long? RecordSeq { get; set; }
+            /// <summary>The record is of a rotation, not of an emergency election.</summary>
+            public bool Rotation { get; set; }
+            /// <summary>
+            /// The block the epoch's hash is made from, of which this chain may since have another (<see cref="OfABranchLeft"/>). A row kept before
+            /// this field has none: an emergency election's is the block before its effective height, a rotation's is not known.
+            /// </summary>
+            public long? EpochBlock { get; set; }
+            /// <summary>The epoch's electors, for the room it holds once an undecided text's rung reads as opened (the most there can be in a row kept before this field).</summary>
+            public int Electors { get; set; }
+
+            // The texts come last: a row is stored in this order, and the store is counted from what is ahead of them (Tally).
+            public string Signature { get; set; } = "";
+            /// <summary>The text the signature was verified over.</summary>
+            public string Payload { get; set; } = "";
+            /// <summary>The record without signatures, as JSON, as the evidence carries it.</summary>
+            public string Record { get; set; } = "";
 
             /// <summary>Whether the row counts as kept on an undecided reading (a row of an earlier version counts).</summary>
             [BsonIgnore] public bool IsUndecided => Undecided != false && !Ratified;
@@ -175,10 +191,10 @@ namespace VerifiedXCore.Services
         /// and the room of every epoch it holds texts of, added up (<see cref="EpochRoom"/>: every rung the epoch opened for
         /// every elector of it, the most it was read as), so the texts of every stall in the window fit, whatever text comes
         /// next. Only when it is full does a text take another's place: another signer holding more texts than the text's
-        /// signer would with it gives up one of its own, undecided ones first (<see cref="GivingWay"/>). Otherwise a decided
-        /// text takes the place of the same signer's newest undecided text (<see cref="NewestUndecided"/>), and any other text
-        /// is not kept. A signer never pushes out a decided text of its own, and one elector's texts never push out another's
-        /// while it holds as many.
+        /// signer would with it gives up one of its own (<see cref="GivingWay"/>), and otherwise the text is not kept. A signer
+        /// never pushes out a text of its own, and one elector's texts never push out another's while it holds as many.
+        /// This is the size for decided texts. Lone texts whose rung this node cannot tell to have opened are held apart, in
+        /// shares of their own (<see cref="MaxUndecidedTextsPerSigner"/>): neither kind ever takes the place of the other.
         /// </summary>
         public const int MaxElectionTexts = 4_096;
 
@@ -198,6 +214,29 @@ namespace VerifiedXCore.Services
         /// five of stall, so this is over an hour of stall.
         /// </summary>
         public const int MaxElectionRungsPerElector = 64;
+
+        /// <summary>
+        /// Undecided texts (<see cref="WatchedElection.IsUndecided"/>) kept for one signer: every rung below
+        /// <see cref="MaxElectionRungsPerElector"/> of its newest epoch. In a full share the text that gives way is of the
+        /// signer's oldest epoch, its highest rung first, for one of a newer epoch; and within one epoch, as among the decided
+        /// ones, only an unratified rung at the cap or above gives way, to a lower one. So whatever a signer signs for older
+        /// epochs or for other rungs of the same one, before or after, its first text for a rung below the cap of the newest
+        /// epoch it signed is held when its second comes. A text whose rung reads as opened by the time it would give way goes
+        /// to the decided ones instead (<see cref="MoveIfOpened"/>). No signer's text takes the place of another's.
+        /// </summary>
+        public const int MaxUndecidedTextsPerSigner = MaxElectionRungsPerElector;
+
+        /// <summary>
+        /// Undecided texts kept in all: a full share for as many signers as an epoch can have electors (32,768). Past it, that is
+        /// only once more signers than that hold some inside one window, a text that would add a row is compared but not kept.
+        /// </summary>
+        public const int MaxUndecidedTexts = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants * MaxUndecidedTextsPerSigner;
+
+        /// <summary>Election texts that left the window deleted in one hold of the store's lock.</summary>
+        internal const int ElectionTextsPrunedAtOnce = 500;
+
+        /// <summary>Test seam: a smaller <see cref="MaxUndecidedTexts"/>.</summary>
+        internal static int? MaxUndecidedTextsForTests;
 
         /// <summary>
         /// The most the store holds above its least size, whatever the epochs it holds texts of: every elector an epoch can
@@ -275,13 +314,35 @@ namespace VerifiedXCore.Services
         private static LiteDatabase? _electionsReconciledIn;
 
         /// <summary>
-        /// Where a row stands in the order a signer gives way in (<see cref="GivingWay"/>): undecided texts first, then decided
-        /// ones that did not ratify, then ratified ones; within each, the most recently kept first (a row kept before
+        /// Where a decided row stands in the order a signer gives way in (<see cref="GivingWay"/>): texts that did not ratify
+        /// first, then ratified ones; within each, the most recently kept first (a row kept before
         /// <see cref="WatchedElection.KeptAt"/> counts as kept earliest), then the oldest epoch, then the highest rung.
         /// </summary>
-        internal readonly record struct GiveWayPlace(int Class, long KeptAt, long Height, int Rung, string Key)
+        internal readonly record struct GiveWayPlace(bool Ratified, long KeptAt, long Height, int Rung, string Key)
         {
-            public static GiveWayPlace Of(WatchedElection r) => new(r.IsUndecided ? 0 : r.Ratified ? 2 : 1, r.KeptAt ?? long.MinValue, r.EffectiveFromHeight, r.Rung, r.Key);
+            public static GiveWayPlace Of(WatchedElection r) => new(r.Ratified, r.KeptAt ?? long.MinValue, r.EffectiveFromHeight, r.Rung, r.Key);
+        }
+
+        /// <summary>
+        /// How new an epoch is: by the sequence number of the record it would add to the chain's, then a rotation before an
+        /// emergency election (where the chain takes a rotation's text at all, the rotation is the election honest electors
+        /// sign, and it stays that until one is in force, at whatever height), then by the effective height.
+        /// </summary>
+        internal readonly record struct EpochAge(long RecordSeq, bool Rotation, long Height) : IComparable<EpochAge>
+        {
+            public static EpochAge Of(WatchedElection r) => new(r.RecordSeq ?? long.MinValue, r.Rotation, r.EffectiveFromHeight);
+            public int CompareTo(EpochAge o)
+            {
+                var c = RecordSeq.CompareTo(o.RecordSeq);
+                if (c == 0) c = Rotation.CompareTo(o.Rotation);
+                return c != 0 ? c : Height.CompareTo(o.Height);
+            }
+        }
+
+        /// <summary>One of a signer's undecided rows, as its share is judged by (<see cref="ElectionTally.UndecidedInOrder"/>).</summary>
+        internal readonly record struct UndecidedPlace(string Key, string Epoch, EpochAge Age, int Rung, long? EpochBlock = null)
+        {
+            public static UndecidedPlace Of(WatchedElection r) => new(r.Key, r.Epoch ?? "", EpochAge.Of(r), r.Rung, r.EpochBlock ?? (r.Rotation ? null : r.EffectiveFromHeight - 1));
         }
 
         private sealed class GiveWayOrder : IComparer<GiveWayPlace>
@@ -289,7 +350,7 @@ namespace VerifiedXCore.Services
             public static readonly GiveWayOrder Instance = new();
             public int Compare(GiveWayPlace a, GiveWayPlace b)
             {
-                var c = a.Class.CompareTo(b.Class);
+                var c = a.Ratified.CompareTo(b.Ratified);
                 if (c == 0) c = b.KeptAt.CompareTo(a.KeptAt);
                 if (c == 0) c = a.Height.CompareTo(b.Height);
                 if (c == 0) c = b.Rung.CompareTo(a.Rung);
@@ -299,9 +360,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// What the election store holds, counted once as it opens and kept with every insert, delete and change of a row's
-        /// standing (under <see cref="ElectionLock"/>): the rows of each signer, and of each epoch with the room it holds for
-        /// that epoch; and, so that no text reads a signer's rows whole, each signer's rows in the order it gives way in and
-        /// each signer's rungs in each epoch. Null until counted.
+        /// standing (under <see cref="ElectionLock"/>): of the decided rows, those of each signer, and of each epoch with the room
+        /// it holds for that epoch; and, so that no text reads a signer's rows whole, each signer's rows in the order it gives
+        /// way in and each signer's rungs in each epoch. The undecided rows are counted apart, each signer's share. Null until counted.
         /// </summary>
         private sealed class ElectionTally
         {
@@ -323,9 +384,20 @@ namespace VerifiedXCore.Services
             private readonly Dictionary<string, GiveWayPlace> _placeOf = new(StringComparer.Ordinal);
             private readonly Dictionary<(string Signer, string Epoch), Dictionary<string, (int Rung, bool Ratified)>> _rungs = new();
 
+            /// <summary>Each signer's undecided rows, at most <see cref="MaxUndecidedTextsPerSigner"/> of them, and all of them counted.</summary>
+            private readonly Dictionary<string, Dictionary<string, UndecidedPlace>> _undecided = new(StringComparer.Ordinal);
+            public int UndecidedRows;
+
             /// <summary>A row was kept.</summary>
             public void Add(WatchedElection row, long cap)
             {
+                if (row.IsUndecided)
+                {
+                    if (!_undecided.TryGetValue(row.Signer ?? "", out var share)) _undecided[row.Signer ?? ""] = share = new Dictionary<string, UndecidedPlace>(StringComparer.Ordinal);
+                    share[row.Key] = UndecidedPlace.Of(row);
+                    UndecidedRows++;
+                    return;
+                }
                 Add(row.Signer ?? "", row.Epoch ?? "", cap);
                 Place(row);
             }
@@ -333,11 +405,56 @@ namespace VerifiedXCore.Services
             /// <summary>A row was deleted.</summary>
             public void Remove(WatchedElection row)
             {
+                if (RemoveUndecided(row.Signer ?? "", row.Key)) return;
                 Remove(row.Signer ?? "", row.Epoch ?? "");
                 Unplace(row.Key, row.Signer ?? "", row.Epoch ?? "");
             }
 
-            /// <summary>A row's standing changed (it ratified).</summary>
+            /// <summary>An undecided row was deleted, or is a decided one from now on; false when none is held under that key.</summary>
+            public bool RemoveUndecided(string signer, string key)
+            {
+                if (!_undecided.TryGetValue(signer, out var share) || !share.Remove(key)) return false;
+                if (share.Count == 0) _undecided.Remove(signer);
+                UndecidedRows--;
+                return true;
+            }
+
+            public int UndecidedOf(string signer) => _undecided.TryGetValue(signer, out var share) ? share.Count : 0;
+
+            /// <summary>The signers holding more undecided rows than a share (an earlier version kept them without one).</summary>
+            public List<string> OverTheirShare() => _undecided.Where(s => s.Value.Count > MaxUndecidedTextsPerSigner).Select(s => s.Key).ToList();
+
+            /// <summary>
+            /// <paramref name="signer"/>'s undecided rows, the first to give way first: the oldest epoch's, its highest rung first.
+            /// An epoch is as new as the newest text of it held, with the one of <paramref name="coming"/>, the text a place is
+            /// asked for; of two epochs as new, the other one than the coming text's is the older (a block of another branch).
+            /// </summary>
+            public List<UndecidedPlace> UndecidedInOrder(string signer, UndecidedPlace? coming, out Dictionary<string, EpochAge> ages)
+            {
+                ages = new Dictionary<string, EpochAge>(StringComparer.Ordinal);
+                if (coming is { } c) ages[c.Epoch] = c.Age;
+                if (!_undecided.TryGetValue(signer, out var share)) return new List<UndecidedPlace>();
+                foreach (var row in share.Values)
+                    if (!ages.TryGetValue(row.Epoch, out var age) || row.Age.CompareTo(age) > 0) ages[row.Epoch] = row.Age;
+                var of = ages;
+                return share.Values.OrderBy(r => of[r.Epoch]).ThenBy(r => r.Epoch == coming?.Epoch).ThenBy(r => r.Epoch, StringComparer.Ordinal)
+                    .ThenByDescending(r => r.Rung).ThenBy(r => r.Key, StringComparer.Ordinal).ToList();
+            }
+
+            /// <summary>
+            /// Which of <paramref name="signer"/>'s undecided rows gives way to its text <paramref name="coming"/> in a full share
+            /// (<see cref="MaxUndecidedTextsPerSigner"/>), or null when the text is not kept.
+            /// </summary>
+            public UndecidedPlace? GivesWayTo(string signer, UndecidedPlace coming)
+            {
+                var rows = UndecidedInOrder(signer, coming, out var ages);
+                if (rows.Count == 0) return null;
+                var first = rows[0];
+                if (first.Epoch != coming.Epoch) return ages[first.Epoch].CompareTo(ages[coming.Epoch]) <= 0 ? first : null;
+                return first.Rung >= MaxElectionRungsPerElector && first.Rung > coming.Rung ? first : null;
+            }
+
+            /// <summary>A decided row's standing changed (it ratified).</summary>
             public void Restand(WatchedElection row)
             {
                 Unplace(row.Key, row.Signer ?? "", row.Epoch ?? "");
@@ -361,13 +478,10 @@ namespace VerifiedXCore.Services
                 if (_rungs.TryGetValue((signer, epoch), out var rungs) && rungs.Remove(key) && rungs.Count == 0) _rungs.Remove((signer, epoch));
             }
 
-            /// <summary>The key of <paramref name="signer"/>'s row that gives way first, or null.</summary>
+            /// <summary>The key of <paramref name="signer"/>'s decided row that gives way first, or null.</summary>
             public string? FirstToGiveWay(string signer) => _places.TryGetValue(signer, out var set) && set.Count > 0 ? set.Min.Key : null;
 
-            /// <summary>The key of <paramref name="signer"/>'s most recently kept undecided row, or null.</summary>
-            public string? NewestUndecided(string signer) => _places.TryGetValue(signer, out var set) && set.Count > 0 && set.Min.Class == 0 ? set.Min.Key : null;
-
-            /// <summary>The key of <paramref name="signer"/>'s highest unratified rung in <paramref name="epoch"/> at or above <paramref name="atLeast"/>, or null.</summary>
+            /// <summary>The key of <paramref name="signer"/>'s highest decided but unratified rung in <paramref name="epoch"/> at or above <paramref name="atLeast"/>, or null.</summary>
             public string? HighestUnratifiedRung(string signer, string epoch, int atLeast)
             {
                 if (!_rungs.TryGetValue((signer, epoch), out var rungs)) return null;
@@ -401,42 +515,78 @@ namespace VerifiedXCore.Services
                 Rows--;
             }
 
+            /// <summary>The keys of every decided row of <paramref name="epoch"/>.</summary>
+            public List<string> KeysOf(string epoch) => _rungs.Where(r => r.Key.Epoch == epoch).SelectMany(r => r.Value.Keys).ToList();
+
+            /// <summary>Whether <paramref name="cap"/> is more room than an epoch held here holds.</summary>
+            public bool Raises(string epoch, long cap) => Epochs.TryGetValue(epoch, out var e) && cap > e.Cap;
+
             /// <summary>An epoch read as having opened more rungs than before holds more room from now on.</summary>
-            public bool Raise(string epoch, long cap)
+            public void Raise(string epoch, long cap)
             {
-                if (!Epochs.TryGetValue(epoch, out var e) || cap <= e.Cap) return false;
+                if (!Raises(epoch, cap)) return;
+                var e = Epochs[epoch];
                 Room += cap - e.Cap;
                 Epochs[epoch] = (cap, e.Rows);
-                return true;
             }
         }
 
         private static ElectionTally? _tally;
+
+        /// <summary>All of a row but its texts, which are nearly all of its size: what the store is counted, opened and pruned by. A field an earlier version did not write reads as null.</summary>
+        private static readonly BsonExpression CountedFields = BsonExpression.Create("{" + string.Join(", ", new[]
+        {
+            nameof(WatchedElection.Signer), nameof(WatchedElection.EffectiveFromHeight), nameof(WatchedElection.Rung), nameof(WatchedElection.Ratified), nameof(WatchedElection.Epoch),
+            nameof(WatchedElection.EpochCap), nameof(WatchedElection.KeptAt), nameof(WatchedElection.Undecided), nameof(WatchedElection.RecordSeq), nameof(WatchedElection.Rotation), nameof(WatchedElection.Judged), nameof(WatchedElection.EpochBlock),
+        }.Select(f => $"{f}: $.{f}").Prepend("_id: $._id")) + "}");
+
+        private static WatchedElection CountedRow(BsonDocument d)
+        {
+            static long? Number(BsonValue v) => v.IsNumber ? v.AsInt64 : null;
+            static bool? Flag(BsonValue v) => v.IsBoolean ? v.AsBoolean : null;
+            static string Name(BsonValue v) => v.IsString ? v.AsString : "";
+            return new WatchedElection
+            {
+                Key = Name(d["_id"]), Signer = Name(d[nameof(WatchedElection.Signer)]), EffectiveFromHeight = Number(d[nameof(WatchedElection.EffectiveFromHeight)]) ?? 0,
+                Rung = (int)(Number(d[nameof(WatchedElection.Rung)]) ?? 0), Ratified = Flag(d[nameof(WatchedElection.Ratified)]) == true, Epoch = Name(d[nameof(WatchedElection.Epoch)]),
+                EpochCap = Number(d[nameof(WatchedElection.EpochCap)]) ?? 0, KeptAt = Number(d[nameof(WatchedElection.KeptAt)]), Undecided = Flag(d[nameof(WatchedElection.Undecided)]),
+                RecordSeq = Number(d[nameof(WatchedElection.RecordSeq)]), Rotation = Flag(d[nameof(WatchedElection.Rotation)]) == true, Judged = Flag(d[nameof(WatchedElection.Judged)]) == true,
+                EpochBlock = Number(d[nameof(WatchedElection.EpochBlock)]),
+            };
+        }
 
         private static ElectionTally Tally(ILiteCollection<WatchedElection> elections)
         {
             if (_tally != null) return _tally;
             var tally = new ElectionTally();
             // A text of an earlier version names no epoch (and the store reads an empty one back as none): its own group, no room.
+            // The rows are read up to the texts themselves, which are nearly all of their size and come last.
             var counted = 0;
-            foreach (var row in elections.FindAll())
+            foreach (var row in elections.Query().Select(CountedFields).ToEnumerable().Select(CountedRow))
             {
                 counted++;
                 tally.Add(row, row.EpochCap);
                 if (row.KeptAt is { } kept && kept > tally.LastKeptAt) tally.LastKeptAt = kept;
             }
             Interlocked.Add(ref _electionRowsRead, counted);
+            // An earlier version held no signer to a share: what is over one goes now, once, so every share is one from here on. A
+            // text whose rung reads as opened by now goes to the decided ones, as when it gives way to a new text.
+            foreach (var signer in tally.OverTheirShare())
+                foreach (var row in tally.UndecidedInOrder(signer, null, out _).Take(tally.UndecidedOf(signer) - MaxUndecidedTextsPerSigner))
+                    LetGo(elections, tally, signer, row.Key);
             return _tally = tally;
         }
 
         /// <summary>
-        /// Once a process, as the store opens: a text kept by an earlier version (none was judged by the rule that a lone text's
-        /// rung opened) for a block this chain has since moved through without a stall, or for a rung that block's stall never
-        /// opened (VreeElection.NeverOpenedRefusal), is dropped, as it is not kept now. Texts this version kept are left until
-        /// their window passes: their second text may still come, whatever the blocks read now. So are texts of a record that
-        /// ratified, and texts for the tip's block or later (after a restart nothing says when the tip arrived).
+        /// Once a process, as the store opens: what an earlier version left is brought to this one's rules. A text it kept (none was
+        /// judged by the rule that a lone text's rung opened) for a block this chain has since moved through without a stall, or for
+        /// a rung that block's stall never opened (VreeElection.NeverOpenedRefusal), is dropped, as it is not kept now. Texts kept
+        /// under that rule are left until their window passes: their second text may still come, whatever the blocks read now. So
+        /// are texts of a record that ratified, and texts for the tip's block or later (after a restart nothing says when the tip
+        /// arrived). An undecided text without the fields its signer's share is ordered by is given them from its record.
+        /// Only those rows are read whole, one at a time: the store can hold more than a node has memory for.
         /// </summary>
-        private static void DropTextsOfRungsThatNeverOpened(ILiteCollection<WatchedElection> elections)
+        private static void BringToThisVersion(ILiteCollection<WatchedElection> elections)
         {
             try
             {
@@ -446,21 +596,35 @@ namespace VerifiedXCore.Services
                 {
                     // Judged is read here, not in the query: a row an earlier version kept has no such field, which a query reads as
                     // null and never as false.
-                    foreach (var row in elections.Find(x => x.EffectiveFromHeight < tip).ToList().Where(x => !x.Judged))
+                    static bool Unjudged(WatchedElection x, long tip) => !x.Judged && x.EffectiveFromHeight < tip;
+                    var left = elections.Query().Select(CountedFields).ToEnumerable().Select(CountedRow)
+                        .Where(x => !x.Ratified && (Unjudged(x, tip) || (x.IsUndecided && x.RecordSeq == null))).Select(x => x.Key).ToList();
+                    foreach (var key in left)
                     {
-                        if (row.Ratified) continue;
+                        if (elections.FindById(key) is not { } row) continue;
                         CasterMembershipRecord? record;
                         try { record = BoundedJson.Parse(row.Record, BoundedJson.ValidatorApi, typeof(SlashingEvidence.EvidenceRecordShape)).ToObject<CasterMembershipRecord>(); }
                         catch (Exception) { record = null; }   // a row that does not read back makes no pair either
-                        if (record != null && VreeElection.NeverOpenedRefusal(record) == null) continue;
-                        elections.Delete(row.Key);
-                        _tally?.Remove(row);
-                        dropped++;
+                        if (Unjudged(row, tip) && (record == null || VreeElection.NeverOpenedRefusal(record) != null))
+                        {
+                            elections.Delete(key);
+                            dropped++;
+                        }
+                        else if (record != null && row.IsUndecided && row.RecordSeq == null)
+                        {
+                            (row.RecordSeq, row.Rotation) = (record.RecordSeq, record.ChangeType == VreeElection.ScheduledRotationChangeType);
+                            if (string.IsNullOrEmpty(row.Epoch)) row.Epoch = ConsensusMessageFormatter.NormalizeHash(record.EpochHash);
+                            // Nor does it say how many electors the epoch has: the most there can be, so that the text has room among
+                            // the decided ones once its rung reads as opened.
+                            row.Electors = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
+                            elections.Update(row);
+                        }
                     }
+                    if (left.Count > 0) _tally = null;   // counted from the rows as they are now
                 }
-                if (dropped > 0) LogUtility.Log($"Election texts for rungs that never opened dropped: {dropped}.", "EvidenceWatcher.DropTextsOfRungsThatNeverOpened()");
+                if (dropped > 0) LogUtility.Log($"Election texts for rungs that never opened dropped: {dropped}.", "EvidenceWatcher.BringToThisVersion()");
             }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the election texts kept: {ex.Message}", "EvidenceWatcher.DropTextsOfRungsThatNeverOpened()"); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the election texts kept: {ex.Message}", "EvidenceWatcher.BringToThisVersion()"); }
         }
 
         private static ILiteCollection<WatchedElection>? Elections()
@@ -477,10 +641,12 @@ namespace VerifiedXCore.Services
                 _tally = null;
             }
             if (!ReferenceEquals(_electionsReconciledIn, db) && Globals.LastBlock is { Height: >= 0 })
-            {
-                _electionsReconciledIn = db;
-                DropTextsOfRungsThatNeverOpened(elections);
-            }
+                lock (ElectionLock) // whoever finds it done counts the rows only after it
+                    if (!ReferenceEquals(_electionsReconciledIn, db))
+                    {
+                        _electionsReconciledIn = db;
+                        BringToThisVersion(elections);
+                    }
             return elections;
         }
 
@@ -729,7 +895,8 @@ namespace VerifiedXCore.Services
         /// text for one of them makes a pair, after a restart too. A text of a record that does not ratify is kept only for a
         /// rung that opened on this chain (VreeElection.NeverOpenedRefusal): one elector's lone texts for blocks the chain moved
         /// through take no room. On a reading this node cannot decide (it has no arrival times of its own for the stall) a lone
-        /// text is kept, holding no room of its own, in its elector's share; and an elector keeps at most
+        /// text is kept apart from the decided ones, in its elector's share (<see cref="MaxUndecidedTextsPerSigner"/>), and goes
+        /// to them once its record ratifies or its rung reads as opened; and an elector keeps at most
         /// <see cref="MaxElectionRungsPerElector"/> rungs of an epoch, its later ones compared but not kept. The routes that take records from peers refuse a record with fewer signatures than any
         /// election ratifies with before verifying any (VreeElection.IncomingRefusal); a record a relayed block carries is
         /// judged by the block's own check, and reaches here as it did. Nothing is verified here:
@@ -752,12 +919,18 @@ namespace VerifiedXCore.Services
                 // Two thirds of the electorate each checked the stall before they signed: a record that ratifies opened.
                 var ratified = verified.Count >= epoch.RatifyNeeded;
                 // The rungs its stall opened size the store for a ratified record too. A lone text kept on an undecided reading
-                // (no arrival times of this node's own, and the block times read no such rung) holds no room of its own: it
-                // is kept in its elector's share of the room the store already holds.
+                // (no arrival times of this node's own, and the block times read no such rung) holds no room: it is kept in
+                // its elector's share of the undecided texts.
                 var opened = VreeElection.NeverOpenedRefusal(record, out var openRung, out var undecided) == null || ratified;
+                undecided &= !ratified;
                 // A record that ratifies opened its own rung, whatever this node reads: its room covers that rung too.
-                var roomRung = ratified ? Math.Max(openRung, record.Rung) : openRung;
-                var roomFor = undecided && !ratified && openRung < 0 ? 0 : EpochRoom(epoch.Electors.Count, roomRung);
+                var roomFor = undecided ? 0 : EpochRoom(epoch.Electors.Count, ratified ? Math.Max(openRung, record.Rung) : openRung);
+                // The first count brings every signer over its share down to it: the texts these may pair with are read before it.
+                var beforeTheCount = new Dictionary<string, WatchedElection>(StringComparer.Ordinal);
+                lock (ElectionLock)
+                    if (_tally == null)
+                        foreach (var sig in verified.Take(epoch.RatifyNeeded).Where(s => !string.IsNullOrEmpty(s?.SignerAddress)))
+                            if (elections.FindById(SlashingEvidence.OffenceKey(sig.SignerAddress, SlashingEvidence.ElectionKind, epochHash, record.Rung)) is { } row) beforeTheCount[row.Key] = row;
                 foreach (var sig in verified.Take(epoch.RatifyNeeded))
                 {
                     if (string.IsNullOrEmpty(sig?.SignerAddress) || string.IsNullOrEmpty(sig.Signature) || !epoch.Electors.ContainsKey(sig.SignerAddress)) continue;
@@ -766,61 +939,32 @@ namespace VerifiedXCore.Services
                     WatchedElection? first;
                     lock (ElectionLock)
                     {
-                        first = elections.FindById(key);
-                        if (first != null && ratified && !first.Ratified && string.Equals(first.Payload, payload, StringComparison.Ordinal))
+                        // Counted before the row is looked up: after a restart the count brings a signer over its share down to it, and
+                        // the row held may be one that goes. And before a row is written, or it would already count the row as it became.
+                        var tally = Tally(elections);
+                        first = elections.FindById(key) ?? (beforeTheCount.TryGetValue(key, out var gone) && !string.Equals(gone.Payload, payload, StringComparison.Ordinal) ? gone : null);
+                        if (first != null && ((ratified && !first.Ratified) || (opened && !undecided && first.IsUndecided)) && string.Equals(first.Payload, payload, StringComparison.Ordinal))
                         {
-                            // The text kept alone is the one this record ratified with: its epoch opened, whatever this node reads,
-                            // and holds the room of the rungs it opened from now on (a text kept on an undecided reading held none).
-                            // The tally is read before the row is written: after a restart it is counted from the rows, and
-                            // would otherwise already read this row's larger room and never write it on the epoch's other rows.
-                            var tally = Tally(elections);
-                            first.Ratified = true;
-                            first.Undecided = false;
-                            first.EpochCap = Math.Max(first.EpochCap, roomFor);
-                            elections.Update(first);
-                            tally.Restand(first);
-                            RaiseRoom(elections, tally, epochHash, roomFor);
+                            // The text kept alone is the one this record ratified with, or its rung reads as opened now: it is a
+                            // decided text from now on, and its epoch holds the room of the rungs it opened.
+                            Decide(elections, tally, first, roomFor, ratified);
                         }
                         if (first == null)
                         {
                             if (!opened) continue;
-                            var tally = Tally(elections);
-                            var room = roomFor;
-                            if (tally.RowsOf(sig.SignerAddress, epochHash) >= MaxElectionRungsPerElector)
-                            {
-                                // At its cap in the epoch (nothing is held for this rung, so there was nothing to compare with): a
-                                // lower rung takes the place of the elector's highest held rung there that is at least the cap and
-                                // did not ratify. A held text below the cap, and a ratified one, never gives way; with none to give,
-                                // the text is not kept. The row count is unchanged, so the store-wide rule below is not asked.
-                                var highest = CapSwap(elections, tally, sig.SignerAddress, epochHash);
-                                if (highest == null || highest.Rung <= record.Rung) continue;
-                                elections.Delete(highest.Key);
-                                tally.Remove(highest);
-                                RaiseRoom(elections, tally, epochHash, room);
-                            }
-                            else
-                            {
-                                RaiseRoom(elections, tally, epochHash, room);
-                                if (tally.Rows >= ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room))
-                                {
-                                    // A decided text (of an epoch this node read as opened for its rung, or of a record that
-                                    // ratified) may take the place of the same signer's newest undecided text; an undecided text
-                                    // never takes the place of one of the signer's own.
-                                    var giving = GivingWay(elections, tally, sig.SignerAddress) ?? (!undecided || ratified ? NewestUndecided(elections, tally, sig.SignerAddress) : null);
-                                    if (giving == null) continue;
-                                    elections.Delete(giving.Key);
-                                    tally.Remove(giving);
-                                }
-                            }
                             var kept = new WatchedElection
                             {
                                 Key = key, Signer = sig.SignerAddress, EffectiveFromHeight = record.EffectiveFromHeight,
-                                Record = JsonConvert.SerializeObject(bare), Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
-                                Judged = true, Epoch = epochHash, EpochCap = Math.Max(room, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0),
-                                KeptAt = tally.NextKeptAt(), Undecided = undecided && !ratified,
+                                Signature = sig.Signature, Payload = payload, Rung = record.Rung, Ratified = ratified,
+                                Judged = true, Epoch = epochHash, Undecided = undecided, RecordSeq = record.RecordSeq,
+                                Rotation = record.ChangeType == VreeElection.ScheduledRotationChangeType, EpochBlock = epoch.BondHeight, Electors = epoch.Electors.Count,
                             };
+                            if (!(undecided ? PlaceAmongUndecided(elections, tally, kept) : PlaceAmongDecided(elections, tally, sig.SignerAddress, epochHash, record.Rung, roomFor))) continue;
+                            kept.Record = JsonConvert.SerializeObject(bare);
+                            kept.EpochCap = undecided ? 0 : Math.Max(roomFor, tally.Epochs.TryGetValue(epochHash, out var held) ? held.Cap : 0);
+                            kept.KeptAt = tally.NextKeptAt();
                             elections.Insert(kept);
-                            tally.Add(kept, room);
+                            tally.Add(kept, kept.EpochCap);
                             continue;
                         }
                     }
@@ -843,14 +987,141 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// In a full store, the text that gives way to one of <paramref name="signer"/>: of another signer holding more texts
-        /// than <paramref name="signer"/> would with the new one, its most recently kept undecided text; with none, its most
-        /// recently kept decided one that did not ratify; and only then its most recently kept ratified one (rows kept before
-        /// <see cref="WatchedElection.KeptAt"/> count as kept earliest; among them, the oldest epoch's highest rung). None when
-        /// no other signer holds more: the new text is then kept, if decided, only in place of one of the signer's own
-        /// undecided texts (<see cref="NewestUndecided"/>), so a signer never pushes out a decided text of its own. A flood of
-        /// one signer's undecided texts only ever gives up its own undecided rows, newest first, never a decided one it holds,
-        /// whatever traffic comes between its two texts. Staleness is left to the window's prune.
+        /// Makes a place among the decided texts for one more of <paramref name="signer"/>, for <paramref name="rung"/> of
+        /// <paramref name="epochHash"/>, whose epoch holds <paramref name="room"/>; false when it is not kept.
+        /// </summary>
+        private static bool PlaceAmongDecided(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer, string epochHash, int rung, long room)
+        {
+            WatchedElection? giving;
+            if (tally.RowsOf(signer, epochHash) >= MaxElectionRungsPerElector)
+            {
+                // At its cap in the epoch (nothing is held for this rung, so there was nothing to compare with): a lower rung takes
+                // the place of the elector's highest held rung there that is at least the cap and did not ratify. A held text
+                // below the cap, and a ratified one, never gives way; with none to give, the text is not kept. The row count is
+                // unchanged, so the store-wide rule below is not asked.
+                giving = CapSwap(elections, tally, signer, epochHash);
+                if (giving == null || giving.Rung <= rung) return false;
+                elections.Delete(giving.Key);
+                tally.Remove(giving);
+                RaiseRoom(elections, tally, epochHash, room);
+                return true;
+            }
+            RaiseRoom(elections, tally, epochHash, room);
+            if (tally.Rows < ElectionTextsCap(tally, tally.Epochs.ContainsKey(epochHash) ? 0 : room)) return true;
+            giving = GivingWay(elections, tally, signer);
+            if (giving == null) return false;
+            elections.Delete(giving.Key);
+            tally.Remove(giving);
+            return true;
+        }
+
+        /// <summary>
+        /// Makes a place for <paramref name="coming"/> in its signer's share of the undecided texts
+        /// (<see cref="MaxUndecidedTextsPerSigner"/>); false when it is not kept. In a full share one of the signer's own gives
+        /// way (<see cref="ElectionTally.GivesWayTo"/>), and goes to the decided texts if its rung reads as opened by now. With none of
+        /// an older epoch, one of a branch this node left gives way (<see cref="OfABranchLeft"/>): its epoch may count as newer than
+        /// any this chain has, and would keep the signer's texts here out until the window passed it.
+        /// </summary>
+        private static bool PlaceAmongUndecided(ILiteCollection<WatchedElection> elections, ElectionTally tally, WatchedElection coming)
+        {
+            if (tally.UndecidedOf(coming.Signer) >= MaxUndecidedTextsPerSigner)
+            {
+                var place = UndecidedPlace.Of(coming);
+                var giving = tally.GivesWayTo(coming.Signer, place);
+                if (giving is null || giving.Value.Epoch == place.Epoch) giving = OfABranchLeft(tally, coming.Signer, place) ?? giving;
+                if (giving is not { } gone) return false;
+                LetGo(elections, tally, coming.Signer, gone.Key);
+            }
+            return tally.UndecidedRows < (MaxUndecidedTextsForTests ?? MaxUndecidedTexts);
+        }
+
+        /// <summary>
+        /// The first of <paramref name="signer"/>'s undecided rows, in the order they give way to <paramref name="coming"/>, of an
+        /// election for a block that is not on this chain, or null. Such a row is left until its place is asked for:
+        /// after a rollback the same blocks may come again. An epoch of which no row says its block (<see cref="WatchedElection.EpochBlock"/>) is not judged,
+        /// and one whose block cannot be read gives way (<see cref="MoveIfOpened"/>).
+        /// </summary>
+        private static UndecidedPlace? OfABranchLeft(ElectionTally tally, string signer, UndecidedPlace coming)
+        {
+            foreach (var epoch in tally.UndecidedInOrder(signer, coming, out _).GroupBy(r => r.Epoch))
+                if (epoch.Key != coming.Epoch && epoch.Select(r => r.EpochBlock).FirstOrDefault(b => b != null) is { } block
+                    && !OnThisChain(epoch.Key, block)) return epoch.First();
+            return null;
+
+            static bool OnThisChain(string epochHash, long block)
+            {
+                try { return VreeElection.IsForThisChainsBlock(epochHash, block); }
+                catch (Exception ex) when (!StateData.IsStoreFull(ex))
+                {
+                    ErrorLogUtility.LogError($"Block {block} cannot be read, so the texts for its election give way: {ex.Message}", "EvidenceWatcher.OfABranchLeft()");
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>An undecided text of <paramref name="signer"/> leaves its share: to the decided ones (<see cref="MoveIfOpened"/>), or it is deleted.</summary>
+        private static void LetGo(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer, string key)
+        {
+            if (MoveIfOpened(elections, tally, key)) return;
+            elections.Delete(key);
+            tally.RemoveUndecided(signer, key);
+        }
+
+        /// <summary>
+        /// An undecided text about to give way, read once more: the blocks that came since may show the stall that opened its
+        /// rung (a node that restarted during it reads none until the block after the next is there). It is then a decided
+        /// text. False when it still is not, when a block it names cannot be read, or when the decided ones have no place for it.
+        /// </summary>
+        private static bool MoveIfOpened(ILiteCollection<WatchedElection> elections, ElectionTally tally, string key)
+        {
+            if (elections.FindById(key) is not { } row) return false;
+            // The reading takes the record's kind, effective height and rung alone, and naming no sequence number it asks the
+            // membership store, which judges records under a lock of its own, for nothing while this store's is held.
+            var read = new CasterMembershipRecord
+            {
+                ChangeType = row.Rotation ? VreeElection.ScheduledRotationChangeType : VreeElection.EmergencyElectionChangeType,
+                EffectiveFromHeight = row.EffectiveFromHeight, Rung = row.Rung, RecordSeq = -1,
+            };
+            int openRung;
+            try { if (VreeElection.NeverOpenedRefusal(read, out openRung, out var undecided) != null || undecided) return false; }
+            catch (Exception ex) when (!StateData.IsStoreFull(ex)) // (there is room again in a moment)
+            {
+                // Left to go on, a damaged block would keep this signer's texts out for as long as it is in the window, and everybody's when it is met at the first count.
+                ErrorLogUtility.LogError($"The stall at block {row.EffectiveFromHeight - 1} cannot be read, so {row.Signer}'s text for rung {row.Rung} there gives way: {ex.Message}", "EvidenceWatcher.MoveIfOpened()");
+                return false;
+            }
+            return Decide(elections, tally, row, EpochRoom(row.Electors, openRung), ratified: false);
+        }
+
+        /// <summary>
+        /// A held text whose record ratified, or whose rung reads as opened, is a decided one from now on, and its epoch holds
+        /// <paramref name="room"/>. An undecided text takes a place among the decided ones as a new one would; with none for it, it
+        /// stays where it is, and false.
+        /// </summary>
+        private static bool Decide(ILiteCollection<WatchedElection> elections, ElectionTally tally, WatchedElection row, long room, bool ratified)
+        {
+            var (signer, epoch, moves) = (row.Signer ?? "", row.Epoch ?? "", row.IsUndecided);
+            if (moves && !PlaceAmongDecided(elections, tally, signer, epoch, row.Rung, room)) return false;
+            row.Ratified |= ratified;
+            row.Undecided = false;
+            row.EpochCap = Math.Max(Math.Max(row.EpochCap, room), tally.Epochs.TryGetValue(epoch, out var held) ? held.Cap : 0);
+            elections.Update(row);
+            if (moves)
+            {
+                tally.RemoveUndecided(signer, row.Key);
+                tally.Add(row, row.EpochCap);
+            }
+            else tally.Restand(row);
+            RaiseRoom(elections, tally, epoch, row.EpochCap);
+            return true;
+        }
+
+        /// <summary>
+        /// In a full store, the decided text that gives way to one of <paramref name="signer"/>: of another signer holding more
+        /// of them than <paramref name="signer"/> would with the new one, its most recently kept one that did not ratify; and only
+        /// with none, its most recently kept ratified one (rows kept before <see cref="WatchedElection.KeptAt"/> count as kept
+        /// earliest; among them, the oldest epoch's highest rung). None when no other signer holds more: the new text is then
+        /// not kept, so a signer never pushes out a text of its own. Staleness is left to the window's prune.
         /// </summary>
         private static WatchedElection? GivingWay(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer)
         {
@@ -859,13 +1130,6 @@ namespace VerifiedXCore.Services
             if (most.Key == null || most.Value <= own) return null;
             return tally.FirstToGiveWay(most.Key) is { } key ? elections.FindById(key) : null;
         }
-
-        /// <summary>
-        /// <paramref name="signer"/>'s most recently kept undecided text (<see cref="WatchedElection.IsUndecided"/>), or none:
-        /// what a decided text of the same signer takes the place of in a full store when nobody else gives way.
-        /// </summary>
-        private static WatchedElection? NewestUndecided(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer) =>
-            tally.NewestUndecided(signer) is { } key ? elections.FindById(key) : null;
 
         /// <summary>
         /// At <paramref name="signer"/>'s cap in <paramref name="epochHash"/>: its highest held rung there at or above the cap
@@ -885,27 +1149,36 @@ namespace VerifiedXCore.Services
                 var own = tally.Signers.TryGetValue(signer, out var n) ? n + 1 : 1;
                 var most = tally.Signers.Where(h => h.Key != signer).OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).FirstOrDefault();
                 if (most.Key == null || most.Value <= own) return null;
-                return SignersRows(elections, most.Key)
-                    .OrderBy(x => x.IsUndecided ? 0 : x.Ratified ? 2 : 1)
+                return SignersRows(elections, most.Key).Where(x => !x.IsUndecided)
+                    .OrderBy(x => x.Ratified)
                     .ThenByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
             }
         }
 
-        internal static string? NewestUndecidedByReadingForTests(string signer)
+        /// <summary>The undecided text of <paramref name="signer"/> that gives way to one for the epoch, age and rung, in a full share.</summary>
+        internal static string? GivesWayToByReadingForTests(string signer, string epochHash, long recordSeq, bool rotation, long height, int rung)
         {
             lock (ElectionLock)
-                return SignersRows(Elections()!, signer).Where(x => x.IsUndecided)
-                    .OrderByDescending(x => x.KeptAt ?? long.MinValue).ThenBy(x => x.EffectiveFromHeight).ThenByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
+            {
+                var age = new EpochAge(recordSeq, rotation, height);
+                var epochs = SignersRows(Elections()!, signer).Where(x => x.IsUndecided).GroupBy(x => x.Epoch ?? "")
+                    .Select(g => (Epoch: g.Key, Age: g.Max(EpochAge.Of), Highest: g.OrderByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).First())).ToList();
+                var same = epochs.FirstOrDefault(e => e.Epoch == epochHash);
+                if (same.Highest != null && same.Age.CompareTo(age) > 0) age = same.Age;
+                var older = epochs.Where(e => e.Epoch != epochHash && e.Age.CompareTo(age) <= 0).OrderBy(e => e.Age).ThenBy(e => e.Epoch, StringComparer.Ordinal).FirstOrDefault();
+                if (older.Highest != null) return older.Highest.Key;
+                return same.Highest is { } own && own.Rung >= MaxElectionRungsPerElector && own.Rung > rung ? own.Key : null;
+            }
         }
 
         internal static string? CapSwapByReadingForTests(string signer, string epochHash)
         {
             lock (ElectionLock)
-                return SignersRows(Elections()!, signer).Where(x => x.Epoch == epochHash && !x.Ratified && x.Rung >= MaxElectionRungsPerElector)
+                return SignersRows(Elections()!, signer).Where(x => x.Epoch == epochHash && !x.IsUndecided && !x.Ratified && x.Rung >= MaxElectionRungsPerElector)
                     .OrderByDescending(x => x.Rung).ThenBy(x => x.Key, StringComparer.Ordinal).FirstOrDefault()?.Key;
         }
 
-        /// <summary>Test seams: a row kept, a signer's first row to give way deleted, a signer's row ratified, each as the watcher does it.</summary>
+        /// <summary>Test seams: a row kept, a signer's first decided row to give way deleted, a signer's row ratified, each as the watcher does it.</summary>
         internal static void KeepForTests(WatchedElection row)
         {
             lock (ElectionLock) { var elections = Elections()!; var tally = Tally(elections); elections.Insert(row); tally.Add(row, row.EpochCap); }
@@ -930,42 +1203,54 @@ namespace VerifiedXCore.Services
                 var elections = Elections()!;
                 var tally = Tally(elections);
                 if (elections.Find(x => x.Signer == signer).FirstOrDefault(x => !x.Ratified) is not { } row) return;
-                row.Ratified = true;
-                row.Undecided = false;
-                elections.Update(row);
-                tally.Restand(row);
+                Decide(elections, tally, row, row.EpochCap, ratified: true);
             }
         }
 
-        internal static (string? GivingWay, string? NewestUndecided, string? CapSwap) PicksByTallyForTests(string signer, string epochHash)
+        /// <summary>Test seam: the rows counted as decided and as undecided.</summary>
+        internal static (int Decided, int Undecided) ElectionTextsCountedForTests()
+        {
+            lock (ElectionLock) { var tally = Tally(Elections()!); return (tally.Rows, tally.UndecidedRows); }
+        }
+
+        internal static string? GivesWayToByTallyForTests(string signer, string epochHash, long recordSeq, bool rotation, long height, int rung)
+        {
+            lock (ElectionLock) return Tally(Elections()!).GivesWayTo(signer, new UndecidedPlace("", epochHash, new EpochAge(recordSeq, rotation, height), rung))?.Key;
+        }
+
+        internal static (string? GivingWay, string? CapSwap) PicksByTallyForTests(string signer, string epochHash)
         {
             lock (ElectionLock)
             {
                 var elections = Elections()!;
                 var tally = Tally(elections);
-                return (GivingWay(elections, tally, signer)?.Key, NewestUndecided(elections, tally, signer)?.Key, CapSwap(elections, tally, signer, epochHash)?.Key);
+                return (GivingWay(elections, tally, signer)?.Key, CapSwap(elections, tally, signer, epochHash)?.Key);
             }
         }
 
         /// <summary>
-        /// An epoch read as having opened more rungs holds more room from now on: in the tally, and on every row of the epoch
-        /// on disk, so the room counted again after a restart is the room held now, whichever of the epoch's rows remain.
+        /// An epoch read as having opened more rungs holds more room from now on: on every decided row of the epoch on disk, so the
+        /// room counted again after a restart is the room held now, whichever of the epoch's rows remain, and then in the
+        /// tally, so that a write that fails leaves the rise to be made again.
         /// </summary>
         private static void RaiseRoom(ILiteCollection<WatchedElection> elections, ElectionTally tally, string epochHash, long cap)
         {
-            // Only when the room rose: the epoch's rows are read once for each rise, never once for each text. Every caller
-            // reads the tally before it writes a row of its own, so a rise is always seen here.
-            if (!tally.Raise(epochHash, cap)) return;
-            var rows = elections.Find(x => x.Epoch == epochHash).ToList();
-            Interlocked.Add(ref _electionRowsRead, rows.Count);
-            foreach (var row in rows.Where(x => x.EpochCap < cap))
+            // Only when the room rose: the epoch's decided rows are read once for each rise, never once for each text, and its
+            // undecided ones, which hold no room, not at all. Every caller reads the tally before it writes a row of its own, so
+            // a rise is always seen here.
+            if (!tally.Raises(epochHash, cap)) return;
+            foreach (var key in tally.KeysOf(epochHash))
             {
+                if (elections.FindById(key) is not { } row) continue;
+                Interlocked.Increment(ref _electionRowsRead);
+                if (row.EpochCap >= cap) continue;
                 row.EpochCap = cap;
                 elections.Update(row);
             }
+            tally.Raise(epochHash, cap);
         }
 
-        /// <summary>Test seam: the room the store holds for an epoch, as counted now (-1 when it holds no text of it).</summary>
+        /// <summary>Test seam: the room the store holds for an epoch, as counted now (-1 when it holds no decided text of it).</summary>
         internal static long ElectionEpochRoomForTests(string epochHash)
         {
             lock (ElectionLock)
@@ -990,8 +1275,8 @@ namespace VerifiedXCore.Services
         private static long _electionRowsRead;
 
         /// <summary>
-        /// Test seam: the election rows read whole since the process started: to count the store (once a process, or after
-        /// a restart in tests), to raise an epoch's room (once for each rise), and by the tests' own whole-row reads.
+        /// Test seam: the election rows read since the process started: to count the store, up to their texts (once a process, or
+        /// after a restart in tests), and whole to raise an epoch's room (once for each rise), and by the tests' own whole-row reads.
         /// </summary>
         internal static long ElectionRowsReadForTests => Interlocked.Read(ref _electionRowsRead);
 
@@ -1403,16 +1688,20 @@ namespace VerifiedXCore.Services
                 lock (TextLock)
                     texts.DeleteMany(x => x.Height < floor);
             var elections = Elections();
-            if (elections != null)
+            // Some at a time, the lock given up in between: a text of a block waits for a few hundred rows at most, not for all that
+            // leave the window, and none is read whole. Each row that goes leaves the store's count too, so the next text, perhaps on
+            // the block path, counts no row again.
+            for (var more = elections != null; more;)
                 lock (ElectionLock)
                 {
-                    // Each row that goes leaves the store's count too, so the next text, perhaps on the block path, counts no row again.
-                    var gone = elections.Find(x => x.EffectiveFromHeight < floor).ToList();
-                    foreach (var row in gone)
+                    var gone = 0;
+                    foreach (var row in elections!.Query().Where(x => x.EffectiveFromHeight < floor).Select(CountedFields).Limit(ElectionTextsPrunedAtOnce).ToList().Select(CountedRow))
                     {
-                        elections.Delete(row.Key);
+                        if (!elections.Delete(row.Key)) continue;
                         _tally?.Remove(row);
+                        gone++;
                     }
+                    more = gone == ElectionTextsPrunedAtOnce;
                 }
             // A finality vote goes once its target's checkpoint is below the window; one whose carrying block is settled lets go of its text.
             var finality = FinalityVotes();

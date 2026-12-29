@@ -42,8 +42,8 @@ namespace VerifiedXCore.Tests
             ("Utilities/ForkChoiceUtility.cs", "CountAttestationsAsAt(", 1, "CountValidCertWeight at a V2 height"),
             ("Services/VreeService.cs", "CountAttestationsAsAt(", 1, "the probe's trim of a stored certificate"),
 
-            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 6,
-                "the majority poll (the store); the attach (carried certificate, own entry); the top-up (carried, store); CountPolled, which every peer poll goes through (it shows the evidence watcher what it counted): each with TargetFor(block)"),
+            ("Services/ConsensusCertificateHelper.cs", "ConsensusCertificateVerifier.Count(", 7,
+                "the majority poll (the store); the attach (carried certificate, own entry); CountInHand (what the caller holds and the store, for the attach and LacksOnlyThisCaster); the top-up (carried, store); CountPolled, which every peer poll goes through (it shows the evidence watcher what it counted): each with TargetFor(block)"),
 
             ("Services/ConsensusMessageFormatter.cs", "FormatAttestation(", 1, "its definition: it throws at a V2 height"),
             ("Services/ConsensusCertificateVerifier.cs", "FormatAttestation(", 4,
@@ -64,7 +64,7 @@ namespace VerifiedXCore.Tests
             ("Services/OwnKeyAlarm.cs", "VerifySignature(", 1, "the own-key alarm: a block certificate's entry by this node's own key, before it silences the node, not a certificate count"),
             ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
             ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
-            ("Services/VreeService.cs", "VerifySignature(", 2, "electors' and validators' answers, not attestations"),
+            ("Services/VreeService.cs", "VerifySignature(", 4, "electors' and validators' answers, their reports of who is down and a collector's request, not attestations"),
         };
 
         private static readonly string[] Calls =

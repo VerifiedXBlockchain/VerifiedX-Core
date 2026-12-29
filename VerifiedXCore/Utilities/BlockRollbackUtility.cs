@@ -578,7 +578,7 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var removedTimes = blocksToRemove.Select(b => b.Timestamp).ToList();
-                var targetTime = BlockchainData.GetBlockByHeight(targetHeight)?.Timestamp;
+                var targetTime = BlockchainData.StoredBlockTimeAt(targetHeight);
                 if (removedTimes.Count > 0)
                 {
                     var latest = removedTimes.Max();
@@ -589,6 +589,14 @@ namespace VerifiedXCore.Utilities
                 }
             }
             catch { return "Reserve settlements above the target could not be checked."; }
+
+            // A recovery of more than a block goes on at the start of the blocks after its own, whatever they carry.
+            try
+            {
+                if (ReserveRecovery.ChangedAbove(targetHeight))
+                    return $"A reserve's recovery went on above block {targetHeight}.";
+            }
+            catch { return "The reserves' recoveries above the target could not be checked."; }
             return null;
         }
 
@@ -744,6 +752,7 @@ namespace VerifiedXCore.Utilities
                 var reserveTxDb = ReserveTransactions.GetReserveTransactionsDb();
                 if (reserveTxDb != null) reserveTxDb.DeleteAllSafe();
                 DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll();
+                DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll();
             }
             catch (Exception ex)
             {
@@ -1010,11 +1019,7 @@ namespace VerifiedXCore.Utilities
                             ErrorLogUtility.LogError($"[ResetTreis] The block-start step of block {block.Height} failed during the replay.", "BlockRollbackUtility.ResetTreis");
                         }
 
-                        if (!reservePendingPossible && block.Transactions != null &&
-                            block.Transactions.Any(t => t.FromAddress != null && t.FromAddress.StartsWith("xRBX") && t.TransactionType != TransactionType.RESERVE))
-                        {
-                            reservePendingPossible = true;
-                        }
+                        reservePendingPossible |= ReserveTransactions.PendingSaved();
 
                         if (reservePendingPossible)
                         {

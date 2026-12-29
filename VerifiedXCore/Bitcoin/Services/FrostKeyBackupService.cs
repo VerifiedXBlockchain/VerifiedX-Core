@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
@@ -379,19 +380,6 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
-        /// Why a decrypted backup is not restored, or null: its group key is not the key the chain records for its
-        /// contract. A blob that decrypts is not enough when an earlier form's reused nonce may have given its key away.
-        /// </summary>
-        internal static string? GroupKeyRefusal(string smartContractUID, string? groupPublicKey)
-        {
-            var onChain = VerifiedXCore.Bitcoin.FROST.FrostDkgGuard.ResolveOnChainGroupPublicKey(smartContractUID);
-            if (string.IsNullOrEmpty(onChain)) return null; // an id that names no contract yet: nothing on chain to judge by
-            return string.Equals(VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(onChain),
-                    VerifiedXCore.Bitcoin.FROST.FrostKeyShareBinding.NormalizeKey(groupPublicKey), StringComparison.Ordinal)
-                ? null : $"the backup's group key is not the key the chain records for {smartContractUID}";
-        }
-
-        /// <summary>
         /// The nonce of a blob of the earlier form: the first 12 bytes of HMAC-SHA256(encryption key, contract UID). It is
         /// only read now: two encryptions under one UID reused it.
         /// </summary>
@@ -462,15 +450,56 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>
+        /// Count the queued work before the save returns. The registry and broadcast setup read the stores.
+        /// Once setup has handed the requests to the peers, a close need not wait for their replies.
+        /// </summary>
+        internal static async Task BackupAfterSaveAsync(FrostValidatorKeyStore share, Func<List<VBTCValidator>> readValidators, bool relabeled = false)
+        {
+            try
+            {
+                Task? sending = null;
+                using (var reads = DbBackgroundWork.Enter())
+                {
+                    if (!reads.Entered) return;
+                    await Task.Run(() =>
+                    {
+                        var validators = readValidators();
+                        if (validators is { Count: > 0 })
+                            sending = StartBroadcast(share.ValidatorAddress, share.SmartContractUID, share, validators);
+                    }).ConfigureAwait(false);
+                }
+                if (sending != null) await sending.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (relabeled)
+                    ErrorLogUtility.LogError($"Backup re-broadcast after SCUID update failed: {ex.Message}", "FrostValidatorKeyStore.UpdateSmartContractUID");
+                else
+                    ErrorLogUtility.LogError($"Backup broadcast failed: {ex.Message}", "FrostValidatorKeyStore.SaveKeyPackage");
+            }
+        }
+
+        /// <summary>
         /// Encrypt and broadcast a single key package backup to all peer validators.
         /// Called immediately after SaveKeyPackage() and after UpdateSmartContractUID().
         /// </summary>
-        public static async Task<(int successCount, int failCount)> BroadcastBackupToValidators(
+        public static Task<(int successCount, int failCount)> BroadcastBackupToValidators(
+            string validatorAddress, string smartContractUID,
+            FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
+        {
+            using var reads = DbBackgroundWork.Enter();
+            if (!reads.Entered) return Task.FromResult((0, validators.Count));
+            return StartBroadcast(validatorAddress, smartContractUID, keyStore, validators);
+        }
+
+        // All store reads run synchronously before the first await. Only the peer requests may outlive the scope.
+        private static async Task<(int successCount, int failCount)> StartBroadcast(
             string validatorAddress, string smartContractUID,
             FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
         {
             try
             {
+                if (FrostValidatorKeyStore.IsBesideTheRightOne(keyStore)) return (0, 0); // the right one is sent
                 // S3C §8: residency — broadcast a contract's backup ONLY to its DKG snapshot
                 // members. Public contracts have public-only snapshots (behavior-preserving);
                 // legacy no-snapshot → leave as-is.
@@ -650,12 +679,23 @@ namespace VerifiedXCore.Bitcoin.Services
         /// encryption has a fresh nonce, so nothing a peer holds can match: each peer is sent the backup itself
         /// and keeps it in place of its copy. The skip count stays for callers.
         /// </summary>
-        public static async Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
+        public static Task<(int successCount, int skipCount, int failCount)> SmartBroadcastBackupToValidators(
+            string validatorAddress, string smartContractUID,
+            FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
+        {
+            using var reads = DbBackgroundWork.Enter();
+            if (!reads.Entered) return Task.FromResult((0, 0, validators.Count));
+            return StartSmartBroadcast(validatorAddress, smartContractUID, keyStore, validators);
+        }
+
+        // All store reads run synchronously before the first await. Only the peer requests may outlive the scope.
+        private static async Task<(int successCount, int skipCount, int failCount)> StartSmartBroadcast(
             string validatorAddress, string smartContractUID,
             FrostValidatorKeyStore keyStore, List<VBTCValidator> validators)
         {
             try
             {
+                if (FrostValidatorKeyStore.IsBesideTheRightOne(keyStore)) return (0, 0, 0); // the right one is sent
                 // S3C §8: residency — broadcast a contract's backup ONLY to its DKG snapshot members.
                 var snapAddrs = VBTCService.ResolveContractSnapshot(smartContractUID);
                 if (snapAddrs.Count > 0)
@@ -763,6 +803,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Signs a recovery request, sends it to peers, decrypts returned blobs,
         /// and restores the local FrostValidatorKeyStore records. With <paramref name="onlyMissing"/> a contract whose
         /// share this node already holds is left as it is, and only the shares it does not hold are restored.
+        /// A copy is restored only as this validator's share of the key the chain records (<see cref="FrostShareCheck"/>):
+        /// one that opens and names the right group key can still be of a peer's making, and what is restored takes a held
+        /// share's place and is sent out as the new backup.
         /// </summary>
         public static async Task<PeerRecoveryResult> RecoverKeysFromPeers(
             string validatorAddress, List<VBTCValidator> validators, bool onlyMissing = false)
@@ -777,7 +820,9 @@ namespace VerifiedXCore.Bitcoin.Services
                 // alone: a request signed once was accepted for five minutes, so one peer that answered slowly made it
                 // expire for every peer asked after it. A copy is opened as it is read from its peer and is not kept: the
                 // copies of every peer together are as long as the peers make them, so what this node holds is the keys
-                // it restored, a hash of each copy it has tried, and the one copy being opened.
+                // it restored, a hash of each copy it has tried, and the one copy being opened. Of a copy of a key whose
+                // public package the chain does not name, the key package is kept too (FrostShareCheck.MaxKeyPackageChars at most).
+                var toAskFor = new Dictionary<(string Uid, string? OtherUid, string GroupKey), (FrostShareCheck.ChainKey Key, HashSet<string> KeyPackages)>();
                 var blobsByContract = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 var merge = new object();
                 var peers = validators.Where(v => v.ValidatorAddress != validatorAddress && !string.IsNullOrEmpty(v.IPAddress))
@@ -802,7 +847,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                 if (!blobsByContract.TryGetValue(backup.SmartContractUID, out var seen))
                                     blobsByContract[backup.SmartContractUID] = seen = new HashSet<string>(StringComparer.Ordinal);
                                 if (seen.Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(backup.EncryptedBlob)))))
-                                    RestoreCopy(backup, validatorAddress, onlyMissing, result);
+                                    RestoreCopy(backup, validatorAddress, onlyMissing, result, toAskFor);
                             }
                         });
                         var backups = answer?.Items;
@@ -825,6 +870,29 @@ namespace VerifiedXCore.Bitcoin.Services
                     return result;
                 }
 
+                var answers = await Task.WhenAll(toAskFor.Values.Where(copies => !result.RestoredContracts.Contains(copies.Key.Uid)).Select(async copies =>
+                {
+                    await asking.WaitAsync();
+                    string? package = null;
+                    try { package = await PackageOfTheHoldersAsync(copies.Key, validatorAddress, validators); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"Asking the holders of {copies.Key.Uid} failed: {ex.Message}", "FrostKeyBackupService.RecoverKeysFromPeers"); }
+                    finally { asking.Release(); }
+                    return (copies.Key, copies.KeyPackages, Package: package);
+                }));
+                foreach (var (key, copies, package) in answers)
+                {
+                    if (result.RestoredContracts.Contains(key.Uid)) continue;
+                    if (package == null) result.Unconfirmed.Add(key.Uid);
+                    else if (copies.FirstOrDefault(k => FrostShareCheck.Refusal(key, validatorAddress, k, package) == null) is { } share)
+                        Restore(key, validatorAddress, share, package, result);
+                    else
+                        LogUtility.Log($"[FROST Backup] Not restoring a backup for {key.Uid}: no copy is this validator's share of the key its other holders have", "FrostKeyBackupService.RecoverKeysFromPeers");
+                }
+                result.Unconfirmed.ExceptWith(result.RestoredContracts);
+                if (result.Unconfirmed.Count > 0)
+                    LogUtility.Log($"[FROST Backup] {result.Unconfirmed.Count} key package(s) not restored yet: the chain does not record their key, too few of its other holders answered to check them by, or they could not be saved (see the error log). The peers keep the copies.",
+                        "FrostKeyBackupService.RecoverKeysFromPeers");
+
                 LogUtility.Log($"[FROST Backup] Recovery complete: {result.RestoredContracts.Count}/{blobsByContract.Count} key packages restored from {result.PeersAsked - result.PeersFailed} of {result.PeersAsked} peers",
                     "FrostKeyBackupService.RecoverKeysFromPeers");
 
@@ -840,59 +908,158 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Decrypts one copy and restores its key, unless its contract is restored already: the first copy of a contract
-        /// that decrypts and that the key store takes is the one restored.
+        /// that decrypts, that is this validator's share of the key the chain records, and that the key store takes is the
+        /// one restored. Any other changes nothing, for this contract or for a later copy. Where the chain does not have the
+        /// hash of the key's public key package, the copy goes to <paramref name="toAskFor"/>: the key's other holders are asked.
+        /// Everything goes by the key the copy is of (<see cref="FrostShareCheck.ChainKey.Uid"/>), not by the id it came under:
+        /// a share of one vault that a peer returns under another's ceremony id takes nothing from that other vault.
         /// </summary>
-        private static void RestoreCopy(BackupRecoveryItem backup, string validatorAddress, bool onlyMissing, PeerRecoveryResult result)
+        private static void RestoreCopy(BackupRecoveryItem backup, string validatorAddress, bool onlyMissing, PeerRecoveryResult result,
+            Dictionary<(string Uid, string? OtherUid, string GroupKey), (FrostShareCheck.ChainKey Key, HashSet<string> KeyPackages)> toAskFor)
         {
-            if (result.RestoredContracts.Contains(backup.SmartContractUID)) return;
-            if (onlyMissing && FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress) != null) return;
+            var contract = backup.SmartContractUID;
+            bool Settled(string uid) => result.RestoredContracts.Contains(uid) || (onlyMissing && FrostValidatorKeyStore.GetKeyPackage(uid, validatorAddress) != null);
+            // Said of a ceremony's id only once the key is known: a peer can return a share of another key under it.
+            if (FrostShareCheck.IsAKeysOwn(contract) && Settled(contract)) return;
             try
             {
-                var plaintext = DecryptKeyPackage(validatorAddress, backup.SmartContractUID, backup.EncryptedBlob);
+                var plaintext = DecryptKeyPackage(validatorAddress, contract, backup.EncryptedBlob);
                 if (plaintext == null)
                 {
-                    LogUtility.Log($"[FROST Backup] Failed to decrypt backup for contract {backup.SmartContractUID} — skipping (may be tampered)",
+                    LogUtility.Log($"[FROST Backup] Failed to decrypt backup for contract {contract} — skipping (may be tampered)",
                         "FrostKeyBackupService.RecoverKeysFromPeers");
                     return;
                 }
 
-                if (GroupKeyRefusal(backup.SmartContractUID, plaintext.GroupPublicKey) is { } keyRefusal)
+                FrostShareCheck.ChainKey? key = null;
+                try { key = FrostShareCheck.KeyFiledUnder(contract, plaintext.GroupPublicKey); }
+                catch (Exception ex) { LogUtility.Log($"[FROST Backup] The key of {contract} cannot be read from chain state now: {ex.Message}", "FrostKeyBackupService.RecoverKeysFromPeers"); }
+                bool IsHeldAs(string uid) => FrostValidatorKeyStore.GetKeyPackage(uid, validatorAddress) is { } held && held.KeyPackage == plaintext.KeyPackage && held.PubkeyPackage == plaintext.PubkeyPackage;
+                if (key == null)
                 {
-                    LogUtility.Log($"[FROST Backup] Not restoring a backup for {backup.SmartContractUID}: {keyRefusal}", "FrostKeyBackupService.RecoverKeysFromPeers");
+                    if (!Settled(contract) && !IsHeldAs(contract)) result.Unconfirmed.Add(contract);
                     return;
                 }
 
-                // The hash a peer returns with a copy is not compared: GCM has authenticated the data, and the
-                // hash is a hash of the plaintext only in copies written by builds before this one.
-
-                // Save to local FrostValidatorKeyStore. A share this node did not hold is marked restored: its
-                // signing records were not in the backups, and it gives no share for a payment opened before now.
-                var held = FrostValidatorKeyStore.GetKeyPackage(backup.SmartContractUID, validatorAddress);
-                var keyStoreRecord = new FrostValidatorKeyStore
+                if (key.OtherUid != null)
                 {
-                    SmartContractUID = backup.SmartContractUID,
-                    ValidatorAddress = validatorAddress,
-                    KeyPackage = plaintext.KeyPackage,
-                    PubkeyPackage = plaintext.PubkeyPackage,
-                    GroupPublicKey = plaintext.GroupPublicKey,
-                    ParticipantOrderJson = plaintext.ParticipantOrderJson,
-                    CreatedTimestamp = TimeUtil.GetTime(),
-                    RestoredFromPeersAt = held != null ? held.RestoredFromPeersAt : TimeUtil.GetTime(),
-                };
+                    // Of an older ceremony. It goes where this node has a share of that key already, if it has one: under the vault
+                    // (an operator may have bound it there), or still under the ceremony's id.
+                    var groupKey = FrostKeyShareBinding.NormalizeKey(key.GroupKey);
+                    bool HoldsTheKeyUnder(string uid) => FrostKeyShareBinding.NormalizeKey(FrostValidatorKeyStore.GetKeyPackage(uid, validatorAddress)?.GroupPublicKey) == groupKey;
+                    var vault = key.Uid == contract ? key.OtherUid : key.Uid;
+                    var filedUnder = HoldsTheKeyUnder(vault) ? vault : HoldsTheKeyUnder(contract) ? contract : key.Uid;
+                    key = key with { Uid = filedUnder, OtherUid = filedUnder == contract ? vault : contract };
+                }
+                if (Settled(key.Uid)) return;
 
-                if (FrostValidatorKeyStore.SaveKeyPackage(keyStoreRecord))
-                    result.RestoredContracts.Add(backup.SmartContractUID);
-                else
-                    ErrorLogUtility.LogError($"[FROST Backup] Restore of {backup.SmartContractUID} was refused by the key store (different group key already present).", "FrostKeyBackupService.RecoverKeysFromPeers");
+                // The hash a peer returns with a copy is not compared: it is the peer's word, and a hash of the plaintext only in
+                // copies written by builds before this one.
+                var isTheKeys = key.IsTheHashOf(plaintext.PubkeyPackage);
+                var refusal = !isTheKeys && key.HashAttested ? "its public key package is not the one the key's holders attested"
+                    : FrostShareCheck.Refusal(key, validatorAddress, plaintext.KeyPackage, isTheKeys ? plaintext.PubkeyPackage : null);
+                if (refusal != null)
+                {
+                    LogUtility.Log($"[FROST Backup] Not restoring a backup for {contract}: {refusal}", "FrostKeyBackupService.RecoverKeysFromPeers");
+                    return;
+                }
+                if (isTheKeys) { Restore(key, validatorAddress, plaintext.KeyPackage, plaintext.PubkeyPackage, result); return; }
+                if (IsHeldAs(key.Uid)) return; // nothing to ask for
 
-                LogUtility.Log($"[FROST Backup] Restored key package for contract {backup.SmartContractUID}, GroupPubKey={plaintext.GroupPublicKey?.Substring(0, Math.Min(16, plaintext.GroupPublicKey?.Length ?? 0))}...",
-                    "FrostKeyBackupService.RecoverKeysFromPeers");
+                // Two keys can come under one ceremony's id, and one key under several: each is asked about by itself.
+                var asked = (key.Uid, key.OtherUid, FrostKeyShareBinding.NormalizeKey(key.GroupKey));
+                if (!toAskFor.TryGetValue(asked, out var copies)) toAskFor[asked] = copies = (key, new HashSet<string>(StringComparer.Ordinal));
+                copies.KeyPackages.Add(plaintext.KeyPackage);
             }
             catch (Exception ex)
             {
-                ErrorLogUtility.LogError($"Failed to restore backup for contract {backup.SmartContractUID}: {ex.Message}",
+                ErrorLogUtility.LogError($"Failed to restore backup for contract {contract}: {ex.Message}",
                     "FrostKeyBackupService.RecoverKeysFromPeers");
             }
+        }
+
+        /// <summary>
+        /// Saves a share that was checked against <paramref name="key"/>. The rest of the record comes from the chain, not from
+        /// the copy: a signing looks the share up by its group key and gives each holder its place by their order.
+        /// </summary>
+        private static void Restore(FrostShareCheck.ChainKey key, string validatorAddress, string keyPackage, string pubkeyPackage, PeerRecoveryResult result)
+        {
+            var contract = key.Uid;
+            // A share this node did not hold is marked restored: its signing records were not in the backups, and it gives
+            // no share for a payment opened before now.
+            var held = FrostValidatorKeyStore.GetKeyPackage(contract, validatorAddress);
+            var keyStoreRecord = new FrostValidatorKeyStore
+            {
+                SmartContractUID = contract,
+                ValidatorAddress = validatorAddress,
+                KeyPackage = keyPackage,
+                PubkeyPackage = pubkeyPackage,
+                GroupPublicKey = key.GroupKey,
+                ParticipantOrderJson = JsonConvert.SerializeObject(key.Holders),
+                CreatedTimestamp = TimeUtil.GetTime(),
+                RestoredFromPeersAt = held != null ? held.RestoredFromPeersAt : TimeUtil.GetTime(),
+            };
+            if (!FrostValidatorKeyStore.SaveKeyPackage(keyStoreRecord, isTheHoldersShare: true))
+            {
+                ErrorLogUtility.LogError($"[FROST Backup] Restore of {contract}: the key store did not take the checked share (its reason is above).", "FrostKeyBackupService.RecoverKeysFromPeers");
+                result.Unconfirmed.Add(contract); // not restored, and the peers still have it
+                return;
+            }
+            result.RestoredContracts.Add(contract);
+            LogUtility.Log($"[FROST Backup] Restored key package for contract {contract}, GroupPubKey={key.GroupKey.Substring(0, Math.Min(16, key.GroupKey.Length))}...",
+                "FrostKeyBackupService.RecoverKeysFromPeers");
+        }
+
+        /// <summary>The longest answer read to a request for a key's public key package: about 150 characters a holder, for as many as a ceremony takes.</summary>
+        private const int MaxPackageAnswerBytes = 512 * 1024;
+        private static readonly JsonShape PackageAnswer = new(MaxDepth: 2, MaxItems: 16, MaxContainers: 4, MaxStringBytes: MaxPackageAnswerBytes, ObjectRoot: true);
+        /// <summary>How long the key's other holders have, all asked at once, to give their public key package.</summary>
+        private static readonly TimeSpan PackageDeadline = TimeSpan.FromSeconds(15);
+
+        /// <summary>
+        /// The public key package that more than half of a key's other holders have, or null when no such number of them gave the
+        /// same one. Every holder keeps the package it finished the key ceremony with, the same text for all. Fewer than that say
+        /// nothing: a peer that alters a copy can hold a share itself, and answer here too.
+        /// </summary>
+        private static async Task<string?> PackageOfTheHoldersAsync(FrostShareCheck.ChainKey key, string validatorAddress, List<VBTCValidator> known)
+        {
+            var others = key.Holders.Where(h => h != validatorAddress).ToHashSet(StringComparer.Ordinal);
+            var needed = others.Count / 2 + 1;
+            var asked = known.Where(v => others.Contains(v.ValidatorAddress) && !string.IsNullOrEmpty(v.IPAddress)).GroupBy(v => v.ValidatorAddress).Select(g => g.First()).ToList();
+            asked.AddRange(FrostHolderEndpoints.OfInactive(others, asked)); // one that no longer validates may still hold its share
+            if (asked.Count < needed) return null;
+
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            string? agreed = null;
+            await PeerAsk.AskAsync(asked, async (holder, ct) =>
+            {
+                if (await PackageOfAsync(holder, key, ct) is not { } package) return false;
+                var hash = FrostDkgAttestation.KeyPackageHash(package);
+                lock (counts)
+                {
+                    counts[hash] = counts.GetValueOrDefault(hash) + 1;
+                    if (counts[hash] >= needed) agreed ??= package;
+                    return agreed != null;
+                }
+            }, haveEnough => haveEnough, enough: 1, perPeer: PackageDeadline, grace: TimeSpan.Zero);
+            lock (counts) return agreed;
+        }
+
+        /// <summary>The public key package one holder has for a key; null when it gives none that carries the key's group key.</summary>
+        private static async Task<string?> PackageOfAsync(VBTCValidator holder, FrostShareCheck.ChainKey key, CancellationToken ct)
+        {
+            // The shares of an older ceremony: some holders have theirs under the vault, others still under the ceremony's id.
+            foreach (var uid in key.OtherUid == null ? new[] { key.Uid } : new[] { key.Uid, key.OtherUid })
+            {
+                var url = $"http://{holder.IPAddress}:{Globals.FrostValidatorPort}/frost/key/pubkey/{Uri.EscapeDataString(uid)}";
+                using var response = await _backupHttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!response.IsSuccessStatusCode) continue;
+                await using var body = new BoundedReadStream(await response.Content.ReadAsStreamAsync(ct), MaxPackageAnswerBytes, ct);
+                using var text = new StreamReader(body, Encoding.UTF8);
+                var package = (string?)BoundedJson.Parse(await text.ReadToEndAsync(), PackageAnswer)["PubkeyPackage"];
+                if (FrostKeyShareBinding.NormalizeKey(FrostMPCService.GroupKeyOf(package)) == FrostKeyShareBinding.NormalizeKey(key.GroupKey)) return package;
+            }
+            return null;
         }
 
         /// <summary>
@@ -910,6 +1077,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 "FrostKeyBackupService.RecoverKeysFromPeersWithRetry");
             var second = await RecoverKeysFromPeers(validatorAddress, validators, onlyMissing);
             second.RestoredContracts.UnionWith(first.RestoredContracts);
+            second.Unconfirmed.UnionWith(first.Unconfirmed); // a peer that returned such a copy may leave it out the second time
+            second.Unconfirmed.ExceptWith(second.RestoredContracts);
             foreach (var (peer, count) in first.FromPeer) second.FromPeer.TryAdd(peer, count);
             return second;
         }
@@ -1149,6 +1318,12 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             public HashSet<string> RestoredContracts { get; } = new(StringComparer.Ordinal);
             public int Restored => RestoredContracts.Count;
+            /// <summary>
+            /// Ids whose copies could not be checked now, and are not restored: the chain does not record their key (yet), or it
+            /// has no hash of the key's public package and too few of the key's other holders answered. And those whose checked share
+            /// the key store did not take.
+            /// </summary>
+            public HashSet<string> Unconfirmed { get; } = new(StringComparer.Ordinal);
             public int PeersAsked { get; set; }
             public int PeersFailed { get; set; }
             /// <summary>

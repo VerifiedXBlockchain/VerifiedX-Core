@@ -15,7 +15,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// Here each (vault, address) that holds an open claim keeps a count of its claims, moved where withdrawal rows and lock
     /// rows are written (each at one place); and each vault keeps how many of its claimants have a ledger entry at zero,
     /// moved with those counts and with the entries' balances. A claim is exactly what OpenClaimants reads: a withdrawal
-    /// waiting or pinned, or settled with a share still owed back, that is no sweep or exit and names a requester; a lock
+    /// waiting, pinned or held, or settled with a share still owed back, that is no sweep or exit and names a requester; a lock
     /// neither unlocked nor blacklisted that names an owner. Its vault is the contract a reader finds for the row's UID.
     /// </summary>
     public static class VaultClaims
@@ -58,7 +58,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static (string Uid, string Address)? ClaimOf(VaultWithdrawalRow? r)
         {
             if (r == null || r.IsSweep || r.IsBridgeExit || string.IsNullOrEmpty(r.Requester)) return null;
-            var open = r.State == VaultWithdrawalState.Waiting || r.State == VaultWithdrawalState.Pinned
+            var open = r.State == VaultWithdrawalState.Waiting || r.State == VaultWithdrawalState.Pinned || r.State == VaultWithdrawalState.Held
                 || (r.State == VaultWithdrawalState.Settled && r.ShareReturnDueBitcoinHeight > 0 && r.ShareReturnSats > 0 && r.ShareReturnedAtVfxHeight == 0);
             return open && VaultOf(r.SmartContractUID) is { } uid ? (uid, r.Requester) : null;
         }

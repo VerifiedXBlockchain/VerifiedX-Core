@@ -160,14 +160,25 @@ namespace VerifiedXCore.Services
 
             private static LiteDB.ILiteCollection<SignedBlock>? BlockCol() => DbContext.DB_Config?.GetCollection<SignedBlock>(BLOCK_COLLECTION_NAME);
 
+            // Every text is kept as it was signed. This database's own mapper trims them, and a block with a space at the end of
+            // one was no longer its own hash when this caster offered it again.
+            private static readonly LiteDB.BsonMapper AsGiven = MapperOfBlocks();
+
+            private static LiteDB.BsonMapper MapperOfBlocks()
+            {
+                var mapper = DbContext.CreateDbMapper();
+                mapper.EmptyStringToNull = false;
+                return mapper;
+            }
+
             public void SaveBlock(Block block)
             {
-                try { BlockCol()?.Upsert(new SignedBlock { Id = block.Height, Block = block }); } catch { }
+                try { DbContext.DB_Config?.GetCollection(BLOCK_COLLECTION_NAME).Upsert(AsGiven.ToDocument(new SignedBlock { Id = block.Height, Block = block })); } catch { }
             }
 
             public Block? LoadBlock(long height)
             {
-                try { return BlockCol()?.FindById(height)?.Block; }
+                try { return DbContext.DB_Config?.GetCollection(BLOCK_COLLECTION_NAME).FindById(height) is { } row ? AsGiven.ToObject<SignedBlock>(row).Block : null; }
                 catch { return null; }
             }
 
@@ -233,6 +244,23 @@ namespace VerifiedXCore.Services
         private static Dictionary<long, SignedHeight>? _signed;
         /// <summary>Heights this process claimed itself; a claim not among them was read back from before a restart.</summary>
         private static readonly HashSet<long> _claimedThisProcess = new();
+        /// <summary>The block bodies found in the store since it was last written, by height: not read again under the lock to see whether they are there.</summary>
+        private static Dictionary<long, string> _bodiesKept = new();
+
+        /// <summary>Whether the store keeps <paramref name="block"/> as the body of its height.</summary>
+        private static bool KeepsBodyUnsafe(Block block)
+        {
+            if (_bodiesKept.TryGetValue(block.Height, out var kept) && kept == block.Hash) return true;
+            if (_store.LoadBlock(block.Height)?.Hash != block.Hash) return false;
+            _bodiesKept[block.Height] = block.Hash;
+            return true;
+        }
+
+        private static void SaveBodyUnsafe(Block block)
+        {
+            _bodiesKept = new(); // until it is read back
+            _store.SaveBlock(block);
+        }
 
         /// <summary>The stored claims, read once per process; null while the store is unavailable (retried on the next call).</summary>
         private static Dictionary<long, SignedHeight>? Loaded()
@@ -327,9 +355,9 @@ namespace VerifiedXCore.Services
             lock (Mut)
             {
                 if (!ClaimUnsafe(block.Height, block.Hash, timestamp)) return false;
-                if (_store.LoadBlock(block.Height)?.Hash != block.Hash)
+                if (!KeepsBodyUnsafe(block))
                 {
-                    _store.SaveBlock(block);
+                    SaveBodyUnsafe(block);
                     _store.DeleteBlocksBelow(block.Height - RetainBlockHeights);
                 }
             }
@@ -399,7 +427,7 @@ namespace VerifiedXCore.Services
 
             if (claims != null && claims[^1].Hash == block.Hash && !string.IsNullOrEmpty(claims[^1].Signature))
             {
-                if (_store.LoadBlock(height)?.Hash != block.Hash && TimeIsBound(block)) _store.SaveBlock(block);
+                if (!KeepsBodyUnsafe(block) && TimeIsBound(block)) SaveBodyUnsafe(block);
                 return SignStoredUnsafe(row!, acc, out refusal);
             }
             // Everything below makes a new signature.
@@ -461,9 +489,9 @@ namespace VerifiedXCore.Services
             if (!_store.Save(next, replace: signed.ContainsKey(height))) { refusal = "the signed-height store could not be written"; return null; }
             signed[height] = next;
             _claimedThisProcess.Add(height);
-            if (_store.LoadBlock(height)?.Hash != block.Hash)
+            if (!KeepsBodyUnsafe(block))
             {
-                _store.SaveBlock(block);
+                SaveBodyUnsafe(block);
                 _store.DeleteBlocksBelow(height - RetainBlockHeights);
             }
             if (claims != null)
@@ -583,13 +611,15 @@ namespace VerifiedXCore.Services
         /// <summary>The block this node signed at the height, when it kept it and it is the claimed one; null otherwise.</summary>
         public static Block? SignedBlockAt(long height)
         {
-            lock (Mut)
-            {
-                var signed = Loaded();
-                if (signed == null || !signed.TryGetValue(height, out var row)) return null;
-                var block = _store.LoadBlock(height);
-                return block != null && block.Height == height && block.Hash == row.Hash ? block : null;
-            }
+            // Read after the lock is given back: anyone may ask (GetSignedBlock), and this node signs under it.
+            string? hash;
+            Dictionary<long, string> kept;
+            lock (Mut) (hash, kept) = (SignedAt(height), _bodiesKept);
+            if (hash == null) return null;
+            var block = _store.LoadBlock(height);
+            if (block == null || block.Height != height || block.Hash != hash) return null;
+            lock (Mut) kept[height] = hash; // (nobody's any more when the store was written meanwhile)
+            return block;
         }
 
         /// <summary>Whether the claim at the height was read back from before this process started (none: false).</summary>
@@ -613,10 +643,13 @@ namespace VerifiedXCore.Services
             lock (Mut)
             {
                 var signed = Loaded();
-                if (signed == null || _store.LoadPrunedBelow() is not { } prunedBelow || height < prunedBelow) return null;
-                return signed.TryGetValue(height, out var row)
+                // Its own text first, from memory: anyone can send this node one it made, as often as they like.
+                if (signed?.TryGetValue(height, out var row) == true
                     && row.Claims?.Any(c => string.Equals(c.Text, text, StringComparison.Ordinal)
-                                         && (c.Signer == null || string.Equals(c.Signer, signer, StringComparison.Ordinal))) == true;
+                                         && (c.Signer == null || string.Equals(c.Signer, signer, StringComparison.Ordinal))) == true)
+                    return true;
+                if (signed == null || _store.LoadPrunedBelow() is not { } prunedBelow || height < prunedBelow) return null;
+                return false;
             }
         }
 
@@ -676,7 +709,7 @@ namespace VerifiedXCore.Services
                 _store = store;
                 SigningRecord.UseMemoryForTests(true);
                 _signed = null;
-                _claimedThisProcess.Clear();
+                _claimedThisProcess.Clear(); _bodiesKept = new();
                 return store;
             }
         }
@@ -684,20 +717,20 @@ namespace VerifiedXCore.Services
         /// <summary>Test hook: <paramref name="store"/> as this node's, read afresh, as one of several casters a test runs in turn.</summary>
         internal static void UseStoreForTests(MemoryStore store)
         {
-            lock (Mut) { _store = store; _signed = null; _claimedThisProcess.Clear(); }
+            lock (Mut) { _store = store; _signed = null; _claimedThisProcess.Clear(); _bodiesKept = new(); }
         }
 
         /// <summary>Test hook: the node's own database store, as production has it, and no cached claims.</summary>
         internal static void UseDatabaseStoreForTests()
         {
-            lock (Mut) { _store = new LiteDbStore(); _signed = null; _claimedThisProcess.Clear(); }
+            lock (Mut) { _store = new LiteDbStore(); _signed = null; _claimedThisProcess.Clear(); _bodiesKept = new(); }
             SigningRecord.UseMemoryForTests(false);
         }
 
         /// <summary>Test hook: what a restart does — the cache is gone, the store is not.</summary>
         internal static void ForgetMemoryForTests()
         {
-            lock (Mut) { _signed = null; _claimedThisProcess.Clear(); }
+            lock (Mut) { _signed = null; _claimedThisProcess.Clear(); _bodiesKept = new(); }
         }
     }
 }

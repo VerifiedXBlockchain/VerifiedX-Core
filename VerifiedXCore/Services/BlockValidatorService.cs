@@ -793,6 +793,7 @@ namespace VerifiedXCore.Services
         /// <summary>The membership record this node holds: its sequence and hash, or empty without one.</summary>
         private static string HeldRecord()
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try { return CasterMembershipStore.GetCurrent() is { } head ? $"{head.RecordSeq}:{head.RecordHash}" : ""; }
             catch { return ""; }
         }
@@ -1990,9 +1991,9 @@ namespace VerifiedXCore.Services
                             return result;//block rejected due to bad transaction(s)
                         }
 
-                        // No refusal, but a store had no room for a query and a catch answered for it: a guard may have passed what
-                        // it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
-                        if (nodeFaults.StoreWasFull)
+                        // No refusal, but a store had no room for a query, or failed at one, and a catch answered for it: a guard may
+                        // have passed what it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
+                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
                         {
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-storeFull", nodeFaults.Seen?.Message ?? "");
                             return result;
@@ -2341,8 +2342,26 @@ namespace VerifiedXCore.Services
                                 }
                                 catch { }
                             }
+
+                            // Each reserve of this wallet the block names, as sender or receiver: its figures worked out once from the
+                            // state the block left, after both passes (the receive pass adds an incoming amount to what the send
+                            // pass set, and a record of a send says nothing of what the pool's upkeep gave back meanwhile).
+                            await TransactionData.ReconcileReserveWallets(block.Transactions.SelectMany(t => new[] { t.FromAddress, t.ToAddress }));
                         }
 
+                    }
+
+                    // A recovery (Globals.BlockWriteLimitHeight) ended in this block: what it moved since its own leaves the reserve's wallet and comes to the recovery address's.
+                    foreach (var (recoveredFrom, recoveredTo) in StateData.RecoveriesEndedIn(block.Height))
+                    {
+                        try
+                        {
+                            if (ReserveAccount.GetReserveAccountSingle(recoveredFrom) != null)
+                                await WalletContractWork.RunAsync(recoveredFrom, StartupService.UpdateSCOwnership);
+                            if (AccountData.GetSingleAccount(recoveredTo) != null || ReserveAccount.GetReserveAccountSingle(recoveredTo) != null)
+                                await WalletContractWork.RunAsync(recoveredTo, () => AccountData.RestoreSmartContractsForAddress(recoveredTo));
+                        }
+                        catch (Exception ex) { ErrorLogUtility.LogError($"The contracts recovered to {recoveredTo} were not added to this wallet: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
                     }
 
                     // Auto-detect shielded notes for local wallets in real-time
@@ -2622,7 +2641,7 @@ namespace VerifiedXCore.Services
                 if (!ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return result;
 
-                if (nodeFaults.StoreWasFull)
+                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
                     return result; // no verdict, as in ValidateBlock
 
                 result = true;

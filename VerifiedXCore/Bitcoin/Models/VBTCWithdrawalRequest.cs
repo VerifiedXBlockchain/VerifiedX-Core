@@ -392,10 +392,55 @@ namespace VerifiedXCore.Bitcoin.Models
                 return null;
             var mined = RowsUnderKey(vwrDb, address, uniqueId, scUID)
                 .FirstOrDefault(x => !string.IsNullOrEmpty(x.TransactionHash) && !string.Equals(x.TransactionHash, requestTxHash, StringComparison.Ordinal));
-            return mined == null
-                ? null
-                : $"UniqueId {uniqueId} was already used by withdrawal request {mined.TransactionHash} on contract {scUID}; a withdrawal request's UniqueId cannot be reused.";
+            return mined == null ? null : Reused(uniqueId, mined.TransactionHash, scUID);
         }
+
+        private static string Reused(string uniqueId, string hash, string scUID) =>
+            $"UniqueId {uniqueId} was already used by withdrawal request {hash} on contract {scUID}; a withdrawal request's UniqueId cannot be reused.";
+
+        /// <summary>One proposal checks the index version once and reads the matching request keys again on each call.
+        /// A missing or stale index leaves the decision to the full check, which can also bring the index up to date.</summary>
+        internal sealed class ProposalKeys
+        {
+            private LiteDatabase? _store;
+            private ILiteCollection<VBTCWithdrawalRequest>? _current;
+
+            internal string? ReuseError(string address, string uniqueId, string[] vaults, string requestHash, long height)
+            {
+                if (vaults.Length == 0 || string.IsNullOrEmpty(address) || string.IsNullOrEmpty(uniqueId)) return null;
+                if (height >= Globals.WithdrawalUniqueIdUnpaddedHeight && uniqueId != uniqueId.Trim())
+                    return UniqueIdReuseError(address, uniqueId, vaults[0], requestHash, height);
+                var db = DbContext.DB_VBTCWithdrawalRequests;
+                if (db == null) return null;
+                if (!ReferenceEquals(db, _store))
+                {
+                    _store = db;
+                    _current = null;
+                    if (KeyHashVersion() is { } version && GetVBTCWithdrawalRequestDb() is { } rows && KeyHashesAreCurrent(rows, version))
+                        _current = rows;
+                }
+                if (_current == null) return null;
+                var hashes = new BsonValue[vaults.Length];
+                for (var i = 0; i < vaults.Length; i++)
+                {
+                    if (KeyHash(address, uniqueId, vaults[i]) is not { } hash) return null;
+                    hashes[i] = hash;
+                }
+                // As in RowsUnderKey, confirm all three fields using the database comparison.
+                var collation = db.Collation;
+                var matches = _current.Find(DbQuery.In("$." + nameof(RequestKeyHash), hashes))
+                    .Where(r => !string.IsNullOrEmpty(r.TransactionHash) && r.TransactionHash != requestHash
+                        && !string.IsNullOrEmpty(r.RequestorAddress) && !string.IsNullOrEmpty(r.OriginalUniqueId)
+                        && !string.IsNullOrEmpty(r.SmartContractUID) && collation.Compare(r.RequestorAddress, address) == 0
+                        && collation.Compare(r.OriginalUniqueId, uniqueId) == 0)
+                    .OrderBy(r => r.Id).ToList();
+                foreach (var vault in vaults)
+                    if (matches.FirstOrDefault(r => collation.Compare(r.SmartContractUID, vault) == 0) is { } mined)
+                        return Reused(uniqueId, mined.TransactionHash, vault);
+                return null;
+            }
+        }
+
         #endregion
 
         #region A request already mined

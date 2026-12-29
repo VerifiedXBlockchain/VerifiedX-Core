@@ -188,7 +188,7 @@ namespace VerifiedXCore.Tests
         /// for a transaction naming <paramref name="uid"/> finds no place while another runs, so it is left out, and once the
         /// queue is done the address is brought in line with the state.
         /// </summary>
-        private static async Task BringInLine(string address, string uid)
+        internal static async Task BringInLine(string address, string uid)
         {
             var prior = WalletContractWork.MostWaiting;
             var hold = new SemaphoreSlim(0);
@@ -752,24 +752,33 @@ namespace VerifiedXCore.Tests
             var running = 0;
             using var stop = new CancellationTokenSource();
             using var sampling = new ManualResetEventSlim(false);
-            var sampler = Task.Run(() =>
+            var sampler = Task.Factory.StartNew(() =>
             {
+                // Back-to-back full collections can leave the reader almost no time to advance.
+                // Give it a turn between collections, on a separate thread from the sampler.
                 while (!stop.IsCancellationRequested)
                 {
                     peak = Math.Max(peak, GC.GetTotalMemory(true));
                     if (Volatile.Read(ref running) == 1) Interlocked.Increment(ref samples);
                     sampling.Set();
+                    if (stop.Token.WaitHandle.WaitOne(2)) break;
                 }
-            });
-            Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
-            Volatile.Write(ref running, 1);
-            var result = await run();
-            Volatile.Write(ref running, 0);
-            stop.Cancel();
-            await sampler;
-            // Samples taken while it ran (each after a full collection): enough that a pass holding every copy is seen holding
-            // most of them.
-            Assert.True(samples >= 3, $"only {samples} samples while it ran");
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            T result;
+            try
+            {
+                Assert.True(sampling.Wait(TimeSpan.FromSeconds(30)), "the sampler did not start");
+                Volatile.Write(ref running, 1);
+                result = await run();
+            }
+            finally
+            {
+                Volatile.Write(ref running, 0);
+                stop.Cancel();
+                await sampler;
+            }
+            // Count only samples taken during the pass, each after a full collection.
+            Assert.True(samples >= 8, $"only {samples} samples while it ran");
             return (peak - baseline, result);
         }
 
@@ -1480,11 +1489,17 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVbtcService.GetVBTCContracts(owner.Address, out _)));
                 Assert.Contains(vaultUid, JsonConvert.SerializeObject(VerifiedXCore.BrowserWalletServices.WalletVfxService.GetNFTs(owner.Address)));
                 // Its ownership transfer.
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(vaultUid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally
             {
@@ -1972,12 +1987,18 @@ namespace VerifiedXCore.Tests
                 await AccountData.RestoreSmartContractsForAddress(owner.Address);
                 Assert.Equal(1_024, Assert.Single(Copies()).Name.Length);
 
+                var balance = AccountData.GetSingleAccount(owner.Address)!.Balance;
                 Assert.Contains("\"Success\":true", await VerifiedXCore.Bitcoin.Services.VBTCService.TransferOwnership(uid, AnotherAddress()));
                 Assert.True(await Eventually(() => TransactionData.GetAll().FindAll().Any(t => t.FromAddress == owner.Address)), "no transfer was built");
 
                 var tx = TransactionData.GetAll().FindAll().Single(t => t.FromAddress == owner.Address);
                 Assert.Equal(TransactionStatus.Pending, tx.TransactionStatus);
                 Assert.Equal(vault, (string)JArray.Parse(tx.Data!)[0]["Data"]!);
+                // The wallet records the outgoing amount and fee as debits before it updates the account.
+                var debited = balance + tx.Amount + tx.Fee;
+                Assert.True(debited < balance);
+                Assert.True(await Eventually(() => AccountData.GetSingleAccount(owner.Address)?.Balance == debited),
+                    "the owner balance did not reflect the pending transfer");
             }
             finally { Globals.VBTCDefaultAssetOnly = priorDefault; }
         }
@@ -2319,6 +2340,40 @@ namespace VerifiedXCore.Tests
             var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uids[0]));
             Assert.True((bool)details["Success"]!, details.ToString());
             Assert.Equal(chainFeature.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+        }
+
+        /// <summary>
+        /// A vault whose code repeats its validators and pads its proof is shown alike by a node with a record of it and by one without: the
+        /// details and the deposit address with the contract's own proof, and its validators in the order the record keeps them.
+        /// </summary>
+        [Fact]
+        public async Task APaddedVault_IsShownAlikeWithAndWithoutARecordOfIt()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, PaddedVault(uid, 12, 8));
+            var controller = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            var read = SmartContractMain.GenerateSmartContractInMemory(PaddedVault(uid, 12, 8));
+            var onChain = (TokenizationV2Feature)read.Features!.Single(f => f.FeatureName == FeatureName.TokenizationV2).FeatureFeatures;
+            var canonical = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.Canonical(Holders);
+
+            async Task Shown(bool record)
+            {
+                Assert.Equal(record, VBTCContractV2.GetContract(uid) != null);
+                var details = JObject.Parse(await controller.GetContractDetails(uid));
+                Assert.True((bool)details["Success"]!, details.ToString());
+                Assert.Equal(onChain.DKGProof, (string)details["Contract"]!["DKGProof"]!);
+                var deposit = JObject.Parse(await controller.GetMPCDepositAddress(uid));
+                Assert.True((bool)deposit["Success"]!, deposit.ToString());
+                Assert.Equal(onChain.DKGProof, (string)deposit["DKGProof"]!);
+                var listed = Assert.Single((JArray)JObject.Parse(await controller.GetContractList())["Contracts"]!);
+                Assert.Equal(canonical, listed["ValidatorAddressesSnapshot"]!.ToObject<List<string>>());
+            }
+
+            await Shown(record: false);
+            await VBTCContractV2.SaveSmartContract(read, null, _owner);
+            await Shown(record: true);
+            Assert.Equal(canonical, VBTCContractV2.GetContract(uid)!.ValidatorAddressesSnapshot);
         }
 
         /// <summary>

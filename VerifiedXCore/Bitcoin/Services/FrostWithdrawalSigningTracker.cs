@@ -793,7 +793,8 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         private static bool Closed(VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState state) =>
-            state != VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting && state != VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned;
+            state is not (VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Waiting or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Pinned
+                or VerifiedXCore.Bitcoin.Attestation.VaultWithdrawalState.Held);
 
         /// <summary>How many signing records this validator holds.</summary>
         internal static int RecordCount => _withdrawals.Count;

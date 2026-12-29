@@ -36,8 +36,18 @@ namespace VerifiedXCore.Tests
             return fields!;
         }
 
-        private static Answer AnsweredByTheRoute() => JsonConvert.DeserializeObject<Answer>((string)((OkObjectResult)
-            new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } }.GetSignedBlock(H).Result!).Value!)!;
+        private static Answer AnsweredByTheRoute() => JsonConvert.DeserializeObject<Answer>(TextOfTheRoute())!;
+
+        /// <summary>What a caller of GetSignedBlock is sent for the height not committed here.</summary>
+        private static string TextOfTheRoute()
+        {
+            using var body = new System.IO.MemoryStream();
+            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+            controller.HttpContext.Response.Body = body;
+            controller.GetSignedBlock(H).Result!.ExecuteResultAsync(controller.ControllerContext).GetAwaiter().GetResult();
+            Assert.Equal(body.Length, controller.Response.ContentLength);
+            return System.Text.Encoding.UTF8.GetString(body.ToArray());
+        }
 
         private bool SignedBySelf(string? text, string? signature) =>
             text != null && signature != null && SignatureService.VerifySignature(_casters[0].Address, text, signature);

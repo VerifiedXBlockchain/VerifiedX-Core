@@ -292,7 +292,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 plan.Waiting = "a block is being applied; planned again after it";
                 return plan;
             }
-            static string? HashAt(long h) => VerifiedXCore.Data.BlockchainData.GetBlockByHeight(h)?.Hash;
+            static string? HashAt(long h) => VerifiedXCore.Data.BlockchainData.StoredBlockHashAt(h);
             if (!_positionRead)
             {
                 _positionRead = true;

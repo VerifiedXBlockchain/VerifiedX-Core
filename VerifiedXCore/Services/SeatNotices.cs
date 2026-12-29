@@ -353,7 +353,7 @@ namespace VerifiedXCore.Services
                 Reached()?.Upsert(new ReachedKeyNotice
                 {
                     Id = $"{e.Kind}|{e.Address}|{e.At}", Height = e.Height, Kind = e.Kind, Address = e.Address, At = e.At,
-                    BlockHash = BlockchainData.GetBlockByHeight(e.Height)?.Hash ?? "",
+                    BlockHash = BlockchainData.StoredBlockHashAt(e.Height) ?? "",
                 });
             }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Seat notices: keeping a key notice: {ex.Message}", "SeatNotices.KeepReached()"); }
@@ -366,7 +366,7 @@ namespace VerifiedXCore.Services
             try
             {
                 return Reached()?.FindAll()
-                    .Where(r => r.BlockHash.Length > 0 && string.Equals(BlockchainData.GetBlockByHeight(r.Height)?.Hash, r.BlockHash, StringComparison.Ordinal))
+                    .Where(r => r.BlockHash.Length > 0 && string.Equals(BlockchainData.StoredBlockHashAt(r.Height), r.BlockHash, StringComparison.Ordinal))
                     .Select(r => new SeatEvent(r.Height, r.Kind, r.Address, r.At)).ToList() ?? new List<SeatEvent>();
             }
             catch { return new List<SeatEvent>(); }

@@ -108,6 +108,8 @@ namespace VerifiedXCore.Services
             // Copied by stamp, not whole. A row is never deleted on its own, so no tombstones are needed.
             // A row's later status changes are not stamps on it: they reach a slot apart (ReserveStatusChange, ReserveStatusTag).
             new SnapColl { Tag = ReserveRowsTag, SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS, DiffTracked = true },
+            // How far each recovery of more than a block has come (Globals.BlockWriteLimitHeight). Rows are never deleted: no tombstones.
+            new SnapColl { Tag = "rsrvrecover", SourceDb = () => DbContext.DB_Reserve, SourceColl = ReserveRecovery.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "rsrvtxcb", SourceDb = () => DbContext.DB_Reserve, SourceColl = DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK },
             new SnapColl { Tag = "tokwd", SourceDb = () => DbContext.DB_TokenizedWithdrawals, SourceColl = DbContext.RSRV_TOKENIZED_WITHDRAWALS },
             new SnapColl { Tag = "vbtcwd", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS },
@@ -224,8 +226,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                var anchor = BlockchainData.GetBlockByHeight(slot.Height);
-                return anchor != null && anchor.Hash == slot.BlockHash;
+                return BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
             }
             catch (Exception ex)
             {
@@ -432,7 +433,7 @@ namespace VerifiedXCore.Services
                 var anchorHash = blockHash;
                 if (anchorHash == null)
                 {
-                    try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
                 PruneTombstones();
@@ -568,7 +569,7 @@ namespace VerifiedXCore.Services
                 var anchorHash = blockHash;
                 if (anchorHash == null)
                 {
-                    try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
 
@@ -788,7 +789,7 @@ namespace VerifiedXCore.Services
             var anchorHash = blockHash;
             if (anchorHash == null)
             {
-                try { anchorHash = BlockchainData.GetBlockByHeight(height)?.Hash; } catch { }
+                try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
             }
             MarkSlot(slot, RebuildOverlapped(height, rebuild.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
             PruneTombstones();

@@ -360,7 +360,7 @@ namespace VerifiedXCore.Tests
                 await ApplyThrough(661);
                 Grown(seats, 1);
                 CheckpointRows.Update(new FinalityCheckpointRow { Epoch = 60, Hash = Hex(600), Justified = true, JustifiedBySource = 60, Final = true });
-                Assert.Equal(seats, Finality.VotersFor(60).Count);
+                Assert.Equal(seats, Finality.VotersFor(60, 61).Count);
                 if (voteHeld) Hold(Vote(_seats[0], 60, 65));
                 var (reads, blocks) = (BridgeStoreReads.OpenAttestation(), BridgeStoreReads.OpenBlocks());
                 List<BridgeStoreReads.Read> ofBlocks = null!;
@@ -427,10 +427,10 @@ namespace VerifiedXCore.Tests
                         var expected = (final == null ? null : ValidatorSeats.SetForCheckpoint(final.Value * 10)?.Members ?? new List<string>()) ?? new List<string>();
                         if (Globals.FinalityEnforceHeight == 600)
                             expected = expected.Where(a => ValidatorSeats.Row(a) is not { State: SeatState.Suspended or SeatState.Out }).ToList();
-                        Assert.Equal(expected, Finality.VotersFor(source));
+                        Assert.Equal(expected, Finality.VotersFor(source, source + 1));
                         foreach (var a in addresses)
                         {
-                            Assert.Equal(expected.Contains(a), Finality.IsVoterOf(a, source));
+                            Assert.Equal(expected.Contains(a), Finality.IsVoterOf(a, source, source + 1));
                             if (expected.Contains(a)) voters++; else others++;
                         }
                     }

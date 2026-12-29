@@ -573,12 +573,14 @@ namespace VerifiedXCore.Bitcoin.Services
         private static async Task NoteStillQueued(ProcessedBurnRecord record, ConcurrentDictionary<string, BurnExitConfirmation> held)
         {
             var timestamp = TimeUtil.GetTime();
+            var next = VBTCService.NextBlockHeight;
+            if (WhyItWaitsForItsRefund(record, next) != null) return;            // signed anew, it would be for a payout now
             var notice = new BurnExitConfirmation
             {
                 BaseBurnTxHash = record.BaseBurnTxHash,
                 ConfirmingCasterAddress = Globals.ValidatorAddress,
                 AgreedHandlerAddress = Globals.ValidatorAddress,
-                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight)),
+                Signature = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, next)),
                 Timestamp = timestamp,
                 HandlerSignature = SignMessageWithValidatorKey(BridgeCasterConsensus.BuildConfirmationHandlerMessage(record.BaseBurnTxHash, Globals.ValidatorAddress, Globals.ValidatorAddress, timestamp)),
             };
@@ -757,6 +759,76 @@ namespace VerifiedXCore.Bitcoin.Services
             }
             LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} waits for the seats' attestation before its round: {waits}; asked again in {wait} s, or once the attestation is recorded.", "BurnExitConsensusService");
             return true;
+        }
+
+        /// <summary>
+        /// Whether a burn waits because it may have been given back on Base: a rewind removed its refund, or its holder's
+        /// cancellation, and this node still holds that (SignedRequestCarry). Until a refund of it is due again here, this caster
+        /// proposes, votes for and sends nothing that pays it: it would be paid twice. Nor a refund while a Bitcoin payment signed
+        /// for an exit of it that a rewind removed may still confirm, or has. Also while what is held cannot be read.
+        /// </summary>
+        private static bool WaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            if (WhyItWaitsForItsRefund(record, next) is not { } why) return false;
+            var wait = NoteShortRound(record, TimeUtil.GetTime());
+            LogUtility.Log($"[BurnExitConsensus] Burn {record.BaseBurnTxHash} waits ({why}); asked again in {wait} s.", "BurnExitConsensusService");
+            return true;
+        }
+
+        private static string? WhyItWaitsForItsRefund(ProcessedBurnRecord record, long next)
+        {
+            try
+            {
+                // A cancellation alone has given nothing back yet, and where the exit's payment may be signed it is that payment the burn has.
+                var paidInBitcoin = FROST.SignedRequestCarry.ExitPartsToKeep(record.BaseBurnTxHash) != null;
+                var givenBack = FROST.SignedRequestCarry.HoldsGivenBack(record.BaseBurnTxHash, refundOnly: paidInBitcoin);
+                if (RefundReasonFor(record, next) != null)
+                    return paidInBitcoin && !givenBack ? "a rewind removed its exit, and a Bitcoin payment signed for that may still confirm or has: it is not refunded" : null;
+                return givenBack ? "a rewind removed its refund or its cancellation, and it may have been given back on Base: it is put to no payout" : null;
+            }
+            catch (Exception ex) { return $"what this node holds over a rewind could not be read: {ex.Message}"; }
+        }
+
+        /// <summary>
+        /// Whether a burn's exit waits for the vaults a rewind removed it from: a Bitcoin payment signed for it there may still
+        /// confirm, or has (SignedRequestCarry.ExitPartsToKeep), so on others the burn would be paid twice, and those cannot give their
+        /// parts now, or none of the vaults outside <paramref name="excluded"/> the rest. <paramref name="plan"/>: the exit with those parts as they were; null when the
+        /// burn is free to be planned on any.
+        /// </summary>
+        internal static bool WaitsForItsVaults(ProcessedBurnRecord record, HashSet<string>? excluded, out List<PoolUnlockAllocation>? plan)
+        {
+            plan = null;
+            string why;
+            try
+            {
+                if (FROST.SignedRequestCarry.ExitPartsToKeep(record.BaseBurnTxHash) is not { } keep) return false;
+                plan = BridgePoolUnlockService.ComputeExitPlanOn(keep, record.Amount, excluded, VBTCService.NextBlockHeight, record.BtcDestination, record.BaseBurnTxHash);
+                if (plan != null) return false;
+                why = $"a Bitcoin payment signed for its exit before a rewind may still confirm, or has, and the exit cannot be made with that part as it was now ({string.Join(", ", keep.Select(p => $"{p.Key}: {p.Value} sats"))} of {record.Amount} BTC)";
+            }
+            catch (Exception ex) { why = $"what this node holds over a rewind could not be read: {ex.Message}"; }
+            var wait = NoteShortRound(record, TimeUtil.GetTime());
+            LogUtility.Log($"[BurnExitConsensus] The exit of burn {record.BaseBurnTxHash} is not made again yet ({why}); asked again in {wait} s.", "BurnExitConsensusService.ExecuteBtcExit()");
+            return true;
+        }
+
+        /// <summary>
+        /// Takes up a burn whose refund a rewind removed and that cannot go back as it was signed, for a round on it with new votes.
+        /// Its refund was final, so no caster follows it any more. Read on Base again by its round, as any burn taken up.
+        /// </summary>
+        internal static async Task TakeUpAgain(BridgeBurnRefundRules.Refund refund)
+        {
+            if (!Globals.IsBlockCaster || Tracks(refund.BurnId)) return;
+            var vfxExit = BridgeBurnRefundRules.RefundsAVfxExit(refund.Reason);
+            await HandleDetectedBurn(refund.BurnId, vfxExit ? BurnExitType.VfxPoolUnlock : BurnExitType.BtcExit, "", vfxExit ? "" : refund.Destination,
+                refund.AmountSats / 100_000_000M, refund.Burner, vfxDestinationAddress: vfxExit ? refund.Destination : "");
+        }
+
+        /// <summary>As above, a burn whose exit to Bitcoin a rewind removed and that cannot go back as it was signed: made again by a round on it.</summary>
+        internal static async Task TakeUpAgain(string burnId, string btcDestination, long amountSats, string burner)
+        {
+            if (!Globals.IsBlockCaster || Tracks(burnId)) return;
+            await HandleDetectedBurn(burnId, BurnExitType.BtcExit, "", btcDestination, amountSats / 100_000_000M, burner);
         }
 
         /// <summary>How many burns one sweep takes (two waves of rounds): the rest wait for the next sweep, so a sweep ends and the stuck-exit check runs.</summary>
@@ -1207,6 +1279,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
             // From the seats' roles height the burn's attestation is recorded before its round.
             if (await WaitsForItsAttestation(record)) return;
+            if (WaitsForItsRefund(record, VBTCService.NextBlockHeight)) return;
 
             // Step 1: Generate deterministic proposal hash and sign the proposal
             var proposalTimestamp = TimeUtil.GetTime();
@@ -1257,11 +1330,15 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[BurnExitConsensus] Winner for {baseBurnTxHash}: {winner.ProposerCasterAddress} ({allProposals.Count} proposals)", "BurnExitConsensusService");
 
 
+            // Asked again after the wait for the proposals: a refund's reason may have gone meanwhile, and the vote is for what is due now.
+            var votedAt = VBTCService.NextBlockHeight;
+            if (WaitsForItsRefund(record, votedAt)) return;
+
             // Step 5: Broadcast confirmation (sign the vote so TryVerifyVotes can validate it)
             var timestamp = TimeUtil.GetTime();
             // Bound vote: commits to the burned amount and payout destination (a refund's: amount and burner) so the
             // consensus validator can refuse a transaction that pays a different amount/address than was burned.
-            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, VBTCService.NextBlockHeight));
+            var voteSig = SignMessageWithValidatorKey(RoundVoteMessage(record, timestamp, votedAt));
             var confirmation = new BurnExitConfirmation
             {
                 BaseBurnTxHash = baseBurnTxHash,
@@ -1688,7 +1765,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 }
                 // Asked again after the wait for the attestation: the chain may have moved meanwhile.
                 next = VBTCService.NextBlockHeight;
-                if (VotesNoLongerFit(record, next)) return;
+                if (VotesNoLongerFit(record, next) || WaitsForItsRefund(record, next)) return;
 
                 if (RefundReasonFor(record, next) is { } refundReason)
                     await ExecuteBurnRefund(record, refundReason);
@@ -1940,8 +2017,10 @@ namespace VerifiedXCore.Bitcoin.Services
                 // ----------------------------------------------------------------
                 // Step 2: Compute FIFO allocation plan (full amount, one pass)
                 // ----------------------------------------------------------------
+                // A payment signed for the exit a rewind removed may still confirm: made again on the same vaults, it is that payment's.
+                if (WaitsForItsVaults(record, excludedContracts, out var asItWas)) return;
                 // First without the vaults whose coins could not pay the last attempt; with them if there is no other way.
-                var allocations = (vaultsThatCouldNotPay.Count == 0 ? null : BridgePoolUnlockService.ComputeExitAllocationPlan(
+                var allocations = asItWas ?? (vaultsThatCouldNotPay.Count == 0 ? null : BridgePoolUnlockService.ComputeExitAllocationPlan(
                         record.Amount, new HashSet<string>(excludedContracts.Concat(vaultsThatCouldNotPay)), VBTCService.NextBlockHeight, record.BtcDestination, record.BaseBurnTxHash))
                     ?? BridgePoolUnlockService.ComputeExitAllocationPlan(record.Amount, excludedContracts, VBTCService.NextBlockHeight, record.BtcDestination, record.BaseBurnTxHash);
                 if (allocations == null || allocations.Count == 0)

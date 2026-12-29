@@ -362,6 +362,84 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ALegacyUnlock_UsesALateReceiptOnce_ButTheBlockStillAsksBase()
+        {
+            var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());
+            Globals.BridgeBurnBindingHeight = Height + 1;
+            var contract = (BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress);
+            var prior = (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3);
+            using var provider = new FakeBaseRpc();
+            using var release = new ManualResetEventSlim();
+            var reads = 0;
+            try
+            {
+                (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = (provider.Url, "", "");
+                BaseBridgeService.ContractAddress = "0x" + new string('a', 40);
+                Assert.True(BaseBridgeService.IsBridgeConfigured);
+                provider.On = (method, args) =>
+                {
+                    if (method != "eth_getTransactionReceipt") return null;
+                    if (Interlocked.Increment(ref reads) == 1 && !release.Wait(TimeSpan.FromSeconds(10))) return null;
+                    return FakeBaseRpc.Receipt(args[0]!.ToString(), true);
+                };
+                tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(tx);
+                Assert.DoesNotContain(await TransactionData.ProcessTxPool(), x => x.Hash == tx.Hash);
+                Assert.True(TransactionData.GetPool().Exists(x => x.Hash == tx.Hash));
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref reads) == 1, TimeSpan.FromSeconds(3)));
+                release.Set();
+
+                // A block asks for its own receipt even when a proposal's request is outstanding or done.
+                var (ok, reason) = await TransactionValidatorService.VerifyTX(tx, false, true, false, null, false, Height);
+                Assert.True(ok, reason);
+                Assert.Equal(2, Volatile.Read(ref reads));
+
+                // The first response can finish on either side of the block check.
+                var timeout = System.Diagnostics.Stopwatch.StartNew();
+                while (!(await TransactionData.ProcessTxPool()).Any(x => x.Hash == tx.Hash))
+                {
+                    Assert.True(timeout.Elapsed < TimeSpan.FromSeconds(5), "the next proposal did not take the unlock");
+                    await Task.Delay(10);
+                }
+                Assert.Equal(2, Volatile.Read(ref reads));
+                Assert.Null(await ProposalReceipts.Legacy(new ProposalReceipts(0), Burn));
+            }
+            finally
+            {
+                release.Set();
+                (BaseBridgeService.ContractAddress, Globals.VBTCbContractAddress) = contract;
+                (BaseBridgeService.BaseRpcUrl, BaseBridgeService.BaseRpcUrl2, BaseBridgeService.BaseRpcUrl3) = prior;
+            }
+        }
+
+        [Fact]
+        public async Task AFinalReceiptForASingleUnlock_ThatFinishesAfterTheProposal_IsUsedByTheNextOne()
+        {
+            var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());
+            var prior = (BaseBridgeService.ContractAddress, BaseBridgeService.ContractReceiptForTests);
+            var reads = 0;
+            try
+            {
+                BaseBridgeService.ContractAddress = "0x" + new string('a', 40);
+                BaseBridgeService.ContractReceiptForTests = async _ =>
+                {
+                    Interlocked.Increment(ref reads);
+                    await Task.Delay(700);
+                    return (true, "");
+                };
+                tx.TransactionRating = TransactionRating.A;
+                TransactionData.GetPool().InsertSafe(tx);
+                Assert.DoesNotContain(await TransactionData.ProcessTxPool(), x => x.Hash == tx.Hash);
+                Assert.True(TransactionData.GetPool().Exists(x => x.Hash == tx.Hash));
+                Assert.Equal(1, reads);
+                await Task.Delay(500);
+                Assert.Contains(await TransactionData.ProcessTxPool(), x => x.Hash == tx.Hash);
+                Assert.Equal(1, reads);
+            }
+            finally { (BaseBridgeService.ContractAddress, BaseBridgeService.ContractReceiptForTests) = prior; }
+        }
+
+        [Fact]
         public async Task AnUnlockWithOneVoteACaster_IsAcceptedAtAdmission()
         {
             var tx = UnlockOfAHeldLock(Enumerable.Range(0, Casters).Select(i => LegacyVote(i)).ToList());

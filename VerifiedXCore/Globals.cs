@@ -1574,6 +1574,30 @@ namespace VerifiedXCore
         public static long TakeoverPayoutBoundHeight = long.MaxValue;
         public const long TakeoverPayoutBoundTestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a Bitcoin payment settles the withdrawal its key holders signed it for, whatever the chain the node is on
+        /// has of that withdrawal: a payment booking (version 2) also names a request that is on the chain and not paid, and
+        /// carries its requester's own signed raise where the payment's fee is above the request's rate. A withdrawal whose coins such a
+        /// payment took is held for <see cref="BtcAttestRules.HeldForBookingBlocks"/> blocks for that booking before it is refunded
+        /// (BtcWithdrawals.HoldForBooking). No earlier than OrphanedPaymentBookingHeight and VreeActivationHeight; on mainnet
+        /// TakeoverPayoutBoundHeight, from which such a payment is not the withdrawal's own by itself, starts no earlier than this.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long SignedPaymentSettlesHeight = long.MaxValue;
+        public const long SignedPaymentSettlesTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a Bitcoin payment settles the bridge exit its key holders signed it for as well: a payment booking
+        /// (version 3) names the burn, whose exit is on the chain and not paid by it. Its fee is held to what the chain's own
+        /// raises could have reached from the exit's rate, or from the highest rate the burn's holder signed
+        /// (BtcWithdrawals.MostExitFeeRate). And an exit's part and a withdrawal of one vault that pay the same address the
+        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead). No
+        /// earlier than SignedPaymentSettlesHeight, ExitPartTakeoverHeight (a part whose coins a payment took waits, and its exit is
+        /// not failed at once) and BridgeExitFullReferenceHeight (an exit is signed under its whole burn id); on mainnet
+        /// TakeoverPayoutBoundHeight starts no earlier than this.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long SignedExitPaymentSettlesHeight = long.MaxValue;
+        public const long SignedExitPaymentSettlesTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.
@@ -1857,6 +1881,18 @@ namespace VerifiedXCore
         public static long CoinsInValueOrderHeight = long.MaxValue;
         public const long CoinsInValueOrderTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a block makes the nodes write no more than Services.BlockWriteLimit.MaxUnits, counted by what each of its
+        /// transactions writes and how large those rows are; one over it is not valid. And a reserve's Recover() moves its balances
+        /// in its own block and the rest in the blocks after it, the same everywhere, while the reserve is frozen: nothing is
+        /// sent from it and none of its waiting payments goes out until all of it has moved (StateData.StepRecoveries). Before it a
+        /// block was limited by what arrives, and one transaction could make every node write for longer than a block lasts.
+        /// Every node of a network has it before the height: one without it moves a recovery in one block. No earlier than the
+        /// contracts' ledgers are kept beside them (<see cref="VaultLedgerHeight"/>), nor than the rules a recovery is moved by
+        /// (GlobalsNetworkHeights). Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long BlockWriteLimitHeight = long.MaxValue;
+        public const long BlockWriteLimitTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -1885,6 +1921,27 @@ namespace VerifiedXCore
         public static long SeatRollCallHeight = long.MaxValue;
         public const long SeatRollCallTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height few voters never decide for all the seats (Finality.Count). A finality vote from before the last final
+        /// checkpoint counts for nothing: the voters of an old checkpoint are those of its seats that are still seats. And a
+        /// checkpoint is justified, or a node found to have diverged, only by votes of at least a third of the seats, rounded up
+        /// (Finality.QuorumFor): suspended seats do not vote, so the voters left can be few. While fewer than that can vote finality
+        /// waits. From the first change point at this height a node also counts a seat that has no vote yet as heard, by its
+        /// heartbeats, before it names those it did not hear from (SeatRollCallService). No earlier than FinalityEnforceHeight, from
+        /// which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long FinalityLeastVotesHeight = long.MaxValue;
+        public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// For checkpoints from this height the seats that vote no longer stay those of the last final checkpoint however long finality
+        /// stands still: once a checkpoint is a whole exit time (<see cref="SeatSuspendedExitBlocks"/>) above the last final one, the seats in force
+        /// at it vote (Services.Finality.VotersAsOf). Before, a seat that joined since, or was suspended then and came back, got its vote with the
+        /// next final checkpoint only, and none came when too few of the others were left. How many votes are needed does not
+        /// change, and for the first change point interval they decide nothing yet (Finality.MayDecide). No earlier than
+        /// FinalityLeastVotesHeight and SeatRollCallHeight; on mainnet from the later of the two. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long FinalityVotersRenewedHeight = long.MaxValue;
+        public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
         /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
@@ -1901,13 +1958,16 @@ namespace VerifiedXCore
         /// From this height a public vault key's holder that is a seat in force counts by the seats' own word, not only by what
         /// blocks carried (ValidatorSeats.HeardFrom): blocks without its heartbeats take it off the key only once more than half
         /// of the reference said, at a change point, that they did not hear from it either, or more than a third while blocks show
-        /// no more than half of it alive (ValidatorSeats.SilentForTheirKeys). It holds for the holders a key is counted by
+        /// no more than half of it alive (ValidatorSeats.SilentForTheirKeys). Without that a seat is off its keys that was found silent
+        /// at the change point before and has shown no life in a block since, or that comes into the set after 1,000 blocks without
+        /// any; one that asked to leave counts as before the height. It holds for the holders a key is counted by
         /// (BtcVaultKeys.CheckHealth, and with it whether the vault can sign) and for the rooms rule (BtcVaultKeys.SeatRooms). It
         /// starts with the first set of seats taken from this height, and suspends nobody. With that set a node also asks such a seat to take part
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
-        /// at the first change point 1,000 blocks after its last sign of life, so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than SeatRollCallHeight, CeremonyLivenessHeight and
-        /// SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
+        /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
+        /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
+        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
+        /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
         public const long KeyHoldersBySeatTestnetHeight = long.MaxValue;
@@ -2904,7 +2964,6 @@ namespace VerifiedXCore
         
         // HAL-19 Fix: DoS protection settings for block validation
         public static int MaxBlockSizeBytes = 10485760; // 10MB default
-        public static int BlockValidationTimeoutMs = 5000;
         
         public static CancellationToken CancelledToken;
 

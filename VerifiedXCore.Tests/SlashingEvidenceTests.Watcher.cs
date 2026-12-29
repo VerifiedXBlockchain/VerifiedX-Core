@@ -142,6 +142,46 @@ namespace VerifiedXCore.Tests
             Assert.Null(MempoolEvictionUtility.EvidencePendingRefusal(Sent(Signers[0], Pair(_members[2], Text(300, 1, 1_000), Text(300, 2, 1_001)))));
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task EvidenceNamingAStoredBody_TakesAReaderTurnAfterTheEvidenceCut(bool countingStoredBodies)
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            var prior = (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight);
+            try
+            {
+                Globals.StoredBodyReadCountHeight = Globals.VbtcV1RetirementHeight = countingStoredBodies ? 1 : long.MaxValue;
+                var pair = Pair(_members[1], Text(Tip - 1, 1, 1_000), Text(Tip - 1, 2, 1_001));
+                var plain = Sent(Signers[0], pair);
+                var admission = await Admission(plain);
+                Assert.True(admission.Ok, admission.Why);
+                plain.TransactionRating = TransactionRating.A;
+                var normal = new MempoolSizeUtility.BlockCut(new List<Transaction> { plain }, Globals.LastBlock.Hash);
+                Assert.Same(plain, Assert.Single(normal.Order(MempoolSizeUtility.Lane.Priority)));
+                var uid = Guid.NewGuid().ToString("N") + ":1";
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, MinterAddress = Signers[0].Address, OwnerAddress = Signers[0].Address,
+                    ContractData = VbtcTestContracts.BuildContractData(uid, Signers[0].Address, null, name: "Plain")
+                });
+                // Selection also handles rows read from the pool before their full check.
+                // Evidence with this extra field can be ordered, but cannot pass admission.
+                pair["ContractUID"] = uid;
+                var named = Sent(Signers[0], pair);
+                named.TransactionRating = TransactionRating.A;
+                Assert.NotNull(SlashingEvidence.PendingOf(named));
+                var cut = new MempoolSizeUtility.BlockCut(new List<Transaction> { named }, Globals.LastBlock.Hash);
+                Assert.Empty(cut.Order(MempoolSizeUtility.Lane.Priority));
+                var turn = Assert.Single(TransactionData.RestTurns(cut.Order(MempoolSizeUtility.Lane.Rest)));
+                Assert.Same(named, turn.Tx);
+                Assert.True(turn.ByPrice);
+                Assert.False((await Admission(named)).Ok);
+            }
+            finally { (Globals.StoredBodyReadCountHeight, Globals.VbtcV1RetirementHeight) = prior; }
+        }
+
         /// <summary>
         /// A block built here takes at most four evidences, oldest first, one per offence, before the rest of the pool; the
         /// fifth waits for the next block.
@@ -384,6 +424,28 @@ namespace VerifiedXCore.Tests
             Assert.Equal(SlashingEvidence.OffenceKey(culprit.Address, SlashingEvidence.ElectionKind, Epoch1, 0), pair.Key);
             var (ok, why) = await TransactionValidatorService.VerifyTX(Sent(Signers[0], JObject.Parse(pair.Evidence)));
             Assert.True(ok, why);
+        }
+
+        /// <summary>What the watcher keeps never changes a judgement: a row of it the store can no longer read keeps no block that carries an election waiting.</summary>
+        [Fact]
+        public async Task ADamagedTextTheWatcherKept_LeavesTheJudgementOfAnElectionAsItIs()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            EvidenceWatcher.ForgetForTests();
+            var stall = Tip - 2;
+            ElectionsFrom(stall);
+            var (epoch, prev) = Electorate(stall + 1);
+            VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 0, stall + 1), Signers[1]));
+            var key = SlashingEvidence.OffenceKey(Signers[1].Address, SlashingEvidence.ElectionKind, Epoch1, 0);
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_CONFIG, EvidenceWatcher.ElectionCollection, key);
+            EvidenceWatcher.ForgetForTests();
+
+            using var watch = NodeStateFaultException.Watching();
+            Assert.Contains("signatures 1/", VreeElection.ContentRefusal(epoch, prev, SignedBy(epoch.Build(prev, 0, stall + 2), Signers[1])));
+            Assert.False(watch.StoreFailed);
+            Assert.Throws<NotSupportedException>(() => DbContext.DB_Config.GetCollection(EvidenceWatcher.ElectionCollection).FindById(key)); // any other read of it is noted
+            Assert.True(watch.StoreFailed);
         }
 
         /// <summary>

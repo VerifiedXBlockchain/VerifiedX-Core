@@ -275,6 +275,25 @@ namespace VerifiedXCore.Tests
                 finally { _one.Release(); }
             }
 
+            /// <summary>
+            /// Roll back the empty blocks and the block paying the fee in one turn. Otherwise a steady
+            /// miner can add an empty block between each pair of drops and the fee is never reached.
+            /// </summary>
+            public async Task<List<Transaction>> DropThroughFee()
+            {
+                await _one.WaitAsync();
+                try
+                {
+                    while (Globals.LastBlock.Height > _begin)
+                    {
+                        var dropped = DropLast(1);
+                        if (dropped.Count > 0) return dropped;
+                    }
+                    throw new InvalidOperationException("The test chain has no payment to roll back.");
+                }
+                finally { _one.Release(); }
+            }
+
             private List<Transaction> DropLast(int count)
             {
                 var dropped = new List<Transaction>();
@@ -297,13 +316,25 @@ namespace VerifiedXCore.Tests
                 return dropped;
             }
 
+            /// <summary>
+            /// What the producer proposes, with its time limits taken from a 12 s block: these tests run the ceremony's waits at
+            /// block times of a few milliseconds, in which a proposal is given no time (MempoolSizeUtility.MostProposalMs).
+            /// </summary>
+            private static async Task<List<Transaction>> Proposed()
+            {
+                var prior = MempoolSizeUtility.BlockTimeForProposals;
+                MempoolSizeUtility.BlockTimeForProposals = () => 12_000;
+                try { return await TransactionData.ProcessTxPool(); }
+                finally { MempoolSizeUtility.BlockTimeForProposals = prior; }
+            }
+
             /// <summary>Mines what the producer takes of the payer's until <paramref name="work"/> is done.</summary>
             public async Task<T> Until<T>(Task<T> work)
             {
                 for (var end = DateTime.UtcNow.AddSeconds(60); !work.IsCompleted;)
                 {
                     Assert.True(DateTime.UtcNow < end, "not done within a minute");
-                    var taken = Waiting().Count == 0 ? new List<Transaction>() : (await TransactionData.ProcessTxPool()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
+                    var taken = Waiting().Count == 0 ? new List<Transaction>() : (await Proposed()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
                     if (taken.Count > 0 && LeftOutOf == 0) await Mine(true, taken.ToArray());
                     else if (taken.Count > 0 || Steadily)
                     {

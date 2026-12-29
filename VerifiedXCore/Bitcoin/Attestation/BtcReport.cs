@@ -42,6 +42,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int PartTextBudget = 300_000;
         /// <summary>
+        /// The vault coins (made, spent or frozen) a builder keeps one part of a report under when it has more than one event to place:
+        /// a transaction can pay a vault in each of its outputs, so the text does not tell how much a part writes. A coin is two
+        /// rows, its own and its vault's total, so this is the half of a block's writes the chain's own transactions may take
+        /// (<see cref="VerifiedXCore.Services.BlockWriteLimit"/>). Where a part ends is the builder's choice, no rule of a block's.
+        /// </summary>
+        public const int PartCoinBudget = 1_500;
+        /// <summary>
         /// The largest coinbase transaction a report carries whole as the anchor of a block's proofs. Coinbase
         /// transactions are a few hundred bytes. Above this the anchor is the constant-size form
         /// (<see cref="BtcTxInclusion.VerifyCoinbaseTail"/>), so a miner cannot make a block unreportable by paying
@@ -131,6 +138,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool PaysByDestination(long vfxHeight) => vfxHeight >= Globals.VreeActivationHeight;
         /// <summary>VFX blocks a payment nothing was open for stays claimable by a later request or exit part: seven days.</summary>
         public const int RememberedPaymentBlocks = 50_400;
+        /// <summary>
+        /// From Globals.SignedPaymentSettlesHeight, VFX blocks (about a day) a withdrawal whose coins a payment took that was signed on a
+        /// chain that was left waits for its own payment before it is refunded (<see cref="VaultWithdrawalState.Held"/>).
+        /// </summary>
+        public const int HeldForBookingBlocks = 7_200;
 
         /// <summary>The signer-set epoch a VFX height is in; -1 before recording starts.</summary>
         public static long EpochOf(long vfxHeight) =>
@@ -282,6 +294,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex. Throws
         /// when the text holds a lone surrogate; <see cref="TryParse"/> refuses such a text, so a parsed report never does.
         /// </summary>
+        /// <summary>A copy sharing every field's value: <see cref="Hash"/> of it leaves the original as it is (a report held for many readers).</summary>
+        internal BtcReport Copy() => (BtcReport)MemberwiseClone();
+
         public string Hash()
         {
             var held = Signatures;

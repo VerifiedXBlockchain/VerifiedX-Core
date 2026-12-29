@@ -48,12 +48,18 @@ namespace VerifiedXCore.Services
         /// a second entry of the caster's over a hash is refused. Except: the witnesses an entry carries are not signed, so
         /// anyone holding a caster's text could hand it in first with witnesses that prove nothing. With
         /// <paramref name="proofCounts"/> (the release proof as the block's certificate reads it, where the block is in hand)
-        /// an entry whose proof passes replaces a kept one over the same hash whose proof does not.
+        /// an entry whose proof passes replaces a kept one over the same hash whose proof does not. A signature longer than one a
+        /// block is passed on with is refused: it counts for no certificate, and would keep the caster's own spelling of it out.
         /// </summary>
         public static bool TryAdd(long height, string casterAddress, string blockHash, CasterAttestation attestation, out string? error,
             Func<CasterAttestation, bool>? proofCounts = null)
         {
             error = null;
+            if (attestation.Signature is { Length: > BlockStaging.MaxAttestationSignatureChars })
+            {
+                error = "Signature too long";
+                return false;
+            }
             blockHash = (blockHash ?? "").ToLowerInvariant();
             // What the evidence watcher is shown once the lock is released (node-local; it never changes what is kept).
             CasterAttestation? kept;
@@ -95,8 +101,10 @@ namespace VerifiedXCore.Services
             }
             EvidenceWatcher.SawSameBlock(height, casterAddress, kept, attestation);
 
-            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             error = "Duplicate attestation for caster";
+            // The text kept, sent again with no witnesses, says nothing the kept one does not: anyone can send that, and judging the two reads the block.
+            if (string.Equals(kept.Text, attestation.Text, StringComparison.Ordinal) && !(attestation.Proof?.Count > 0)) return false;
+            // The signature checks of a proof are made outside the lock; the kept entry is replaced only if it is still there.
             if (proofCounts == null || ReferenceEquals(kept, attestation) || proofCounts(kept) || !proofCounts(attestation))
                 return false;
             lock (Mut)
@@ -117,6 +125,16 @@ namespace VerifiedXCore.Services
                 return Store.TryGetValue(height, out var inner) && inner.TryGetValue(casterAddress, out var mine)
                     ? Enumerable.Reverse(mine).Select(x => x.Attestation).ToList()
                     : Array.Empty<CasterAttestation>();
+        }
+
+        /// <summary>The casters heard at the height by the block each signed (one that signed several is under each).</summary>
+        public static IReadOnlyDictionary<string, List<string>> SignersByBlock(long height)
+        {
+            lock (Mut)
+                return Store.TryGetValue(height, out var inner)
+                    ? inner.SelectMany(kv => kv.Value.Select(x => (x.Hash, Caster: kv.Key))).GroupBy(x => x.Hash, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.Select(x => x.Caster).ToList(), StringComparer.Ordinal)
+                    : new Dictionary<string, List<string>>();
         }
 
         /// <summary>

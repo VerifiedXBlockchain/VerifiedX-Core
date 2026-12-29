@@ -250,7 +250,11 @@ namespace VerifiedXCore.Services
         {
             if (block?.MembershipRecord == null || block.Height <= order.Checkpoint || block.Height > order.EndsAt || block.GetBlockHash() != block.Hash) return false;
             if (Globals.LastBlock.Height < block.Height - 1 || BlockchainData.GetBlockHashByHeight(block.Height - 1) != block.PrevHash)
+            {
                 if (!await TakeBranchBelowAsync(order, block, ip)) return false;
+                // Another way may have brought the elected block too meanwhile: this node does not go back for the one it has.
+                if (Holds(block.Height, block.Hash) && BlockchainData.GetBlockByHeight(block.Height)?.MembershipRecord?.RecordHash == block.MembershipRecord.RecordHash) return true;
+            }
             if (VreeElection.JudgeCarried(block) != VreeElection.CarriedVerdict.Valid || !ConsensusCertificateVerifier.VerifyOrNotRequired(block)) return false;
             if (Globals.LastBlock.Height == block.Height - 1)
             {
@@ -279,21 +283,46 @@ namespace VerifiedXCore.Services
         private static async Task<bool> TakeBranchBelowAsync(TermEndOrder order, Block elected, string ip)
         {
             if (ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive || !VreeElection.SignedForItsParent(elected, order.Checkpoint)) return false;
-            static bool Holds(long height, string hash) => height <= Globals.LastBlock.Height && BlockchainData.GetBlockHashByHeight(height) == hash;
-            async Task<Block?> Named(long height, string hash) =>
-                await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == hash && b.GetBlockHash() == hash ? b : null;
+            if (await BranchDownAsync(elected.Height - 1, elected.PrevHash, order.Checkpoint, ip) is not { } branch) return false;
+            WentBack? last = null;
+            return await TakeBranchAsync(branch, ip, "TermEnd",
+                height => (last = _wentBack is { } went && TermEnd.Seconds() - went.At < BackAgainSeconds ? went : null) == null || (last.For == elected.PrevHash && height > last.Height),
+                height => _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds())) // the time counts from the first, or one branch would keep the others out
+                && Holds(elected.Height - 1, elected.PrevHash);
+        }
 
+        private static bool Holds(long height, string hash) => height <= Globals.LastBlock.Height && BlockchainData.GetBlockHashByHeight(height) == hash;
+
+        private static async Task<Block?> NamedAsync(string ip, long height, string hash) =>
+            await BlockAsync(ip, height) is { } b && b.Height == height && b.Hash == hash && b.GetBlockHash() == hash ? b : null;
+
+        /// <summary>
+        /// The blocks of a seat's branch from the one after the last this node has too up to <paramref name="hash"/> at <paramref name="height"/>,
+        /// the lowest first, each by the hash the one above it carries. Null when the seat does not name them all, or they part at
+        /// <paramref name="floor"/> or below it.
+        /// </summary>
+        internal static async Task<Stack<(long Height, string Hash)>?> BranchDownAsync(long height, string hash, long floor, string ip)
+        {
             // Only the hashes are kept on the way down: a branch is up to a hundred blocks.
             var branch = new Stack<(long Height, string Hash)>();
             var since = System.Diagnostics.Stopwatch.StartNew();
-            for (var (height, hash) = (elected.Height - 1, elected.PrevHash); !Holds(height, hash); height--)
+            for (; !Holds(height, hash); height--)
             {
-                if (height <= order.Checkpoint || since.Elapsed.TotalSeconds > BranchSeconds || DbBackgroundWork.CloseRequested) return false;
-                if (await Named(height, hash) is not { } block) return false;
+                if (height <= floor || since.Elapsed.TotalSeconds > BranchSeconds || DbBackgroundWork.CloseRequested) return null;
+                if (await NamedAsync(ip, height, hash) is not { } block) return null;
                 branch.Push((height, hash));
                 hash = block.PrevHash;
             }
+            return branch;
+        }
 
+        /// <summary>
+        /// Goes over to a seat's <paramref name="branch"/> (<see cref="BranchDownAsync"/>) from the last common block on, each block judged in full.
+        /// </summary>
+        /// <param name="mayGoBack">Whether this node may be taken back to take the block at a height.</param>
+        /// <param name="wentBack">It was.</param>
+        internal static async Task<bool> TakeBranchAsync(Stack<(long Height, string Hash)> branch, string ip, string caller, Func<long, bool> mayGoBack, Action<long> wentBack)
+        {
             // Another recovery may have begun while the seat was asked.
             if (ForkRecoveryUtility.IsRecoveryInProgress) return false;
             using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
@@ -302,14 +331,13 @@ namespace VerifiedXCore.Services
             foreach (var (height, hash) in branch)
             {
                 if (Holds(height, hash)) continue; // came by another way meanwhile
-                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds || await Named(height, hash) is not { } block) return false;
+                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds || await NamedAsync(ip, height, hash) is not { } block) return false;
                 if (Globals.LastBlock.Height >= height)
                 {
-                    var last = _wentBack is { } went && TermEnd.Seconds() - went.At < BackAgainSeconds ? went : null;
-                    if (last != null && (last.For != elected.PrevHash || height <= last.Height)) return false;
+                    if (!mayGoBack(height)) return false;
                     var times = StateData.TimesTakenBack;
-                    await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, "TermEnd", block, download: false); // each block above it is asked for here
-                    if (StateData.TimesTakenBack != times) _wentBack = new WentBack(elected.PrevHash, height, last?.At ?? TermEnd.Seconds()); // the time counts from the first, or one branch would keep the others out
+                    await ForkRecoveryUtility.DeepReorgAsync(height, hash, ip, caller, block, download: false); // each block above it is asked for here
+                    if (StateData.TimesTakenBack != times) wentBack(height);
                 }
                 else
                 {
@@ -318,7 +346,7 @@ namespace VerifiedXCore.Services
                 }
                 if (!Holds(height, hash)) return false;
             }
-            return Holds(elected.Height - 1, elected.PrevHash);
+            return true;
         }
 
         // ── At the end of a term ────────────────────────────────────────────────────────────────

@@ -83,6 +83,22 @@ namespace VerifiedXCore.Bitcoin.Models
             return null;
         }
 
+        /// <summary>
+        /// The wallet's own record of a vault, to note in it what a block or a settlement being applied did: null when there is none, and
+        /// when it is damaged, as the state is written in full without it (most nodes hold none). A read or a write of it that fails
+        /// otherwise still counts (StateData.IsWalletRecordFault).
+        /// </summary>
+        internal static VBTCContractV2? GetContractToNote(string smartContractUID)
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            try { return GetContract(smartContractUID); }
+            catch (Exception ex) when (StateData.IsRowUnreadable(ex))
+            {
+                ErrorLogUtility.LogError($"The wallet's record of vault {smartContractUID} could not be read, and is left as it is: {ex.Message}", "VBTCContractV2.GetContractToNote()");
+                return null;
+            }
+        }
+
         /// <summary>Whether the wallet has a record of a contract; none is read whole.</summary>
         private static bool HasRecord(string smartContractUID) => StoreIdsOf(smartContractUID).Any();
 

@@ -1317,6 +1317,7 @@ namespace VerifiedXCore.Services
         public static void FoldTo(long height, LiteDatabase? db = null)
         {
             if (FoldForTests == false) return;
+            using var answered = NodeStateFaultException.ReadingOwnRecord(); // a fold writes nothing of the state, and what it cannot read is left to the checkpoint
             try
             {
                 var d = db ?? BtcAttestStore.Db;
@@ -1726,9 +1727,10 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
-                // The store failed its own check (LiteDB's ENSURE) under the kept value: what it holds is not vouched for, so the value
-                // is dropped and the next checkpoint builds it whole, as after an update that did not finish.
-                if (StateData.IsLiteDbIntegrityFailure(ex))
+                // The store failed its own check (LiteDB's ENSURE) under the kept value, or a row it reads for it is damaged: what it holds
+                // is not vouched for, so the value is dropped and the next checkpoint builds it whole, as after an update that did not
+                // finish. A damaged row left there would fail that checkpoint, and with it the block's apply.
+                if (StateData.IsLiteDbIntegrityFailure(ex) || StateData.IsRowUnreadable(ex))
                 {
                     _rebuildNext = true;
                     try { if ((db ?? BtcAttestStore.Db) is { } kept) Meta(kept).Delete(1); }
