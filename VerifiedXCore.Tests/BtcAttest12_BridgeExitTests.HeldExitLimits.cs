@@ -446,6 +446,55 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// With many records the look takes seconds. The validator's start does not wait for it, nor does the mempool, whose lock a cancellation is judged under: only
+        /// what goes by the marks waits, that cancellation among it, and is judged once they are made. By each way it comes in.
+        /// </summary>
+        [Theory]
+        [InlineData("a peer's")]
+        [InlineData("submitted here, signed")]
+        [InlineData("this wallet's")]
+        [InlineData("in any other way")]
+        public async Task OnlyWhatGoesByTheMarks_WaitsForTheLook(string cancellationIs)
+        {
+            using var rules = new ExitRules();
+            using var node = new Carrying(this);
+            var (vault, _, _) = await AHoldersBurn(keyHolders: Signers);
+            await Mine(Request(vault, 0.002M));
+            var request = Request(vault, 0.002M);                                                   // waits for the change of the first, so it can be cancelled
+            await Mine(request);
+            var cancellation = SignedBy(Minter, Minter.Address, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL,
+                new { Function = "VBTCWithdrawalCancel()", ContractUID = vault, WithdrawalRequestHash = request.Hash });
+            Assert.Equal(VaultWithdrawalState.Waiting, BtcWithdrawals.CancelledBy(cancellation)!.State);
+            var left = new string('a', 64);
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, left, left, new[] { left + ":0" }));
+            var pool = TransactionData.GetPool();
+            var (look, admitted, lockIsFree) = (Task.CompletedTask, false, false);
+            async Task<bool> Admitted() => cancellationIs switch
+            {
+                "a peer's" => (await TransactionData.AdmitReceived(cancellation, pool)).Admitted,
+                "submitted here, signed" => (await TransactionData.AdmitSubmitted(cancellation, async () => await TransactionValidatorService.VerifyTX(cancellation) is (false, var why) ? why : null)).Added,
+                "this wallet's" => await TransactionData.AddToPool(cancellation),
+                _ => MempoolEvictionUtility.TryAdmitAndInsert(cancellation, pool, out _),
+            };
+            var admission = new System.Threading.Thread(() => admitted = Admitted().GetAwaiter().GetResult());
+            FrostSignedWithdrawalEvidence.BeforeRecordForTests = () =>                              // a record is being written, so the look waits with the first one it marks
+            {
+                look = FrostServer.LookThroughSigningRecords();
+                admission.Start();
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => admission.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 10_000));
+                System.Threading.Thread.Sleep(1_000);
+                lockIsFree = System.Threading.Monitor.TryEnter(MempoolEvictionUtility.AdmitLock, 5_000);
+                if (lockIsFree) System.Threading.Monitor.Exit(MempoolEvictionUtility.AdmitLock);
+                Assert.Equal((false, true, false), (look.IsCompleted, admission.IsAlive, admitted));
+            };
+            try { Assert.True(FrostSignedWithdrawalEvidence.Record(vault, left, left, new[] { left + ":0" })); }
+            finally { FrostSignedWithdrawalEvidence.BeforeRecordForTests = null; admission.Join(); await look; }
+            Assert.True(lockIsFree, "a cancellation waited for the look under the mempool's lock");
+            Assert.True(admitted);
+            Assert.Equal(left, Assert.Single(FrostSignedWithdrawalEvidence.LeftBehindOf(vault)).WithdrawalRequestHash);
+        }
+
+        /// <summary>
         /// An exit and an equal withdrawal were signed for, an earlier version went back, and the chain fixed both on the same transactions again, long after. A rewind passes over records that
         /// much older than what it takes away. So the look after a start marks them, and after the next rewind their signers sign no third, however late that was.
         /// </summary>

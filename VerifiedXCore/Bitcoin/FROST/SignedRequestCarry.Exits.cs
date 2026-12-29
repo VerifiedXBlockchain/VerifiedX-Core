@@ -167,6 +167,18 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
+        /// Makes that look, if it is still to be made, before <paramref name="tx"/> is judged under the mempool's admission lock: a cancellation is judged by the
+        /// marks (<see cref="CancellationRefusal"/>), and every other transaction waited for the look with it. Asked wherever that lock is taken to admit one, before
+        /// it is. One that cannot be made now is said there.
+        /// </summary>
+        internal static void LookBeforeAdmission(Transaction? tx)
+        {
+            if (tx?.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL) return;
+            try { NoteSignedBeforeMarks(); }
+            catch (Exception ex) { LogUtility.Log($"The signing records could not be looked through before cancellation {tx.Hash} is judged: {ex.Message}", "SignedRequestCarry.LookBeforeAdmission()"); }
+        }
+
+        /// <summary>
         /// The payment this validator signed for an equal withdrawal or exit part of the vault that may pay the one <paramref name="txid"/> is fixed for in
         /// its place (<see cref="SignedForAnEqualOne"/>), or null. Asked before it signs that: whoever signed the payment that was taken for the
         /// equal one need not know of this, so its signers are the ones who see to it that no third is signed. Throws when the records cannot be read.
