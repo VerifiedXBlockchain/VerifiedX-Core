@@ -260,7 +260,7 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (c.TakenByAnotherVault) return;
             c.TakenByAnotherVault = true;
-            VBTCContractV2.SaveCompanionTaken(c);
+            if (!VBTCContractV2.SaveCompanionTaken(c)) return;
             var onChain = VBTCChainView.GetVault(c.SmartContractUID);
             ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {c.SmartContractUID} is not the one this wallet created "
                 + $"(owner {onChain?.OwnerAddress ?? "?"}, expected {c.OwnerAddress}; key {onChain?.Feature.FrostGroupPublicKey ?? "?"}, expected {c.FrostGroupPublicKey}). "
