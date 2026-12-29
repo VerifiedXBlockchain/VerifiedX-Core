@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -110,6 +111,37 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.StrictDataReaderHeight, Globals.PathAuditRulesHeight) = prior; }
         });
+
+        /// <summary>
+        /// The rule that keeps a vault's move apart from a change of its owner, and one request from its booking, does not take such a failure for
+        /// "changes nothing": a block is not judged by it, and a producer leaves only that transaction for a later block.
+        /// </summary>
+        [Theory]
+        [InlineData("GetVbtcV2WithdrawalOutflows", false)]
+        [InlineData("DispatchedCall", false)]
+        [InlineData("CallOf", true)]
+        public async Task WhatABlockHoldsOnce_IsNotReadWithoutMemory(string reader, bool strict)
+        {
+            var prior = (Globals.StrictDataReaderHeight, Globals.S3CVaultMoveHeight);
+            (Globals.StrictDataReaderHeight, Globals.S3CVaultMoveHeight) = (strict ? 1 : long.MaxValue, 1);
+            try
+            {
+                var transfer = new { Function = "Transfer()", ContractUID = Nft, ToAddress = _other.Address };
+                var tx = reader == "GetVbtcV2WithdrawalOutflows" ? Request(0.7M, 0) : Signed(TransactionType.NFT_TX, 0M, 0, strict ? transfer : new[] { transfer });
+                var others = new Transaction { Hash = "others", FromAddress = _other.Address, ToAddress = _sender.Address, Amount = 1M, TransactionType = TransactionType.TX };
+                List<string> Kept() => BtcAttestBlockRules.KeepOnePerBlock(new List<Transaction> { tx, others }).Select(t => t.Hash).ToList();
+
+                var failed = await OutOfMemoryIn(reader, () =>
+                {
+                    Assert.True(StateData.IsNodeLocalFault(Record.Exception(() => BtcAttestBlockRules.TryRegister(tx, new BtcAttestBlockRules.State()))));
+                    Assert.Equal(new[] { others.Hash }, Kept());
+                    return Task.CompletedTask;
+                });
+                Assert.True(failed > 0);
+                Assert.Equal(new[] { tx.Hash, others.Hash }, Kept());
+            }
+            finally { (Globals.StrictDataReaderHeight, Globals.S3CVaultMoveHeight) = prior; }
+        }
 
         [Fact]
         public Task ABlockTakenBackWhileAWaitingRequestIsRead_LeavesNothingKeptUnderTheRulesBeforeIt() => WithRequests(Globals.LastBlock.Height + 1, () =>

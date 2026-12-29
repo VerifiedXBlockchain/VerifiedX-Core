@@ -706,7 +706,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var (called, contract) = LedgerIntegrityRules.DispatchedCall(tx.Data, height);
                 return called is "Transfer()" or "TokenContractOwnerChange()" && !string.IsNullOrEmpty(contract) ? (Vault(contract), null) : (null, null);
             }
-            catch (Exception) { return (null, null); }   // a transaction whose data does not read changes no owner when applied
+            // A transaction whose data does not read changes no owner when applied.
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { return (null, null); }
         }
 
         /// <summary>
@@ -851,7 +852,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (hasSender && blockedSenders.Contains(tx.FromAddress)) continue;
                 bool fits;
                 try { fits = TryRegister(tx, state).Ok; }
-                catch (VerifiedXCore.Data.NodeStateFaultException) { fits = false; } // this node cannot tell now: it waits, and does not cost the block
+                catch (Exception ex) when (VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)) { fits = false; } // this node cannot tell now: it waits, and does not cost the block
                 if (fits) result.Add(tx);
                 else if (hasSender) blockedSenders.Add(tx.FromAddress);
             }
