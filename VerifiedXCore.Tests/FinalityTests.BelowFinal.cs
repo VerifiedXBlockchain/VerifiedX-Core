@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
                 DamageMark(misshapen);
                 StateData.BlockStartFailedAtHeight = -1;
 
-                var block = new Block { Height = 642, Hash = Hex(642), PrevHash = Hex(641), StateRoot = "root642", Timestamp = 1_800_000_642L, Transactions = new List<Transaction> { VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()) } };
+                var block = new Block { Height = 642, Hash = Hex(642), PrevHash = Hex(641), StateRoot = "root642", Timestamp = Stamp(642), Transactions = new List<Transaction> { VotesTx(_seats.Take(3).Select(s => Vote(s, 62, 63)).ToArray()) } };
                 BlockchainData.GetBlocks().InsertSafe(block);
                 Assert.True(await StateData.UpdateTreis(block));
                 Assert.Equal(-1, StateData.BlockStartFailedAtHeight);
