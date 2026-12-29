@@ -115,6 +115,21 @@ namespace VerifiedXCore.Tests
             Assert.True(first.Figures > 0);
             Assert.Equal(first.Figures, all.Figures);
             Assert.True(all.Rows > first.Rows);
+
+            // Equal payouts, with a younger request first by reference and an age tie behind it.
+            foreach (var (name, height) in new[] { ("c", Tip), ("b", Tip), ("a", Tip + 1) })
+            {
+                var row = Part(burn, vault);
+                (row.Ref, row.State, row.Pins, row.SettledTxid) = ($"{name}|{vault}", VaultWithdrawalState.Waiting, new(), null);
+                (row.RequestVfxHeight, row.MinPayoutShareSats, row.AmountSats) = (height, 395_000, 400_000);
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+            string? Recipient() => BtcWithdrawals.OwedInstead(Part(burn, vault),
+                BtcAttestStore.Payment(second.GetHash().ToString(), vault)!, Tip + 1, null)?.Ref;
+            Assert.Equal($"b|{vault}", Recipient());
+            using var reopened = CountedAttestStore.Install();
+            Assert.Equal($"b|{vault}", Recipient());
+            Assert.Equal(0, reopened.OverlappingQueries);
         }
 
         /// <summary>

@@ -86,6 +86,47 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task OneReport_AReconfirmedPaymentGivesTheNextPaymentToTheOtherHold()
+        {
+            var limits = BudgetHeights();
+            var prior = (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight);
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1);
+                var height = Tip + 1;
+                var uid = (await CreateVault(height, keyHolders: Signers)).Uid;
+                var address = BookingAddress(11);
+                using var write = StateWriteContext.WritingAt(height);
+                var first = BookingPayment(uid, 31, 100, Tip, (address, 13_600));
+                first.Dropped = true;
+                BtcAttestStore.SavePayment(first);
+                foreach (var reference in new[] { "a", "b" })
+                {
+                    var row = HeldForBooking(uid, reference, address, 15_000);
+                    row.HeldForTxid = reference == "a" ? first.Txid : 33.ToString("x64");
+                    row.HeldUntilVfxHeight = height + BtcAttestRules.HeldForBookingBlocks + 1;
+                    row.Pins.Add(new VaultPin { Txid = reference, DestinationSats = 14_000, Dead = true });
+                    BtcAttestStore.SaveWithdrawal(row);
+                }
+                // The first payment is enough for a booking only. Its new confirmation changes
+                // the order for the second spend, without either hold being written in between.
+                var again = SpendForBooking(uid, 31, height, address, 13_600);
+                var second = SpendForBooking(uid, 32, height, address, 14_000);
+                BtcWithdrawals.OnCoinsChanged(new[] { again, second }, new Transaction { Hash = "report" }, height);
+                Assert.False(BtcAttestStore.Payment(first.Txid, uid)!.Dropped);
+                Assert.Equal(VaultWithdrawalState.Held, BtcAttestStore.Withdrawal("a")!.State);
+                Assert.Equal(second.Txid, BtcAttestStore.Withdrawal("b")!.SettledTxid);
+            }
+            finally
+            {
+                (Globals.SignedPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = prior;
+                RestoreBudgetHeights(limits);
+            }
+        }
+
+        [Fact]
         public async Task HeldPaymentAnswers_FollowThePaymentAndTheSavedHold()
         {
             var prior = Globals.SignedPaymentSettlesHeight;
