@@ -63,8 +63,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!MayBeOwedInstead(settled, vfxHeight)) return null;
             VaultShortfall? figure = null;
             long? leftTheVault = null;
-            foreach (var row in BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Waiting, db)
-                .Concat(BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Pinned, db)).Concat(HeldRows(settled.SmartContractUID, vfxHeight, db))
+            var open = BtcAttestStore.OpenPayouts(settled.SmartContractUID, payment.Outputs, vfxHeight >= Globals.SignedPaymentSettlesHeight, db);
+            foreach (var row in open
                 .Where(r => CouldPay(r, payment.Outputs)).OrderBy(r => ItsPaymentIsKept(r, vfxHeight, db)).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
                 if (PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault)) return row;
             return null;

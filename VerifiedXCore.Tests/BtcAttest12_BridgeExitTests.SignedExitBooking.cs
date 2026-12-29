@@ -88,12 +88,13 @@ namespace VerifiedXCore.Tests
             await Mine(ExitBooking(burn, vault, paid));
             var booking = ExitBooking(burn, vault, second.GetHash().ToString());
             using var counts = CountedAttestStore.Install();
-            async Task<(long Figures, long Rows)> ReadsWith(int open)
+            async Task<(long Figures, long Rows)> ReadsWith(int open, bool smallAmount = false)
             {
                 for (var i = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting).Count; i < open; i++)
                 {
                     var row = JsonConvert.DeserializeObject<VaultWithdrawalRow>(JsonConvert.SerializeObject(Part(burn, vault)))!;
                     (row.Ref, row.State, row.Pins, row.SettledTxid, row.MinPayoutShareSats) = ($"{i:D6}|{vault}", VaultWithdrawalState.Waiting, new(), null, 399_999); // which that payment does not reach
+                    if (smallAmount) (row.MinPayoutShareSats, row.AmountSats) = (0, 390_000);
                     BtcAttestStore.SaveWithdrawal(row);
                 }
                 await Verify(booking, Tip + 1);
@@ -107,6 +108,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(one.Figures, sixty.Figures);
             Assert.True(one.Rows > 0);
             Assert.Equal(one.Rows, sixty.Rows);
+
+            // These pass the minimum and reach the vault figures, but the payment exceeds what each is owed.
+            var first = await ReadsWith(61, smallAmount: true);
+            var all = await ReadsWith(120, smallAmount: true);
+            Assert.True(first.Figures > 0);
+            Assert.Equal(first.Figures, all.Figures);
+            Assert.True(all.Rows > first.Rows);
         }
 
         /// <summary>

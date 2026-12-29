@@ -718,6 +718,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(SettledByUnfixedIndexName, SettledByUnfixedIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal unfixed-payment index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(OpenPayoutName, OpenPayoutExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal open payout index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
             payments.EnsureIndex(x => x.SmartContractUID);
             // A vault's kept payments still claimable are read without the vault's older ones, which are kept for good.
