@@ -16,12 +16,13 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             using var write = StateWriteContext.WritingAt(Tip);
+            using var counts = CountedAttestStore.Install();
             var db = BtcAttestStore.Db;
-            void Key(string vault, int n, int generation, bool sibling = false, bool stranded = false) =>
+            void Key(string vault, int n, int generation, bool sibling = false, bool stranded = false, bool retired = true) =>
                 BtcAttestStore.SaveScript(new VaultDepositScriptRow
                 {
                     SmartContractUID = vault, ScriptHex = OutputKey(n), Generation = generation,
-                    SiblingOfScriptHex = sibling ? OutputKey(n - 1) : null, RetiredAtVfxHeight = Tip,
+                    SiblingOfScriptHex = sibling ? OutputKey(n - 1) : null, RetiredAtVfxHeight = retired ? Tip : 0,
                     StrandedSinceVfxHeight = stranded ? Tip : 0
                 });
             void Coin(string vault, int n, int? script, long sats, string? held = null) =>
@@ -33,7 +34,10 @@ namespace VerifiedXCore.Tests
                 }, null);
 
             Coin("z", 1, 1, 10_000);
+            Key("z", 1, 1, retired: false);
+            Assert.Null(BtcAttestStore.NextSweepVault(null, db));
             Key("z", 1, 1);
+            Assert.Equal("z", BtcAttestStore.NextSweepVault(null, db));
             Key("b", 2, 1);
             Coin("b", 2, 2, 330);
             Coin("b", 3, 2, 10_000, "sweep:1");
@@ -49,6 +53,7 @@ namespace VerifiedXCore.Tests
 
             void Check()
             {
+                counts.Reset();
                 Assert.Equal("a", BtcAttestStore.NextSweepVault(null, db));
                 Assert.Equal("z", BtcAttestStore.NextSweepVault("a", db));
                 Assert.Null(BtcAttestStore.NextSweepVault("z", db));
@@ -60,6 +65,9 @@ namespace VerifiedXCore.Tests
                 var third = BtcAttestStore.NextSweepKey("a", second.SweepOrder, db)!;
                 Assert.Equal((OutputKey(4), 1L), (third.ScriptHex, third.HeldCount));
                 Assert.Null(BtcAttestStore.NextSweepKey("a", third.SweepOrder, db));
+                Assert.Equal(0, counts.OpenReaders);
+                Assert.Equal(0, counts.OverlappingQueries);
+                Assert.InRange(counts.Documents(BtcAttestStore.KeyCoins), 6L, 8L);
             }
             Check();
             BtcAttestStore.RebuildKeyCoins(db);
