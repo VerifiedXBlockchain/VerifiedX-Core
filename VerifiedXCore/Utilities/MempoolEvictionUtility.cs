@@ -429,6 +429,7 @@ namespace VerifiedXCore.Utilities
         /// <param name="facts">Its facts, read before the lock (<see cref="FactsToKeep"/>) by a caller that holds it.</param>
         internal static bool TryAdmitAndInsert(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool, out string reason, Data.CandidateFacts? facts)
         {
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
             lock (AdmitLock)
             {
                 // Two deliveries of one transaction can both pass a caller's "not pooled" check before either inserts. The

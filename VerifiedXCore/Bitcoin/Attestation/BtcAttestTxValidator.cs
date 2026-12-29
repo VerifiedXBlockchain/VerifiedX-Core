@@ -346,8 +346,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL:
                 {
                     var control = BtcWithdrawals.ParseExitControl(tx.Data, height);
-                    // One control of a burn waits in the mempool; a copy is refused before its signature is checked.
-                    if (admission && control != null && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash))
+                    // One control of a burn waits in the mempool, and a cancellation beside a rate; a copy is refused before its signature is checked.
+                    if (admission && control != null && BtcWithdrawals.ExitControlWaitsFor(control, tx.Hash))
                         return (false, "A control of this burn's exit is already in the mempool.");
                     if (BtcWithdrawals.ExitControlRefusal(control, height) is { } refusal)
                         return (false, $"Exit control refused: {refusal}");
@@ -392,9 +392,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (tx.TransactionType == TransactionType.FINALITY_VOTES)
                 return VerifiedXCore.Services.Finality.Parse(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } votes && FinalityVotesInMempool(votes, tx.Hash)
                     ? "A vote this transaction carries is already in the mempool." : null;
-            // One control of a burn's exit waits in the mempool, as one attestation of a burn does.
+            // One control of a burn's exit waits in the mempool, as one attestation of a burn does, and a cancellation beside a rate.
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
-                return BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } control && BtcWithdrawals.ExitControlInMempool(control.BurnHash, tx.Hash)
+                return BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1) is { } control && BtcWithdrawals.ExitControlWaitsFor(control, tx.Hash)
                     ? "A control of this burn's exit is already in the mempool." : null;
             // One attestation of a burn waits in the mempool: two copies arriving together both passed the check before it.
             if (tx.TransactionType == TransactionType.VBTC_V2_BURN_ATTESTATION)

@@ -1414,11 +1414,11 @@ namespace VerifiedXCore.Services
         /// <see cref="ContractCodeIsTimeless(string?)"/> for a caller that keeps what it makes of the answer: with a <paramref name="fault"/> of
         /// this node while it read the text for itself (its disk, its memory) the "no" says nothing of the code, and is not to be kept.
         /// </summary>
-        internal static bool ContractCodeIsTimeless(string? body, out Exception? fault)
+        internal static bool ContractCodeIsTimeless(string? body, out Exception? fault, string? digest = null)
         {
             fault = null;
             if (string.IsNullOrEmpty(body)) return false;
-            var facts = FactsOf(body);
+            var facts = FactsOf(body, digest);
             fault = facts.Fault;
             return facts.NotTimeless == null;
         }
@@ -1717,7 +1717,7 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether a decompiled contract is a vault as every node will read it at every time: it carries the
         /// TokenizationV2 feature and no other. Its code is timeless too, which the caller has asked of its text before it
-        /// ran the code (<see cref="ContractCodeIsTimeless(string?, out Exception?)"/>): asked again here, a fault of this node
+        /// ran the code (<see cref="ContractCodeIsTimeless(string?, out Exception?, string?)"/>): asked again here, a fault of this node
         /// in between would be a "no" the caller keeps.
         ///
         /// "Is this contract a vault" was answered by running the contract's code and looking for the feature. Contract

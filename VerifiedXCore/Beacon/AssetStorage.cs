@@ -16,6 +16,7 @@ namespace VerifiedXCore.Beacon
         private static readonly object Gate = new();
         private static long _onDisk;            // the folder at its last count, plus downloads finished since
         private static long _inFlight;          // taken by downloads still being written
+        private static long _written;           // of that, what is on the disk already
         private static DateTime _countedAt = DateTime.MinValue;
         private static long? _headroom;         // free space above the floor at its last reading, less what was taken since
         private static long _takenSinceFreeCheck;
@@ -60,6 +61,7 @@ namespace VerifiedXCore.Beacon
             private readonly string _assetsFolder;
             private bool _done;
             private long _folderTaken;
+            private long _fileWritten;
             internal long Taken { get; private set; }
 
             internal Reservation(string assetsFolder) => _assetsFolder = assetsFolder;
@@ -114,10 +116,22 @@ namespace VerifiedXCore.Beacon
             /// <summary>Takes what a file of <paramref name="written"/> bytes occupies past what this download has taken already.</summary>
             internal bool Cover(long written) => Occupied(written) <= Taken || TryTake(Occupied(written) - Taken);
 
+            /// <summary>The download's file has <paramref name="length"/> bytes on the disk now.</summary>
+            internal void Wrote(long length)
+            {
+                lock (Gate)
+                {
+                    _written += length - _fileWritten;
+                    _fileWritten = length;
+                }
+            }
+
             /// <summary>
             /// Whether <paramref name="bytes"/> more fit under the folder bound and within the free-disk headroom. When
-            /// the headroom is read, the bytes running downloads have taken are set against it, written or not: the floor
-            /// errs towards refusing.
+            /// the headroom is read, the bytes running downloads have taken and not written yet are set against it: the
+            /// disk's free space is without those written, which set against it too would stop a file at half the room.
+            /// Read again in the middle of a download it only falls, so a disk that tells late what was written is not
+            /// filled past the floor.
             /// </summary>
             private bool Fits(long bytes)
             {
@@ -125,7 +139,8 @@ namespace VerifiedXCore.Beacon
                     return false;
                 if (_headroom is not long left || left < bytes || _takenSinceFreeCheck >= FreeCheckEvery)
                 {
-                    _headroom = FreeDiskBytes(_assetsFolder) - BeaconClient.MinFreeDiskBytes - _inFlight;
+                    var free = FreeDiskBytes(_assetsFolder) - BeaconClient.MinFreeDiskBytes - (_inFlight - _written);
+                    _headroom = Math.Min(_headroom ?? free, free);
                     _takenSinceFreeCheck = 0;
                 }
                 return _headroom >= bytes;
@@ -139,6 +154,7 @@ namespace VerifiedXCore.Beacon
                     if (_done) return;
                     _done = true;
                     _inFlight -= Taken + _folderTaken;
+                    _written -= _fileWritten;
                     _onDisk += Occupied(written);
                 }
             }
@@ -150,6 +166,7 @@ namespace VerifiedXCore.Beacon
                     if (_done) return;
                     _done = true;
                     _inFlight -= Taken + _folderTaken;
+                    _written -= _fileWritten;
                 }
             }
         }

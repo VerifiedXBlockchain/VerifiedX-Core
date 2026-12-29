@@ -494,6 +494,7 @@ namespace VerifiedXCore.Data
                 catch (Exception ex) { ErrorLogUtility.LogError($"Rating transaction {transaction.Hash} failed: {ex.Message}", "TransactionData.AddToPool()"); }
             }
 
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(transaction);
             if (IsPoolConflict(transaction))
                 return false;
 
@@ -2728,6 +2729,7 @@ namespace VerifiedXCore.Data
                 }
                 BeforeSubmittedAdmittedForTests?.Invoke();
                 var facts = MempoolEvictionUtility.FactsToKeep(tx); // read before the lock, as the mempool's own admission reads them
+                VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
@@ -2788,6 +2790,7 @@ namespace VerifiedXCore.Data
                 }
                 var facts = MempoolEvictionUtility.FactsToKeep(tx);
                 BeforeReceivedAdmittedForTests?.Invoke();
+                VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
