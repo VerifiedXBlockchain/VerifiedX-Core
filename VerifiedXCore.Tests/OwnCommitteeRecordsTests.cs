@@ -352,5 +352,113 @@ namespace VerifiedXCore.Tests
             Assert.Empty(read);
             Assert.Equal(held.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
         }
+
+        /// <summary>The membership chain starts with the block after the tip, which carries the newest of three records this node holds.</summary>
+        private async Task<CasterMembershipRecord> ChainFromTheThird()
+        {
+            var anchor = (await Three())[^1];
+            Globals.MembershipChainHeight = Tip + 1;
+            Globals.MembershipAnchorRecordHash = anchor.RecordHash;
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, new List<CasterMembershipRecord> { anchor })), false));
+            return anchor;
+        }
+
+        /// <summary>
+        /// After each block this node's records are compared with the chain's. Forty of the chain's and one that no block has carried yet, with
+        /// the mark of who signed it: blocks that carry none have none of them read again. The next one that carries a record has.
+        /// </summary>
+        [Fact]
+        public async Task ABlockWithoutARecord_HasNoneOfThisNodesOwnReadAgain()
+        {
+            var last = await ChainFromTheThird();
+            Task<bool> Take(List<CasterMembershipRecord>? run) => BlockValidatorService.ValidateBlock(Relayed(NextBlock(Casters.Where(c => last.Casters.Any(m => m.Address == c.Address)).Take(3), run)), false);
+            for (var i = 0; i < 5; i++)
+            {
+                var run = new List<CasterMembershipRecord>();
+                for (var j = 0; j < MembershipChain.MaxRunRecords; j++)
+                {
+                    var from = Math.Max(last.EffectiveFromHeight + 1, Tip - 10); // the last of them is in force by the next block, or soon after
+                    run.Add(last = last.Casters.Count == 4 ? Next(last, Casters.Take(3), "Demotion", Casters[3].Address, from) : Next(last, Casters.Take(4), "Promotion", Casters[3].Address, from));
+                }
+                while (Tip + 1 < last.EffectiveFromHeight) Assert.True(await Take(null));
+                Assert.True(await Take(run));
+            }
+            var pending = Next(last, Casters.Take(3), "Demotion", Casters[3].Address, Tip + 25);
+            Assert.True(CasterMembershipStore.TryAppend(pending, out var why), why);
+            Assert.True(CasterMembershipStore.TryMarkSigned(pending.RecordSeq, pending.RecordHash, CasterMembershipStore.ComputeCasterSetHash(pending), pending.EffectiveFromHeight), "marked");
+            Assert.Equal(last.RecordHash, MembershipChain.RecordFor(Tip + 1)!.RecordHash);
+
+            var reads = BridgeStoreReads.OpenOwnCommitteeRecords();
+            Assert.True(await Take(null)); // the store was opened again: the records are read once
+            var read = await reads.DuringAsync(async () => { for (var i = 0; i < 5; i++) Assert.True(await Take(null)); });
+            _out.WriteLine($"{Stored.Count()} records, 5 blocks: {read.Count} queries");
+            Assert.Empty(read);
+            Assert.Equal(pending.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
+        /// What following the chain leaves of the records, by what is stored alone: from the first of the chain's records held otherwise its own take
+        /// their place, and what is held above them goes once the chain can no longer carry it.
+        /// </summary>
+        private static List<CasterMembershipRecord> FollowedByTheStore(List<CasterMembershipRecord> held, List<CasterMembershipRecord> chain, long next)
+        {
+            static bool Same(CasterMembershipRecord? a, CasterMembershipRecord b) => string.Equals(a?.RecordHash, b.RecordHash, StringComparison.OrdinalIgnoreCase);
+            var differs = chain.FindIndex(r => !Same(held.Find(h => h.RecordSeq == r.RecordSeq), r));
+            if (differs > 0) held = held.Where(h => h.RecordSeq < chain[differs].RecordSeq).Concat(chain.Skip(differs)).ToList();
+            var head = chain[^1];
+            var first = held.Find(h => h.RecordSeq > head.RecordSeq);
+            if (first == null || !Same(held.Find(h => h.RecordSeq == head.RecordSeq), head)) return held;
+            var goes = MembershipChain.IsRunType(first.ChangeType) ? !Same(new CasterMembershipRecord { RecordHash = first.PrevRecordHash }, head) || !MembershipChain.MayStillCarry(first, next)
+                : first.EffectiveFromHeight < next;
+            return goes ? held.Where(h => h.RecordSeq <= head.RecordSeq).ToList() : held;
+        }
+
+        /// <summary>
+        /// Random records held and random chains to follow, which agree up to somewhere or not at all, with the records known to memory, or the newest
+        /// not looked up yet: what is left is what the store alone would have it, and each record is answered so.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public async Task FollowingTheChain_LeavesWhatIsStoredSays(int seed)
+        {
+            await ChainFromTheThird();
+            var random = new Random(seed);
+            var next = Tip + 1;
+            var made = 0;
+            var types = new[] { "Promotion", "Demotion", VreeElection.EmergencyElectionChangeType, CasterMembershipStore.BootstrapResetChangeType };
+            List<CasterMembershipRecord> After(IEnumerable<CasterMembershipRecord> start, int add)
+            {
+                var records = start.ToList();
+                for (var i = 0; i < add; i++)
+                {
+                    var r = Record(records.Count == 0 ? 0 : records[^1].RecordSeq + 1, next + random.Next(-40, 10), random.Next(8) == 0 ? "another" : records.LastOrDefault()?.RecordHash ?? "none", Casters.Take(4), types[random.Next(4)]);
+                    r.RecordHash = $"{++made:x64}";
+                    records.Add(r);
+                }
+                return records;
+            }
+            var (rewritten, dropped, left) = (0, 0, 0);
+            for (var step = 0; step < 150; step++)
+            {
+                CasterMembershipStore.ClearAllForOperatorReset();
+                var common = After(Array.Empty<CasterMembershipRecord>(), random.Next(0, 8));
+                var held = After(common, random.Next(common.Count == 0 ? 1 : 0, 4));
+                var chain = After(common, random.Next(common.Count == 0 ? 1 : 0, 4)).Skip(random.Next(Math.Max(1, common.Count))).ToList();
+                foreach (var r in held) Stored.Upsert(r.RecordSeq, r);
+                CasterMembershipStore.InvalidateCache();
+                if (random.Next(3) > 0) { CasterMembershipStore.GetCurrent(); CasterMembershipStore.GetBySeq(1); }
+                var expected = FollowedByTheStore(held, chain, next);
+                Assert.Equal(expected[^1].RecordHash != held[^1].RecordHash, CasterMembershipStore.FollowChain(chain, next));
+                Assert.Equal(expected.Select(r => (r.RecordSeq, r.RecordHash)), Stored.Query().OrderBy(x => x.RecordSeq).ToList().Select(r => (r.RecordSeq, r.RecordHash)));
+                IsAsStored(random, $"seed {seed}, step {step}");
+                if (expected.Count < held.Count && expected.All(e => held.Any(h => h.RecordHash == e.RecordHash))) dropped++;
+                else if (expected[^1].RecordHash != held[^1].RecordHash) rewritten++;
+                else left++;
+            }
+            _out.WriteLine($"{rewritten} followed the chain, {dropped} dropped what it can no longer carry, {left} left");
+            Assert.True(rewritten > 5 && dropped > 5 && left > 5, $"{rewritten}, {dropped}, {left}");
+        }
     }
 }
