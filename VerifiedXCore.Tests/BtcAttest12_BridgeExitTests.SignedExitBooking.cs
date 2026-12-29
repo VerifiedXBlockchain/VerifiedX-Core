@@ -87,7 +87,8 @@ namespace VerifiedXCore.Tests
             await Report(_btc.Mine(second));
             await Mine(ExitBooking(burn, vault, paid));
             var booking = ExitBooking(burn, vault, second.GetHash().ToString());
-            async Task<long> ReadsWith(int open)
+            using var counts = CountedAttestStore.Install();
+            async Task<(long Figures, long Rows)> ReadsWith(int open)
             {
                 for (var i = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting).Count; i < open; i++)
                 {
@@ -97,10 +98,15 @@ namespace VerifiedXCore.Tests
                 }
                 await Verify(booking, Tip + 1);
                 var reads = BtcWithdrawals.OwnerFigureReads;
+                var rows = counts.Documents(BtcAttestStore.Withdrawals);
                 Assert.Contains("nothing equal to it is open", (await Verify(booking, Tip + 1)).Why);
-                return BtcWithdrawals.OwnerFigureReads - reads;
+                return (BtcWithdrawals.OwnerFigureReads - reads, counts.Documents(BtcAttestStore.Withdrawals) - rows);
             }
-            Assert.Equal(await ReadsWith(1), await ReadsWith(60));
+            var one = await ReadsWith(1);
+            var sixty = await ReadsWith(60);
+            Assert.Equal(one.Figures, sixty.Figures);
+            Assert.True(one.Rows > 0);
+            Assert.Equal(one.Rows, sixty.Rows);
         }
 
         /// <summary>
