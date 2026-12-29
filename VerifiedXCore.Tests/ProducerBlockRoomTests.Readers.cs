@@ -98,8 +98,24 @@ namespace VerifiedXCore.Tests
             return 0;
         }
 
-        /// <summary>128 packed texts of about 60,000 '#' each, under keys named Data: valid, and slow for a full check to read.</summary>
-        private static string SlowData() => JsonConvert.SerializeObject(Enumerable.Range(0, 128).Select(i => new { Data = NEW29_ContractCodeTests.Body(new string('#', 60_000 + i)) }));
+        /// <summary>
+        /// The first <paramref name="most"/> of <paramref name="texts"/>, each under a key named Data, or as many as a transaction has room for:
+        /// how long a packed text is depends on the machine that packs it.
+        /// </summary>
+        private static string Carrying(int most, IEnumerable<string> texts)
+        {
+            var (taken, room) = (new List<object>(), LedgerIntegrityRules.DefaultMaxTxSizeBytes - 1_000); // what is not Data takes less than 1,000
+            foreach (var text in texts.Take(most))
+            {
+                if ((room -= JsonConvert.SerializeObject(JsonConvert.SerializeObject(new { Data = text })).Length) < 0) break; // as it stands in the transaction
+                taken.Add(new { Data = text });
+            }
+            Assert.NotEmpty(taken);
+            return JsonConvert.SerializeObject(taken);
+        }
+
+        /// <summary>Up to 128 packed texts of about 60,000 '#' each: valid, and slow for a full check to read.</summary>
+        private static string SlowData() => Carrying(128, Enumerable.Range(0, 128).Select(i => NEW29_ContractCodeTests.Body(new string('#', 60_000 + i))));
 
         /// <summary>A payment of a funded sender carrying <see cref="SlowData"/>.</summary>
         private static Transaction ASlowPayment(long at)
@@ -940,11 +956,11 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < 12; i++)
                 {
                     var from = Funded();
-                    var bodies = Enumerable.Range(0, 21).Select(_ => new { Data = HeavyBody(NewContractUid(), from.Address, 1, 13, "\nvar x = = 1\n") }).ToArray(); // each with a line that does not compile
+                    var bodies = Enumerable.Range(0, 21).Select(_ => HeavyBody(NewContractUid(), from.Address, 1, 13, "\nvar x = = 1\n")); // each with a line that does not compile
                     var payment = Sign(new Transaction
                     {
                         FromAddress = from.Address, ToAddress = AKey().Address, Amount = (0.1M).ToNormalizeDecimal(), Nonce = 0, TransactionType = TransactionType.TX,
-                        Data = JsonConvert.SerializeObject(bodies),
+                        Data = Carrying(21, bodies),
                     }, from, now - 100 + i);
                     Assert.True(await PeerTakes(payment), "a payment carrying code is taken");
                 }

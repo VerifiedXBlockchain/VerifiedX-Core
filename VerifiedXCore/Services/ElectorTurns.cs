@@ -158,17 +158,19 @@ namespace VerifiedXCore.Services
         {
             foreach (var block in own)
             {
-                if (Globals.LastBlock.Height >= block.Height)
+                bool Back() => Globals.LastBlock.Height >= block.Height && BlockchainData.GetBlockHashByHeight(block.Height) == block.Hash;
+                // Twice, as another block may take its place while it is judged: that one makes room then.
+                for (var tries = 0; tries < 2 && !Back(); tries++)
                 {
-                    if (BlockchainData.GetBlockHashByHeight(block.Height) == block.Hash) continue;
-                    await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, "", "ElectorTurns", block, download: false);
-                }
-                else
-                {
+                    if (Globals.LastBlock.Height >= block.Height)
+                    {
+                        await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, "", "ElectorTurns", block, download: false);
+                        continue;
+                    }
                     ForkRecoveryUtility.ApproveIfCertified(block);
                     await BlockValidatorService.ValidateBlock(block, false);
                 }
-                if (Globals.LastBlock.Height < block.Height || BlockchainData.GetBlockHashByHeight(block.Height) != block.Hash) return;
+                if (!Back()) return;
             }
         }
     }

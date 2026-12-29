@@ -164,7 +164,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var holders = to.Select(t => t.Value<string>()!).ToList();
                 return holders.SequenceEqual(FrostDkgAttestation.Canonical(holders)) ? (uid, holders) : null;
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex); // noted, also when it came after the text was read: the move would be passed over here alone
+                return null;
+            }
         }
 
         /// <summary>The shape a move request's data is held to: one entry per holder of the largest ceremony.</summary>

@@ -513,22 +513,26 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// This node has fifteen blocks of its own above the common one, and the elector's branch turns out to be bad after they were taken back. That is past the
-        /// first minute of the turn. While this node puts its blocks back, a committee member corrects it at the height it is at. It gets all its blocks back.
+        /// first minute of the turn. While this node puts its blocks back, a committee member corrects it: with another block for the height it is at, or for the one
+        /// it is about to put back. It gets all its blocks back.
         /// </summary>
-        [Fact]
-        public async Task ACorrectionWhileTheOwnBlocksArePutBack_DoesNotTakeThemAway()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task ACorrectionWhileTheOwnBlocksArePutBack_DoesNotTakeThemAway(int above)
         {
             const int deep = 15;
             await NetworkThatEndsTerms();
             Globals.VreeRungReplaceHeight = Start;
             await RunCommittee(700, _ => _seats, Honest, Snapshots);
             TipMade(1_500);
-            var (theirs, spares) = (new List<Block>(), new Dictionary<long, Block>());
+            var made = TimeUtil.GetTime();                                                           // read once: a block made a second later is another one
+            var (theirs, spares) = (new List<Block>(), new Dictionary<long, string>());
             for (var i = 0; i < deep; i++) theirs.Add(i == 0 ? Altered(Above(Globals.LastBlock, 1_395), false) : Above(theirs[^1], 1_395 - i * 10));
             for (var i = 0; i < deep; i++)
             {
-                spares[Globals.LastBlock.Height + 1] = RealBlock(Office, made: TimeUtil.GetTime() - 1_399 + i * 10);
-                var (taken, why) = await Takes(RealBlock(Office, made: TimeUtil.GetTime() - 1_400 + i * 10));
+                spares[Globals.LastBlock.Height + 1] = JsonConvert.SerializeObject(RealBlock(Office, made: made - 1_399 + i * 10));
+                var (taken, why) = await Takes(RealBlock(Office, made: made - 1_400 + i * 10));
                 Assert.True(taken, why);
             }
             var mine = Globals.LastBlock;
@@ -536,24 +540,21 @@ namespace VerifiedXCore.Tests
             TurnOf(8);
             var (began, before) = (ElectorTurns.Now(), StateData.TimesTakenBack);
             ElectorTurns.Now = () => began + (StateData.TimesTakenBack == before ? 0 : ElectorTurns.BeginSeconds);
-            var over = false;
-            var committee = Task.Run(async () =>
+            var (certified, corrected) = (ForkCorrectionService.HasValidCertificate, new List<long>());
+            ForkCorrectionService.HasValidCertificate = block =>
             {
-                while (!Volatile.Read(ref over))
+                // Asked of each block right before it is judged: here of the sixth that comes back, and nobody waits for a moment that may have passed.
+                if (StateData.TimesTakenBack != before && corrected.Count == 0 && Globals.LastBlock.Height == 705)
                 {
-                    if (StateData.TimesTakenBack != before && Globals.LastBlock.Height is > 702 and < 712 && !ForkRecoveryUtility.IsRecoveryInProgress && !ElectorTurns.Decide())
-                    {
-                        var at = Globals.LastBlock.Height;
-                        await ForkCorrectionService.HandleForkCorrectionAsync(at, JsonConvert.SerializeObject(spares[at]), AddressOf(0));
-                        return;
-                    }
-                    await Task.Delay(1);
+                    corrected.Add(705 + above);
+                    Task.Run(() => ForkCorrectionService.HandleForkCorrectionAsync(705 + above, spares[705 + above], AddressOf(0))).GetAwaiter().GetResult();
                 }
-            });
-            await Turn(new() { [8] = new(mine.Height, theirs[^1].Hash) }, theirs);
-            Volatile.Write(ref over, true);
-            await committee;
+                return certified(block);
+            };
+            try { await Turn(new() { [8] = new(mine.Height, theirs[^1].Hash) }, theirs); }
+            finally { ForkCorrectionService.HasValidCertificate = certified; }
             Assert.NotEqual(before, StateData.TimesTakenBack);
+            Assert.Equal(new[] { 705L + above }, corrected);
             Assert.Equal((mine.Height, mine.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             Assert.False(ElectorTurns.Decide());                                                     // and it failed: the rest of the turn is not the turns'
         }
