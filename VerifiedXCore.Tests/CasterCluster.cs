@@ -190,9 +190,10 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A block of the first producer's as large as a block may be, and <paramref name="over"/> bytes more: full of payments,
-        /// each measured with what a node fills in on it, and a text outside the hash that makes up what is missing.
+        /// each measured with what a node fills in on it (or not, with <paramref name="asServed"/>), and a text outside the hash
+        /// that makes up what is missing.
         /// </summary>
-        private protected VfxBlock LargestBlock(int over = 0)
+        private protected VfxBlock LargestBlock(int over = 0, bool asServed = false)
         {
             var payments = Enumerable.Range(0, 360).Select(n => Payment(Casters[1].Address, 0.1M, n, new string('y', 28_000))).ToList();
             while (true)
@@ -200,7 +201,7 @@ namespace VerifiedXCore.Tests
                 var block = BlockBy(Producers[0], TimeUtil.GetTime(), null, payments.ToArray());
                 block.StateRoot = "";
                 var widest = Relayed(block);
-                widest.Transactions = widest.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
+                if (!asServed) widest.Transactions = widest.Transactions.Select(TransactionValidatorService.AsCarriedInABlock).ToList();
                 var missing = PeerReplyLimits.MaxBlockBytes + over - Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(widest));
                 Assert.True(missing >= 0);
                 if (missing <= 60_000)

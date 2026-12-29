@@ -30,17 +30,27 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static Func<Block, Task<bool>> TakesAtTip = block => BlockValidatorService.ValidateBlock(block, false, false, validateOnly: true);
 
-        /// <summary>Blocks this node judged and would take: hash → height, so a retried attach does not validate again.</summary>
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _takenAtTip = new(StringComparer.Ordinal);
+        /// <summary>Blocks this node judged and would take: hash → height and the copy judged, so a retried attach of it does not validate again.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Height, string Copy)> _takenAtTip = new(StringComparer.Ordinal);
         private const long TakenAtTipKeptBlocks = 10;
+
+        /// <summary>What a copy of a block is told apart by: what it carries, and its producer's signature.</summary>
+        private static string CopyOf(Block block) => ProofUtility.CopyFingerprint(block) + block.ValidatorSignature;
+
+        private static bool WasTaken(Block block)
+        {
+            try { return _takenAtTip.TryGetValue(block.Hash, out var taken) && taken == (block.Height, CopyOf(block)); }
+            catch { return false; }   // a copy that cannot be read (a transaction missing) is judged like any new one
+        }
 
         /// <summary>
         /// Why this node does not sign <paramref name="block"/>, or null when it does. It signs a block it has committed,
         /// and a block on its tip that its validation takes; nothing else, as it cannot tell whether it would take it. A
         /// refusal is not remembered, so a block refused for a fault of this node's own is judged again at the next try.
-        /// With <paramref name="thisCopy"/> the copy itself is validated, whatever other copy with its hash passed before: a
-        /// block's hash does not cover its transactions' signatures, so one copy can be sound and another not. It must also be
-        /// one the others can read when this caster offers it, as a copy fetched for a round is (HeldClaimResolver.CanBeOffered).
+        /// The copy itself is judged, whatever other copy with its hash passed before: a block's hash does not cover its
+        /// transactions' signatures, so one copy can be sound and another not. With <paramref name="thisCopy"/> it is validated in
+        /// any case, and must be one the others can read when this caster offers it, as a copy fetched for a round is
+        /// (HeldClaimResolver.CanBeOffered).
         /// </summary>
         internal static async Task<string?> WhyNotSign(Block block, bool thisCopy = false)
         {
@@ -53,14 +63,14 @@ namespace VerifiedXCore.Services
                 return "it is not on this node's tip, so this node cannot judge it";
             if (string.IsNullOrEmpty(block.Hash))
                 return "it has no hash";
-            if (!thisCopy && _takenAtTip.TryGetValue(block.Hash, out var at) && at == block.Height)
+            if (!thisCopy && WasTaken(block))
                 return null;
             if (thisCopy && !HeldClaimResolver.CanBeOffered(block))
                 return "the other casters could not read it when this one offers it";
             if (!await TakesAtTip(block))
                 return "this node's validation refuses it";
-            _takenAtTip[block.Hash] = block.Height;
-            foreach (var stale in _takenAtTip.Where(kv => kv.Value < block.Height - TakenAtTipKeptBlocks).Select(kv => kv.Key).ToList())
+            _takenAtTip[block.Hash] = (block.Height, CopyOf(block));
+            foreach (var stale in _takenAtTip.Where(kv => kv.Value.Height < block.Height - TakenAtTipKeptBlocks).Select(kv => kv.Key).ToList())
                 _takenAtTip.TryRemove(stale, out _);
             return null;
         }

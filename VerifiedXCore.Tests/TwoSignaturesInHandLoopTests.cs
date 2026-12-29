@@ -116,6 +116,23 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 1, 2, 3);
         }
 
+        /// <summary>
+        /// A block as large, as it is served, as a block may be: a node fills in its transactions' heights when it checks it, and
+        /// the copy its signers could then give would be read by nobody. No caster signs it, and the next producer's block is taken.
+        /// </summary>
+        [Fact]
+        public async Task ABlockServedAtTheSizeLimit_IsSignedByNobody_TheNextProducersBlockIsTaken()
+        {
+            var setup = await Blocks();
+            _block = LargestBlock(asServed: true);
+            (_sound, _damaged) = (JsonConvert.SerializeObject(_block), JsonConvert.SerializeObject(Damaged(_block)));
+            Assert.Equal(PeerReplyLimits.MaxBlockBytes, System.Text.Encoding.UTF8.GetByteCount(_sound));
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
+            var taken = Assert.Single(new[] { 0, 1, 2, 3 }.Select(i => cluster.At(i).Hash).Distinct());
+            Assert.Contains(taken, _others.Select(b => JsonConvert.DeserializeObject<VfxBlock>(b!)!.Hash));
+        }
+
         /// <summary>With the caster log on, a round is shown on the screen as it goes; a caster without one takes part all the same.</summary>
         [Fact]
         public async Task CastersThatShowTheirRounds_WithoutAConsole_TheHeightPasses()
@@ -127,7 +144,7 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 0, 1, 2);
         }
 
-        /// <summary>The signers' copies are larger than what they were served: a node fills in a transaction's height when it checks it.</summary>
+        /// <summary>The largest block that is taken, in the copy its signers fill in and pass on.</summary>
         [Fact]
         public async Task TheLargestBlockThatIsTaken_IsTakenFromItsSignersToo()
         {
