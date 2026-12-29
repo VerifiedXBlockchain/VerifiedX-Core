@@ -733,7 +733,8 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
+        /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
+        internal static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
@@ -993,11 +994,11 @@ namespace VerifiedXCore.Services
         {
             _smallVaultRecords = null;
             var putBack = new HashSet<BsonValue>();
-            foreach (var record in snap.FindAll())
+            foreach (var id in WalletRecordPage.AllIds(snap))
             {
-                if (!VBTCContractV2.CutStored(record)) continue;
+                if (snap.FindById(id) is not { } record || !VBTCContractV2.CutStored(record)) continue;
                 live.Upsert(record);
-                putBack.Add(record["_id"]);
+                putBack.Add(id);
             }
             VBTCContractV2.DropMadeBeside(putBack);
         }
