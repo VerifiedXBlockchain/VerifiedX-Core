@@ -21,7 +21,6 @@ namespace VerifiedXCore.Tests
             {
                 (Globals.RetiredKeyHealthHeight, Globals.CoinBacksHeight, Globals.SweepAndStepAgreeHeight) = (10, 20, 30);
                 using var write = StateWriteContext.WritingAt(Tip);
-                using var scope = VaultFigureReads.Open();
                 void Key(int n, bool stranded) => BtcAttestStore.SaveScript(new VaultDepositScriptRow
                 {
                     SmartContractUID = uid, ScriptHex = OutputKey(n), Generation = n, RetiredAtVfxHeight = 5,
@@ -39,6 +38,7 @@ namespace VerifiedXCore.Tests
                 }
                 void Check()
                 {
+                    using var scope = VaultFigureReads.Open();
                     // Use the original coin walk, including the key that an unlabelled coin resolves to now.
                     var db = BtcAttestStore.Db;
                     var keys = BtcAttestStore.ScriptRowsForVault(uid).Where(k => k.StrandedSinceVfxHeight > 0).ToList();

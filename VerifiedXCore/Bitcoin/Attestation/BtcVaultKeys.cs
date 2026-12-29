@@ -943,16 +943,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// coins too few of their key's holders are left to move. 0, with no coin read, for a vault with no stranded key, as
         /// every vault is before <see cref="Globals.RetiredKeyHealthHeight"/>.
         /// </summary>
-        public static long StrandedSats(string? scUID, LiteDatabase? db = null) => StrandedSats(scUID, null, db);
+        public static long StrandedSats(string? scUID, LiteDatabase? db = null) => StrandedSats(scUID, false, db);
 
         private static IReadOnlyList<VaultDepositScriptRow> StrandedKeys(string uid, LiteDatabase? db) =>
             db == null ? VaultKeyCheckReads.Stranded(uid) : BtcAttestStore.StrandedKeys(uid, db);
 
-        private static long StrandedSats(string? scUID, Func<VaultCoinRow, bool>? counts, LiteDatabase? db)
+        private static long StrandedSats(string? scUID, bool unbacked, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
             var stranded = StrandedKeys(scUID, db);
-            return stranded.Count == 0 ? 0 : HeldByKey(scUID, stranded, db, counts).Values.Sum();
+            return stranded.Count == 0 ? 0 : BtcAttestStore.StrandedAmount(scUID, stranded, unbacked, db);
         }
 
         /// <summary>
@@ -1011,7 +1011,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
             var unbacked = BtcAttestStore.Total(scUID, db).UnbackedSats;
-            return unbacked == 0 ? 0 : unbacked - StrandedSats(scUID, c => c.BacksNothing, db);
+            return unbacked == 0 ? 0 : unbacked - StrandedSats(scUID, true, db);
         }
 
         /// <summary>
