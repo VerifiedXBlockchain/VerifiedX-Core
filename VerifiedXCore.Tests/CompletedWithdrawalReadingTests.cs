@@ -1186,6 +1186,8 @@ namespace VerifiedXCore.Tests
             public int? NodeTip { get; set; }
             /// <summary>Said in place of that height.</summary>
             public int? Claims { get; set; }
+            /// <summary>It has blocks after this one already, and has not said so yet.</summary>
+            public int? Said { get; set; }
             /// <summary>Asked for the blocks after another's, it answers with this.</summary>
             public string? Shows { get; set; }
             /// <summary>Its name stands for these machines, and each new connection reaches the next of them.</summary>
@@ -1275,7 +1277,7 @@ namespace VerifiedXCore.Tests
                 switch (method)
                 {
                     case "blockchain.headers.subscribe":
-                        return new JObject { ["height"] = Claims ?? Tip, ["hex"] = Header(Tip, Fork) };
+                        return new JObject { ["height"] = Claims ?? Said ?? Tip, ["hex"] = Header(Said ?? Tip, Fork) };
                     case "blockchain.block.headers":
                         var heights = Enumerable.Range((int)p[0]!, (int)p[1]!).Where(h => h <= Tip).ToList();
                         return new JObject { ["count"] = heights.Count, ["hex"] = Shows ?? string.Concat(heights.Select(h => Header(h, Fork))), ["max"] = 2016 };

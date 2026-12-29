@@ -14,6 +14,9 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         /// <summary>The hash of the block that server has at a height, when it is one of its last two.</summary>
         public string? At(int height) => height == Height ? Hash : height == Height - 1 ? Before : null;
+
+        /// <summary>Whether both servers name the same block at this height or a later one: all blocks up to it are the same too.</summary>
+        public bool Shares(LastBlock other, int height) => (Height >= height && Hash is { } last && other.At(Height) == last) || (Height > height && Before is { } before && other.At(Height - 1) == before);
     }
 
     /// <summary>
@@ -28,13 +31,21 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     /// <summary>
     /// Which balances of a server are without the withdrawals that count as gone from a vault: those asked for after a time, of a machine that had the withdrawals' blocks. The
     /// server's name does not say which machine it was: it can stand for several, and one can be put back to an earlier state.
-    /// When Bitcoin forks, two can have different blocks at one height. So while the latest block with one of the withdrawals is among the last two of who showed it
-    /// (<paramref name="Shown"/>), the machine has to have that very block, or the one after it.
+    /// When Bitcoin forks, two can have different blocks at one height, for a block or two. A machine whose last block is that near to the latest block with one of the withdrawals can be
+    /// on the other branch, and so can who showed the withdrawals (<paramref name="Shown"/>, null when it was no history). Then both have to name the same block, that one or a later one.
     /// </summary>
     public readonly record struct BalancesFrom(DateTime AtUtc, int Height, LastBlock? Shown = null)
     {
-        public bool Has(DateTime askedAtUtc, LastBlock? tip) => askedAtUtc >= AtUtc && (tip?.Height ?? 0) >= Height
-            && (Shown is not { } shown || shown.At(Height) is not { } block || tip is not { Hash: not null } last || last.At(Height) == block || last.At(shown.Height) == shown.Hash);
+        /// <summary>The most blocks of a branch that is given up. A machine on a longer one is not told from the others.</summary>
+        private const int LongestFork = 2;
+
+        public bool Has(DateTime askedAtUtc, LastBlock? tip) => askedAtUtc >= AtUtc && (tip?.Height ?? 0) >= Height && (Height == 0 || HasTheSameBlock(tip!.Value));
+
+        private bool HasTheSameBlock(LastBlock last)
+        {
+            if (last.Height >= Height + LongestFork && (Shown?.Height ?? int.MaxValue) >= Height + LongestFork) return true;
+            return Shown is { } shown && (shown.Hash == null || last.Hash == null || shown.Shares(last, Height)); // (one that gives no header goes by the height)
+        }
     }
 
     /// <summary>
@@ -228,7 +239,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             {
                 if (silent == MostSilent || allowance is { Another: false })
                     return DepositHistory.NoAnswer;
-                var (bytes, heard, from, putBacks) = (0, false, Environment.TickCount64, CompletedWithdrawalConfirmation.PutBacks);
+                var (bytes, heard, gave, from, putBacks) = (0, false, false, Environment.TickCount64, CompletedWithdrawalConfirmation.PutBacks);
                 LastBlock? tip = null;
                 var (ok, rows) = await ElectrumServerPool.AttemptAsync(server, async c =>
                 {
@@ -236,13 +247,16 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     List<Results.BlockchainScripthashGetHistoryResult> given;
                     try { given = await c.GetHistory(destination); }
                     finally { (bytes, heard) = (c.LastAnswerBytes, c.LastCallAnswered || c.LastAnswerBytes > Client.MaxResponseSize); }
-                    if (c.LastCallSucceeded) tip = LastBlock.Of(await c.GetTip());
+                    if (!(gave = c.LastCallSucceeded)) return given;
+                    c.RequestTimeout = AttemptTimeout;
+                    tip = LastBlock.Of(await c.GetTip());
+                    heard = c.LastCallAnswered;
                     return given;
                 });
                 allowance?.TookAHistory(bytes, Environment.TickCount64 - from);
                 if (ok)
                     return Keep(address, server, rows, tip, putBacks, remember: !bypassCache || exclude.Length == 0);
-                Refused(address, server.Label);
+                if (!gave) Refused(address, server.Label); // (one that failed at its last block alone is asked again)
                 if (!heard) silent++; // it did not say no, nor begin one that is longer than is read here
             }
             return null;

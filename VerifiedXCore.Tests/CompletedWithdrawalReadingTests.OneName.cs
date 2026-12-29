@@ -58,23 +58,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Bitcoin has forked, and the two machines of a name are on different branches at the same height, or one apart: the withdrawal is in the last blocks of one and in none of the
-        /// other's. The heights are no help. The coin is never given twice, and an owner of what is left has an answer after a few tries.
+        /// Bitcoin has forked, and the two machines of a name are on different branches: the withdrawal is in a block of the one and in none of the other's. The other is at the same
+        /// height or some blocks apart, or was left on the branch that was given up while the first went on, however far. The heights are no help. The coin is never given twice, and an
+        /// owner of what is left has an answer after a few tries.
         /// </summary>
         [Theory]
-        [InlineData(1, 1_000, 0)]
-        [InlineData(1, 1_000, 1)]
-        [InlineData(2, 1_000, 0)]
-        [InlineData(2, 1_000, 1)]
-        [InlineData(1, 1_001, 0)]
-        [InlineData(2, 1_001, 1)]
-        [InlineData(1, 1_002, 0)]
-        public async Task TwoMachinesOnTwoBranches_GiveNoCoinTwice(int confirmations, int otherTip, int first)
+        [InlineData(1, 1_000, true, 0)]
+        [InlineData(1, 1_000, true, 1)]
+        [InlineData(2, 1_000, true, 0)]
+        [InlineData(2, 1_000, true, 1)]
+        [InlineData(1, 1_001, true, 0)]
+        [InlineData(2, 1_001, true, 1)]
+        [InlineData(1, 1_002, true, 0)]
+        [InlineData(3, 998, true, 0)]
+        [InlineData(3, 998, true, 1)]
+        [InlineData(3, 999, true, 0)]
+        [InlineData(4, 998, true, 0)]
+        [InlineData(10, 991, true, 0)]
+        [InlineData(10, 991, false, 0)]
+        [InlineData(10, 991, false, 1)]
+        [InlineData(10, 992, false, 1)]
+        [InlineData(6, 995, false, 0)]
+        public async Task TwoMachinesOnTwoBranches_GiveNoCoinTwice(int confirmations, int otherTip, bool histories, int first)
         {
             var withdrawal = Withdrawal(10, confirmations);
             Completed(withdrawal);
-            _server.Balance = 90_000_000;
-            using var other = new BitcoinServer(_server) { Balance = 100_000_000, Tip = otherTip, Fork = 1_000 - confirmations + 1 };
+            (_server.Balance, _server.NoHistory) = (90_000_000, !histories);
+            using var other = new BitcoinServer(_server) { Balance = 100_000_000, Tip = otherTip, Fork = 1_000 - confirmations + 1, NoHistory = !histories };
             other.Confirm(withdrawal.Txid, 0);
             var both = new[] { _server, other };
             using var name = new BitcoinServer { Machines = first == 0 ? both : both.Reverse().ToArray() };
@@ -92,6 +102,92 @@ namespace VerifiedXCore.Tests
             }
             Assert.All(said, c => Assert.True(c == Left || c == NotVerified, $"{c}"));
             Assert.Contains(Left, said);
+        }
+
+        /// <summary>Which balance goes with which history, for every fork of one or two blocks, each block the withdrawal can be in and every pair of machines: none that has the coin still in it.</summary>
+        [Fact]
+        public void EveryForkOfTwoBlocks_GivesNoCoinTwice()
+        {
+            const int fork = 100;
+            var (without, goes) = (0, 0);
+            foreach (var length in new[] { 1, 2 })
+            {
+                var machines = Enumerable.Range(fork - 1, 8).Select(h => (Other: false, Tip: new LastBlock(h, $"a{h}", $"a{h - 1}")))
+                    .Concat(Enumerable.Range(fork, length).Select(h => (Other: true, Tip: new LastBlock(h, $"b{h}", h == fork ? $"a{h - 1}" : $"b{h - 1}")))).ToList();
+                foreach (var (inOther, height) in Enumerable.Range(fork - 1, 6).Select(h => (false, h)).Concat(Enumerable.Range(fork, length).Select(h => (true, h))))
+                {
+                    bool Has((bool Other, LastBlock Tip) machine) => machine.Tip.Height >= height && (height < fork || machine.Other == inOther);
+                    foreach (var balance in machines)
+                    {
+                        foreach (var history in machines.Where(Has))
+                        {
+                            var taken = new BalancesFrom(default, height, history.Tip).Has(default, balance.Tip);
+                            Assert.False(taken && !Has(balance), $"withdrawal in {(inOther ? "b" : "a")}{height}, history of {history.Tip.Hash}, balance of {balance.Tip.Hash}");
+                            if (!Has(balance)) without++;
+                            if (taken) goes++;
+                            if (balance == history) Assert.True(taken);
+                        }
+                        // Without a history a withdrawal counts from six blocks on: it is in none of a branch that is given up.
+                        Assert.False(!inOther && new BalancesFrom(default, height).Has(default, balance.Tip) && !Has(balance), $"withdrawal in {(inOther ? "b" : "a")}{height}, balance of {balance.Tip.Hash}");
+                    }
+                }
+            }
+            Assert.True(without > 50 && goes > 100, $"{without} {goes}");
+        }
+
+        /// <summary>
+        /// The server of the history has a new block with the withdrawal and does not say so yet, while the other machine of its name has another block there. That history goes with no
+        /// balance. When the block is said a moment later, the next check has an answer.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task ABlockThatIsNotSaidYet_GivesNoCoinTwice(int first)
+        {
+            var withdrawal = Withdrawal(10, 1);
+            Completed(withdrawal);
+            (_server.Balance, _server.Said) = (90_000_000, 999);
+            using var other = new BitcoinServer(_server) { Balance = 100_000_000, Fork = 1_000 };
+            other.Confirm(withdrawal.Txid, 0);
+            using var name = new BitcoinServer { Machines = first == 0 ? new[] { _server, other } : new[] { other, _server } };
+            Use(name);
+            for (var i = 0; i < 16; i++)
+            {
+                if (i % 5 == 4) DepositBalanceLookup.ClearCache();
+                if (i % 7 == 3) await new Client(name.Settings).GetServerVersion(); // (someone else is served by the next one)
+                var most = await OwnerNeeds(0.95M, _vault);
+                Assert.True(most.Status == OwnerDepositStatus.Unverifiable || most.DepositBalance <= 0.9M, $"{i}: {most}");
+                HalfAMinuteLater();
+            }
+
+            DepositBalanceLookup.ClearCache();
+            Use(_server);
+            _server.AfterAnswer = method => { if (method == "blockchain.headers.subscribe") (_server.AfterAnswer, _server.Said) = (null, null); }; // (said right after the history)
+            Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
+            Assert.Null(_server.Said);
+            Assert.Equal((Left, true), (await OwnerNeeds(0.9M, _vault), _server.AfterAnswer == null));
+        }
+
+        /// <summary>A server gives the history and fails at its last block. It is not taken for one that refuses this vault's history: the next check asks it again.</summary>
+        [Fact]
+        public async Task FailedAtItsLastBlock_IsAskedForTheHistoryAgain()
+        {
+            Completed(Withdrawal(10, 3));
+            (_server.Balance, _server.FailsOnce) = (90_000_000, "blockchain.headers.subscribe");
+            Assert.Null(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
+            Assert.Null(_server.FailsOnce);
+            Assert.Equal((Left, 2), (await OwnerNeeds(0.9M, _vault), _server.Histories));
+        }
+
+        /// <summary>It gives the history and hangs at its last block: that has the time of one short answer, not of another history.</summary>
+        [Fact]
+        public async Task HangingAtItsLastBlock_IsGivenUpAfterTheTimeOfAShortAnswer()
+        {
+            Completed(Withdrawal(10, 3));
+            _server.AfterAnswer = method => { if (method == "blockchain.headers.subscribe") System.Threading.Thread.Sleep(8_000); };
+            var began = Environment.TickCount64;
+            Assert.Null(await DepositBalanceLookup.GetHistoryAsync(Vault.ToString()));
+            Assert.InRange(Environment.TickCount64 - began, 2_900, 6_500);
         }
 
         /// <summary>One server alone changes to another branch, at the same height, without having said a lower block. A history from before does not go with a balance from after.</summary>
@@ -131,6 +227,24 @@ namespace VerifiedXCore.Tests
             _server.Confirm(withdrawal.Txid, confirmations + 1);
             HalfAMinuteLater();
             Assert.Equal((Left, 1), (await OwnerNeeds(0.9M, _vault), _server.Histories));
+        }
+
+        /// <summary>Two blocks come while a history is kept: its last block and that of the balance name none in common. That holds one check up, and the next asks for the history anew.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task TwoBlocksThatComeMeanwhile_HoldUpOneCheckAtMost(int confirmations)
+        {
+            var withdrawal = Withdrawal(10, confirmations);
+            Completed(withdrawal);
+            _server.Balance = 90_000_000;
+            Use(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            _server.Tip += 2;
+            _server.Confirm(withdrawal.Txid, confirmations + 2);
+            HalfAMinuteLater();
+            Assert.Equal(NotVerified, await OwnerNeeds(0.9M, _vault));
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
         }
 
         /// <summary>The two machines are one block apart, and both have the withdrawal deep in their blocks. That their confirmations differ keeps nobody waiting.</summary>
@@ -208,7 +322,10 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>It goes back by three blocks, says there that it has the withdrawal in one of its last, and comes to its old height again on other blocks, which do not have it.</summary>
+        /// <summary>
+        /// It goes back by three blocks, says there that it has the withdrawal in one of its last, and comes to its old height again on other blocks, which do not have it. Its balance is
+        /// taken once two blocks have come after the withdrawal's: before that it could be on another branch.
+        /// </summary>
         [Fact]
         public async Task BackAndUpToTheSameHeightOnOtherBlocks_GivesNoCoinTwice()
         {
@@ -220,13 +337,13 @@ namespace VerifiedXCore.Tests
             Use(second);
             await Probe(second);
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
-            foreach (var (tip, confirmations, balance) in new[] { (994, 2, 90_000_000L), (997, 0, 100_000_000L) })
+            foreach (var (tip, confirmations, balance) in new[] { (994, 2, 90_000_000L), (995, 3, 90_000_000L), (997, 0, 100_000_000L) })
             {
                 (second.Tip, second.Balance) = (tip, balance);
                 second.Confirm(withdrawal.Txid, confirmations);
                 HalfAMinuteLater();
                 await Probe(second);
-                Assert.Equal(confirmations > 0 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
+                Assert.Equal(confirmations > 2 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
             }
         }
 
