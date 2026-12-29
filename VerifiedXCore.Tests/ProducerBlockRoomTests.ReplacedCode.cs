@@ -226,7 +226,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(calls[0]));
                 var (valid, refusal) = await TransactionValidatorService.VerifyTX(calls[0], blockVerify: true, blockHeight: Tip + 1);
                 Assert.False(valid);
-                Assert.Equal(LedgerIntegrityRules.NotEvolvingMessage, refusal);
+                Assert.Equal("Only a contract with the Evolving feature can be evolved or devolved.", refusal);
 
                 var runs = CountRuns();
                 Assert.All(calls, tx => Assert.Equal(refusal, new ProposalPrecheck(Tip + 1).DeadReason(tx)));
@@ -304,6 +304,112 @@ namespace VerifiedXCore.Tests
                 await Proposed();
                 Assert.All(payments, t => Assert.False(InPool(t)));
                 Assert.InRange(full, 1, 2);
+            }
+            finally { RestoreReplaced(); }
+        }
+
+        /// <summary>
+        /// The node restarts while both wait, those the new code made invalid and the others, and knows nothing of either: each is read once, a
+        /// share of a proposal at a time. The invalid ones leave the pool, and every other is proposed.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AfterARestart_TheInvalidOnesLeaveThePool_AndEveryOtherIsProposed(bool payments)
+        {
+            try
+            {
+                await StartWithCodeRules();
+                var others = OneOfEachKind();
+                var invalid = new List<Transaction>();
+                const int waiting = 10;
+                if (payments)
+                {
+                    var (uid, _, naming, grown) = await PaymentsNamingOneContract(waiting, others);
+                    invalid = naming;
+                    Replace(uid, grown);
+                }
+                else
+                {
+                    Globals.MaxBlockContractReadWork = others.Sum(UnitsAlone) / 9 * 13;
+                    for (var i = 0; i < waiting; i++)
+                    {
+                        var (minter, owner) = (Funded(), Funded());
+                        var uid = NewContractUid();
+                        Store(uid, CodeOf(uid, minter, evolving: true), minter, owner);
+                        var call = Dearer(ContractCall("Evolve()", uid, CodeOf(uid, minter, evolving: true, "evolved"), minter, owner, Now - 60), minter, 30M);
+                        Assert.True(await PeerTakes(call));
+                        invalid.Add(call);
+                        Replace(uid, CodeOf(uid, minter, evolving: false));
+                    }
+                }
+                foreach (var tx in others) Assert.True(await PeerTakes(tx), tx.TransactionType + " " + tx.Data);
+                ForgetWhatWasJudged();
+
+                Assert.InRange(await ProposalTheyAreIn(others, waiting + 1), 1, waiting + 1);
+                for (var i = 0; i < waiting && invalid.Any(InPool); i++) await Proposed();
+                Assert.All(invalid, t => Assert.False(InPool(t)));
+            }
+            finally { RestoreReplaced(); }
+        }
+
+        /// <summary>
+        /// The same through blocks: the owner's Update() comes in from a peer and is mined, the payments that name the contract fit no block after
+        /// it, and the next block has every other transaction. Peers take both blocks.
+        /// </summary>
+        [Fact]
+        public async Task OnceAnUpdateIsMined_TheNextBlockHasEveryOtherTransaction()
+        {
+            try
+            {
+                await StartWithCodeRules();
+                var others = OneOfEachKind();
+                var (uid, owner, payments, grown) = await PaymentsNamingOneContract(12, others);
+                var update = Dearer(ContractCall("Update()", uid, grown, owner, owner), owner, 1_000M);
+                Assert.True(await PeerTakes(update));
+                var first = await CraftAndRelay();
+                Assert.Contains(first.Transactions, t => t.Hash == update.Hash);
+                Assert.Equal(grown, SmartContractStateTrei.GetSmartContractState(uid)!.ContractData);
+                var left = payments.Where(p => first.Transactions.All(t => t.Hash != p.Hash)).ToList();
+                Assert.InRange(left.Count, 10, 12);
+
+                foreach (var tx in others) Assert.True(await PeerTakes(tx), tx.TransactionType + " " + tx.Data);
+                var second = (await CraftAndRelay()).Transactions.Select(t => t.Hash).ToHashSet();
+
+                Assert.All(others, t => Assert.True(second.Contains(t.Hash), t.TransactionType + " " + t.Data));
+                Assert.All(left, t => Assert.DoesNotContain(t.Hash, second));
+            }
+            finally { RestoreReplaced(); }
+        }
+
+        /// <summary>
+        /// From ContractTextReadCountHeight a carried body counts for two reads and no more for four. What a payment counted before says
+        /// nothing from there on: one that a block has room for by the new count is not refused for the old.
+        /// </summary>
+        [Fact]
+        public async Task WhatAPaymentCountedBeforeTheCountChanged_DoesNotRefuseIt()
+        {
+            try
+            {
+                await StartWithCodeRules();
+                Globals.ContractTextReadCountHeight = Tip + 2;
+                var owner = Funded();
+                var uid = NewContractUid();
+                Store(uid, CodeOf(uid, owner, evolving: false), owner, owner);
+                var payment = PaymentNaming(uid, Longer(CodeOf(NewContractUid(), owner, evolving: false), 900));
+                Assert.True(await PeerTakes(payment));
+                var before = ContractAdmissionReads.BlockUnitsOf(payment.Hash)!.Value;
+                Replace(uid, Longer(CodeOf(uid, owner, evolving: false), 100));
+
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false)); // the next block is the first the new count is for
+                Assert.Equal(Globals.ContractTextReadCountHeight, Tip + 1);
+                var now = UnitsAlone(payment); // (which reads the new stored code, so that this node knows it)
+                Assert.True(now < before, $"{now} {before}");
+                Globals.MaxBlockContractReadWork = (before / 9 + 1) * 10; // room for it by the new count, and by the old for its own code alone
+                var (valid, why) = await TransactionValidatorService.VerifyTX(payment, blockVerify: true, blockHeight: Tip + 1);
+                Assert.True(valid, why);
+                Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(payment));
+                Assert.Contains((await Proposed()).Select(t => t.Hash), h => h == payment.Hash);
             }
             finally { RestoreReplaced(); }
         }
@@ -409,7 +515,10 @@ namespace VerifiedXCore.Tests
                             Globals.MaxBlockContractReadWork = tight ? ContractAdmissionReads.BlockUnitsOf(tx.Hash)!.Value / 9 * 11 : 12_000_000;
                             foreach (var known in new[] { false, true })
                             {
+                                if (!known) LedgerIntegrityRules.ForgetStoredFeatureReads(); // nothing read of any code
                                 var quick = new ProposalPrecheck(Tip + 1).DeadReason(tx);
+                                if (!known) Assert.Null(quick);
+                                if (known && EvolutionCalls.Contains(function) && sort is "plain" or "longer") Assert.NotNull(quick);
                                 var (valid, reason) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1);
                                 var fits = UnitsAlone(tx) <= Globals.MaxBlockContractReadWork / 10 * 9;
                                 if (quick == null) taken++;

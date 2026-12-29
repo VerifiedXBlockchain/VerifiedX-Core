@@ -481,7 +481,7 @@ namespace VerifiedXCore.Data
             if (!_codes.TryGetValue(uid, out var code)) _codes[uid] = code = LedgerIntegrityRules.StoredCodeDigest(uid);
             if (code.Length == 0) return null;
             return LedgerIntegrityRules.KnownEvolutionRefusal(tx, function, code, _height)
-                ?? (VerifiedXCore.Trillium.ContractAdmissionReads.JudgedBefore(tx.Hash)?.Carried is { } carried
+                ?? (VerifiedXCore.Trillium.ContractAdmissionReads.CarriedUnitsOf(tx.Hash, _height) is { } carried
                     ? LedgerIntegrityRules.KnownReadRefusal(tx, function, uid, code, carried, _height) : null);
         }
 

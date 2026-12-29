@@ -103,9 +103,9 @@ namespace VerifiedXCore.Trillium
         /// (LedgerIntegrityRules.BlockReadRefusal), and whether the code read for it can answer otherwise later
         /// (LedgerIntegrityRules.ReadsCodeThatCanChange). <paramref name="Carried"/>: the units of the bodies it carries alone, null when
         /// not known, or when their code can answer otherwise later. <paramref name="Code"/>: the digest of the stored code it was judged
-        /// with (LedgerIntegrityRules.StoredCodeDigest), null when not known.
+        /// with (LedgerIntegrityRules.StoredCodeDigest), null when not known. <paramref name="Height"/>: the block it was judged for.
         /// </summary>
-        internal sealed record Judged(long Units, bool CanChange, long? Carried = null, string? Code = null);
+        internal sealed record Judged(long Units, bool CanChange, long? Carried = null, string? Code = null, long Height = 0);
 
         /// <summary>What this node counted for the transactions it accepted, by hash.</summary>
         private static readonly TwoGenerationCache<string, Judged> BlockUnits = new(16_384, StringComparer.Ordinal);
@@ -118,10 +118,18 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         internal static void NoteBlockUnits(Transaction tx, long height, long units, long? carried, string? code) =>
             BlockUnits.Set(tx.Hash, new(units, LedgerIntegrityRules.ReadsCodeThatCanChange(tx, height),
-                carried is { } own && !LedgerIntegrityRules.CarriesCodeThatCanChange(tx) ? own : null, code));
+                carried is { } own && !LedgerIntegrityRules.CarriesCodeThatCanChange(tx) ? own : null, code, height));
 
         /// <summary>What this node counted for the transaction <paramref name="hash"/> when it judged it last; null when it has not (it restarted).</summary>
         internal static Judged? JudgedBefore(string? hash) => hash != null && BlockUnits.TryGet(hash, out var known) ? known : null;
+
+        /// <summary>
+        /// The units of the bodies the transaction <paramref name="hash"/> carries, as they count at <paramref name="height"/>; null when not
+        /// known, also when they were counted on the other side of Globals.ContractTextReadCountHeight, where a body counts for other reads.
+        /// </summary>
+        internal static long? CarriedUnitsOf(string? hash, long height) =>
+            JudgedBefore(hash) is { Carried: { } carried } known
+            && known.Height >= Globals.ContractTextReadCountHeight == height >= Globals.ContractTextReadCountHeight ? carried : null;
 
         /// <summary>Whether the contract the transaction <paramref name="hash"/> names has other code now (<paramref name="codeNow"/>, its digest) than it was judged with.</summary>
         internal static bool CodeReplaced(string? hash, string codeNow) => JudgedBefore(hash) is { Code: { } judgedWith } && judgedWith != codeNow;
