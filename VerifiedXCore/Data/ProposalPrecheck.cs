@@ -94,6 +94,8 @@ namespace VerifiedXCore.Data
             if (facts.DateTextRefusal is { } dateText && !VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.GoesBackAsMined(tx))
                 return dateText;
             if (_tip != CandidateFacts.TipNow()) return null;
+            if (LedgerIntegrityRules.ReserveBeingRecovered(tx, _height, _openRecovery, facts) is { } recovering)
+                return recovering;
             AccountStateTrei? from = null;
             // The producer's own first check (signature, then balance) deletes one whose sender cannot pay what it spends. The
             // same row of the sender says too whether a reserve's send would leave less than the reserve must keep, which the
@@ -129,6 +131,8 @@ namespace VerifiedXCore.Data
             // good (LedgerIntegrityRules.ContractUids), with the same look-up of each id, one indexed row an id.
             if (NamesAContractInAnotherSpelling(tx, facts) is { } inexact)
                 return inexact;
+            if (facts.TokenEntry is { } entryToCredit && TokenEntryFull(entryToCredit.Address, entryToCredit.Uid, from))
+                return "the recipient has no room for another token";
             if (ContractRefusal(tx, facts, from) is { } unavailable) return unavailable;
             if (_height >= Globals.WithdrawalUniqueIdRulesHeight && facts.WithdrawalKey is { } request
                 && _requestKeys.ReuseError(tx.FromAddress, request.Id, request.Vaults, tx.Hash, _height) is { } reused)
@@ -357,6 +361,21 @@ namespace VerifiedXCore.Data
 
         // A controller can change while an already admitted row is in the pool. Read the same
         // oldest contract as VerifyTX and keep only the fields the proposal can decide from.
+        private readonly Func<string?, ReserveRecovery?> _openRecovery = ReserveRecovery.OpenByReserve();
+        // An account with room needs no list. A full one can still receive a token it already holds.
+        private readonly Dictionary<string, HashSet<string>?> _fullTokenAccounts = new(StringComparer.Ordinal);
+
+        private bool TokenEntryFull(string address, string uid, AccountStateTrei? from)
+        {
+            if (!_fullTokenAccounts.TryGetValue(address, out var held))
+            {
+                var accounts = (from?.Key == address ? from : StateData.GetSpecificAccountStateTrei(address))?.TokenAccounts;
+                _fullTokenAccounts[address] = held = LedgerIntegrityRules.TokenAccountsHaveRoom(accounts, _height)
+                    ? null : accounts!.Select(x => x.SmartContractUID).ToHashSet(StringComparer.Ordinal);
+            }
+            return held != null && !held.Contains(uid);
+        }
+
         private sealed record TokenState(Models.SmartContracts.TokenDetails Details, HashSet<string>? Banned);
         private readonly Dictionary<string, TokenState?> _tokens = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HashSet<string> Used, int Purchases, int Cancelled)> _purchaseKeys = new(StringComparer.Ordinal);

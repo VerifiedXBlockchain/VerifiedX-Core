@@ -2874,20 +2874,23 @@ namespace VerifiedXCore.Services
         /// is for, or by handing it more all the time anybody could keep its recovery going, and it frozen, for good.
         /// VFX and vBTC sent to it stay for another Recover(). Null when it passes.
         /// </summary>
-        public static string? ReserveBeingRecovered(Transaction tx, long height)
+        public static string? ReserveBeingRecovered(Transaction tx, long height) =>
+            ReserveBeingRecovered(tx, height, ReserveRecovery.OpenOf, null);
+
+        internal static string? ReserveBeingRecovered(Transaction tx, long height, Func<string?, ReserveRecovery?> openOf, Data.CandidateFacts? facts)
         {
             if (tx == null || height < Globals.BlockWriteLimitHeight) return null;
-            if (ReserveRecovery.OpenOf(tx.FromAddress) != null)
+            if (openOf(tx.FromAddress) != null)
                 return $"Reserve {tx.FromAddress} is being recovered: it sends nothing until all it holds has moved to its recovery address.";
             if (!ContractCallTypes.Contains(tx.TransactionType)) return null;
-            foreach (var to in new[] { tx.ToAddress, CallRecipient(tx.Data) })
-                if (ReserveRecovery.OpenOf(to) != null)
+            foreach (var to in new[] { tx.ToAddress, facts == null ? CallRecipient(tx.Data) : facts.CallRecipient })
+                if (openOf(to) != null)
                     return $"Reserve {to} is being recovered: no contract is handed to it until all it holds has moved to its recovery address.";
             return null;
         }
 
         /// <summary>The ToAddress a contract call names (an owner change of a token is dispatched by it, not by the transaction's own). Null when it names none.</summary>
-        private static string? CallRecipient(string? data)
+        internal static string? CallRecipient(string? data)
         {
             if (string.IsNullOrEmpty(data)) return null;
             var root = BlockWriteLimit.Read(data);

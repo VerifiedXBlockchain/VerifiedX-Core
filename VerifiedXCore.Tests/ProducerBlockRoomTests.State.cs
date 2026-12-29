@@ -287,10 +287,10 @@ namespace VerifiedXCore.Tests
             return tx;
         }
 
-        private static async Task OnlyLiveCallChecked(List<Transaction> rows)
+        private static async Task OnlyLiveCallChecked(List<Transaction> rows, Transaction? live = null)
         {
             var check = new ProposalPrecheck(Tip + 1, rows);
-            var live = rows[^1];
+            live ??= rows[^1];
             foreach (var tx in rows)
             {
                 var (valid, why) = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Tip + 1);
@@ -302,7 +302,7 @@ namespace VerifiedXCore.Tests
             var chosen = await Proposed();
             Assert.Equal(new[] { live.Hash }, checkedRows);
             Assert.Contains(chosen, t => t.Hash == live.Hash);
-            Assert.All(rows.Take(rows.Count - 1), tx => Assert.False(InPool(tx)));
+            Assert.All(rows.Where(tx => tx != live), tx => Assert.False(InPool(tx)));
         }
     }
 }

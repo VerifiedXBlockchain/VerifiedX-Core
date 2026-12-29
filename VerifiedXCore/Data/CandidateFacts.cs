@@ -53,6 +53,8 @@ namespace VerifiedXCore.Data
         public string? DateTextRefusal { get; }
         /// <summary>The token entry its apply credits (SameBlockDebitGuard.TokenCreditOf), read at <see cref="ReadAt"/>.</summary>
         public SameBlockDebitGuard.DebitKey? TokenCredit { get; }
+        internal string? CallRecipient { get; }
+        internal (string Address, string Uid)? TokenEntry { get; }
         /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize, TransactionData.NoProducerTakes).</summary>
         public string? FormRefusal { get; }
         /// <summary>The token entries a Recover() names to leave their rows (RecoveryTokens.Leaving), empty for any other.</summary>
@@ -122,6 +124,24 @@ namespace VerifiedXCore.Data
                         ? data["Transactions"]?.ToObject<List<Transaction>?>()?.Sum(x => x.Amount + x.Fee) : null;
                     return (data["KeySign"]?.ToObject<string?>(), payments);
                 }, default);
+            if (height >= Globals.BlockWriteLimitHeight && LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType))
+                CallRecipient = Safe(() => LedgerIntegrityRules.CallRecipient(tx.Data), null);
+            // TokenDocumentLimits reads the object form without dates. The recovery token credit has its own later gate.
+            if (height >= Globals.PathAuditRulesHeight && LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType)
+                && Dispatched.Function is "TokenTransfer()" or "TokenMint()" && !string.IsNullOrEmpty(tx.Data))
+                TokenEntry = Safe<(string, string)?>(() =>
+                {
+                    var call = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var chars = tx.Data.Length + 8;
+                    var field = BoundedJson.TextOf(call["Function"], chars) switch
+                    {
+                        "TokenTransfer()" => "ToAddress",
+                        "TokenMint()" => "FromAddress",
+                        _ => null
+                    };
+                    return field != null && BoundedJson.TextOf(call[field], chars) is { Length: > 0 } address
+                        && BoundedJson.TextOf(call["ContractUID"], chars) is { Length: > 0 } uid ? (address, uid) : null;
+                }, null);
             if (Dispatched.Function == "TokenVoteTopicCast()")
                 Topic = Safe(() => ConsensusData.ParseObject(tx.Data, height)["TopicUID"]?.ToObject<string?>(), null);
             if (Dispatched.Function == "TokenMint()")
