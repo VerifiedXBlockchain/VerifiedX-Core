@@ -64,6 +64,9 @@ namespace VerifiedXCore.Services
         private const string CheckpointCommitmentTag = "fncommit";
         private const string VaultRecordsTag = "vbtcv2c";
 
+        /// <summary>The open store whose vault records were all brought to their small form since it was opened and last restored into. Every write keeps it.</summary>
+        private static LiteDatabase? _smallVaultRecords;
+
         /// <summary>
         /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
         /// field is the chain's, the same on every node that applied the same blocks. Several snapshot collections carry a
@@ -795,7 +798,11 @@ namespace VerifiedXCore.Services
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
 
             // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
-            if (spec.Tag == VaultRecordsTag) VerifiedXCore.Bitcoin.Models.VBTCContractV2.KeepAllBounded();
+            if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
+            {
+                VBTCContractV2.KeepAllBounded();
+                _smallVaultRecords = sourceDb;
+            }
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
@@ -961,7 +968,9 @@ namespace VerifiedXCore.Services
                 }
                 if (batch.Count > 0)
                     Write(batch);
-                if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
+                if (putBack == null) continue;
+                _smallVaultRecords = null;
+                VBTCContractV2.DropMadeBeside(putBack);
             }
             return true;
         }

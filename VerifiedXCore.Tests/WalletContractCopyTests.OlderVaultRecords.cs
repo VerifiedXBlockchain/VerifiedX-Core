@@ -133,6 +133,40 @@ namespace VerifiedXCore.Tests
             Assert.Equal(made, Assert.Single(Copies()).SmartContractUID);
         }
 
+        /// <summary>A restore gives the store ids out again: what was decided about the record that had one before is not done to another vault's.</summary>
+        [Fact]
+        public void ADelete_LeavesAnotherVaultsRecordUnderTheSameStoreId()
+        {
+            var (before, now) = (NewUid(), NewUid());
+            var record = new VBTCContractV2 { SmartContractUID = now, OwnerAddress = _owner };
+            VBTCContractV2.GetDb().Insert(record);
+
+            VBTCContractV2.DeleteRecord(record.Id, before);
+            Assert.Equal(now, Assert.Single(VBTCContractV2.GetDb().FindAll()).SmartContractUID);
+            VBTCContractV2.DeleteRecord(record.Id, now);
+            Assert.Empty(VBTCContractV2.GetDb().FindAll());
+        }
+
+        /// <summary>The browser wallet's list is read in full while its request is counted: nothing is left to read once the action has returned.</summary>
+        [Theory]
+        [InlineData(null)]
+        [InlineData(0L)]
+        public void TheBrowserWalletsNftList_IsReadBeforeTheActionReturns(long? after)
+        {
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, Plain(uid, name: "Listed here"));
+            SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(uid, name: "Listed here")), null);
+            var api = new VerifiedXCore.Controllers.WalletController { ControllerContext = new() { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() } };
+
+            var answer = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(api.GetNFTs(_owner, after));
+            SmartContractStateTrei.GetSCST().DeleteAll();
+            SmartContractMain.SmartContractData.GetSCs().DeleteAll();
+
+            var row = Assert.Single(JArray.Parse(JsonConvert.SerializeObject(answer.Value)));
+            Assert.Equal((uid, "Listed here"), ((string)row["scUID"]!, (string)row["name"]!));
+        }
+
         /// <summary>A block's change to a record that was read before it was brought to its form keeps the change, and the form.</summary>
         [Fact]
         public void ARecordWrittenWholeFromAnEarlierRead_KeepsTheChange_AndItsForm()
@@ -145,7 +179,6 @@ namespace VerifiedXCore.Tests
 
             (read.WithdrawalStatus, read.ActiveWithdrawalAmount) = (VBTCWithdrawalStatus.Requested, 0.5M);
             VBTCContractV2.UpdateContract(read);
-
             var after = VBTCContractV2.GetContract(uid)!;
             Assert.True(VBTCContractV2.IsBounded(after));
             Assert.Equal((VBTCWithdrawalStatus.Requested, 0.5M, "xChainOwner", "tb1qfixture", 4), (after.WithdrawalStatus, after.ActiveWithdrawalAmount, after.OwnerAddress, after.DepositAddress, after.ValidatorAddressesSnapshot.Count));
@@ -160,12 +193,12 @@ namespace VerifiedXCore.Tests
             foreach (var id in new[] { ordinary, longest + "i", longest, overInBytes, new string('j', 200_000) })
             {
                 VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = id });
-                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = id + "v1", RBXAddress = _owner });
+                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = id[..^1] + "1", RBXAddress = _owner }); // of the same length, and about the same bytes
             }
 
             Assert.Equal(new[] { ordinary, longest }, VBTCContractV2.ContractUids());
             Assert.Equal(new[] { false, true, false, true, true }, VBTCContractV2.RecordIds().Select(r => r.TooLong));
-            Assert.True(new HashSet<string> { ordinary, longest, ordinary + "v1" }.SetEquals(VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds()));
+            Assert.True(new HashSet<string> { ordinary, longest, ordinary[..^1] + "1", longest[..^1] + "1" }.SetEquals(VerifiedXCore.Controllers.SCV1Controller.VaultRecordIds()));
         }
 
         /// <summary>A vault made here whose creation is not mined yet: the pass takes the proof an earlier build kept and nothing else, and the vault is used as it is once it is on the chain.</summary>

@@ -85,9 +85,20 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>What a pass over the records reads of each: its store id and its contract's id, which is never loaded whole when it is longer than any the chain can hold.</summary>
-        internal static readonly BsonExpression IdsOnly = BsonExpression.Create(
+        private static readonly BsonExpression IdsOnly = BsonExpression.Create(
             $"{{ _id, Uid: IIF(LENGTH($.SmartContractUID) > {SmartContractMain.SmartContractData.MaxChainIdBytes}, null, $.SmartContractUID)," +
             $" TooLong: LENGTH($.SmartContractUID) > {SmartContractMain.SmartContractData.MaxChainIdBytes} }}");
+
+        private static (long Id, string? Uid, bool TooLong) IdsOf(BsonDocument row)
+        {
+            var uid = row["Uid"].IsString ? row["Uid"].AsString : null;
+            var tooLong = (row["TooLong"].IsBoolean && row["TooLong"].AsBoolean) || (uid != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid));
+            return (row["_id"].AsInt64, tooLong ? null : uid, tooLong);
+        }
+
+        /// <summary>The contracts' ids of a wallet collection's records, but for those too long for the chain, which are not loaded.</summary>
+        internal static IEnumerable<string> UidsIn<T>(ILiteCollection<T> records) =>
+            records.Query().Select(IdsOnly).ToEnumerable().Select(IdsOf).Where(r => r.Uid != null).Select(r => r.Uid!);
 
         /// <summary>
         /// The ids for startup and cleanup, a page at a time: each read is closed before a caller can delete a record or await work. A record an
@@ -109,11 +120,10 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (page.Count == 0) yield break;
                 foreach (var row in page)
                 {
-                    after = row["_id"].AsInt64;
+                    var ids = IdsOf(row);
+                    after = ids.Id;
                     if (after > last) yield break;
-                    var uid = row["Uid"].IsString ? row["Uid"].AsString : null;
-                    var tooLong = (row["TooLong"].IsBoolean && row["TooLong"].AsBoolean) || (uid != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid));
-                    yield return (after, tooLong ? null : uid, tooLong);
+                    yield return ids;
                 }
             }
         }
@@ -153,7 +163,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 }
                 else
                 {
-                    contracts.UpdateSafe(contract);
+                    WriteBack(contracts, contract);
                 }
             }
             catch (Exception ex)
@@ -287,7 +297,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (contract != null)
                 {
                     contract.Balance = newBalance;
-                    contracts.UpdateSafe(contract);
+                    WriteBack(contracts, contract);
                 }
             }
             catch (Exception ex)
@@ -324,7 +334,7 @@ namespace VerifiedXCore.Bitcoin.Models
                         contract.WithdrawalRequestBlock = null;
                     }
 
-                    contracts.UpdateSafe(contract);
+                    WriteBack(contracts, contract);
                 }
             }
             catch (Exception ex)
@@ -364,7 +374,7 @@ namespace VerifiedXCore.Bitcoin.Models
 
                     contract.WithdrawalHistory.Add(record);
                     KeepNewestHistory(contract);
-                    contracts.UpdateSafe(contract);
+                    WriteBack(contracts, contract);
                 }
             }
             catch (Exception ex)
@@ -463,24 +473,25 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (GetDb().FindById(id) is not { } record || IsBounded(record)) return false;
                 BeforeBoundingForTests?.Invoke(record.SmartContractUID);
                 const int most = MaxRecordedText;
+                var uid = record.SmartContractUID; // a restore of the wallet's records can give the store id to another vault's
                 var written = 0;
                 if (!string.IsNullOrEmpty(record.DKGProof))
-                    written += UpdateFields(x => new VBTCContractV2 { DKGProof = null }, x => x.Id == id);
+                    written += UpdateFields(x => new VBTCContractV2 { DKGProof = null }, x => x.Id == id && x.SmartContractUID == uid);
                 if (record.OwnerAddress?.Length > most)
                 {
                     var owner = RecordedText(SmartContractStateTrei.GetSmartContractState(record.SmartContractUID)?.OwnerAddress);
-                    written += UpdateFields(x => new VBTCContractV2 { OwnerAddress = owner }, x => x.Id == id && x.OwnerAddress != null && x.OwnerAddress.Length > most);
+                    written += UpdateFields(x => new VBTCContractV2 { OwnerAddress = owner }, x => x.Id == id && x.SmartContractUID == uid && x.OwnerAddress != null && x.OwnerAddress.Length > most);
                 }
                 if (record.DepositAddress?.Length > most)
-                    written += UpdateFields(x => new VBTCContractV2 { DepositAddress = null }, x => x.Id == id && x.DepositAddress != null && x.DepositAddress.Length > most);
+                    written += UpdateFields(x => new VBTCContractV2 { DepositAddress = null }, x => x.Id == id && x.SmartContractUID == uid && x.DepositAddress != null && x.DepositAddress.Length > most);
                 if (record.FrostGroupPublicKey?.Length > most)
-                    written += UpdateFields(x => new VBTCContractV2 { FrostGroupPublicKey = null }, x => x.Id == id && x.FrostGroupPublicKey != null && x.FrostGroupPublicKey.Length > most);
+                    written += UpdateFields(x => new VBTCContractV2 { FrostGroupPublicKey = null }, x => x.Id == id && x.SmartContractUID == uid && x.FrostGroupPublicKey != null && x.FrostGroupPublicKey.Length > most);
                 if (record.LinkedContractUID is { } linked && RecordedLinkedId(linked) == null)
-                    written += UpdateFields(x => new VBTCContractV2 { LinkedContractUID = null }, x => x.Id == id && x.LinkedContractUID == linked);
+                    written += UpdateFields(x => new VBTCContractV2 { LinkedContractUID = null }, x => x.Id == id && x.SmartContractUID == uid && x.LinkedContractUID == linked);
                 var listed = record.ValidatorAddressesSnapshot;
                 if (listed != null && RecordedValidators(listed) is var names && !listed.SequenceEqual(names, StringComparer.Ordinal))
                     written += UpdateFields(x => new VBTCContractV2 { ValidatorAddressesSnapshot = names, TotalRegisteredValidators = names.Count },
-                        x => x.Id == id && x.ValidatorAddressesSnapshot == listed);
+                        x => x.Id == id && x.SmartContractUID == uid && x.ValidatorAddressesSnapshot == listed);
                 return written > 0;
             }
             catch (Exception ex)
@@ -500,8 +511,12 @@ namespace VerifiedXCore.Bitcoin.Models
             var removed = 0;
             foreach (var (id, _, tooLong) in RecordIds())
             {
-                if (tooLong) { DeleteRecords(x => x.Id == id); removed++; }
-                else KeepBounded(id);
+                if (!tooLong) KeepBounded(id);
+                else if (GetDb().FindById(id)?.SmartContractUID is { } uid && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid))
+                {
+                    DeleteRecord(id, uid);
+                    removed++;
+                }
             }
             if (removed > 0)
                 SCLogUtility.Log($"Removed {removed} vault records kept under ids no contract on the chain can have.", "VBTCContractV2.KeepAllBounded()");
@@ -548,8 +563,8 @@ namespace VerifiedXCore.Bitcoin.Models
 
         public static void DeleteContract(string smartContractUID) => DeleteRecords(x => x.SmartContractUID == smartContractUID);
 
-        /// <summary>Deletes the record under the store id it was just read with.</summary>
-        internal static void DeleteRecordById(long id) => DeleteRecords(x => x.Id == id);
+        /// <summary>Deletes the record under a store id while it is still this contract's: a restore of the wallet's records can give the id to another's.</summary>
+        internal static void DeleteRecord(long id, string smartContractUID) => DeleteRecords(x => x.Id == id && x.SmartContractUID == smartContractUID);
 
         private static void DeleteRecords(System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> which)
         {
@@ -659,13 +674,19 @@ namespace VerifiedXCore.Bitcoin.Models
             return false;
         }
 
+        /// <summary>Writes a record as a whole. One that was read before it was brought to its form (<see cref="KeepBounded"/>) is brought to it again.</summary>
+        private static void WriteBack(ILiteCollection<VBTCContractV2> records, VBTCContractV2 record)
+        {
+            records.UpdateSafe(record);
+            if (!IsBounded(record)) KeepBounded(record.Id);
+        }
+
         public static void UpdateContract(VBTCContractV2 contract)
         {
             try
             {
                 var contracts = GetDb();
-                contracts.UpdateSafe(contract);
-                if (!IsBounded(contract)) KeepBounded(contract.Id); // read before the record was brought to its form
+                WriteBack(contracts, contract);
             }
             catch (Exception ex)
             {

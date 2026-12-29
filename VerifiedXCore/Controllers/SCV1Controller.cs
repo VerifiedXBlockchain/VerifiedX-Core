@@ -209,8 +209,7 @@ namespace VerifiedXCore.Controllers
             var ids = new HashSet<string>(StringComparer.Ordinal);
             ids.UnionWith(VerifiedXCore.Bitcoin.Models.VBTCContractV2.ContractUids());
             if (VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetDb() is { } v1)
-                foreach (var row in v1.Query().Select(VerifiedXCore.Bitcoin.Models.VBTCContractV2.IdsOnly).ToEnumerable())
-                    if (row["Uid"].IsString) ids.Add(row["Uid"].AsString);
+                ids.UnionWith(VerifiedXCore.Bitcoin.Models.VBTCContractV2.UidsIn(v1));
             return ids;
         }
 

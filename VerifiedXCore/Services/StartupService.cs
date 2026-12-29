@@ -1952,7 +1952,7 @@ namespace VerifiedXCore.Services
                         if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(vaultUid))
                         {
                             SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
-                            VBTCContractV2.DeleteRecordById(recordId);
+                            VBTCContractV2.DeleteRecord(recordId, vaultUid);
                         }
                         // Balance holders and pending recipients keep their rows.
                         // (No owner re-sync here: consumers OR the state trei for ownership,
