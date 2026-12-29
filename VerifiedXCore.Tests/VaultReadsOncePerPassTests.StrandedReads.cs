@@ -67,5 +67,91 @@ namespace VerifiedXCore.Tests
             }
             finally { (Globals.RetiredKeyHealthHeight, Globals.CoinBacksHeight, Globals.SweepAndStepAgreeHeight) = prior; }
         }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StrandedReads_FiftyRequestsOrFiftyPaymentsAndBookings(bool booked)
+        {
+            var limits = BudgetHeights();
+            var prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = (1, 1, 1);
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var uid = vault.Uid;
+                await OwnerBalanceHeld(uid, vault.Script);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 50).Select(_ => (vault.Script, 20_000L)).ToArray()));
+                var coins = BtcAttestStore.FreeCoinsOf(uid);
+                Assert.Equal(50, coins.Count);
+                var requests = coins.Select(_ => Request(uid, 15_000, 10)).ToArray();
+                var old = OutputKey(801);
+                using (StateWriteContext.WritingAt(Tip))
+                {
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                    {
+                        SmartContractUID = uid, ScriptHex = old, Generation = -1,
+                        RetiredAtVfxHeight = Tip - 2, StrandedSinceVfxHeight = Tip - 1
+                    });
+                    var db = BtcAttestStore.Db;
+                    Assert.True(db.BeginTrans());
+                    try
+                    {
+                        for (int i = 0; i < 4_000; i++)
+                            BtcAttestStore.SaveCoin(new VaultCoinRow
+                            {
+                                SmartContractUID = uid, ScriptHex = old, Outpoint = $"{90000 + i:x64}:0",
+                                Status = VaultCoinStatus.Unspent, ValueSats = 330, BacksNothing = true,
+                                CreatedInHeight = Checkpoint, CreditedAtVfxHeight = 1
+                            }, null);
+                        db.Commit();
+                    }
+                    catch { db.Rollback(); throw; }
+                }
+                using var counts = CountedAttestStore.Install();
+                Assert.Equal(4_000 * 330, BtcVaultKeys.StrandedSats(uid));
+                Assert.Equal(0, BtcVaultKeys.UnbackedSats(uid));
+                var timer = Stopwatch.StartNew();
+                void Check(string route)
+                {
+                    var read = counts.Documents(BtcAttestStore.Coins);
+                    Console.WriteLine($"50 {route}, 4000 old coins, {read} coin rows, {counts.Documents(BtcAttestStore.HeldByKey)} derived rows, {timer.ElapsedMilliseconds} ms");
+                    Assert.InRange(read, 0, 3_999);
+                    counts.Reset();
+                    timer.Restart();
+                }
+                counts.Reset();
+                if (!booked)
+                {
+                    await ValidThenApply(Next(retry: false), requests);
+                    Check("requests");
+                    Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, uid).State));
+                    return;
+                }
+                var payments = coins.Select(c => Spending(c, (Destination, 14_000L), (vault.Script, 5_000L))).ToArray();
+                await MineAndReport(payments);
+                Check("payments");
+                var bookings = requests.Select((request, i) =>
+                {
+                    var txid = payments[i].GetHash().ToString();
+                    var message = BtcPaymentBookingAttest.Message(uid, txid, request.Hash);
+                    return BtcPaymentBooking.Create(request, uid, txid, Signers.Take(3).Select(v => new BtcPaymentBooking.Attestation
+                    {
+                        ValidatorAddress = v.Address, Signature = SignatureService.CreateSignature(message, v.Key, v.Pub)
+                    }));
+                }).ToArray();
+                timer.Restart();
+                await ValidThenApply(Next(retry: false), bookings);
+                Check("bookings");
+                Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, uid).State));
+            }
+            finally
+            {
+                (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = prior;
+                RestoreBudgetHeights(limits);
+            }
+        }
     }
 }
