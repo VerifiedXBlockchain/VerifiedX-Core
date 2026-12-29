@@ -228,6 +228,36 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ClosingOnAnotherThreadDiscardsThePendingWriteWithoutExitingItsLock()
+        {
+            var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".db");
+            try
+            {
+                using var db = new LiteDatabase(file);
+                db.CheckpointSize = 0;
+                var rows = db.GetCollection("entries");
+                rows.Insert(new BsonDocument { ["_id"] = 1, ["text"] = "saved" });
+                db.WaitForLog();
+                Assert.True(db.BeginTrans());
+                Assert.True(rows.Update(new BsonDocument { ["_id"] = 1, ["text"] = "pending" }));
+                var engine = Engine(db);
+                var monitor = Field(engine, "_monitor");
+                var transaction = Invoke(monitor, "GetThreadTransaction");
+                Exception? failure = null;
+                var closer = new Thread(() => failure = Record.Exception(db.Dispose));
+                closer.Start();
+                Assert.True(closer.Join(TimeSpan.FromSeconds(10)));
+                Assert.Null(failure);
+                Assert.True((bool)Field(engine, "_disposed"));
+                Assert.Equal("Disposed", ValueOf(transaction, "State").ToString());
+                Assert.Empty((IDictionary)Field(monitor, "_transactions"));
+                using var reopened = new LiteDatabase(file);
+                Assert.Equal("saved", reopened.GetCollection("entries").FindById(1)["text"].AsString);
+            }
+            finally { File.Delete(file); }
+        }
+
+        [Fact]
         public void ACheckpointDetachesAPageStillInUseAndTheNextReaderGetsTheNewHeader()
         {
             using var log = new Log();

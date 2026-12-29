@@ -243,7 +243,8 @@ var snapshot = module.GetType("LiteDB.Engine.Snapshot");
 var disposeSnapshot = Method(snapshot, "Dispose");
 Release.Snapshot(Method(snapshot, "Clear"), disposeSnapshot);
 Release.Rollback(undo);
-Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters), disposeSnapshot);
+Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters), disposeSnapshot,
+    Call(Method(transaction, ".ctor"), "get_CurrentManagedThreadId"));
 Release.Monitor(Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction"));
 Release.Finalizer(Method(transaction, "Finalize"));
 

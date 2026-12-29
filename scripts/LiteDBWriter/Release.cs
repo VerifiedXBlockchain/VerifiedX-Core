@@ -120,7 +120,7 @@ internal sealed class Release
         tx.Finish();
     }
 
-    public static void Transaction(MethodDefinition dispose, MethodDefinition disposeSnapshot)
+    public static void Transaction(MethodDefinition dispose, MethodDefinition disposeSnapshot, MethodReference currentThread)
     {
         var tx = new Release(dispose);
         var body = dispose.Body;
@@ -128,6 +128,12 @@ internal sealed class Release
         // Close each write snapshot after both batches, just as Rollback does.
         var next = tx.Calls("DiscardCleanPages").Next;
         tx.DiscardBatches();
+        // Engine shutdown can dispose transactions owned by another thread. Only the
+        // owning thread can exit a collection monitor. Still discard the buffers above.
+        tx._il.InsertBefore(next, Instruction.Create(Ldarg_0));
+        tx._il.InsertBefore(next, Instruction.Create(Ldfld, dispose.DeclaringType.Fields.Single(f => f.Name == "_threadID")));
+        tx._il.InsertBefore(next, Instruction.Create(OpCodes.Call, currentThread));
+        tx._il.InsertBefore(next, Instruction.Create(Bne_Un, next));
         var write = Instruction.Create(Ldloc_1);
         var close = Instruction.Create(Callvirt, disposeSnapshot);
         tx._il.InsertBefore(next, write);
