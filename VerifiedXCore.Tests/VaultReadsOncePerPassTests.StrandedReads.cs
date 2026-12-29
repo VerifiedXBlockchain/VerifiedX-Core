@@ -74,11 +74,13 @@ namespace VerifiedXCore.Tests
         public async Task StrandedReads_FiftyRequestsOrFiftyPaymentsAndBookings(bool booked)
         {
             var limits = BudgetHeights();
+            var sweep = Globals.SweepAndStepAgreeHeight;
             var prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
             try
             {
                 await Start();
                 BudgetFrom(true);
+                Globals.SweepAndStepAgreeHeight = 1;
                 (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = (1, 1, 1);
                 var vault = await CreateVault(Tip + 1, keyHolders: Signers);
                 var uid = vault.Uid;
@@ -133,6 +135,8 @@ namespace VerifiedXCore.Tests
                 counts.Reset();
                 if (!booked)
                 {
+                    using var figuresOfBlock = VaultFigureReads.Open();
+                    using var keysOfBlock = VaultKeyCheckReads.Open();
                     await ValidThenApply(Next(retry: false), requests);
                     Check("requests");
                     Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, uid).State));
@@ -153,14 +157,22 @@ namespace VerifiedXCore.Tests
                         ValidatorAddress = v.Address, Signature = SignatureService.CreateSignature(message, v.Key, v.Pub)
                     }));
                 }).ToArray();
+                // The inputs and change are mature when booked. Otherwise every
+                // owner debit also measures the unrelated recent-deposit window.
+                _btc.MineEmpty(BtcDepositMaturity.MostRequired);
+                await MineAndReport(Pay(vault.Script, 1_000));
+                counts.Reset();
                 timer.Restart();
-                await ValidThenApply(Next(retry: false), bookings);
+                using (VaultFigureReads.Open())
+                using (VaultKeyCheckReads.Open())
+                    await ValidThenApply(Next(retry: false), bookings);
                 Check("bookings");
                 Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, uid).State));
             }
             finally
             {
                 (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = prior;
+                Globals.SweepAndStepAgreeHeight = sweep;
                 RestoreBudgetHeights(limits);
             }
         }
