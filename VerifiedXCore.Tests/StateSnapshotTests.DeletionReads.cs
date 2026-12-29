@@ -55,6 +55,8 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(expected, plan.Current["index"]["name"].AsString);
                     Assert.StartsWith("INDEX SEEK(", plan.Current["index"]["mode"].AsString);
                     Assert.False(plan.Current.AsDocument.ContainsKey("filters"));
+                    // LiteDB releases an explain cursor after yielding its single plan.
+                    Assert.False(plan.Read());
                 }
                 Seeks++;
                 var deleted = (int)Run()!;
