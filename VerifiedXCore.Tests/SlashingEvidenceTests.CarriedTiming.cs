@@ -207,7 +207,7 @@ namespace VerifiedXCore.Tests
                 // The held texts went through the ratify path (each left its signer's undecided share); the decided ones stay full.
                 Assert.Equal((rows, heldFirst ? undecided - signers.Count : undecided), EvidenceWatcher.ElectionTextsCountedForTests());
                 var ratified = DbContext.DB_Config.GetCollection<EvidenceWatcher.WatchedElection>(EvidenceWatcher.ElectionCollection).Find(x => x.Ratified).Select(x => x.Signer).ToHashSet();
-                Assert.Superset(signers.Select(v => v.Address).ToHashSet(), ratified);
+                Assert.All(signers, v => Assert.Contains(v.Address, ratified));
             }
             finally
             {

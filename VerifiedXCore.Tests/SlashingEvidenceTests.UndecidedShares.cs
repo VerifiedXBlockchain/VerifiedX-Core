@@ -91,8 +91,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A store an earlier version filled: one signer's 4,096 undecided texts, for 64 blocks at 64 rungs, without the fields
-        /// this one adds. As the store is first counted the signer's share is left, its newest epoch's 64 rungs; other signers'
+        /// A store an earlier version filled: one signer's 4,096 undecided texts, for 64 blocks without a stall at 64 rungs, without
+        /// the fields this one adds. As the store is first counted the signer's share is left, its newest epoch's 64 rungs; other signers'
         /// texts and the decided ones stay, and none goes at the next count.
         /// </summary>
         [Fact]
@@ -100,12 +100,15 @@ namespace VerifiedXCore.Tests
         {
             const int share = EvidenceWatcher.MaxUndecidedTextsPerSigner, epochs = 64;
             await StartTheChain(3);
+            await Craft(Ordinary(epochs + 4));
+            StartupService.SetLastBlock();
             EvidenceWatcher.ForgetForTests();
+            var oldest = Tip - epochs;
             BsonDocument OldRow(string signer, int epoch, int rung, bool? undecided)
             {
                 var row = new BsonDocument
                 {
-                    ["_id"] = $"{signer}|{epoch}|{rung}", ["Signer"] = signer, ["EffectiveFromHeight"] = 100L + epoch, ["Record"] = "{}", ["Signature"] = "x", ["Payload"] = "x",
+                    ["_id"] = $"{signer}|{epoch}|{rung}", ["Signer"] = signer, ["EffectiveFromHeight"] = oldest + epoch, ["Record"] = "{}", ["Signature"] = "x", ["Payload"] = "x",
                     ["Rung"] = rung, ["Ratified"] = false, ["Judged"] = true, ["Epoch"] = Hash(82_000 + epoch), ["EpochCap"] = 0L, ["KeptAt"] = 1_000L * epoch + rung,
                 };
                 if (undecided != null) row["Undecided"] = undecided.Value;
@@ -116,13 +119,17 @@ namespace VerifiedXCore.Tests
             store.InsertBulk(Enumerable.Range(0, 5).Select(i => OldRow("xOther", 3, i, true)));
             store.InsertBulk(Enumerable.Range(0, 7).Select(i => OldRow("xDecided", 4, i, false)));
 
-            Assert.Equal((7, share + 5), EvidenceWatcher.ElectionTextsCountedForTests());
-            var left = ElectionTexts().Where(x => x.Signer == "xFiller").ToList();
-            Assert.Equal(share, left.Count);
-            Assert.All(left, x => Assert.Equal(100 + epochs - 1, x.EffectiveFromHeight));
-            EvidenceWatcher.ForgetForTests();
-            Assert.Equal((7, share + 5), EvidenceWatcher.ElectionTextsCountedForTests());
-            Assert.Equal(share + 12, EvidenceWatcher.ElectionTextsHeldForTests());
+            await AsValidator(Signers[0], async () =>
+            {
+                await Task.CompletedTask;
+                Assert.Equal((7, share + 5), EvidenceWatcher.ElectionTextsCountedForTests());
+                var left = ElectionTexts().Where(x => x.Signer == "xFiller").ToList();
+                Assert.Equal(share, left.Count);
+                Assert.All(left, x => Assert.Equal(oldest + epochs - 1, x.EffectiveFromHeight));
+                EvidenceWatcher.ForgetForTests();
+                Assert.Equal((7, share + 5), EvidenceWatcher.ElectionTextsCountedForTests());
+                Assert.Equal(share + 12, EvidenceWatcher.ElectionTextsHeldForTests());
+            });
         }
 
         /// <summary>

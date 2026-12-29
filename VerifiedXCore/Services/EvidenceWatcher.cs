@@ -103,7 +103,7 @@ namespace VerifiedXCore.Services
             public long? RecordSeq { get; set; }
             /// <summary>The record is of a rotation, not of an emergency election.</summary>
             public bool Rotation { get; set; }
-            /// <summary>The epoch's electors, for the room it holds once an undecided text's rung reads as opened (0 in a row kept before this field).</summary>
+            /// <summary>The epoch's electors, for the room it holds once an undecided text's rung reads as opened (the most there can be in a row kept before this field).</summary>
             public int Electors { get; set; }
 
             // The texts come last: a row is stored in this order, and the store is counted from what is ahead of them (Tally).
@@ -563,13 +563,11 @@ namespace VerifiedXCore.Services
                 if (row.KeptAt is { } kept && kept > tally.LastKeptAt) tally.LastKeptAt = kept;
             }
             Interlocked.Add(ref _electionRowsRead, counted);
-            // An earlier version held no signer to a share: what is over one goes now, once, so every share is one from here on.
+            // An earlier version held no signer to a share: what is over one goes now, once, so every share is one from here on. A
+            // text whose rung reads as opened by now goes to the decided ones, as when it gives way to a new text.
             foreach (var signer in tally.OverTheirShare())
                 foreach (var row in tally.UndecidedInOrder(signer, null, out _).Take(tally.UndecidedOf(signer) - MaxUndecidedTextsPerSigner))
-                {
-                    elections.Delete(row.Key);
-                    tally.RemoveUndecided(signer, row.Key);
-                }
+                    LetGo(elections, tally, signer, row.Key);
             return _tally = tally;
         }
 
@@ -610,6 +608,9 @@ namespace VerifiedXCore.Services
                         {
                             (row.RecordSeq, row.Rotation) = (record.RecordSeq, record.ChangeType == VreeElection.ScheduledRotationChangeType);
                             if (string.IsNullOrEmpty(row.Epoch)) row.Epoch = ConsensusMessageFormatter.NormalizeHash(record.EpochHash);
+                            // Nor does it say how many electors the epoch has: the most there can be, so that the text has room among
+                            // the decided ones once its rung reads as opened.
+                            row.Electors = VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.MaxParticipants;
                             elections.Update(row);
                         }
                     }
@@ -1015,11 +1016,7 @@ namespace VerifiedXCore.Services
                 var giving = tally.GivesWayTo(coming.Signer, place);
                 if (giving is null || giving.Value.Epoch == place.Epoch) giving = OfABranchLeft(tally, coming.Signer, place) ?? giving;
                 if (giving is not { } gone) return false;
-                if (!MoveIfOpened(elections, tally, gone.Key))
-                {
-                    elections.Delete(gone.Key);
-                    tally.RemoveUndecided(coming.Signer, gone.Key);
-                }
+                LetGo(elections, tally, coming.Signer, gone.Key);
             }
             return tally.UndecidedRows < (MaxUndecidedTextsForTests ?? MaxUndecidedTexts);
         }
@@ -1035,6 +1032,14 @@ namespace VerifiedXCore.Services
                 if (epoch.Key != coming.Epoch && epoch.First() is { Age.Rotation: false } first
                     && ConsensusMessageFormatter.NormalizeHash(VreeElection.HashAt(first.Age.Height - 1)) != epoch.Key) return first;
             return null;
+        }
+
+        /// <summary>An undecided text of <paramref name="signer"/> leaves its share: to the decided ones (<see cref="MoveIfOpened"/>), or it is deleted.</summary>
+        private static void LetGo(ILiteCollection<WatchedElection> elections, ElectionTally tally, string signer, string key)
+        {
+            if (MoveIfOpened(elections, tally, key)) return;
+            elections.Delete(key);
+            tally.RemoveUndecided(signer, key);
         }
 
         /// <summary>

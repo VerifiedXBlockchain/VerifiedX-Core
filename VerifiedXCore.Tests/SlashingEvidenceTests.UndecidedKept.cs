@@ -112,6 +112,55 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An earlier version kept an elector's first text undecided, as the node had restarted during the stall, and then 70 later
+        /// ones of it. The blocks show the stall by now. As the store is first counted the text leaves its signer's share for the
+        /// decided ones, also when those are full, for its epoch opened and has room there; and the second text pairs with it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATextAnEarlierVersionKept_WhoseStallTheBlocksReadNow_IsADecidedOne(bool full)
+        {
+            const int floor = 4;
+            var restore = SchemeTwo();
+            try
+            {
+                await StartTheChain(3);
+                var start = Tip;
+                await Craft(Ordinary(16).Append(1L), ending: StoodSeconds);
+                var effective = Tip;
+                ElectionsFrom(start + 10);
+                StartupService.SetLastBlock();
+                EvidenceWatcher.ForgetForTests();
+                var culprit = Signers[1];
+                await AsValidator(Signers[0], async () =>
+                {
+                    await Probe(SignedBy(Passing(effective, 1, 0), culprit));
+                    var row = Assert.Single(ElectionRows().FindAll().ToList());
+                    Assert.True(row["Undecided"].AsBoolean);
+                    Assert.All(new[] { "RecordSeq", "Rotation", "Electors" }, field => Assert.True(row.Remove(field)));
+                    ElectionRows().Update(row);
+                    foreach (var gap in new[] { StoodSeconds - 60, 1L, 1L, 1L, 1L }) _datedAfterParent.Enqueue(gap);
+                    await Advance(5);
+                    StartupService.SetLastBlock();
+                    ElectionRows().InsertBulk(Enumerable.Range(0, EvidenceWatcher.MaxUndecidedTextsPerSigner + 6).Select(i => StoredRow(culprit.Address, i / 64, Tip - 1, i % 64, true)));
+                    if (full)
+                    {
+                        EvidenceWatcher.ElectionTextsFloorForTests = floor;
+                        ElectionRows().InsertBulk(Enumerable.Range(0, floor).Select(i => StoredRow($"xDecided{i}", 70, Tip - 1, 1, false)));
+                    }
+                    EvidenceWatcher.ForgetForTests();   // as a restart onto this version
+
+                    Assert.Equal((full ? floor + 1 : 1, EvidenceWatcher.MaxUndecidedTextsPerSigner), EvidenceWatcher.ElectionTextsCountedForTests());
+                    Assert.False(Assert.Single(ElectionTexts(culprit), x => x.EffectiveFromHeight == effective).IsUndecided);
+                    await Probe(SignedBy(Passing(effective, 1, 1), culprit));
+                });
+                PairOf(culprit, effective - 1, 1);
+            }
+            finally { EvidenceWatcher.ElectionTextsFloorForTests = null; restore(); }
+        }
+
+        /// <summary>
         /// A signer's share is full of texts for the tip of a branch the node then rolls back from. On the branch it takes instead
         /// (<paramref name="taken"/> blocks: it holds another block there, or none yet) the signer double signs for an earlier block:
         /// the texts of the branch left give way, and the two make a pair. A text of the same height that is on this chain gives
