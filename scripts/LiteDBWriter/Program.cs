@@ -247,6 +247,8 @@ Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.Has
     Call(Method(transaction, ".ctor"), "get_CurrentManagedThreadId"));
 Release.Monitor(Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction"));
 Release.Finalizer(Method(transaction, "Finalize"));
+Allocation.ReadFreeHead(snapshot);
+Allocation.Publish(Method(transaction, "Commit"), Call(getFree, "Enter"), Call(getFree, "Exit"));
 
 if (module.AssemblyReferences.Any(a => a.Name == source.Assembly.Name.Name))
     throw new InvalidDataException("The output must not depend on the build utility.");
