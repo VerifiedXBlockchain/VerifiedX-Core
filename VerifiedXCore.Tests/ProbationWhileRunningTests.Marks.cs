@@ -361,6 +361,43 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public async Task AResetReadDuringStartupCannotHideTheRestoreAfterImproperShutdown()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(1);
+            await StateSnapshotService.UpdateCycleAsync(Globals.LastBlock.Height, Globals.LastBlock.Hash);
+            Assert.True(StateSnapshotService.HasValidSlot());
+            StateTreiStatusService.SetFailed("Improper shutdown");
+            var resyncing = Globals.IsResyncing;
+            try
+            {
+                var missed = 0;
+                DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+                {
+                    if (method == "Query" && name == "state_trei_status" && new System.Diagnostics.StackTrace().GetFrames()
+                        .Any(frame => frame.GetMethod()?.Name == nameof(StateSnapshotService.PickVerifiedSlotForRestore)))
+                    {
+                        missed++;
+                        throw new IOException("The status query failed during slot selection.");
+                    }
+                });
+                StartAgain();
+                Globals.IsResyncing = true;
+                await StartupService.DownloadBlocksOnStart();
+                Assert.True(missed > 0);
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.Equal(Globals.LastBlock.Height, StateData.StateAppliedThrough);
+            }
+            finally
+            {
+                Globals.IsResyncing = resyncing;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+                StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            }
+        }
+
         /// <summary>The operator's own restore replaces a record that cannot be read, with the state.</summary>
         [Fact]
         public async Task ARestoreTheOperatorAskedFor_ReplacesARecordThatCannotBeRead()

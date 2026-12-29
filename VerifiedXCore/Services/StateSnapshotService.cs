@@ -206,6 +206,9 @@ namespace VerifiedXCore.Services
 
         private static void ResetSlots()
         {
+            // A failed read here stops the use of copies. The live block writes
+            // are watched independently and may still have completed in full.
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             InvalidateAbove(-1);
             var db = DbContext.DB_Snapshot ?? throw new InvalidOperationException("Snapshot store is unavailable.");
             var slots = db.GetCollection<SnapshotManifest>(DbContext.RSRV_SNAPSHOT_MANIFEST);
@@ -466,10 +469,11 @@ namespace VerifiedXCore.Services
 
                 // Wave 5: anchor slots (ids > SlotCount) have their own cadence — the fine
                 // 10-block rotation only cycles slots 1..SlotCount.
-                var slots = GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
+                var manifests = ReadSlots(); // reset already checked at the start of this cycle
+                var slots = manifests.Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
 
                 // Prefer rebuilding a broken/stale slot; otherwise roll the oldest forward.
-                var kept = KeptForTheLastFinalBlock(height);
+                var kept = KeptForTheLastFinalBlock(height, manifests);
                 var slot = slots.FirstOrDefault(x => !IsUsable(x))
                         ?? slots.Where(x => x.SlotId != kept).OrderBy(x => x.Height).First();
 
@@ -490,7 +494,7 @@ namespace VerifiedXCore.Services
                 else if (rebuildInBackground && _rebuild == null)
                 {
                     // An anchor slot whose own cycle found a rebuild running is retaken from here, so it is not left empty.
-                    var anchor = GetSlots().FirstOrDefault(x => x.SlotId > SnapshotManifest.SlotCount && NeedsFullCopy(x));
+                    var anchor = manifests.FirstOrDefault(x => x.SlotId > SnapshotManifest.SlotCount && NeedsFullCopy(x));
                     if (anchor != null) StartRebuild(anchor, height);
                 }
                 var previousHeight = slot.Height;
@@ -540,7 +544,7 @@ namespace VerifiedXCore.Services
         /// them (SnapshotRestoreUtility). The others go on in turn. It is the 1000-block slot until its next turn; then, or when that one is above the last
         /// final block, the newest one at or below it; and while there is none, the oldest, which that block reaches first.
         /// </summary>
-        private static int KeptForTheLastFinalBlock(long height)
+        private static int KeptForTheLastFinalBlock(long height, List<SnapshotManifest> manifests)
         {
             if (height + 1 < Globals.FinalityEnforceHeight) return 0;
             try
@@ -548,7 +552,7 @@ namespace VerifiedXCore.Services
                 // A mark that cannot be read now may hold a later final block than the state: a slot at or below the state's lies below both.
                 var final = Finality.FinalThrough() ?? (Finality.LastFinal() is { } last ? FinalityVote.HeightOf(last.Epoch) : -1);
                 if (final < 0) return 0;
-                var slots = GetSlots().Where(x => IsUsable(x) && VerifySlotAnchor(x)).OrderBy(x => x.Height).ToList();
+                var slots = manifests.Where(x => IsUsable(x) && VerifySlotAnchor(x)).OrderBy(x => x.Height).ToList();
                 var below = slots.FindAll(x => x.Height <= final);
                 var kept = below.Find(x => x.SlotId == SnapshotManifest.AnchorSlot1000 && height - x.Height < SnapshotManifest.AnchorCadence1000);
                 return (kept ?? below.LastOrDefault() ?? slots.FirstOrDefault())?.SlotId ?? 0;
@@ -577,9 +581,10 @@ namespace VerifiedXCore.Services
             if (height < Globals.FinalityEnforceHeight) return !Globals.IsChainSynced ? 0 : turn ? SnapshotManifest.AnchorSlot1000 : SnapshotManifest.AnchorSlot100;
 
             var slots = GetSlots();
+            if (slots.Count == 0) return 0;
             // Null for one to be taken whole.
             long? Age(int slotId) => slots.Find(x => x.SlotId == slotId && IsUsable(x)) is { } slot ? height - slot.Height : null;
-            var kept = KeptForTheLastFinalBlock(height);
+            var kept = KeptForTheLastFinalBlock(height, slots);
             var deep = turn || Age(SnapshotManifest.AnchorSlot1000) >= SnapshotManifest.AnchorCadence1000;
             if (deep && kept != SnapshotManifest.AnchorSlot1000) return SnapshotManifest.AnchorSlot1000;
             var stays = (deep || !Globals.IsChainSynced) && Age(SnapshotManifest.AnchorSlot100) < SnapshotManifest.AnchorCadence1000;

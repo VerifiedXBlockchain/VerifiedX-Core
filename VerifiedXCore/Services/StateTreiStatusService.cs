@@ -246,7 +246,14 @@ namespace VerifiedXCore.Services
             var held = Held(db);
             if (held != null && ((!held.Unread && !held.ReadResetOnWrite) || held.Status?.SnapshotResetRequired == true))
                 return held.Status?.SnapshotResetRequired;
-            return StoredSnapshotReset(db);
+            try { return StoredSnapshotReset(db); }
+            catch (Exception ex) when (held == null && Volatile.Read(ref _lastRead) is { Status: { } status } last && ReferenceEquals(last.Db, db))
+            {
+                // The same fallback as Stored. A failed second query cannot turn a
+                // known stop into permission, or hide the copy needed at startup.
+                LogUtility.Log($"Using the last status of this open account store for snapshot reset: {ex.Message}", nameof(PendingSnapshotReset));
+                return status.SnapshotResetRequired;
+            }
         }
 
         private static bool? StoredSnapshotReset(LiteDB.LiteDatabase db)

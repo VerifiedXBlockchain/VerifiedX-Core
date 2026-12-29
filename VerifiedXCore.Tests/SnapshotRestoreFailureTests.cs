@@ -78,6 +78,43 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AKnownResetStillDiscardsTheCopiesIfTheNextStatusReadFails()
+        {
+            for (long h = 1; h <= 50; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(50);
+            await StateSnapshotService.UpdateCycleAsync(40, "hash-40");
+            Assert.True(StateSnapshotService.HasValidSlot());
+            StateTreiStatusService.SetSnapshotReset(true);
+            var readable = true;
+            DbContext.DB_AccountStateTrei = WatchedStore.InPlaceOf(DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI, (method, name) =>
+            {
+                if (!readable && method == "Query" && name == "state_trei_status")
+                    throw new IOException("The next status read failed.");
+            });
+            Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            readable = false;
+            Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(50));
+            Assert.DoesNotContain(SnapshotManifest.GetManifest()!.FindAll(), slot => slot.Status == SnapshotSlotStatus.Valid);
+            readable = true;
+            Assert.Null(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+        }
+
+        [Fact]
+        public void AFailedManifestReadWhileResettingCopiesIsNotALostLiveWrite()
+        {
+            StateTreiStatusService.SetSynced(60);
+            StateSnapshotService.GetSlots();
+            StoreBufferPoolTests.Misshape(DbContext.DB_Snapshot, DbContext.RSRV_SNAPSHOT_MANIFEST, 1, "Height");
+            using var watch = NodeStateFaultException.Watching();
+            StateSnapshotService.RetakeAfterMissedChange();
+            Assert.True(StateTreiStatusService.GetStatus()!.SnapshotResetRequired);
+            Assert.False(watch.StoreFailed);
+            Assert.Null(watch.Seen);
+            Assert.ThrowsAny<Exception>(() => SnapshotManifest.GetManifest()!.FindById(1));
+            Assert.NotNull(watch.Seen);
+        }
+
+        [Fact]
         public async Task ADeletionThatCannotBeRecordedLeavesNoUsableSlot()
         {
             for (long h = 1; h <= 60; h++) Globals.LastBlock = AddBlock(h);
