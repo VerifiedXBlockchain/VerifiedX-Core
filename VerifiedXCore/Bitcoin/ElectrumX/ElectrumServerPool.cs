@@ -242,6 +242,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             var tips = await Task.WhenAll(servers.Select(async s =>
             {
                 var (ok, tip) = await AttemptAsync(s, c => c.GetTip());
+                if (ok && tip != null) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, tip.Height); // (at once: another can take long to answer)
                 return (Server: s, Tip: ok ? tip : null);
             }));
             var highestIsShown = await HighestIsShownAsync(tips);
@@ -252,8 +253,6 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
                     s.TipHeight = tip?.Height;
                 ApplyTipLag(servers, highestIsShown);
             }
-            foreach (var (s, tip) in tips)
-                if (tip != null) CompletedWithdrawalConfirmation.SaidLastBlock(s.Label, tip.Height);
 
             if (servers.Any(s => s.FailCount == 0 && s.LastSuccessUtc != null))
             {

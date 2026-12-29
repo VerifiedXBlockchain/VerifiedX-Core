@@ -143,11 +143,11 @@ namespace VerifiedXCore.Bitcoin.Services
             /// <summary>Which of all that were noticed was the last time it was put back to an earlier state. None: 0.</summary>
             public long PutBack;
             /// <summary>
-            /// The last blocks it said that are below its highest one, each with the number of that time: nothing it said before is in blocks above. Without those that a later and lower one
-            /// stands for. The lowest and oldest is first.
+            /// The last blocks it said, each with the number of that time: what it had shown of blocks above, until then, does not count. (It can have shown one that it had not said.) Without those that a
+            /// later one, as low or lower, stands for. The lowest and oldest is first.
             /// </summary>
-            public readonly List<(long Time, int Height)> Lower = new();
-            public bool BackSince(long putBacks, int height) => PutBack > putBacks || Lower.Exists(l => l.Time > putBacks && l.Height < height);
+            public readonly List<(long Time, int Height)> Said = new();
+            public bool BackSince(long putBacks, int height) => PutBack > putBacks || Said.Exists(s => s.Time > putBacks && s.Height < height);
             public readonly ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)> Withdrawals = new();
         }
         private static readonly ConcurrentDictionary<string, Blocks> _blocksOf = new(StringComparer.Ordinal);
@@ -371,30 +371,27 @@ namespace VerifiedXCore.Bitcoin.Services
                         foreach (var one in blocks.Withdrawals.Where(w => w.Value.Height > height
                                 || (w.Value.Confirmations < CacheAfterConfirmations && (height > blocks.Last || w.Value.Confirmations > 0))))
                             blocks.Withdrawals.TryRemove(one);
-                    if (height < blocks.Highest)
+                    blocks.Said.RemoveAll(s => s.Height >= height);
+                    blocks.Said.Add((Interlocked.Increment(ref _putBacks), height));
+                    if (blocks.Said.Count > MostSaid)
                     {
-                        blocks.Lower.RemoveAll(l => l.Height >= height);
-                        blocks.Lower.Add((Interlocked.Increment(ref _putBacks), height));
-                        if (blocks.Lower.Count > MostLower)
-                        {
-                            blocks.Lower[1] = (blocks.Lower[1].Time, blocks.Lower[0].Height); // (one for both, that holds for all either does)
-                            blocks.Lower.RemoveAt(0);
-                        }
+                        blocks.Said[1] = (blocks.Said[1].Time, blocks.Said[0].Height); // (one for both, that holds for all either does)
+                        blocks.Said.RemoveAt(0);
                     }
                     (blocks.Highest, blocks.Last) = (Math.Max(blocks.Highest, height), height);
                     return true;
                 }
                 blocks.Withdrawals.Clear();
-                blocks.Lower.Clear();
+                blocks.Said.Clear();
                 (blocks.Highest, blocks.Last) = (height, height);
-                blocks.PutBack = Interlocked.Increment(ref _putBacks); // (who reads the number from now on finds it there: the server is not looked at meanwhile)
+                blocks.PutBack = Interlocked.Increment(ref _putBacks); // (who has the number from now on finds it there: both are done under the lock)
                 return false;
             }
         }
 
-        private const int MostLower = 16;
+        private const int MostSaid = 16;
         private static long _putBacks;
-        /// <summary>How often it was noticed by now that a server was put back to an earlier state, or said a last block below its highest one. It tells before from after, which a clock that is set does not.</summary>
+        /// <summary>How often servers have said their last block by now: it is then that one is noticed that was put back to an earlier state. It tells before from after, which a clock that is set does not.</summary>
         internal static long PutBacks => Volatile.Read(ref _putBacks);
 
         /// <summary>

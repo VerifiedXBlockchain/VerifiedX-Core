@@ -96,7 +96,7 @@ namespace VerifiedXCore.Bitcoin.Services
 
         public Task<DepositHistory?> GetAsync(LookupAllowance? allowance = null) => _asked ??= DepositBalanceLookup.GetHistoryAsync(_address, _bypassCache, allowance, _exclude);
 
-        /// <summary>How often servers had been put back when this look began. All it goes by was said since, or was kept until then: it holds for a server that was not put back since.</summary>
+        /// <summary>How often servers had said their last block when this look began. All it goes by was said since, or was kept until then: it holds for a server that was not put back since.</summary>
         internal long PutBacks { get; } = CompletedWithdrawalConfirmation.PutBacks;
 
         /// <summary>The history a server gave for this look. Null when none was needed, or none was given.</summary>

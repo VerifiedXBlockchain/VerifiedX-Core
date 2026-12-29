@@ -26,7 +26,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
     /// <summary>
     /// The transactions of one address, those that pay it and those that spend its coins, as one server has them: the txid (lower
-    /// case) with the height of its block, 0 or less while it is in none. With <paramref name="PutBacks"/>, how often servers had been put back when it was
+    /// case) with the height of its block, 0 or less while it is in none. With <paramref name="PutBacks"/>, how often servers had said their last block when it was
     /// asked for (<see cref="CompletedWithdrawalConfirmation.PutBackSince"/>).
     /// </summary>
     public sealed record DepositHistory(string Server, DateTime AtUtc, int? TipHeight, IReadOnlyDictionary<string, int> Heights, long PutBacks = 0)

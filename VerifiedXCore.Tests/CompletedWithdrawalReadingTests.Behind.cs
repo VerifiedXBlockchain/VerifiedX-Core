@@ -441,7 +441,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task PutBacks_AreAllCounted_AndNotedOnTheServerFirst()
         {
-            var (before, falls, missed) = (PutBacks, 0L, 0L);
+            var (before, said, missed) = (PutBacks, 0L, 0L);
             var until = Environment.TickCount64 + 600;
             var several = Enumerable.Range(0, 4).Select(k => Task.Factory.StartNew(() =>
             {
@@ -449,13 +449,13 @@ namespace VerifiedXCore.Tests
                 {
                     SaidLastBlock($"server {k % 2}", 1_000);
                     var count = PutBacks;
+                    Interlocked.Add(ref said, 2);
                     if (SaidLastBlock($"server {k % 2}", 980)) continue;
-                    Interlocked.Increment(ref falls);
                     if (!PutBackSince($"server {k % 2}", count)) Interlocked.Increment(ref missed);
                 }
             }, TaskCreationOptions.LongRunning)).ToArray();
             await Task.WhenAll(several);
-            Assert.Equal((falls, 0L), (PutBacks - before, missed));
+            Assert.Equal((said, 0L), (PutBacks - before, missed));
 
             SaidLastBlock("alone", 1_000);
             SaidLastBlock("alone", 980);
@@ -463,7 +463,7 @@ namespace VerifiedXCore.Tests
             var looks = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
             {
                 while (!Volatile.Read(ref stop))
-                    if (!PutBackSince("alone", PutBacks - 1)) Interlocked.Increment(ref missed);
+                    if (!PutBackSince("alone", PutBacks - 2)) Interlocked.Increment(ref missed);
             }, TaskCreationOptions.LongRunning)).ToArray();
             for (until = Environment.TickCount64 + 600; Environment.TickCount64 < until;)
             {
