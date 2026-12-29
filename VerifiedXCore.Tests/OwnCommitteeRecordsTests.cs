@@ -460,5 +460,59 @@ namespace VerifiedXCore.Tests
             _out.WriteLine($"{rewritten} followed the chain, {dropped} dropped what it can no longer carry, {left} left");
             Assert.True(rewritten > 5 && dropped > 5 && left > 5, $"{rewritten}, {dropped}, {left}");
         }
+
+        /// <summary>
+        /// Elections that nobody signed, each for a height this node's chain has passed, are announced to a node whose block there is full: they are
+        /// refused, and none of them has the whole block read.
+        /// </summary>
+        [Theory]
+        [InlineData(VreeElection.ScheduledRotationChangeType)]
+        [InlineData(VreeElection.EmergencyElectionChangeType)]
+        public async Task UnsignedElectionsForAPassedHeight_HaveNoWholeBlockRead(string type)
+        {
+            var anchor = await ChainFromTheThird();
+            Globals.ValidatorAddress = Casters[0].Address;
+            var at = Tip;
+            var prior = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try
+            {
+                var full = BlockchainData.GetBlockByHeight(at)!;
+                full.Transactions = Enumerable.Range(0, 2_990).Select(i => new Transaction { Hash = $"t{i}", FromAddress = "a", ToAddress = "b", Amount = 1, Data = new string('x', 500) }).ToList();
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == at);
+                BlockchainData.GetBlocks().Insert(full);
+                var api = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+                var before = BlockchainData.WholeBlockReadsForTests;
+                for (var i = 0; i < 20; i++)
+                {
+                    var unsigned = Record(anchor.RecordSeq + 1, at, anchor.RecordHash, Casters.Take(4), type);
+                    unsigned.Signatures = Enumerable.Range(0, 5).Select(k => new RecordSignature { SignerAddress = $"nobody{i}-{k}", Signature = "none" }).ToList();
+                    Assert.Contains("this chain's block there is not this record's", (string)Assert.IsType<ConflictObjectResult>(api.AnnounceMembershipRecord(unsigned).Result).Value!);
+                }
+                Assert.Equal(before, BlockchainData.WholeBlockReadsForTests);
+            }
+            finally { Globals.VreeActivationHeight = prior; }
+        }
+
+        /// <summary>A block read without its transactions is the stored block in all else, whichever of its fields it has.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABlockReadWithoutItsTransactions_IsTheStoredBlockInAllElse(bool carriesRecords)
+        {
+            await Start();
+            var block = NextBlock(Casters.Take(3), carriesRecords ? new List<CasterMembershipRecord> { Record(4, 9, "prev", Casters.Take(3), "Demotion") } : null);
+            if (carriesRecords) (block.MembershipRecord, block.VrfProof, block.VrfMix, block.StateRoot) = (Record(5, 10, "prev", Casters.Take(4), VreeElection.EmergencyElectionChangeType), "proof", "mix", "root");
+            BlockchainData.GetBlocks().Insert(block);
+            var whole = BlockchainData.GetBlockByHeight(block.Height)!;
+            var without = BlockchainData.StoredBlockWithoutTransactionsAt(block.Height)!;
+            Assert.NotEmpty(whole.Transactions);
+            Assert.Null(without.Transactions);
+            whole.Transactions = without.Transactions = new List<Transaction>();
+            Assert.Equal(Text(whole), Text(without));
+            Assert.Equal(block.Hash, without.Hash);
+            Assert.Equal(carriesRecords, without.MembershipRun != null && without.MembershipRecord != null);
+            Assert.Null(BlockchainData.StoredBlockWithoutTransactionsAt(block.Height + 1));
+        }
     }
 }

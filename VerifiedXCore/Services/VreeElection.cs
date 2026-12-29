@@ -319,8 +319,8 @@ namespace VerifiedXCore.Services
         internal static Func<string, long, bool> ElectorEligible =
             (address, height) => ValidatorBond.Active(height) && ValidatorBond.AgedAt(ValidatorBond.Row(address), height);
 
-        /// <summary>A block from block storage. Test seam.</summary>
-        internal static Func<long, Block?> BlockAt = BlockchainData.GetBlockByHeight;
+        /// <summary>A block from block storage, without its transactions: no reader here uses them. Test seam.</summary>
+        internal static Func<long, Block?> BlockAt = BlockchainData.StoredBlockWithoutTransactionsAt;
 
         /// <summary>A stored block's hash alone, where nothing else of the block is used. Test seam.</summary>
         internal static Func<long, string?> HashAt = BlockchainData.StoredBlockHashAt;

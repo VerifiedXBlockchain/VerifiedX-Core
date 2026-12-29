@@ -677,6 +677,22 @@ namespace VerifiedXCore.Data
             return held[0]["r"].IsString ? held[0]["r"].AsString : GetBlockByHeight(height)?.MembershipRecord?.RecordHash;
         }
 
+        /// <summary>A stored block's fields, all but its transactions.</summary>
+        private static readonly string AllButTheTransactions = "{ " + string.Join(", ", typeof(Block).GetProperties()
+            .Where(p => p.CanWrite && p.Name != nameof(Block.Transactions)).Select(p => $"{p.Name}: $.{p.Name}")) + " }";
+
+        /// <summary>
+        /// This node's block at <paramref name="height"/> without its transactions (<see cref="Block.Transactions"/> is null), or null when it holds
+        /// none: in all else what <see cref="GetBlockByHeight"/> gives. For whoever uses a block's header, its certificate or the committee records it carries.
+        /// </summary>
+        internal static Block? StoredBlockWithoutTransactionsAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select(AllButTheTransactions).Limit(1).ToList();
+            if (held.Count == 0) return null;
+            foreach (var missing in held[0].Where(f => f.Value.IsNull).Select(f => f.Key).ToList()) held[0].Remove(missing); // a field the row has not is asked for all the same
+            return DbContext.DB.Mapper.ToObject<Block>(held[0]);
+        }
+
         /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
         public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
             GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
