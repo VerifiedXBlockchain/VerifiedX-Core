@@ -12,8 +12,9 @@ namespace VerifiedXCore.Tests
     /// One of the node's databases, open as production opens it, that counts the documents its queries go over: a query that finds its rows
     /// by an index counts the rows it gives, one that has to look at each document to know counts the whole collection.
     /// </summary>
-    public class CountedStore : DispatchProxy
+    public class CountedStore : DispatchProxy, ILogWait
     {
+        public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
         private ILiteEngine _inner = null!;
         private readonly Dictionary<string, int> _read = new();
 

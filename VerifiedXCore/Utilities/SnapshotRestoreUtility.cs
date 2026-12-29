@@ -125,6 +125,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
         public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var recovery = Recovery.TryBegin();
             return recovery != null && await recovery.RestoreAsync(targetHeight, manageFlags, askedByOperator);
         }

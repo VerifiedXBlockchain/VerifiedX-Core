@@ -44,7 +44,7 @@ namespace VerifiedXCore.Tests
                 Globals.FinalityEnforceHeight = 600;
                 Globals.CheckpointPins = new List<CheckpointPin> { new(605, Hex(9_605)) };
                 await ApplyThrough(604);
-                var pinned = new Block { Height = 605, Hash = Hex(605), PrevHash = Hex(604), StateRoot = "root605", Timestamp = 1_800_000_605L, Transactions = new List<Transaction>() };
+                var pinned = new Block { Height = 605, Hash = Hex(605), PrevHash = Hex(604), StateRoot = "root605", Timestamp = Stamp(605), Transactions = new List<Transaction>() };
                 BlockchainData.GetBlocks().InsertSafe(pinned);
                 Assert.False(await StateData.UpdateTreis(pinned));
             }
@@ -61,7 +61,7 @@ namespace VerifiedXCore.Tests
                 Globals.FinalityEnforceHeight = 600;
                 Globals.CheckpointPins = new List<CheckpointPin> { new(606, Hex(9_606)) };
                 await ApplyThrough(605);
-                var last = new Block { Height = 606, Hash = Hex(606), PrevHash = Hex(605), StateRoot = "root606", Timestamp = 1_800_000_606L, Transactions = new List<Transaction>() };
+                var last = new Block { Height = 606, Hash = Hex(606), PrevHash = Hex(605), StateRoot = "root606", Timestamp = Stamp(606), Transactions = new List<Transaction>() };
                 BlockchainData.GetBlocks().InsertSafe(last);
                 Assert.False(await StateData.UpdateTreis(last));
             }
@@ -78,7 +78,7 @@ namespace VerifiedXCore.Tests
                 Globals.FinalityEnforceHeight = 600;
                 await ApplyThrough(620);
                 Globals.CheckpointPins = new List<CheckpointPin> { new(605, Hex(9_605)) };
-                var next = new Block { Height = 621, Hash = Hex(621), PrevHash = Hex(620), StateRoot = "root621", Timestamp = 1_800_000_621L, Transactions = new List<Transaction>() };
+                var next = new Block { Height = 621, Hash = Hex(621), PrevHash = Hex(620), StateRoot = "root621", Timestamp = Stamp(621), Transactions = new List<Transaction>() };
                 Assert.Contains("block 605 is pinned", Finality.PinnedChainRefusal(next));
                 BlockchainData.GetBlocks().InsertSafe(next);
                 Assert.False(await StateData.UpdateTreis(next));

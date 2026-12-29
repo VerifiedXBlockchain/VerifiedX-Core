@@ -1,5 +1,5 @@
 """
-The one difference between Assemblies/LiteDB.dll and the build of LiteDB 5.0.15 it was made from.
+The buffer change at 0a86bff7b, before the log writer. See scripts/LiteDBWriter for the following change.
 
 LiteDB keeps its read and write buffers in a pool, eight of each size class (16, 32, 64 ... 1,048,576 bytes). With none left
 in a class it made one of just the length asked for, and kept that one too: the next longer text of the class got a buffer that
@@ -18,9 +18,10 @@ Only the instructions of that method change, in place: no other byte of the file
 
 To check the file, or to make it again:
 
-    git show <commit before>:Assemblies/LiteDB.dll > before.dll
+    git show 0a86bff7b^:Assemblies/LiteDB.dll > before.dll
+    git show 0a86bff7b:Assemblies/LiteDB.dll > buffers.dll
     python scripts/litedb-full-size-buffers.py before.dll after.dll
-    cmp after.dll Assemblies/LiteDB.dll
+    cmp after.dll buffers.dll
 """
 import hashlib
 import sys

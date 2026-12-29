@@ -1150,6 +1150,7 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static async Task<int> RecheckStoppedMintsAsync(long now)
         {
             if (!BaseBridgeService.IsBridgeConfigured) return 0;
+            NoteLocksOnChain();
             var stopped = BridgeLockRecord.GetCollection().Find(x => x.VfxLockConfirmedOnChain && (x.Status == BridgeLockStatus.Locked
                 || x.Status == BridgeLockStatus.AttestationPending || x.Status == BridgeLockStatus.AttestationReady
                 || x.Status == BridgeLockStatus.ProofSubmitted || x.Status == BridgeLockStatus.Failed)).Select(x => x.LockId).ToList();
@@ -1160,6 +1161,23 @@ namespace VerifiedXCore.Bitcoin.Services
                 catch (Exception ex) { ErrorLogUtility.LogError($"Recheck of bridge lock {lockId} failed: {ex.Message}", "UserBridgeMintService.RecheckStoppedMintsAsync"); }
             }
             return taken;
+        }
+
+        /// <summary>
+        /// This node's own locks not yet noted as in a VFX block, looked up in the chain's record of the locks: the note is written once, as
+        /// the block is applied, and one whose write failed there would leave the mint to be started by hand.
+        /// </summary>
+        private static void NoteLocksOnChain()
+        {
+            // Their ids alone, and each then on its own: one that cannot be read keeps none of the others waiting.
+            foreach (var lockId in BridgeLockRecord.GetCollection().Query().Where(x => !x.VfxLockConfirmedOnChain).Select(x => x.LockId).ToList())
+                try
+                {
+                    if (BridgeLockRecord.GetByLockId(lockId) is { } record && Unfinished.Contains(record.Status)
+                        && VBTCBridgeLockState.GetByLockId(lockId) is { } onChain && VBTCService.IsOwnersLock(onChain, record.OwnerAddress))
+                        BridgeLockRecord.TryMarkVfxLockConfirmed(lockId, onChain.LockTxHash, onChain.LockBlockHeight);
+                }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Bridge lock {lockId} could not be looked up in the chain's record: {ex.Message}", "UserBridgeMintService.NoteLocksOnChain"); }
         }
 
         /// <summary>The wait before a lock's next planned look.</summary>

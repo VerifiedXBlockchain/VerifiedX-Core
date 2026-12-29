@@ -31,6 +31,8 @@ namespace VerifiedXCore.Utilities
         /// to prevent a premature clear during multi-step recovery operations.</param>
         public static async Task<bool> RollbackBlocks(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
             return recovery != null && await RollbackToHeight(recovery, Globals.LastBlock.Height - numBlocksRollback, manageIsResyncing);
         }
@@ -223,6 +225,8 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
             if (recovery == null) return false;
             var currentHeight = Globals.LastBlock.Height;
@@ -914,6 +918,8 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
             if (recovery == null) return false;
             using var room = StoreRoom.ForABlock();
