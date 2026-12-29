@@ -48,6 +48,65 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// Damages the key of one row in a collection's id index on the disk, not the row, and opens the store again: the store's look-ups lose
+        /// their way at it, and find some of the rows after it no more.
+        /// </summary>
+        private static void DamageKeyOnDisk(string store, string file, string collection, long id)
+        {
+            var held = typeof(DbContext).GetProperty(store)!;
+            var db = (LiteDatabase)held.GetValue(null)!;
+            db.Dispose(); // written through to the file
+            var path = GetPathUtility.GetDatabasePath() + file;
+            var bytes = System.IO.File.ReadAllBytes(path);
+            var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
+            bool Damaged(int at)
+            {
+                bytes[at + 6] ^= 0x40;
+                try
+                {
+                    using var look = new LiteDatabase(new System.IO.MemoryStream((byte[])bytes.Clone()));
+                    var ids = look.GetCollection(collection).Query().Select("{ _id }").ToList().Select(r => r["_id"].AsInt64).ToList();
+                    if (ids.Contains(id + (0x40L << 40)) && look.GetCollection(collection).FindById(id + (0x40L << 40)) == null) return true;
+                }
+                catch { }
+                bytes[at + 6] ^= 0x40; // not that collection's key
+                return false;
+            }
+            Assert.Contains(Enumerable.Range(0, bytes.Length - key.Length), at => bytes.AsSpan(at, key.Length).SequenceEqual(key) && Damaged(at));
+            System.IO.File.WriteAllBytes(path, bytes);
+            held.SetValue(null, new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper));
+        }
+
+        /// <summary>A key in the id index of the vault records is damaged, the wallet's or a snapshot's: a rebuild and the next snapshots end, and leave no record behind.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ADamagedKeyOfAVaultRecord_StopsNeitherARebuildNorASnapshot(bool snapshot)
+        {
+            var records = VBTCContractV2.GetDb();
+            for (var i = 0; i < 60; i++) records.Insert(new VBTCContractV2 { SmartContractUID = NewUid(), OwnerAddress = _owner });
+            async Task Ends(Func<Task> run)
+            {
+                var work = Task.Run(run);
+                Assert.Same(work, await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(30))));
+                await work;
+            }
+            if (!snapshot)
+            {
+                DamageKeyOnDisk(nameof(DbContext.DB_vBTC), DbContext.RSRV_DB_VBTC, DbContext.RSRV_VBTC_V2_CONTRACTS, 11);
+                await Ends(async () => Assert.True(await BlockRollbackUtility.ResetTreis()));
+                Assert.Equal(0, VBTCContractV2.GetDb().Count());
+                return;
+            }
+            for (var i = 0; i < 4; i++) await StateSnapshotService.UpdateCycleAsync(100 + 10 * i, "tip" + i);
+            var slot = StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).OrderBy(s => s.Height).First().SlotId;
+            DamageKeyOnDisk(nameof(DbContext.DB_Snapshot), DbContext.RSRV_DB_SNAPSHOT, $"s{slot}_vbtcv2c", 11);
+            await Ends(async () => { for (var i = 0; i < 8; i++) await StateSnapshotService.UpdateCycleAsync(200 + 10 * i, "later" + i); });
+            Assert.All(StateSnapshotService.GetSlots(), s => Assert.True(s.Status == SnapshotSlotStatus.Valid && s.Height >= 200, $"slot {s.SlotId}: {s.Status} at {s.Height}"));
+            Assert.Equal(60, DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c").Count());
+        }
+
         /// <summary>One of the wallet's vault records is damaged on the disk. A rebuild of the state empties them all the same, that one too, and is not stopped by it.</summary>
         [Fact]
         public async Task ADamagedVaultRecord_DoesNotStopARebuildOfTheState()

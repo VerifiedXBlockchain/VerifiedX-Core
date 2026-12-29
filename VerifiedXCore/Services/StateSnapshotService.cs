@@ -715,7 +715,7 @@ namespace VerifiedXCore.Services
             var source = sourceDb.GetCollection(spec.SourceColl);
             bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
-            if (!(spec.Tag == VaultRecordsTag ? EmptyVaultRecords(dest, Stopped) : EmptyInPages(dest, Stopped))) return false;
+            if (!EmptyInPages(dest, Stopped)) return false;
             if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
             return FillInPages(source, dest, Stopped);
         }
@@ -747,17 +747,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Empties the wallet's vault records, or a slot's copy of them, a few at a time, as one can be long. Their ids alone are read, so
-        /// a record damaged on disk goes with the others. False when it was stopped before the end.
+        /// a record damaged on disk goes with the others. Each id is tried once: with a damaged key in the index the store finds some of
+        /// them no more, and what is left then goes as in any other collection.
         /// </summary>
-        internal static bool EmptyVaultRecords(ILiteCollection<BsonDocument> col, Func<bool> stopped)
+        internal static void EmptyVaultRecords(ILiteCollection<BsonDocument> col)
         {
-            while (!stopped())
-            {
-                var ids = col.Query().Select("{ _id }").Limit(8).ToList().Select(x => x["_id"]).ToArray();
-                if (ids.Length == 0) return true;
+            foreach (var ids in col.Query().Select("{ _id }").ToList().Select(x => x["_id"]).Chunk(8))
                 col.DeleteMany(DbQuery.In("_id", ids));
-            }
-            return false;
+            col.DeleteAll();
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
@@ -833,7 +830,7 @@ namespace VerifiedXCore.Services
             // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
             if (spec.Tag == VaultRecordsTag)
             {
-                EmptyVaultRecords(dest, static () => false);
+                EmptyVaultRecords(dest);
                 FillInPages(source, dest, static () => false);
                 return;
             }
