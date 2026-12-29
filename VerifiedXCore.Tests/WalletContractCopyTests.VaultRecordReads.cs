@@ -125,9 +125,10 @@ namespace VerifiedXCore.Tests
             int Pointers(long id) // where the node's pointers of the lowest level begin
             {
                 var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
-                return pages.SelectMany(p => Enumerable.Range(p * 8192 + 32, 8192 - 32 - key.Length)).Where(at => bytes.AsSpan(at, key.Length).SequenceEqual(key))
-                    .SelectMany(at => Enumerable.Range(1, 32).Select(levels => (Start: at - 12 - 10 * levels, Levels: levels)))
-                    .Single(n => n.Start % 8192 >= 32 && bytes[n.Start] == 0 && bytes[n.Start + 1] == n.Levels).Start + 12;
+                // A page ends with where each of its entries begins (byte 30: the last of them). What it held before may still be between them.
+                return pages.SelectMany(p => Enumerable.Range(0, bytes[p * 8192 + 30] + 1).Select(i => (Page: p * 8192, At: (int)BitConverter.ToUInt16(bytes, (p + 1) * 8192 - 4 * i - 2))))
+                    .Where(e => e.At > 0).Select(e => e.Page + e.At)
+                    .Single(start => bytes[start] == 0 && bytes.AsSpan(start + 12 + 10 * bytes[start + 1], key.Length).SequenceEqual(key)) + 12;
             }
             byte[] Pointer(long id, bool on) => bytes.AsSpan(Pointers(id) + (on ? 5 : 0), 5).ToArray();
             Assert.Equal(Pointer(to - 1, on: true), Pointer(to + 1, on: false));                             // the nodes are these rows'

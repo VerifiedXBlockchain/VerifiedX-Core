@@ -393,7 +393,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// the record holds nothing this node alone has (withdrawal history or an open withdrawal, the FROST package, the
         /// creating transaction), which nothing could bring back.
         /// </summary>
-        /// <summary>Tests only: runs between the backfill's look at an existing record and its write to it.</summary>
+        /// <summary>Tests only: runs between reading a local vault and writing fields from that read.</summary>
         internal static Action<string>? BeforeRecordWriteForTests;
 
         /// <summary>What a vault read from its code (SmartContractMain.GenerateSmartContractInMemory) says of itself; the read makes it as this class.</summary>
@@ -1053,7 +1053,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// Scan a single contract's deposit address via Electrum and update local balance.
         /// </summary>
-        public static async Task<decimal> ScanSingleContractBalance(VBTCContractV2 contract)
+        public static Task<decimal> ScanSingleContractBalance(VBTCContractV2 contract) =>
+            ScanSingleContractBalance(contract, BitcoinTransactionService.GetTaprootUTXOs);
+
+        internal static async Task<decimal> ScanSingleContractBalance(VBTCContractV2 contract, Func<string, Task<UtxoLookupResult>> lookup)
         {
             try
             {
@@ -1073,7 +1076,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return attested;
                 }
 
-                var utxoLookup = await BitcoinTransactionService.GetTaprootUTXOs(contract.DepositAddress);
+                var utxoLookup = await lookup(contract.DepositAddress);
                 if (!utxoLookup.Success)
                 {
                     // Inconclusive lookup (data sources unreachable) — never overwrite the cached
@@ -3300,11 +3303,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     
                     // Phase 5: Update activity tracking after successful withdrawal (only if local contract exists)
                     if (hasLocalContract && vbtcContract != null)
-                    {
-                        vbtcContract.LastValidatorActivityBlock = Globals.LastBlock.Height;
-                        VBTCContractV2.UpdateContract(vbtcContract);
-                        SCLogUtility.Log($"Updated LastValidatorActivityBlock to {Globals.LastBlock.Height}", "VBTCService.CompleteWithdrawal()");
-                    }
+                        RecordValidatorActivity(vbtcContract, Globals.LastBlock.Height);
                     
                     SCLogUtility.Log($"vBTC V2 Withdrawal Complete TX Success. SCUID: {scUID}, TxHash: {completionTx.Hash}, BTCTxHash: {btcTxHash}", "VBTCService.CompleteWithdrawal()");
                     return (true, completionTx.Hash, btcTxHash, string.Empty, null);
@@ -3320,6 +3319,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 SCLogUtility.Log($"vBTC V2 Withdrawal Complete Error: {ex.Message}", "VBTCService.CompleteWithdrawal()");
                 return (false, string.Empty, string.Empty, $"Error: {ApiErrorText.For(ex)}", null);
             }
+        }
+
+        internal static void RecordValidatorActivity(VBTCContractV2 contract, long height)
+        {
+            contract.LastValidatorActivityBlock = height;
+            VBTCContractV2.SaveValidatorActivity(contract);
+            SCLogUtility.Log($"Updated LastValidatorActivityBlock to {height}", "VBTCService.CompleteWithdrawal()");
         }
 
         /// <summary>

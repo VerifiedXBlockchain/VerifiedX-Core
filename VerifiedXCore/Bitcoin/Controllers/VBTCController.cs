@@ -1277,9 +1277,10 @@ namespace VerifiedXCore.Bitcoin.Controllers
             {
                 var rec = VBTCContractV2.GetContract(scUID);
                 if (rec == null) return;
+                Services.VBTCService.BeforeRecordWriteForTests?.Invoke(scUID);
                 rec.CreateTxHash = txHash;
                 rec.CreateTxTimestamp = txTimestamp;
-                VBTCContractV2.UpdateContract(rec);
+                VBTCContractV2.SaveCreation(rec);
             }
             catch { }
         }

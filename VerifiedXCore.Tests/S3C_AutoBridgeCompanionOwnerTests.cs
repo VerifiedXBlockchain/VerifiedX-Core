@@ -106,6 +106,25 @@ namespace VerifiedXCore.Tests
             Assert.False(Marked);
         }
 
+        /// <summary>
+        /// The requester transferred the companion to another address of this wallet while its bridge waited for it: no Bitcoin goes there for
+        /// the requester any more, and the new owner's record is not marked, so the new owner can use it.
+        /// </summary>
+        [Fact]
+        public async Task ACompanionTransferredMeanwhile_GetsNoBitcoin_AndStaysItsNewOwnersToUse()
+        {
+            const string newOwner = "xNewOwner";
+            OnChain(newOwner, OwnKey, Deposit);
+            var record = VBTCContractV2.GetContract(Companion)!;
+            record.OwnerAddress = newOwner;
+            Assert.True(VBTCContractV2.GetDb().Update(record));
+
+            Assert.Null(await S3CAutoBridgeService.WaitForCompanionOnChain(Companion, 0, 1, Requester));
+
+            Assert.False(Marked);
+            Assert.Equal(Companion, S3CAutoBridgeService.DiscoverCompanion(newOwner, S3C)?.SmartContractUID);
+        }
+
         [Fact]
         public async Task APendingCompanion_ThenAnotherVaultMinedUnderItsUid_IsNotAdopted()
         {
