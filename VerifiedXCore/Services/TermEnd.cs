@@ -25,7 +25,8 @@ namespace VerifiedXCore.Services
     /// The early end of a committee's term: the rules. A validator that holds the proof that the committee keeps finality
     /// standing still acknowledges it no more, and a committee that lost two thirds of the validators stands down; the chain stalls and
     /// the electors choose another (VreeElection). One that runs altered software goes on instead, and as its chain never
-    /// stalls no election opens. So the electors end its term themselves, at a block that is still ahead: from there every
+    /// stalls no election opens. Nor does one for a committee that makes each block just before an election would open: a term is counted
+    /// in blocks, so it would sit for weeks. So the electors end its term themselves, at a block that is still ahead: from there every
     /// node takes only a block that carries an election, the chain stands still for whoever holds the order, and the
     /// ordinary emergency election follows.
     ///
@@ -116,8 +117,36 @@ namespace VerifiedXCore.Services
         // ── Signing ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// A committee is slow when its last <see cref="SlowBlocks"/> blocks took this node more than <see cref="SlowSeconds"/> together, 72 seconds
+        /// each where a block takes 12, with no one wait counted for more than <see cref="SlowestWaitSeconds"/>: two outages of any
+        /// length among ordinary blocks stay below it, and a longer one is for an election to end, not for an order.
+        /// </summary>
+        internal const int SlowBlocks = 25;
+        internal const long SlowSeconds = 1_800;
+        internal const long SlowestWaitSeconds = VreeElection.CommitteeWordSeconds;
+
+        /// <summary>How long the last <see cref="SlowBlocks"/> blocks took this node by its own clock, or null when it did not note when each of them came.</summary>
+        internal static long? LastBlocksTook(long tip) => VreeElection.WaitedFor(tip - SlowBlocks, tip, SlowestWaitSeconds);
+
+        /// <summary>
+        /// What this node holds against the committee in office, for which its term may be ended, or null: that it keeps finality standing
+        /// still (Finality.CommitteeStopsFinality), or that it is slow. That is judged by when this node took the blocks, never by the times in them,
+        /// which are the committee's word, and only over blocks the committee made after another of its own: the wait for its first
+        /// is that of the committee before and of the election. A node that takes blocks late says nothing: one that falls behind waits
+        /// longer for them than the chain did.
+        /// </summary>
+        /// <param name="term">The term the committee serves; read from the chain when not given.</param>
+        internal static string? ProofAgainst(long tip, CasterMembershipRecord? term = null)
+        {
+            if (Finality.CommitteeStopsFinality(tip) is { } stops) return stops;
+            if ((term ?? TermAt(tip + 1)) is not { } serving || tip - SlowBlocks < serving.EffectiveFromHeight) return null;
+            if (LastBlocksTook(tip) is not long took || took <= SlowSeconds || P2P.P2PClient.MayBeBehind(tip, SlowBlocks)) return null;
+            return $"its last {SlowBlocks} blocks took {took}s to come";
+        }
+
+        /// <summary>
         /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
-        /// the proof that the committee in office keeps finality standing still (Finality.CommitteeStopsFinality), while the
+        /// a proof against the committee in office (<see cref="ProofAgainst"/>), while the
         /// end is far enough ahead for the order to spread and before the term's own rotation opens. A signature given twice
         /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
         /// </summary>
@@ -134,7 +163,7 @@ namespace VerifiedXCore.Services
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
             if (endsAt > VreeElection.RotationOpensAt(term!)) return "the term's own rotation opens before";
-            if (Finality.CommitteeStopsFinality(tip.Height) == null) return "no proof against the committee";
+            if (ProofAgainst(tip.Height, term) == null) return "no proof against the committee";
             if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
             electors = ElectorsAt(checkpoint, hash);
             if (electors == null || electors.Epoch.Dark) return "too few electors";

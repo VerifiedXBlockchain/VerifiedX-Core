@@ -19,7 +19,7 @@ namespace VerifiedXCore.Services
     /// <summary>
     /// The early end of a committee's term: the network side of <see cref="TermEnd"/>. Electors that hold the proof collect the others'
     /// signatures and send the order to every elector and to the committee. Every node, wallets too, asks a few seats for
-    /// one while finality stands still, goes back to the end of the term when its chain is past it, and waits there for the block
+    /// one while finality stands still or blocks come slowly, goes back to the end of the term when its chain is past it, and waits there for the block
     /// that carries the election. Nothing here decides what a block means.
     /// </summary>
     public static class TermEndService
@@ -30,7 +30,7 @@ namespace VerifiedXCore.Services
         internal const int MaxOrderBytes = 1024 * 1024;
         /// <summary>The most bytes of a height.</summary>
         private const int MaxHeightBytes = 64;
-        /// <summary>How often a node asks for orders while finality stands still, and how many seats, drawn at random.</summary>
+        /// <summary>How often a node asks for orders while there may be one, and how many seats, drawn at random.</summary>
         internal const long PullSeconds = 30;
         internal const int PullFrom = 3;
         /// <summary>The electors collect in turn by their rank at the checkpoint: this many at once, the next ones this much later.</summary>
@@ -47,7 +47,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static long HeldSeconds = 120;
 
-        private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1;
+        private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1, _slowThrough = -1;
         private static volatile Mine? _mine;
         /// <summary>The last time this node was taken back for a branch (<see cref="TakeBranchBelowAsync"/>): the block below the elected one there, how far back, and when.</summary>
         private sealed record WentBack(string For, long Height, long At);
@@ -60,7 +60,7 @@ namespace VerifiedXCore.Services
         {
             TermEnd.ResetForTests();
             _nextPull = _nextCollect = _nextRewind = 0;
-            _provenSince = -1;
+            _provenSince = _slowThrough = -1;
             _mine = null;
             _wentBack = null;
         }
@@ -115,7 +115,7 @@ namespace VerifiedXCore.Services
             var signature = SignatureService.CreateSignature(text, key, publicKey);
             if (signature == "ERROR") return new TermEndSignatureAnswer { SignerAddress = self, Refusal = "signing failed" };
             _mine = new Mine(self, text, signature);
-            CasterLogUtility.Log($"TERM-END: signed the end of this committee's term before block {TermEnd.EndsAtFor(checkpoint)}: {Finality.CommitteeStopsFinality(Globals.LastBlock.Height)}.", "VREE");
+            CasterLogUtility.Log($"TERM-END: signed the end of this committee's term before block {TermEnd.EndsAtFor(checkpoint)}: {TermEnd.ProofAgainst(Globals.LastBlock.Height)}.", "VREE");
             return new TermEndSignatureAnswer { SignerAddress = self, Signature = signature };
         }
 
@@ -180,7 +180,7 @@ namespace VerifiedXCore.Services
         public static string? Take(TermEndOrder? order)
         {
             if (!TermEnd.Keep(order, out var refusal)) return refusal;
-            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks. An election follows there.";
+            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, or made blocks far too slowly. An election follows there.";
             CasterLogUtility.Log($"TERM-END: {note}", "VREE");
             ConsoleWriterService.Output($"[Validators] {note}");
             return null;
@@ -203,7 +203,18 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// While finality stands still, or an order waits for its election: asks a few seats for the order they hold, and for the
+        /// Whether the electors may be ending a term because blocks come too slowly: this node waited half as long for the last ones as one
+        /// that signs, or cannot say, and from then on for as many blocks as an order signed there leaves the committee. It can make them on time
+        /// once it knows of the order, and a node that heard of none would go on with it past the end.
+        /// </summary>
+        private static bool MayBeSlow(long tip)
+        {
+            if (!(TermEnd.LastBlocksTook(tip) <= TermEnd.SlowSeconds / 2)) _slowThrough = TermEnd.EndsAtFor(tip);
+            return tip <= _slowThrough;
+        }
+
+        /// <summary>
+        /// While finality stands still, blocks come slowly, or an order waits for its election: asks a few seats for the order they hold, and for the
         /// block that carried an election on their chain since the order's checkpoint: at the end of the term, or before it where the
         /// committee stopped earlier. That branch is the chain, whatever this node's peers go on with. Also after this node
         /// gave the order up.
@@ -215,7 +226,7 @@ namespace VerifiedXCore.Services
             _nextPull = now + PullSeconds;
             var tip = Globals.LastBlock.Height;
             var waiting = TermEnd.Unanswered();
-            if (waiting.Count == 0 && !(Finality.LastFinal() is { } final && FinalityVote.EpochOf(tip) - final.Epoch >= Globals.FinalityCensorshipEpochs)) return;
+            if (!MayBeSlow(tip) && waiting.Count == 0 && !(Finality.LastFinal() is { } final && FinalityVote.EpochOf(tip) - final.Epoch >= Globals.FinalityCensorshipEpochs)) return;
             var seats = SeatIps(tip + 1);
             await AskAsync(seats);
             if (waiting.Count == 0) return;
