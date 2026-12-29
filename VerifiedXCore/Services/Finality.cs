@@ -423,7 +423,20 @@ namespace VerifiedXCore.Services
         }
 
         private const string AcceptedFinalCollection = "rsrv_finality_accepted";
+        /// <summary>The mark once more, in pages of its own. Written first, so it is behind only until a write of it that failed is made up for by the next: a mark that is damaged is what this says, and is written anew.</summary>
+        private const string AcceptedFinalCopy = "rsrv_finality_accepted_copy";
         private static readonly object AcceptedLock = new();
+
+        /// <summary>The mark or its copy, or none; and whether its row is damaged, so that it can never say. Throws when it cannot be read now.</summary>
+        private static (AcceptedFinalRow? Row, bool Damaged) Mark(LiteDatabase db, string collection)
+        {
+            try { return (db.GetCollection<AcceptedFinalRow>(collection).FindById(1), false); }
+            catch (Exception ex) when (StateData.IsRowUnreadable(ex))
+            {
+                ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint is damaged in {collection}: {ex.Message}", "Finality.Mark");
+                return (null, true);
+            }
+        }
 
         /// <summary>Raises this node's mark of the highest final checkpoint it accepted; never lowers it. Node-local.</summary>
         internal static void NoteFinal(long height, string hash)
@@ -431,14 +444,28 @@ namespace VerifiedXCore.Services
             using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
-                var col = DbContext.DB_Config?.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection);
-                if (col == null) return;
+                var db = DbContext.DB_Config;
+                if (db == null) return;
                 var chainId = ConsensusMessageFormatter.ChainIdAt(height);
                 lock (AcceptedLock)
                 {
-                    var row = col.FindById(1);
-                    if (row != null && row.ChainId == chainId && row.Height >= height) return;
-                    col.Upsert(new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" });
+                    var highest = new AcceptedFinalRow { ChainId = chainId, Height = height, Hash = hash ?? "" };
+                    void Raise(string collection, AcceptedFinalRow? kept)
+                    {
+                        if (kept != null && kept.ChainId == chainId && kept.Height >= highest.Height) highest = kept;
+                        else db.GetCollection<AcceptedFinalRow>(collection).Upsert(highest);
+                    }
+                    var (mark, damaged) = Mark(db, AcceptedFinalCollection);
+                    if (mark != null && mark.ChainId == chainId && mark.Height > height) highest = mark;
+                    try
+                    {
+                        var copy = Mark(db, AcceptedFinalCopy).Row;
+                        if (damaged && copy == null) return; // what the mark held is not known then, and it may have been higher
+                        Raise(AcceptedFinalCopy, copy);
+                    }
+                    // Whatever is wrong with the copy does not keep a sound mark from being raised.
+                    catch (Exception ex) when (!damaged) { ErrorLogUtility.LogError($"[Finality] the copy of the accepted final checkpoint could not be written: {ex.Message}", "Finality.NoteFinal"); }
+                    Raise(AcceptedFinalCollection, mark);
                 }
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"[Finality] the accepted final checkpoint could not be noted: {ex.Message}", "Finality.NoteFinal"); }
@@ -456,7 +483,8 @@ namespace VerifiedXCore.Services
                 if (AcceptedFinalReadFailsForTests) throw new IOException("test");
                 var db = DbContext.DB_Config;
                 if (db == null) return null;
-                var row = db.GetCollection<AcceptedFinalRow>(AcceptedFinalCollection).FindById(1);
+                var (row, damaged) = Mark(db, AcceptedFinalCollection);
+                if (damaged && (row = Mark(db, AcceptedFinalCopy).Row) == null) return null;
                 if (row == null || row.Height <= 0) return -1;
                 return row.ChainId == ConsensusMessageFormatter.ChainIdAt(row.Height) ? row.Height : -1;
             }
