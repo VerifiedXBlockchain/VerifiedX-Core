@@ -4,6 +4,30 @@ namespace VerifiedXCore.Services
 {
     public class ConsoleWriterService
     {
+        /// <summary>
+        /// Runs what is only for the look of the screen. Without a console (a service, or output that is redirected) Windows
+        /// refuses to clear it, to move its cursor and to say how wide it is, and none of that may end the work that shows it.
+        /// </summary>
+        private static void OnScreen(Action draw)
+        {
+            try { draw(); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Empties the console, where there is one.</summary>
+        public static void Clear() => OnScreen(Console.Clear);
+
+        /// <summary>The next line goes to the top of the console, where there is one.</summary>
+        public static void ToTop() => OnScreen(() => Console.SetCursorPosition(0, 0));
+
+        /// <summary>Dashes as wide as the console, or as wide as most are.</summary>
+        private static string Dashes()
+        {
+            var width = 80;
+            OnScreen(() => width = Console.WindowWidth);
+            return new string('-', Math.Max(1, width - 1));
+        }
+
         public static void Output(string text)
         {
             if(Globals.StopConsoleOutput != true)
@@ -40,9 +64,7 @@ namespace VerifiedXCore.Services
         {
             if (Globals.StopValConsoleOutput != true)
             {
-                int consoleWidth = Console.WindowWidth;
-                string dashes = new string('-', consoleWidth - 1);
-                Console.WriteLine(dashes);
+                Console.WriteLine(Dashes());
                 Console.WriteLine(text);
             }
         }
@@ -53,9 +75,7 @@ namespace VerifiedXCore.Services
             if (!Globals.CasterLogEnabled || Globals.StopConsoleOutput)
                 return;
 
-            int consoleWidth = Console.WindowWidth;
-            string dashes = new string('-', consoleWidth - 1);
-            Console.WriteLine(dashes);
+            Console.WriteLine(Dashes());
             Console.WriteLine(text);
         }
 
