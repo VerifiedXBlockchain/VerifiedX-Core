@@ -31,6 +31,8 @@ namespace VerifiedXCore.Utilities
         /// to prevent a premature clear during multi-step recovery operations.</param>
         public static async Task<bool> RollbackBlocks(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -216,6 +218,8 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
@@ -768,7 +772,7 @@ namespace VerifiedXCore.Utilities
             {
                 if (DbContext.DB_vBTC != null)
                 {
-                    StateSnapshotService.EmptyInPages(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), static () => false); // they can be long
+                    StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS)); // they can be long
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll();
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll();
                 }
@@ -886,6 +890,8 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
             using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation

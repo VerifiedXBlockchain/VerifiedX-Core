@@ -36,7 +36,7 @@ namespace VerifiedXCore.Privacy
                 {
                     raw = Convert.FromBase64String(trimmed);
                 }
-                catch
+                catch (FormatException)
                 {
                     error = "Private transaction Data is not valid Base64.";
                     return false;
@@ -45,7 +45,7 @@ namespace VerifiedXCore.Privacy
                 {
                     json = Encoding.UTF8.GetString(raw);
                 }
-                catch
+                catch (ArgumentException)
                 {
                     error = "Private transaction Data Base64 payload is not valid UTF-8.";
                     return false;
@@ -60,7 +60,7 @@ namespace VerifiedXCore.Privacy
             {
                 payload = JsonConvert.DeserializeObject<PrivateTxPayload>(json, JsonSettings);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex))
             {
                 error = $"Private transaction Data JSON parse failed: {ex.Message}";
                 return false;

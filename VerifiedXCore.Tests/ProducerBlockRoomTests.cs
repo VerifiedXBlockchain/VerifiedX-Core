@@ -221,6 +221,27 @@ namespace VerifiedXCore.Tests
             Assert.Contains(block.Transactions, t => t.FromAddress == payers[0].Address);
         }
 
+        // Admission stops at one sender's byte limit. A pool carried across an upgrade
+        // can already contain more than a block of the reserve's rows.
+        private static async Task FillFromOneReserve(IEnumerable<Transaction> rows)
+        {
+            var pool = TransactionData.GetPool();
+            long bytes = 0;
+            foreach (var row in rows)
+            {
+                bytes += SenderWaitingLimit.Measure(row);
+                if (bytes <= SenderWaitingLimit.MaximumBytes) Assert.True(await PeerTakes(row));
+                else
+                {
+                    Assert.False(await PeerTakes(row));
+                    Assert.Contains("bytes waiting", SenderWaitingLimit.Refusal(row, pool));
+                    row.TransactionRating = TransactionRating.A;
+                    Assert.NotNull(pool.InsertSafe(row));
+                }
+            }
+            Assert.True(PoolBytes() > MempoolSizeUtility.PriorityLaneBytes);
+        }
+
         /// <summary>
         /// A reserve with its Recover() waiting and, beside it, its other RESERVE transactions filling more than the 1 MB (they
         /// sort first). A block carries the Recover() as the reserve's only transaction; the others are withheld from the cut
@@ -236,8 +257,10 @@ namespace VerifiedXCore.Tests
             var now = Now;
             var reserve = AReserve(1M);
             var rows = FillSizes.Select((size, i) => ReserveRow(reserve, 1_000 + i, now - 3000 + i, size)).ToList();
-            foreach (var row in rows) Assert.True(await PeerTakes(row));
-            Assert.True(await PeerTakes(Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400)));
+            await FillFromOneReserve(rows);
+            var recovery = Recover(reserve, 0, signedAt: now - 5, timestamp: now - 3400);
+            Assert.True(await PeerTakes(recovery));
+            Assert.Equal(rows.Count + 1, TransactionData.GetPool().Count());
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));
@@ -249,7 +272,7 @@ namespace VerifiedXCore.Tests
             var hashes = block.Transactions.Select(t => t.Hash).ToHashSet();
             Assert.All(payments, p => Assert.Contains(p.Hash, hashes));
             Assert.Contains(owners.Hash, hashes);
-            Assert.Contains(block.Transactions, t => t.FromAddress == reserve.Address); // its Recover()
+            Assert.Equal(recovery.Hash, Assert.Single(block.Transactions, t => t.FromAddress == reserve.Address).Hash);
         }
 
         /// <summary>
@@ -264,8 +287,7 @@ namespace VerifiedXCore.Tests
             await Start();
             var now = Now;
             var reserve = AReserve(1M);
-            foreach (var (size, i) in FillSizes.Select((size, i) => (size, i)))
-                Assert.True(await PeerTakes(ReserveRow(reserve, i, now - 3000 + i, size, mintOf: "abc:1")));
+            await FillFromOneReserve(FillSizes.Select((size, i) => ReserveRow(reserve, i, now - 3000 + i, size, mintOf: "abc:1")));
             var payer = Funded();
             var payments = Enumerable.Range(0, 3).Select(i => Pay(payer, i)).ToList();
             foreach (var p in payments) Assert.True(await PeerTakes(p));

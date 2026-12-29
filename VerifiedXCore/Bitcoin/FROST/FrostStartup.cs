@@ -41,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
             app.UseBanList();      // a banned address reaches no FROST route (the other servers drop it in UseQuietCutOffBodies)
+            app.UseRequestGate(RequestGate.Side.Peers);
             app.Use(FrostConnectionLimits.TrackRequest);
             app.Use(FrostRequestBodyLimits.Bound);
             // What a body holds is judged before any route parses it (each route reads it itself).
@@ -4461,9 +4462,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 if (verdict == VerifiedXCore.Bitcoin.Services.BitcoinTransactionService.OutpointSpendVerdict.SpentByConfirmed)
                 {
                     VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker
-                        .ClearContractPin(scUID, pin.WithdrawalRequestHash, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
-                    // Durably: a pin cleared in memory alone came back from the signing record at the next restart.
-                    VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.NotePinReleased(scUID, pin.WithdrawalRequestHash, pin.BtcTxId);
+                        .ReleaseObservedPin(pin, $"a pinned input is spent by a confirmed tx ({detail}); the pinned tx can never confirm");
                     return;
                 }
                 utxoCheckDetail = $"spendcheck={verdict} ({detail})";

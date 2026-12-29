@@ -459,7 +459,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 };
                 return new OneVault { Amount = amount.Value, BtcAddress = btcAddress, FeeRate = feeRate.Value, UniqueId = uniqueId, AsSingle = asSingle };
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex); // noted: the booking would be passed over here alone
+                return null;
+            }
         }
 
         /// <summary>

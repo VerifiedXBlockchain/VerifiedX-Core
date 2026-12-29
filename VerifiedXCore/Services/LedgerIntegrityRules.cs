@@ -113,7 +113,7 @@ namespace VerifiedXCore.Services
                 if (tx.TransactionType == TransactionType.VBTC_V2_CONTRACT_CREATE || function == "Mint()" || function == "TokenDeploy()")
                     return string.IsNullOrEmpty(uid) ? null : uid;
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return null;
         }
 
@@ -145,7 +145,7 @@ namespace VerifiedXCore.Services
                 uid = (string?)first["ContractUID"];
                 read = true;
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             try
             {
                 if (!read)
@@ -155,7 +155,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             return (function, uid);
         }
 
@@ -196,7 +196,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             return (function, uid);
         }
 
@@ -221,7 +221,7 @@ namespace VerifiedXCore.Services
                     if (reader.TokenType == Newtonsoft.Json.JsonToken.Comment)
                         return true;
             }
-            catch { } // not JSON past this point
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); } // not JSON past this point
             return false;
         }
 
@@ -230,10 +230,10 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                var root = ConsensusData.IsStrict(height) ? ConsensusData.Read(txData) : JToken.Parse(txData);
+                var root = ConsensusData.IsStrict(height) ? ConsensusData.Read(txData) : TextReads.TokenParse(txData);
                 return root is JArray arr ? (arr.Count > 0 ? arr[0] as JObject : null) : root as JObject;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>
@@ -264,10 +264,10 @@ namespace VerifiedXCore.Services
                     : height < Globals.VbtcEnvelopeRulesHeight || DispatchedCall(tx.Data, height).Function is not ("TransferVBTCV2()" or "TransferVBTCMultiV2()"))
                 return null;
             JToken root;
-            try { root = JToken.Parse(tx.Data); }
-            catch { return null; } // not JSON: the type's own rules judge it
-            try { JToken.Parse(tx.Data, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error }); }
-            catch { return "This vBTC transaction's Data names a key twice."; }
+            try { root = TextReads.TokenParse(tx.Data); }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not JSON: the type's own rules judge it
+            try { TextReads.Parsed(tx.Data, text => JToken.Parse(text, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error })); }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return "This vBTC transaction's Data names a key twice."; }
             // Values too: lock ids, burn hashes and other identifiers are looked up through LiteDB's case-insensitive
             // collation and lowercased by consensus, both of which follow the same platform tables for other characters.
             static bool Ascii(string s) => s.All(c => c >= 0x20 && c <= 0x7E);
@@ -308,11 +308,11 @@ namespace VerifiedXCore.Services
                 return "A transaction's addresses are plain ASCII.";
             if (string.IsNullOrEmpty(tx.Data)) return null;
             JObject j;
-            try { j = JObject.Parse(tx.Data); }
-            catch { return null; } // not an object: the type's own rules judge it
+            try { j = TextReads.ObjectParse(tx.Data); }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
             // Each field on its own: one that cannot be read (a typed object given as a string) left the rest unchecked
             // when the whole switch shared one catch (fifth review, round 28).
-            static string? Read(Func<string?> field) { try { return field(); } catch { return null; } }
+            static string? Read(Func<string?> field) { try { return field(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } }
             // An object or a list where a text belongs is not plain ASCII from its first line break on, which comes
             // before it is as long as the Data it was read from: no more of it is written out than that.
             var fieldChars = tx.Data.Length + 8;
@@ -429,8 +429,8 @@ namespace VerifiedXCore.Services
                 return null;
             JObject j;
             try { j = ConsensusData.ParseObjectNoDates(tx.Data, height); } // a date's text length must not follow the time zone
-            catch { return null; } // not an object: the type's own rules judge it
-            static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch { return null; } }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } // not an object: the type's own rules judge it
+            static T? Read<T>(Func<T?> field) where T : class { try { return field(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; } }
             // An object or a list where a text belongs names no function, contract or address: it is written out no
             // further than the Data it was read from is long.
             var fieldChars = tx.Data.Length + 8;
@@ -650,7 +650,7 @@ namespace VerifiedXCore.Services
             {
                 if (ConsensusData.ParseArray(tx.Data, height)[0] is JObject) return null;
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return $"{function} carries its call as an array whose first element is the call.";
         }
 
@@ -769,7 +769,7 @@ namespace VerifiedXCore.Services
                     read = true;
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             try
             {
                 if (!read)
@@ -779,7 +779,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             if (function == null || (function != "Burn()" && !ContractRewritingFunctions.Contains(function))) return null;
             if (function == "Burn()" && tx.FromAddress.StartsWith("xRBX")) return "A reserve account may not burn a smart contract.";
             var stored = SmartContractStateTrei.GetSmartContractHeader(uid!);
@@ -1454,9 +1454,22 @@ namespace VerifiedXCore.Services
         /// <summary>Why a body's code is not timeless; null when it is.</summary>
         public static string? NotTimelessBecause(string? body) => string.IsNullOrEmpty(body) ? "it is empty" : FactsOf(body).NotTimeless;
 
-        /// <summary>The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by.</summary>
-        public static string BodyDigest(string body) =>
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+        /// <summary>
+        /// The SHA-256 of a body's text, in upper-case hex: the key the timeless verdicts and the stored features are kept by. A lack of this node's
+        /// memory is noted here: its readers ask for it before they read the code, and some answer "no such feature" for whatever fails.
+        /// </summary>
+        public static string BodyDigest(string body)
+        {
+            try
+            {
+                BodyDigestForTests?.Invoke();
+                return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
+            }
+            catch (OutOfMemoryException ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); throw; }
+        }
+
+        /// <summary>Tests only: runs as a body's digest is worked out.</summary>
+        internal static Action? BodyDigestForTests;
 
         /// <summary>
         /// What a body's text says by itself, with nothing run: why its code is not timeless (null when it is), the same with
@@ -2583,7 +2596,7 @@ namespace VerifiedXCore.Services
         {
             if (string.IsNullOrEmpty(txData) || !txData.Contains("\"Data\"")) yield break;
             JToken root;
-            try { root = TextReads.TokenParse(txData); } catch { yield break; }
+            try { root = TextReads.TokenParse(txData); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); yield break; }
             var items = root is JArray arr ? arr.ToList() : new List<JToken> { root };
             foreach (var item in items)
                 if (item is JObject obj && obj["Data"] is JValue v && v.Type == JTokenType.String && !string.IsNullOrEmpty((string?)v))
@@ -2783,7 +2796,7 @@ namespace VerifiedXCore.Services
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             try
             {
-                var jobj = JObject.Parse(tx.Data);
+                var jobj = TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string?>();
                 if (function == "Sale_Start()" || function == "M_Sale_Start()")
                 {
@@ -2794,7 +2807,7 @@ namespace VerifiedXCore.Services
                     if (p.Amount <= 0M || p.Fee < 0M)
                         return "Every sale payment must have a positive amount and a non-negative fee.";
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return null;
         }
 
@@ -2810,7 +2823,7 @@ namespace VerifiedXCore.Services
             if (tx?.TransactionType != TransactionType.NFT_SALE || string.IsNullOrEmpty(tx.Data)) return null;
             if (blockHeight != null && blockHeight.Value < Globals.SaleCompleteContractRulesHeight) return null;
             List<Transaction>? entries = null;
-            try { entries = JObject.Parse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch { }
+            try { entries = TextReads.ObjectParse(tx.Data)["Transactions"]?.ToObject<List<Transaction>?>(); } catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             if (entries == null) return null;
             foreach (var e in entries)
                 if (e == null || e.Amount < 0M || e.Fee < 0M)
@@ -2836,7 +2849,7 @@ namespace VerifiedXCore.Services
                 var function = ConsensusData.ParseObjectNoDates(entry.Data)["Function"];
                 return function?.Type == JTokenType.String && SaleCompletionFunctions.Contains((string?)function);
             }
-            catch { return false; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return false; }
         }
 
         /// <summary>
@@ -2928,11 +2941,11 @@ namespace VerifiedXCore.Services
             if (string.IsNullOrWhiteSpace(data)) return null;
             try
             {
-                var token = JToken.Parse(data);
+                var token = TextReads.TokenParse(data);
                 if (token is JArray arr) token = arr.Count > 0 ? arr[0] : null;
                 return token is JObject obj ? obj["Function"]?.ToObject<string?>() : null;
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         // ── NEW-16: a coinbase transaction is a plain reward/fee record ─────────────────────────────────────────
@@ -3070,7 +3083,7 @@ namespace VerifiedXCore.Services
             var uids = new HashSet<string>(StringComparer.Ordinal);
             try
             {
-                var root = Newtonsoft.Json.Linq.JToken.Parse(tx.Data);
+                var root = TextReads.TokenParse(tx.Data);
                 foreach (var prop in (root as Newtonsoft.Json.Linq.JContainer)?.Descendants().OfType<Newtonsoft.Json.Linq.JProperty>() ?? Enumerable.Empty<Newtonsoft.Json.Linq.JProperty>())
                 {
                     if (!UidFieldNames.Contains(prop.Name)) continue;
@@ -3083,7 +3096,7 @@ namespace VerifiedXCore.Services
                         uids.Add("\u0000" + prop.Value.ToString(Newtonsoft.Json.Formatting.None)); // apart from any string UID
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             foreach (var (key, _) in SameBlockDebitGuard.GetDebits(tx))
                 if (key.Kind != SameBlockDebitGuard.LedgerKind.Native)
                     uids.Add(key.ContractUid);

@@ -2751,6 +2751,32 @@ namespace VerifiedXCore.Tests
             Assert.Equal(state.Balance - transfer.Fee, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
         }
 
+        [Fact]
+        public async Task ARecoveryBeforeTheRawReserveSendIsRecorded_LeavesNoPendingFee()
+        {
+            var state = StateData.GetSpecificAccountStateTrei(_owner.Address)!;
+            await ReserveAccount.SaveReserveAccount(new ReserveAccount
+            {
+                Address = _owner.Address, PublicKey = _owner.Vault.Pub, RecoveryAddress = _owner.RecoveryAddress,
+                AvailableBalance = state.Balance, LockedBalance = state.LockedBalance
+            });
+            var transfer = Sign(new Transaction
+            {
+                FromAddress = _owner.Address, ToAddress = _otherAddress, Amount = 0M, Nonce = 0,
+                TransactionType = TransactionType.VBTC_V2_TRANSFER, UnlockTime = TimeUtil.GetReserveTime(),
+                Data = "{\"Function\":\"TransferVBTCV2()\",\"ContractUID\":\"a:1\",\"Amount\":0.1}"
+            }, _owner.Vault);
+            Pooled(transfer);
+            Assert.True(transfer.Fee > 0M);
+            var recovery = Recover(_owner, 1);
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(recovery, TransactionData.GetPool(), out var reason), reason);
+            Assert.True(InPool(recovery));
+            Assert.False(InPool(transfer));
+            await VerifiedXCore.Bitcoin.Controllers.VBTCController.SendRawVbtc(transfer, keepsReserveBalance: true);
+            Assert.Equal(state.Balance, ReserveAccount.GetReserveAccountSingle(_owner.Address)!.AvailableBalance);
+            Assert.False(TransactionData.GetAll().Exists(x => x.Hash == transfer.Hash));
+        }
+
         /// <summary>
         /// The deadline check of the pool's passes asks no facts of a row that is no reserve transaction: a waiting payment with no
         /// Data, handed in stripped of its other fields after a rule's height, has its facts not read again from that copy.

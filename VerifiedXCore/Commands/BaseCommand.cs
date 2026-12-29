@@ -340,8 +340,8 @@ namespace VerifiedXCore.Commands
                     break;
                 case "2hd": // Create HD Wallet
                     Globals.StopConsoleOutput = true;
-                    var mnemonic = BaseCommandServices.CreateHDWallet();
-                    if(mnemonic.Contains("Unexpected"))
+                    var mnemonic = BaseCommandServices.CreateHDWallet(out var walletCreated);
+                    if (!walletCreated)
                     {
                         Console.WriteLine(mnemonic);
                     }
