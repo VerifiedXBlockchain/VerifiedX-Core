@@ -9,7 +9,7 @@ using Xunit;
 
 namespace VerifiedXCore.Tests
 {
-    public class StoreLogWriterTests
+    public partial class StoreLogWriterTests
     {
         private sealed class Log : MemoryStream
         {

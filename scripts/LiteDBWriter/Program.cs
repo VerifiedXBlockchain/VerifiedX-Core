@@ -204,6 +204,33 @@ il.Emit(Castclass, wait);
 il.Emit(Callvirt, Method(wait, "WaitForLog"));
 il.Emit(Ret);
 
+// Checkpoint holds the exclusive transaction lock. A waiting writer already has its
+// number, so clearing the WAL index must not issue that number to a later writer.
+var clearWal = Method(module.GetType("LiteDB.Engine.WalIndexService"), "Clear");
+var reset = clearWal.Body.Instructions.Single(i => i.OpCode == Stfld && i.Operand == Field(clearWal.DeclaringType, "_lastTransactionID"));
+il = clearWal.Body.GetILProcessor();
+il.Remove(reset.Previous.Previous);
+il.Remove(reset.Previous);
+il.Remove(reset);
+
+// A page still in use leaves the map at Clear just like any other. Skip the reset
+// and free queue for that buffer. Its outstanding readers keep their own bytes.
+var cache = module.GetType("LiteDB.Engine.MemoryCache");
+var clearCache = Method(cache, "Clear");
+il = clearCache.Body.GetILProcessor();
+var afterCheck = Invocation(clearCache, "ENSURE").Next;
+var startCheck = Invocation(clearCache, "get_PagesInUse").Previous;
+while (startCheck != afterCheck)
+{
+    var next = startCheck.Next;
+    il.Remove(startCheck);
+    startCheck = next;
+}
+var resetPage = Invocation(clearCache, "get_Current").Next.Next;
+il.InsertBefore(resetPage, Instruction.Create(Ldloc_2));
+il.InsertBefore(resetPage, Instruction.Create(Ldfld, Field(module.GetType("LiteDB.Engine.PageBuffer"), "ShareCounter")));
+il.InsertBefore(resetPage, Instruction.Create(Brtrue, Invocation(clearCache, "MoveNext").Previous));
+
 if (module.AssemblyReferences.Any(a => a.Name == source.Assembly.Name.Name))
     throw new InvalidDataException("The output must not depend on the build utility.");
 using var output = File.Open(args[1], FileMode.CreateNew, FileAccess.ReadWrite);
