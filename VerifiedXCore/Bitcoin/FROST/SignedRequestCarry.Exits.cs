@@ -156,10 +156,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (BeforeMarks)
             {
                 if (store != null && ReferenceEquals(_lookedThrough, store)) return;
-                if (StateIsNotWhole()) throw new InvalidOperationException("the state is not whole");
+                static bool StillWhole() => !StateIsNotWhole() ? true : throw new InvalidOperationException("the state is not whole");
+                StillWhole();
                 FrostSignedWithdrawalEvidence.NoteLeftBehind(0, record => !BtcWithdrawals.IsSweepReference(record.WithdrawalRequestHash)
                     && !ChainHas(record, () => BtcWithdrawals.RowsSignedFor(record.WithdrawalRequestHash, record.VaultUID!).Any(row => row.Pins.Any(p =>
-                        p.Txid == record.BtcTxId && !(BlockchainData.StoredBlockTimeAt(p.PinnedAtVfxHeight) > record.Timestamp + ClocksApart)))));
+                        p.Txid == record.BtcTxId && !(BlockchainData.StoredBlockTimeAt(p.PinnedAtVfxHeight) > record.Timestamp + ClocksApart))))
+                    && StillWhole()); // asked after the state: a restore that began since says so before it wipes that
                 _lookedThrough = store;
             }
         }

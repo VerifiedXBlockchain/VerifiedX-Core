@@ -405,6 +405,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A restore begins while the records are looked through, and wipes the state: what the chain had fixed is not marked for being gone from it, and the look is made again once the state is whole.
+        /// </summary>
+        [Fact]
+        public async Task ARestoreThatBeginsDuringTheLook_EndsIt_AndMarksNothingTheChainHas()
+        {
+            using var rules = new ExitRules();
+            using var node = new Carrying(this);
+            var (vault, _, _) = await AHoldersBurn(keyHolders: Signers);
+            var request = Request(vault, 0.004M);
+            await Mine(request);
+            var (row, left) = (WithdrawalRow(request, vault), new string('a', 64));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, left, left, new[] { left + ":0" }));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, request.Hash, row.Pins.Single().Txid, row.Pins.Single().Inputs));
+            Exception? ended = null;
+            var look = new System.Threading.Thread(() => { try { SignedRequestCarry.NoteSignedBeforeMarks(); } catch (Exception ex) { ended = ex; } });
+            FrostSignedWithdrawalEvidence.BeforeRecordForTests = () =>                              // a record is being written, so the look waits with the first one it marks
+            {
+                look.Start();
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => look.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 10_000));
+                System.Threading.Thread.Sleep(300);
+                SnapshotRestoreUtility.SetRestoreRunningForTests(true);
+                Assert.True(BtcAttestStore.Db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Delete(row.Ref));
+            };
+            try { Assert.True(FrostSignedWithdrawalEvidence.Record(vault, left, left, new[] { left + ":0" })); look.Join(); }
+            finally
+            {
+                FrostSignedWithdrawalEvidence.BeforeRecordForTests = null;
+                SnapshotRestoreUtility.SetRestoreRunningForTests(false);
+            }
+            Assert.Equal(left, Assert.Single(FrostSignedWithdrawalEvidence.LeftBehindOf(vault)).WithdrawalRequestHash);
+            Assert.Contains("not whole", Assert.IsType<InvalidOperationException>(ended).Message);
+            BtcAttestStore.SaveWithdrawal(row);                                                      // the restore put it back
+            var (once, twice) = (new string('b', 64), new string('c', 64));
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, once, once, new[] { once + ":0" }));
+            SignedRequestCarry.NoteSignedBeforeMarks();
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, twice, twice, new[] { twice + ":0" }));
+            SignedRequestCarry.NoteSignedBeforeMarks();
+            Assert.Equal(new[] { left, once }, FrostSignedWithdrawalEvidence.LeftBehindOf(vault).Select(e => e.WithdrawalRequestHash).OrderBy(h => h));
+        }
+
+        /// <summary>
         /// An exit and an equal withdrawal were signed for, an earlier version went back, and the chain fixed both on the same transactions again, long after. A rewind passes over records that
         /// much older than what it takes away. So the look after a start marks them, and after the next rewind their signers sign no third, however late that was.
         /// </summary>
