@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using LiteDB;
@@ -50,6 +51,30 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task KeyLinks_AStandaloneWriteRollsBackThePaymentIfTheLinkCannotBeWritten()
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
+            var key = OutputKey(3);
+            var payment = BookingPayment("single", 1, 1, Tip, (key, 1_000));
+            bool fail = true;
+            DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(DbContext.DB_BtcAttest, DbContext.RSRV_DB_BTC_ATTEST, (method, name) =>
+            {
+                if (fail && name == KeyLinks && method == "Insert") throw new IOException("Link write failed.");
+            });
+            var before = BtcAttestStore.PaymentSizesForTests();
+            Assert.Throws<IOException>(() => BtcAttestStore.SavePayment(payment));
+            Assert.Null(BtcAttestStore.Payment(payment.Txid, "single"));
+            Assert.Empty(BtcAttestStore.PaymentsPayingKeyScript("single", key));
+            Assert.Equal(before, BtcAttestStore.PaymentSizesForTests());
+            fail = false;
+            BtcAttestStore.SavePayment(payment);
+            Assert.Equal(payment.Id, Assert.Single(BtcAttestStore.PaymentsPayingKeyScript("single", key)).Id);
+            var sizes = BtcAttestStore.PaymentSizesForTests();
+            Assert.Equal(sizes.Counted, sizes.Kept);
+        }
+
+        [Fact]
         public async Task KeyLinks_OnlyThisVaultsPaymentsAcrossRestartRollbackAndRestore()
         {
             await Start();
@@ -78,6 +103,8 @@ namespace VerifiedXCore.Tests
                 var actual = BtcAttestStore.PaymentsPayingKeyScript(uid, key.ToUpperInvariant()).Select(p => p.Txid).ToArray();
                 Assert.Equal(expected, actual);
                 Assert.Equal(links, counts.Documents(KeyLinks));
+                Assert.Equal(2, counts.KeyPaymentQueries);
+                Assert.Equal(1, counts.DistinctScripts);
                 Assert.Equal(expected.Length, counts.Documents(BtcAttestStore.Payments));
                 Assert.Equal(0, counts.OpenReaders);
                 Assert.Equal(0, counts.OverlappingQueries);

@@ -103,7 +103,8 @@ namespace VerifiedXCore.Tests
                             if (test.Source.Contains("BETWEEN", StringComparison.OrdinalIgnoreCase))
                             {
                                 Interlocked.Increment(ref _counts._keyPaymentQueries);
-                                _counts._scriptReads.AddOrUpdate(test.Parameters["0"].AsString, 1, (_, n) => n + 1);
+                                var from = test.Parameters["0"].AsString; // later pages append a transaction ID
+                                _counts._scriptReads.AddOrUpdate(from[..from.IndexOf('|')], 1, (_, n) => n + 1);
                                 break;
                             }
                     var counted = DispatchProxy.Create<IBsonDataReader, CountingReader>();
