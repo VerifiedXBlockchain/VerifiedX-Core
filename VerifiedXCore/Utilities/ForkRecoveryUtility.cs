@@ -961,7 +961,8 @@ namespace VerifiedXCore.Utilities
             {
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlock/{height}";
                 var body = await NodeHttp.GetForShortReplyAsync(uri, default, TimeSpan.FromSeconds(5), NodeHttp.MaxBlockAnswerBytes);
-                if (!string.IsNullOrEmpty(body) && body != "0")
+                // Judged as text before any of it is built, as the other blocks peers serve are.
+                if (!string.IsNullOrEmpty(body) && body != "0" && ProofUtility.ServedBlockRefusal(body) == null)
                 {
                     var b = Newtonsoft.Json.JsonConvert.DeserializeObject<Models.Block>(body, JsonSecurityHelper.PeerObjectSettings);
                     if (b != null && b.Height == height) return b;

@@ -169,6 +169,29 @@ namespace VerifiedXCore.Tests
             finally { (Globals.HttpClientFactory, Globals.Nodes, Globals.MaxBlockSizeBytes, NodeHttp.PeerHandlerForTests) = prior; }
         }
 
+        /// <summary>A block for a repair within the length limit that lists more transactions than any block holds: dropped as text, before a block is built from it.</summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, false)]
+        public async Task ForkRecovery_BuildsNoBlockFromAListLongerThanAnyBlocks(int over, bool taken)
+        {
+            var prior = (Globals.HttpClientFactory, Globals.Nodes, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                Globals.Nodes = new();
+                var body = $"{{\"Height\":{Height},\"Hash\":\"{new string('c', 64)}\",\"Transactions\":[{string.Join(",", System.Linq.Enumerable.Repeat("{}", BoundedJson.BlockTransactionItems + over))}]}}";
+                Assert.True(body.Length < NodeHttp.MaxBlockAnswerBytes);
+                var reply = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+                (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = (reply, null);
+
+                var block = await ForkRecoveryUtility.FetchCommittedBlockAsync(Caster.PeerIP, Height);
+
+                Assert.Equal(1, reply.Requests);
+                Assert.Equal(taken, block != null);
+            }
+            finally { (Globals.HttpClientFactory, Globals.Nodes, NodeHttp.PeerHandlerForTests) = prior; }
+        }
+
         [Fact]
         public async Task ABlockAnswer_IsStillTaken()
         {
