@@ -70,7 +70,8 @@ namespace VerifiedXCore.Services
             public List<CasterMembershipRecord> Records { get; set; } = new();
         }
 
-        private static readonly ConcurrentDictionary<string, List<CasterMembershipRecord>?> _cache = new(StringComparer.Ordinal);
+        /// <summary>The answers kept, each with the tip it was read at: the block itself, as in <see cref="RowsUpTo"/>.</summary>
+        private static readonly ConcurrentDictionary<string, (Block? Tip, List<CasterMembershipRecord>? Records)> _cache = new(StringComparer.Ordinal);
 
         /// <summary>The block whose validation is running in this flow (BlockValidatorService), or null.</summary>
         private static readonly AsyncLocal<Block?> _judged = new();
@@ -194,12 +195,12 @@ namespace VerifiedXCore.Services
             if (!Configured || height <= Globals.MembershipChainHeight) return null;
             var tip = Globals.LastBlock;
             var key = $"{height}|{carriedAtHeight}|{tip?.Height}|{tip?.Hash}";
-            if (_cache.TryGetValue(key, out var known)) return known;
+            // Read as the next block came in, an answer may hold that block's records. A rollback can bring this tip back, read from the
+            // store again, so the answer is another tip's then, whenever it was kept.
+            if (_cache.TryGetValue(key, out var known) && ReferenceEquals(known.Tip, tip)) return known.Records;
             var result = Compute(carriedAtHeight ? height : height - 1, height);
             if (_cache.Count >= CacheSize) _cache.Clear();
-            _cache[key] = result;
-            // Read as the next block came in, it may hold that block's records: not kept for this tip, which a rollback can bring back.
-            if (!ReferenceEquals(Globals.LastBlock, tip)) _cache.TryRemove(key, out _);
+            if (ReferenceEquals(Globals.LastBlock, tip)) _cache[key] = (tip, result);
             return result;
         }
 

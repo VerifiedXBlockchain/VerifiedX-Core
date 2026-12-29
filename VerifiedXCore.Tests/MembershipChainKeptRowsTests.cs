@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -167,6 +168,48 @@ namespace VerifiedXCore.Tests
             BlockchainData.GetBlocks().DeleteMany(b => b.Height == next.Height);
             BlockRollbackUtility.RefreshInMemoryTip(next.Height - 1);
             Assert.Equal(anchor.RecordHash, InForce(5_000_000));
+        }
+
+        /// <summary>
+        /// Somebody asks while the next block is stored, and has read all of its answer when that block became the tip and was rolled back
+        /// again. Others ask from then on, without a pause: none of them is given that answer, not even as it is finished.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerFinishedAfterARollback_IsSeenByNobody()
+        {
+            var (anchor, demotion) = await StartAtTheAnchor();
+            var reads = BridgeStoreReads.OpenBlocks("rsrv_membership_chain");
+            var (rounds, wrong) = (0, 0);
+            for (; rounds < 100 && wrong == 0; rounds++)
+            {
+                var next = After("carrier", demotion, tip: false);
+                DbContext.DB.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain").Upsert(new MembershipChain.ChainRow { Id = next.Height + 1, BlockHash = "no block's", IsRun = true });
+                MembershipChain.WriteRow(new Block { Height = 9_000_000 }); // forgets the answers kept, as the next block's row does
+                var (back, done, late, blocks) = (false, false, Environment.CurrentManagedThreadId, 0);
+                var others = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+                {
+                    while (!Volatile.Read(ref done))
+                        if (Volatile.Read(ref back) && InForce(5_000_000) != anchor.RecordHash) Interlocked.Increment(ref wrong);
+                })).ToList();
+                others.ForEach(t => t.Start());
+                reads.BeforeQuery = read =>
+                {
+                    if (Environment.CurrentManagedThreadId != late) return;
+                    blocks = read.Collection == DbContext.RSRV_BLOCKS ? blocks + 1 : 0;
+                    if (blocks < 2) return; // the carrier's row is read and believed; the row after it is the last one looked at
+                    reads.BeforeQuery = null;
+                    Globals.LastBlock = next;
+                    BlockchainData.GetBlocks().DeleteMany(b => b.Height == next.Height);
+                    BlockRollbackUtility.RefreshInMemoryTip(next.Height - 1);
+                    Volatile.Write(ref back, true);
+                    Thread.Sleep(1);
+                };
+                Assert.Equal(demotion.RecordHash, InForce(5_000_000)); // what the late reading saw
+                Assert.Null(reads.BeforeQuery);
+                Volatile.Write(ref done, true);
+                others.ForEach(t => t.Join());
+            }
+            Assert.True(wrong == 0, $"seen {wrong} time(s) in round {rounds}");
         }
 
         /// <summary>
