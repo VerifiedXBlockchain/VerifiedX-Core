@@ -116,9 +116,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             // A store without the first block that goes may have others above it; where none goes (a restore at the tip), nothing is as new as the last that stays.
             var removedFrom = BlockchainData.StoredBlockTimeAt(height + 1) ?? BlockchainData.StoredBlockTimeAt(height) ?? 0;
-            FrostSignedWithdrawalEvidence.NoteLeftBehind(removedFrom - 3_600, record => // an hour between a validator's clock and a producer's
+            FrostSignedWithdrawalEvidence.NoteLeftBehind(removedFrom - ClocksApart, record =>
                 !ChainHas(record, () => BtcAttestStore.WithdrawalsPinnedBy(record.VaultUID!, record.BtcTxId).Any(row => row.Pins.Any(p => p.Txid == record.BtcTxId && p.PinnedAtVfxHeight <= height))));
         }
+
+        /// <summary>How far, in seconds, a validator's clock may be from that of a block's producer.</summary>
+        private const long ClocksApart = 3_600;
 
         /// <summary>What <paramref name="has"/> says of the transaction of a signing record; that the chain does not have it when that cannot be read.</summary>
         private static bool ChainHas(FrostSignedWithdrawalEvidence record, Func<bool> has)
@@ -131,22 +134,33 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
+        /// <summary>Whether the state is being written anew, or was wiped by a restore that failed: it does not say what the chain has then.</summary>
+        internal static bool StateIsNotWhole() =>
+            BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning || SnapshotRestoreUtility.StateDestroyedByFailedRestore;
+
         private static readonly object BeforeMarks = new();
+        private static volatile LiteDatabase? _lookedThrough;
+        /// <summary>The node was started again, for tests.</summary>
+        internal static void StartedAgainForTests() => _lookedThrough = null;
 
         /// <summary>
-        /// Once, before this validator goes by the marks (<see cref="NoteSignedAbove"/>): marks its records of the transactions that the chain has not fixed for what
-        /// they were signed for. A rewind done by an earlier version left them without. Throws when the records cannot be read or written, or while the state is being written anew.
+        /// Once each time the store is opened, before this validator goes by the marks (<see cref="NoteSignedAbove"/>): marks its records of the transactions that the chain has not
+        /// fixed for what they were signed for, or has only since long after they were signed. An earlier version went back without marking them, and may have run again since the
+        /// last time. A rewind passes over a record that much older than what it takes away, so one fixed again later is marked here. Throws when the
+        /// records cannot be read or written, or while the state is not whole.
         /// </summary>
         internal static void NoteSignedBeforeMarks()
         {
-            if (FrostSignedWithdrawalEvidence.EarlierWereLookedThrough()) return;
+            var store = DbContext.DB_vBTC;
+            if (store != null && ReferenceEquals(_lookedThrough, store)) return;
             lock (BeforeMarks)
             {
-                if (FrostSignedWithdrawalEvidence.EarlierWereLookedThrough()) return;
-                if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning) throw new InvalidOperationException("the state is being written anew");
+                if (store != null && ReferenceEquals(_lookedThrough, store)) return;
+                if (StateIsNotWhole()) throw new InvalidOperationException("the state is not whole");
                 FrostSignedWithdrawalEvidence.NoteLeftBehind(0, record => !BtcWithdrawals.IsSweepReference(record.WithdrawalRequestHash)
-                    && !ChainHas(record, () => BtcWithdrawals.RowsSignedFor(record.WithdrawalRequestHash, record.VaultUID!).Any(row => row.Pins.Any(p => p.Txid == record.BtcTxId))));
-                FrostSignedWithdrawalEvidence.NoteEarlierLookedThrough();
+                    && !ChainHas(record, () => BtcWithdrawals.RowsSignedFor(record.WithdrawalRequestHash, record.VaultUID!).Any(row => row.Pins.Any(p =>
+                        p.Txid == record.BtcTxId && !(BlockchainData.StoredBlockTimeAt(p.PinnedAtVfxHeight) > record.Timestamp + ClocksApart)))));
+                _lookedThrough = store;
             }
         }
 

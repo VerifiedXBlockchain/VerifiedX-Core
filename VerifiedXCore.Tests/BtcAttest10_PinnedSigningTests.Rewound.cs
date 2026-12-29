@@ -117,12 +117,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A restore that begins after Round 2 has made its checks marks the records of what it takes away, and this signing's may be written after it read them: a record that
-        /// nothing says was signed on a chain that was left. No share leaves then, whether the restore still runs or has ended; with none, it does. Through the route, with a real key.
+        /// nothing says was signed on a chain that was left. No share leaves then, whether the restore still runs, has ended or has failed; with none, it does. Through the route, with a real key.
         /// </summary>
         [Theory]
         [InlineData("no restore")]
         [InlineData("one runs")]
         [InlineData("one ended")]
+        [InlineData("one failed")]
         public async Task RoundTwo_WhileARestoreBegins_GivesNoShare(string restore)
         {
             await Start();
@@ -150,6 +151,9 @@ namespace VerifiedXCore.Tests
             {
                 if (restore == "one runs") SnapshotRestoreUtility.SetRestoreRunningForTests(true);
                 if (restore == "one ended") RewindAway(request.Hash, vault.Uid);
+                if (restore != "one failed") return;
+                BlockRollbackUtility.WipeChainDerivedState();
+                SnapshotRestoreUtility.SetStateDestroyedForTests();
             };
             try
             {
@@ -174,6 +178,7 @@ namespace VerifiedXCore.Tests
             {
                 FrostSignedWithdrawalEvidence.BeforeRecordForTests = null;
                 SnapshotRestoreUtility.SetRestoreRunningForTests(false);
+                SnapshotRestoreUtility.ClearStateDestroyed();
                 FrostSessionStorage.SigningSessions.TryRemove(session.SessionId, out _);
                 (Globals.ValidatorAddress, Globals.FrostFFIAvailable, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, Globals.LastBlock.Timestamp) = prior;
             }

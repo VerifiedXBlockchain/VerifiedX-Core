@@ -434,13 +434,13 @@ namespace VerifiedXCore.Bitcoin.FROST
         }
 
         /// <summary>
-        /// Why a share is not to leave now that its record is written, or null: a restore is running, or one that ended since took the payment of a vault the
-        /// chain watches or its transaction away (<see cref="WatchedPaymentNoLongerPinned"/>). A restore says that it runs before it marks this validator's records
+        /// Why a share is not to leave now that its record is written, or null: a restore is running or failed (<see cref="SignedRequestCarry.StateIsNotWhole"/>), or one that ended since
+        /// took the payment of a vault the chain watches or its transaction away (<see cref="WatchedPaymentNoLongerPinned"/>). A restore says that it runs before it marks this validator's records
         /// (<see cref="SignedRequestCarry.HoldAbove"/>), so one that says nothing here finds this record when it marks them.
         /// </summary>
         public static string? RewoundWhileSigning(string reference, string scUID, string? txid) =>
-            VerifiedXCore.Utilities.SnapshotRestoreUtility.IsRestoreRunning
-                ? "This validator is going back to an earlier block; no share is given"
+            SignedRequestCarry.StateIsNotWhole()
+                ? "This validator is going back to an earlier block, or its state is not whole; no share is given"
                 : WatchedPaymentNoLongerPinned(reference, scUID, txid);
 
         /// <summary>

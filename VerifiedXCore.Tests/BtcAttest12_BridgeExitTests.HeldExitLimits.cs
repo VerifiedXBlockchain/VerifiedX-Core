@@ -368,11 +368,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// What a validator signed before rewinds were marked is looked through once, and not while a restore writes the state anew: the record of a transaction the chain has not
-        /// fixed for what it was signed for is marked, also where the chain fixed that for another. One that the chain has as it was signed is not, nor a sweep's.
+        /// What a validator signed is looked through once after each start, as an earlier version may have gone back before it, and not while the state is not whole: the record of a transaction
+        /// the chain has not fixed for what it was signed for is marked, also where the chain fixed that for another. One that the chain has as it was signed is not, nor a sweep's.
         /// </summary>
         [Fact]
-        public async Task WhatWasSignedBeforeRewindsWereMarked_IsLookedThroughOnce()
+        public async Task WhatWasSignedBeforeAStart_IsLookedThroughOnce()
         {
             using var rules = new ExitRules();
             using var node = new Carrying(this);
@@ -389,15 +389,96 @@ namespace VerifiedXCore.Tests
             async Task<(bool Ok, string Reason)> Asked() => await FrostStartup.CheckPriorSignedTransactionAsync(vault, new string('e', 64), pin.Txid, pin.Inputs);
 
             SnapshotRestoreUtility.SetRestoreRunningForTests(true);
-            try { Assert.Contains("written anew", Assert.Throws<InvalidOperationException>(SignedRequestCarry.NoteSignedBeforeMarks).Message); Assert.False((await Asked()).Ok); }
+            try { Assert.Contains("not whole", Assert.Throws<InvalidOperationException>(SignedRequestCarry.NoteSignedBeforeMarks).Message); Assert.False((await Asked()).Ok); }
             finally { SnapshotRestoreUtility.SetRestoreRunningForTests(false); }
             Assert.Empty(Marked());
             Assert.True((await Asked()).Ok);
             var expected = new[] { (request.Hash, left), (reference, pin.Txid), (left, left) }.OrderBy(e => e);
             Assert.Equal(expected, Marked());
-            Signed(new string('d', 64), new string('d', 64));                                        // from here on a rewind marks them
+            var later = new string('d', 64);
+            Signed(later, later);
             Assert.True((await Asked()).Ok);
             Assert.Equal(expected, Marked());
+            SignedRequestCarry.StartedAgainForTests();
+            Assert.True((await Asked()).Ok);
+            Assert.Equal(expected.Append((later, later)).OrderBy(e => e), Marked());
+        }
+
+        /// <summary>
+        /// An exit and an equal withdrawal were signed for, an earlier version went back, and the chain fixed both on the same transactions again, long after. A rewind passes over records that
+        /// much older than what it takes away. So the look after a start marks them, and after the next rewind their signers sign no third, however late that was.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(7_200)]
+        public async Task WhatWasFixedAgainLongAfterItWasSigned_IsMarkedBeforeTheNextRewind(int secondsAfter)
+        {
+            using var rules = new ExitRules();
+            using var node = new Carrying(this);
+            var (vault, lockId, burn) = await AHoldersBurn(keyHolders: Signers);
+            var script = NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex);
+            await Deposit(script, 1_200_000);
+            var exit = HoldersExit(burn, (lockId, vault, 0.004M));
+            var request = Request(vault, 0.004M, feeRate: (int)BtcWithdrawals.ExitFeeRate);
+            var raise = Raise(request, vault, 30);
+            async Task<(VaultPin Exits, VaultPin Withdrawals)> Both()
+            {
+                foreach (var tx in new[] { exit, request, raise }) await Mine(tx);
+                return (Part(burn, vault).Pins.Last(), WithdrawalRow(request, vault).Pins.Last());
+            }
+            (VaultPin Exits, VaultPin Withdrawals) signed = default;
+            await ARestoreRemoves(async () => signed = await Both());
+            var reference = BtcWithdrawals.ExitSigningReference(new VBTCBridgeBtcExitState { BaseBurnTxHash = burn, ExitVfxHeight = Tip }, vault);
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, request.Hash, signed.Withdrawals.Txid, signed.Withdrawals.Inputs));
+            var record = FrostSignedWithdrawalEvidence.GetAll().Single();
+            (record.Timestamp, record.FirstSignedAt) = (record.Timestamp - secondsAfter, record.FirstSignedAt - secondsAfter);
+            Assert.True(DbContext.DB_vBTC.GetCollection<FrostSignedWithdrawalEvidence>(FrostSignedWithdrawalEvidence.CollectionName).Update(record));
+
+            await ARestoreRemoves(async () =>
+            {
+                var again = await Both();
+                Assert.Equal((signed.Exits.Txid, signed.Withdrawals.Txid), (again.Exits.Txid, again.Withdrawals.Txid));
+                foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
+                AppliedBlocks.Clear();
+                SignedRequestCarry.StartedAgainForTests();
+                SignedRequestCarry.NoteSignedBeforeMarks();
+            });
+            await Mine(request);
+            await SignAndConfirm(signed.Exits);
+            Assert.Equal(signed.Exits.Txid, WithdrawalRow(request, vault).SettledTxid);
+            await Deposit(script, 450_000);
+            await Mine(exit);
+            var pin = Part(burn, vault).Pins.Single();
+            Assert.Empty(pin.Inputs.Intersect(signed.Exits.Inputs.Concat(signed.Withdrawals.Inputs)));
+            var (signs, why) = await FrostStartup.CheckPriorSignedTransactionAsync(vault, reference, pin.Txid, pin.Inputs);
+            Assert.False(signs);
+            Assert.Contains(signed.Withdrawals.Txid, why);
+        }
+
+        /// <summary>A share for a transaction signed before is recorded again while a rewind marks the record of the first: the mark stays, and so does what else is noted on it meanwhile.</summary>
+        [Fact]
+        public async Task ARecordWrittenAgainWhileARewindMarksIt_KeepsTheMark()
+        {
+            using var node = new Carrying(this);
+            var (vault, _, _) = await AHoldersBurn(keyHolders: Signers);
+            var (signedFor, coins) = (new string('a', 64), new[] { new string('b', 64) + ":0" });
+            Assert.True(FrostSignedWithdrawalEvidence.Record(vault, signedFor, signedFor, coins));
+            Task? meanwhile = null;
+            FrostSignedWithdrawalEvidence.BeforeRecordForTests = () =>
+            {
+                meanwhile = Task.Run(() =>
+                {
+                    FrostSignedWithdrawalEvidence.NoteLeftBehind(0, _ => true);
+                    Assert.Equal(1, FrostSignedWithdrawalEvidence.NotePinReleased(vault, signedFor, signedFor));
+                });
+                meanwhile.Wait(500);
+            };
+            try { Assert.True(FrostSignedWithdrawalEvidence.Record(vault, signedFor, signedFor, coins)); }
+            finally { FrostSignedWithdrawalEvidence.BeforeRecordForTests = null; }
+            await meanwhile!;
+            var record = Assert.Single(FrostSignedWithdrawalEvidence.GetAll());
+            Assert.True(record.LeftBehind);
+            Assert.True(record.PinReleasedAt > 0);
         }
 
         /// <summary>
@@ -519,7 +600,7 @@ namespace VerifiedXCore.Tests
                 for (var holder = 0; holder < 5; holder++)
                 {
                     store.DeleteAll();
-                    DbContext.DB_vBTC.DropCollection("rsrv_frost_signed_evidence_marks");
+                    SignedRequestCarry.StartedAgainForTests();
                     store.InsertBulk(records.Where(r => holder <= 2 && r["BtcTxId"].AsString == exits.Txid || holder >= 2 && r["BtcTxId"].AsString == withdrawals.Txid));
                     if ((await FrostStartup.CheckPriorSignedTransactionAsync(vault, reference, pin.Txid, pin.Inputs)).Ok) signs.Add(holder);
                 }
