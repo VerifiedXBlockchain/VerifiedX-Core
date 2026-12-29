@@ -288,6 +288,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 var putBack = history.Of != null && balance.Server is { } server && CompletedWithdrawalConfirmation.PutBackSince(server, history.PutBacks) ? server : null;
                 if (putBack != null)
                     balance = DepositBalanceAnswer.NoAnswer();
+                if (anew && balance.Answered && pass?.Looks is { } looks)
+                    looks[(depositAddress, "")] = history; // what comes after it in this pass goes by it, not by the old one
                 if (mayHaveLeft > 0M && balance.Answered && history.Used is { } used && DepositBalanceLookup.IsSteady(depositAddress, balance, used))
                     mayHaveLeft = 0M;
                 if (balance.Answered || same != null || history.Of == null || tries == MostTries)

@@ -173,8 +173,17 @@ namespace VerifiedXCore.Tests
                 for (var i = 0; i < 20; i++) Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 1.9M), await OwnerNeeds(2M, _vault));
             Assert.Equal(asked + 1, _server.Balances);
 
+            // In a pass that began with the old balance, all that looks at the vault after the check goes by the new one too.
+            using (ElectrumCheckScope.Enter(ElectrumCheckMode.BlockProposal))
+            {
+                Assert.Equal(1.9M, (await VbtcOwnerDeposit.ReadAsync(_vault, Height, Vault.ToString())).Btc);
+                _server.Balance = 290_000_000;
+                Assert.Equal(new OwnerDepositCheck(OwnerDepositStatus.Checked, 2.9M), await OwnerNeeds(2.5M, _vault));
+                Assert.Equal(2.9M, (await VbtcOwnerDeposit.ReadAsync(_vault, Height, Vault.ToString())).Btc);
+            }
+
             _server.NoBalance = true;
-            Assert.Equal(NotVerified, await OwnerNeeds(2M, _vault)); // (an old balance is no refusal when there is no new one)
+            Assert.Equal(NotVerified, await OwnerNeeds(3M, _vault)); // (an old balance is no refusal when there is no new one)
         }
 
         /// <summary>
@@ -187,10 +196,10 @@ namespace VerifiedXCore.Tests
         public async Task WhatGoesTogether_ComesOverOneConnection(bool tellsOfNewBlocks)
         {
             Completed(Withdrawal(10, 10));
-            (_server.Balance, _server.TellsOfNewBlocks, _server.DelayMs) = (90_000_000, tellsOfNewBlocks, 150);
+            (_server.Balance, _server.TellsOfNewBlocks, _server.DelayMs) = (90_000_000, tellsOfNewBlocks, 500);
             var balance = await DepositBalanceLookup.GetConfirmedBalanceAsync(Vault.ToString());
             Assert.Equal((0.9M, 1_000, 1), (balance.ConfirmedBtc, balance.Tip, _server.Connections));
-            Assert.InRange(_server.Settings.LastLatencyMs!.Value, 140, 290);
+            Assert.InRange(_server.Settings.LastLatencyMs!.Value, 490, 980);
             _server.NoHistory = true;
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             var (connections, places) = (_server.Connections, _server.Places);
@@ -198,6 +207,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             // For each of the three its confirmations, its body and its deposit's, and whether it is in a block there; and the balance anew.
             Assert.Equal((3 * 4 + 1, 3), (_server.Connections - connections, _server.Places - places));
+        }
+
+        /// <summary>Each of the two answers has the time one has: a slow server is not put aside because it is asked for both. One that gives none is given up after the time of one.</summary>
+        [Theory]
+        [InlineData(1_700, true)]
+        [InlineData(8_000, false)]
+        public async Task ASlowServer_HasItsTimeForEachAnswer(int msAnAnswer, bool answers)
+        {
+            (_server.Balance, _server.DelayMs) = (90_000_000, msAnAnswer);
+            var began = Environment.TickCount64;
+            Assert.Equal(answers ? 0.9M : null, (await DepositBalanceLookup.GetConfirmedBalanceAsync(Vault.ToString())) is { Answered: true } given ? given.ConfirmedBtc : (decimal?)null);
+            Assert.InRange(Environment.TickCount64 - began, 2_900, 5_500);
+            Assert.Equal(answers ? 0UL : 1UL, _server.Settings.FailCount);
         }
 
         /// <summary>Once that connection is lost no other is opened for the rest: it could reach another machine.</summary>

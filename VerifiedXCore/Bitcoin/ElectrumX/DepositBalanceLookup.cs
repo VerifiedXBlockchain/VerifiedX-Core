@@ -54,7 +54,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     {
         public static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(30);
 
-        /// <summary>Bound on the best server's attempt, and again on the fan-out to the others.</summary>
+        /// <summary>Bound on each answer of a server, its last block's and the balance's: twice this on the best server's attempt, and again on the fan-out to the others.</summary>
         public static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(3);
 
         /// <summary>The most addresses whose answers are remembered; past it the oldest answers are let go first. (Tests lower it.)</summary>
@@ -357,11 +357,11 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
             return ElectrumServerPool.AttemptAsync(server, async c =>
             {
-                c.OneConnection = true;
+                (c.OneConnection, c.ConnectTimeout, c.RequestTimeout) = (true, AttemptTimeout, AttemptTimeout);
                 var tip = (await c.GetTip())?.Height;
                 if (!c.LastCallAnswered) return default;
                 return ((await c.GetBalance(destination)).Confirmed / 100_000_000M, tip);
-            }, AttemptTimeout);
+            }, 2 * AttemptTimeout);
         }
     }
 }
