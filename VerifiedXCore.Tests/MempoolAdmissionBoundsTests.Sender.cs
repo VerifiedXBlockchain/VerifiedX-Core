@@ -72,12 +72,63 @@ namespace VerifiedXCore.Tests
             Assert.Contains("150", SenderWaitingLimit.Refusal(Send(2M), pool));
         }
 
-        [Fact]
-        public void SenderRoom_TheSizeIsTheSameAfterInsertionAndReopening()
+        [Theory]
+        [InlineData(false, 0)]
+        [InlineData(false, 1)]
+        [InlineData(true, 0)]
+        [InlineData(true, 1)]
+        public void SenderRoom_ExactBytesAndOneOverAcrossReopenAndExpiry(bool group, int excess)
         {
             var pool = TransactionData.GetPool();
-            var tx = Send(1M, TransactionRating.B, "[\"界\"]");
+            var next = Send(1M, TransactionRating.B, "");
+            var entering = group ? new[] { next, Send(2M, TransactionRating.B, "[\"界\"]") } : new[] { next };
+            var left = SenderWaitingLimit.MaximumBytes - entering.Sum(SenderWaitingLimit.Measure) + excess;
+            WaitingForSender(26, new string('x', 28 * 1024));
+            var pad = new Transaction
+            {
+                Hash = Guid.NewGuid().ToString("N"), FromAddress = _sender.Address, ToAddress = _receiver.Address,
+                Timestamp = TimeUtil.GetTime() - Globals.MaxTxAgeSeconds - 1, TransactionType = TransactionType.SC_TX,
+                Signature = "signature", Data = "x", Fee = 0.00001M, Nonce = 26,
+            };
+            var chars = 1 + left - pool.FindAll().Sum(SenderWaitingLimit.Measure) - SenderWaitingLimit.Measure(pad);
+            Assert.InRange(chars, 1, 30 * 1024);
+            pad.Data = new string('x', chars);
+            pool.Insert(pad);
+            Assert.Equal(left, pool.FindAll().Sum(SenderWaitingLimit.Measure));
+
+            bool Admit(out string why) => group
+                ? MempoolEvictionUtility.TryAdmitTransfersTogether(entering, pool, out why)
+                : MempoolEvictionUtility.TryAdmitAndInsert(next, pool, out why);
+
+            Assert.Equal(excess == 0, Admit(out var reason));
+            if (excess != 0) Assert.Contains("bytes", reason);
+            Assert.Equal(27 + (excess == 0 ? entering.Length : 0), pool.Count());
+            DbContext.CloseDB();
+            SenderWaitingLimit.KeepOnly(Array.Empty<string>());
+            DbContext.Initialize();
+            pool = TransactionData.GetPool();
+            Assert.Equal(excess == 0, Admit(out reason));
+            if (excess != 0) Assert.Contains("bytes", reason);
+            Assert.Equal(27 + (excess == 0 ? entering.Length : 0), pool.Count());
+            Assert.Equal(excess == 0 ? SenderWaitingLimit.MaximumBytes : left, pool.FindAll().Sum(SenderWaitingLimit.Measure));
+
+            MempoolEvictionUtility.CleanupMempool();
+            Assert.False(pool.Exists(x => x.Hash == pad.Hash));
+            Assert.True(Admit(out reason), reason);
+            Assert.Equal(26 + entering.Length, pool.Count());
+            Assert.All(entering, tx => Assert.Single(pool.Find(x => x.Hash == tx.Hash)));
+        }
+
+        [Theory]
+        [InlineData("[\"界\"]")]
+        [InlineData("")]
+        [InlineData(" ")]
+        public void SenderRoom_TheSizeIsTheSameAfterInsertionAndReopening(string data)
+        {
+            var pool = TransactionData.GetPool();
+            var tx = Send(1M, TransactionRating.B, data);
             var charge = SenderWaitingLimit.Measure(tx);
+            Assert.Equal(data, tx.Data);
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason), reason);
             Assert.Equal(charge, SenderWaitingLimit.Measure(pool.FindById(tx.Id)));
             var next = Send(2M, TransactionRating.B);
@@ -166,6 +217,56 @@ namespace VerifiedXCore.Tests
                 Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var why), why);
             }
             Assert.Equal(103, pool.Count());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SenderRoom_ARetrySeesTheLastPlaceTakenBeforeJudgingAgain(bool peer)
+        {
+            var pool = TransactionData.GetPool();
+            var tx = Send(1M);
+            var judged = 0;
+            var arrivals = 0;
+            void FillOnce()
+            {
+                Assert.Equal(1, ++arrivals);
+                WaitingForSender(149);
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Send(2M, TransactionRating.B), pool, out var why), why);
+            }
+
+            try
+            {
+                if (peer)
+                {
+                    TransactionData.BeforeReceivedComparedForTests = () => judged++;
+                    TransactionData.BeforeReceivedAdmittedForTests = FillOnce;
+                    var result = await TransactionData.AdmitReceived(tx, pool);
+                    Assert.False(result.Admitted);
+                    Assert.Contains("150", result.Why);
+                }
+                else
+                {
+                    TransactionData.BeforeSubmittedAdmittedForTests = FillOnce;
+                    var result = await TransactionData.AdmitSubmitted(tx, () =>
+                    {
+                        judged++;
+                        return Task.FromResult<string?>(null);
+                    });
+                    Assert.False(result.Added);
+                    Assert.Contains("150", result.Refused);
+                }
+            }
+            finally
+            {
+                TransactionData.BeforeReceivedComparedForTests = null;
+                TransactionData.BeforeReceivedAdmittedForTests = null;
+                TransactionData.BeforeSubmittedAdmittedForTests = null;
+            }
+            Assert.Equal(1, arrivals);
+            Assert.Equal(1, judged);
+            Assert.Equal(150, pool.Count());
+            Assert.False(pool.Exists(x => x.Hash == tx.Hash));
         }
 
         [Fact]

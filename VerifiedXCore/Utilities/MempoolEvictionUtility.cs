@@ -256,7 +256,7 @@ namespace VerifiedXCore.Utilities
         internal static string? SenderLimitRefusal(Transaction tx, LiteDB.ILiteCollection<Transaction>? pool = null) =>
             SenderWaitingLimit.Refusal(tx, pool ?? TransactionData.GetPool()) ?? KindLimitRefusal(tx);
 
-        private static string? KindLimitRefusal(Transaction tx)
+        internal static string? KindLimitRefusal(Transaction tx)
         {
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
                 && TransactionData.BridgeLocksAhead(tx) >= VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender)

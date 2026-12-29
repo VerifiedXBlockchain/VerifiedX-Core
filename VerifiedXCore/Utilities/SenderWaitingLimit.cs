@@ -34,8 +34,16 @@ namespace VerifiedXCore.Utilities
         // Only a row's size is kept. The sender's membership comes from the store on every pass,
         // including after a block, expiry, restore or restart. A new copy has its own row id.
         private static readonly ConcurrentDictionary<string, (ObjectId Id, int Bytes)> Sizes = new(StringComparer.Ordinal);
-        internal static int Measure(Transaction tx) =>
-            Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(TransactionValidatorService.AsCarriedInABlock(tx)));
+        internal static int Measure(Transaction tx)
+        {
+            // LiteDB reads empty text as null. Charge the stored form even before insertion,
+            // without changing the transaction the caller will verify or send.
+            var carried = TransactionValidatorService.AsCarriedInABlock(tx);
+            if (carried.DataLength == 0) carried.Data = null;
+            if (carried.ToAddress == "") carried.ToAddress = null!;
+            if (carried.Signature == "") carried.Signature = null!;
+            return Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(carried));
+        }
 
         internal static void Remember(Transaction tx)
         {
