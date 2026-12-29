@@ -19,7 +19,6 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/FROST/FrostServer.cs"] = 7,
             ["Bitcoin/FROST/FrostStartup.cs"] = 1,
             ["Bitcoin/FROST/Models/FrostValidatorKeyStore.cs"] = 2,
-            ["Bitcoin/Models/FrostSignedWithdrawalEvidence.cs"] = 1,
             ["Bitcoin/Models/TokenizedBitcoin.cs"] = 1,
             ["Bitcoin/Services/BaseBridgeExitWatchService.cs"] = 1,
             ["Bitcoin/Services/BaseBridgeMintSubmissionService.cs"] = 2,

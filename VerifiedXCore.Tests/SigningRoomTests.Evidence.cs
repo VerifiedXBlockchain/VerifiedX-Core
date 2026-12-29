@@ -97,5 +97,46 @@ namespace VerifiedXCore.Tests
             await ShareGiven(await Taken(StartOf(vault.Uid, vault.Script, vault.Request.Hash, vault.Pinned, Signers[0])), Signers[0]);
             Assert.NotEmpty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, vault.Request.Hash, throwIfUnreadable: true));
         }
+
+        /// <summary>
+        /// Many signings at once share the waits for their records: a disk that hangs is waited for by one thread, and once it writes again each
+        /// has its answer, all from the next wait.
+        /// </summary>
+        [Fact]
+        public async Task ManySigningsAtOnce_ShareTheWaitsForTheDisk()
+        {
+            const int signings = 24;
+            var (waits, atOnce, most) = (0, 0, 0);
+            FrostSignedWithdrawalEvidence.WaitingForTests = entered =>
+            {
+                if (!entered) { Interlocked.Decrement(ref atOnce); return; }
+                Interlocked.Increment(ref waits);
+                var now = Interlocked.Increment(ref atOnce);
+                int seen;
+                while (now > (seen = Volatile.Read(ref most)) && Interlocked.CompareExchange(ref most, now, seen) != seen) { }
+            };
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            try
+            {
+                using var written = new CountdownEvent(signings);
+                Task<bool> OnAThreadOfItsOwn(int i) => Task.Factory.StartNew(() =>
+                {
+                    written.Signal();
+                    return FrostSignedWithdrawalEvidence.Record("vault", $"payment {i}", $"tx {i}", null);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                var records = Enumerable.Range(0, signings).Select(OnAThreadOfItsOwn).ToArray();
+                Assert.True(written.Wait(TimeSpan.FromSeconds(10)));
+                await Task.Delay(1_000); // every record is written by now, and waits for the disk
+                release();
+                Assert.All(await Task.WhenAll(records), Assert.True);
+                Assert.Equal(1, most);
+                Assert.InRange(waits, 1, signings / 2);
+            }
+            finally
+            {
+                release();
+                FrostSignedWithdrawalEvidence.WaitingForTests = null;
+            }
+        }
     }
 }

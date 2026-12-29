@@ -261,6 +261,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
         internal static bool WriteFailsForTests;
 
+        /// <summary>A wait for the disk begins (true) or ends, for tests.</summary>
+        internal static Action<bool>? WaitingForTests;
+
         /// <summary>What happens on the node between the reading of the records and the writing of one, for tests.</summary>
         internal static Action? BeforeRecordForTests;
 
@@ -271,22 +274,33 @@ namespace VerifiedXCore.Bitcoin.Models
         /// </summary>
         internal static TimeSpan DiskWait = TimeSpan.FromSeconds(4);
 
-        // A wait for the disk that took longer than its signing had. While it goes on no other is started: a disk that hangs holds one thread.
-        private static Task _late = Task.CompletedTask;
+        // The waits for the disk go one after another, each on a thread of its own: a disk that hangs holds one thread, however many signings
+        // come. The newest has not started while _waitsFor names its store, so it covers every record written until then, and all of them share it.
+        private static readonly object Waits = new();
+        private static Task<bool> _wait = Task.FromResult(true);
+        private static LiteDatabase? _waitsFor;
 
         private static bool OnDiskInTime(LiteDatabase db)
         {
-            var waited = System.Diagnostics.Stopwatch.StartNew();
-            if (Task.WaitAny(new[] { _late }, DiskWait) < 0) return false;
-            var wait = Task.Factory.StartNew(() =>
+            Task<bool> wait;
+            lock (Waits)
             {
-                using var unit = DbBackgroundWork.Enter(); // it may outlast this call: the stores stay open for it
-                if (unit.Entered) db.WaitForLog();
-                return unit.Entered;
-            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            var left = DiskWait - waited.Elapsed;
-            if (Task.WaitAny(new Task[] { wait }, left > TimeSpan.Zero ? left : TimeSpan.Zero) < 0) { _late = wait; return false; }
-            return wait.GetAwaiter().GetResult(); // a writer that failed says so
+                if (!ReferenceEquals(_waitsFor, db))
+                {
+                    _waitsFor = db;
+                    _wait = _wait.ContinueWith(_ =>
+                    {
+                        lock (Waits) if (ReferenceEquals(_waitsFor, db)) _waitsFor = null;
+                        using var unit = DbBackgroundWork.Enter(); // it may outlast this call: the stores stay open for it
+                        WaitingForTests?.Invoke(true);
+                        try { if (unit.Entered) db.WaitForLog(); }
+                        finally { WaitingForTests?.Invoke(false); }
+                        return unit.Entered;
+                    }, CancellationToken.None, TaskContinuationOptions.LongRunning, TaskScheduler.Default);
+                }
+                wait = _wait;
+            }
+            return Task.WaitAny(new Task[] { wait }, DiskWait) == 0 && wait.GetAwaiter().GetResult(); // a writer that failed says so
         }
 
         /// <summary>
