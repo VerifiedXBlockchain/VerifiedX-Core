@@ -470,34 +470,21 @@ namespace VerifiedXCore.Data
             return whole;
         }
 
-        /// <summary>A waiting transaction's token-vote key (LedgerIntegrityRules.TokenVoteKey), null when it carries none.</summary>
-        internal sealed record TokenVoteKeyRead(string? Key);
-
-        /// <summary>The token-vote keys of waiting transactions, read once for each tip (TokenVoteKey reads at the tip + 1).</summary>
-        internal static readonly PerTipCache<TokenVoteKeyRead> WaitingTokenVoteKeyReads = new();
+        /// <summary>The token vote each waiting contract call casts (LedgerIntegrityRules.TokenVoteKey), none for any other call: read once while it waits.</summary>
+        internal static readonly WaitingKeys WaitingTokenVotes = new(static (tx, height) => LedgerIntegrityRules.TokenVoteKey(tx, height) is { } vote ? new[] { vote } : null);
 
         /// <summary>
-        /// The token-vote keys of <paramref name="tx"/>'s sender's other waiting transactions, read at
-        /// <paramref name="height"/> (admission: the tip + 1). Only the kinds a vote is sent as are read
-        /// (LedgerIntegrityRules.TokenVoteKey reads no other), each one's Data once for each tip.
+        /// The token-vote keys of <paramref name="tx"/>'s sender's other waiting transactions, read as the next block reads them.
+        /// Only the kinds a vote is sent as are read (LedgerIntegrityRules.TokenVoteKey reads no other).
         /// </summary>
-        internal static HashSet<string> WaitingTokenVoteKeys(Transaction tx, long height)
+        internal static HashSet<string> WaitingTokenVoteKeys(Transaction tx)
         {
             var keys = new HashSet<string>(StringComparer.Ordinal);
             var pool = GetPool();
             if (pool == null) return keys;
             foreach (var row in WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
                          .Where(w => LedgerIntegrityRules.ContractFunctionTypes.Contains(w.TransactionType)))
-            {
-                var read = WaitingTokenVoteKeyReads.Get(row.Hash, out var readAt);
-                if (read == null)
-                {
-                    if (pool.FindById(row.Id) is not { } whole) continue;
-                    read = new TokenVoteKeyRead(LedgerIntegrityRules.TokenVoteKey(whole, height));
-                    WaitingTokenVoteKeyReads.Put(row.Hash, read, readAt);
-                }
-                if (read.Key != null) keys.Add(read.Key);
-            }
+                keys.UnionWith(WaitingTokenVotes.Of(row, pool));
             return keys;
         }
 
@@ -1297,6 +1284,14 @@ namespace VerifiedXCore.Data
                             {
                                 reject = true;
                                 LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {namesLockNotDrawn}", "TransactionData.ProcessTxPool()");
+                            }
+
+                            // Nor the cancellation of a withdrawal this validator signed a Bitcoin payment for that may still confirm: refunded
+                            // for it, the withdrawal would be paid as well. Another validator's block that carries it stays valid.
+                            if (!reject && VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
+                            {
+                                reject = true;
+                                LogUtility.Log($"[ProcessTxPool] Evicting {tx.Hash}: {signedFor}", "TransactionData.ProcessTxPool()");
                             }
 
                             // ===== EXIT_TO_BTC STALE/DUPLICATE EVICTION =====
@@ -2299,14 +2294,19 @@ namespace VerifiedXCore.Data
             try
             {
                 var txDb = Transaction.GetAll();
-                var rows = txDb.Query().Where(x => x.Hash == hash).ToList();
-                foreach (var row in rows)
+                foreach (var row in Rows())
                 {
                     row.TransactionStatus = status;
                     await txDb.UpdateSafeAsync(row);
                 }
             }
             catch { }
+
+            List<Transaction> Rows()
+            {
+                using var own = NodeStateFaultException.ReadingOwnRecord();
+                return Transaction.GetAll().Query().Where(x => x.Hash == hash).ToList();
+            }
         }
 
         public static IEnumerable<Transaction> GetTxByBlock(long height)

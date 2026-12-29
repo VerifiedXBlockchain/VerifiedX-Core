@@ -255,8 +255,7 @@ namespace VerifiedXCore.Utilities
                 // Check if parent exists in the main chain
                 if (Globals.LastBlock.Height >= expectedPrevHeight)
                 {
-                    var parentBlock = BlockchainData.GetBlockByHeight(expectedPrevHeight);
-                    if (parentBlock != null && parentBlock.Hash == block.PrevHash)
+                    if (BlockchainData.StoredBlockHashAt(expectedPrevHeight) is { } parentHash && parentHash == block.PrevHash)
                     {
                         return true;
                     }

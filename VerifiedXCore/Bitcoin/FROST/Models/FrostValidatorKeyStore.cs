@@ -181,9 +181,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// <summary>
         /// Save or update a validator's key package for a specific contract.
         /// SECURITY: an existing record with a DIFFERENT group public key is never overwritten —
-        /// that would discard the real vault key and lock the collateral forever. Only an
-        /// idempotent re-save of the SAME group key (metadata refresh, backup restore) updates.
-        /// Returns false when the save was refused.
+        /// that would discard the real vault key and lock the collateral forever. Nor is a share by
+        /// ANOTHER share of the same key, unless it was checked to be this validator's
+        /// (<paramref name="isTheHoldersShare"/>): the group key alone does not say whose share it is, or
+        /// that it is one. Returns false when the save was refused.
         /// </summary>
         /// <summary>
         /// Taken around the look-up and the write: two ceremonies finishing at once for one contract could otherwise both
@@ -192,12 +193,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         private static readonly object SaveGate = new();
 
-        public static bool SaveKeyPackage(FrostValidatorKeyStore keyStore)
+        public static bool SaveKeyPackage(FrostValidatorKeyStore keyStore, bool isTheHoldersShare = false)
         {
-            lock (SaveGate) return SaveKeyPackageUnderGate(keyStore);
+            lock (SaveGate) return SaveKeyPackageUnderGate(keyStore, isTheHoldersShare);
         }
 
-        private static bool SaveKeyPackageUnderGate(FrostValidatorKeyStore keyStore)
+        private static bool SaveKeyPackageUnderGate(FrostValidatorKeyStore keyStore, bool isTheHoldersShare)
         {
             try
             {
@@ -212,7 +213,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 }
                 else
                 {
-                    if (!CanReplace(existing, keyStore, out var refuseReason))
+                    // A record can spell the group key its own way; a checked share takes the place of one of the same key however it is spelled.
+                    var ofTheSameKey = isTheHoldersShare && FrostKeyShareBinding.NormalizeKey(existing.GroupPublicKey) == FrostKeyShareBinding.NormalizeKey(keyStore.GroupPublicKey);
+                    if (!CanReplace(existing, keyStore, out var refuseReason, isTheHoldersShare: isTheHoldersShare) && !ofTheSameKey)
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to overwrite key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}: {refuseReason}",
                             "FrostValidatorKeyStore.SaveKeyPackage");
@@ -226,26 +229,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     "FrostValidatorKeyStore.SaveKeyPackage");
 
                 // After successful save, broadcast encrypted backup to peers
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        var validators = UnlistedSeats.WithListed();
-                        if (validators != null && validators.Count > 0)
-                        {
-                            await FrostKeyBackupService.BroadcastBackupToValidators(
-                                keyStore.ValidatorAddress,
-                                keyStore.SmartContractUID,
-                                keyStore,
-                                validators);
-                        }
-                    }
-                    catch (Exception backupEx)
-                    {
-                        ErrorLogUtility.LogError($"Backup broadcast failed: {backupEx.Message}",
-                            "FrostValidatorKeyStore.SaveKeyPackage");
-                    }
-                });
+                _ = FrostKeyBackupService.BackupAfterSaveAsync(keyStore, UnlistedSeats.WithListed);
 
                 return true;
             }
@@ -263,8 +247,10 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// it is replaced only by the same key material, or by a share checked against the vault's group key on chain
         /// (<paramref name="incomingIsTheVaultsKey"/>: the binding and an operator's bind). Before, any record replaced it
         /// (#274, C-186).
+        /// With the same group key, another share replaces it only when it was checked to be this validator's share of
+        /// that key (<paramref name="isTheHoldersShare"/>: <see cref="FrostShareCheck"/>).
         /// </summary>
-        public static bool CanReplace(FrostValidatorKeyStore existing, FrostValidatorKeyStore incoming, out string reason, bool incomingIsTheVaultsKey = false)
+        public static bool CanReplace(FrostValidatorKeyStore existing, FrostValidatorKeyStore incoming, out string reason, bool incomingIsTheVaultsKey = false, bool isTheHoldersShare = false)
         {
             reason = "";
             if (existing == null) return true;
@@ -281,6 +267,12 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 && !string.Equals(existing.KeyPackage, incoming?.KeyPackage, StringComparison.Ordinal))
             {
                 reason = "the existing record holds key material with no group key recorded; only the same key material, or a share bound against the vault's key on chain, replaces it";
+                return false;
+            }
+            if (hasKey && !string.IsNullOrEmpty(existingGroup) && !isTheHoldersShare
+                && !string.Equals(existing.KeyPackage, incoming?.KeyPackage, StringComparison.Ordinal))
+            {
+                reason = "the existing record holds another share of the same key; only a share checked against that key replaces it";
                 return false;
             }
             return true;
@@ -355,7 +347,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     // Never relabel onto a contract that already has a record with a DIFFERENT group key.
                     var opened = Opened(record.Copy())!; // compared and backed up by its share; written back as stored
                     var collision = Opened(FiledUnder(newSmartContractUID).Where(x => x.ValidatorAddress == record.ValidatorAddress && x.Id != record.Id).FirstOrDefault());
-                    if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey))
+                    // (Another share of the same key may join it: this writes over no record, both stay.)
+                    if (collision != null && !CanReplace(collision, opened, out var why, boundToTheVaultsKey, isTheHoldersShare: true))
                     {
                         ErrorLogUtility.LogError($"[FROST KeyStore] REFUSED to relabel record {recordId} onto {newSmartContractUID}: {why}", "FrostValidatorKeyStore.UpdateSmartContractUID");
                         return false;
@@ -369,26 +362,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 
                     // After SCUID correction, re-broadcast backup under the new SCUID
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            var validators = UnlistedSeats.WithListed();
-                            if (validators != null && validators.Count > 0)
-                            {
-                                await FrostKeyBackupService.BroadcastBackupToValidators(
-                                    record.ValidatorAddress,
-                                    newSmartContractUID,
-                                    opened,
-                                    validators);
-                            }
-                        }
-                        catch (Exception backupEx)
-                        {
-                            ErrorLogUtility.LogError($"Backup re-broadcast after SCUID update failed: {backupEx.Message}",
-                                "FrostValidatorKeyStore.UpdateSmartContractUID");
-                        }
-                    });
+                    _ = FrostKeyBackupService.BackupAfterSaveAsync(opened, UnlistedSeats.WithListed, relabeled: true);
                     return true;
                 }
                 return false;

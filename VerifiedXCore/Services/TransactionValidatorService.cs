@@ -544,6 +544,11 @@ namespace VerifiedXCore.Services
             if (frozenError != null)
                 return (false, frozenError);
 
+            // Nor from a reserve while its recovery goes on from block to block, and no contract is handed to it.
+            var recoveringError = LedgerIntegrityRules.ReserveBeingRecovered(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
+            if (recoveringError != null)
+                return (false, recoveringError);
+
             // Fund-loss audit item 10: a reserve cannot send or burn fungible tokens. FTKN_TX is whitelisted for
             // reserves and gets a Pending row, but the token apply moves the balance at once and neither CallBack()
             // nor Recover() restores token accounts - no 24h window, no recovery. Refused from the height.
@@ -1490,7 +1495,7 @@ namespace VerifiedXCore.Services
                                             if (blockHeight == null && !blockDownloads && !blockVerify
                                                 && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.VoteTopicRulesHeight
                                                 && LedgerIntegrityRules.TokenVoteKey(txRequest, dataReaderHeight) is { } voteKey
-                                                && TransactionData.WaitingTokenVoteKeys(txRequest, dataReaderHeight).Contains(voteKey))
+                                                && TransactionData.WaitingTokenVoteKeys(txRequest).Contains(voteKey))
                                                 return (txResult, $"{LedgerIntegrityRules.TokenVotedTwiceInBlock}: this holder's vote on this topic is already pending.");
 
                                             break;
@@ -3129,6 +3134,10 @@ namespace VerifiedXCore.Services
                                         var treiRec = DecShop.GetDecShopStateTreiLeaf(decshop.UniqueId);
                                         if (treiRec != null)
                                         {
+                                            // First: nothing more is read for an update that is not the owner's.
+                                            if (treiRec.OwnerAddress != txRequest.FromAddress)
+                                                return (txResult, "You must be the valid owner of this shop.");
+
                                             //86400 seconds in a day
                                             var currentTime = TimeUtil.GetTime();
                                             var lastUpdateTime = currentTime - treiRec.UpdateTimestamp;
@@ -3137,9 +3146,8 @@ namespace VerifiedXCore.Services
                                             // number on every node), and in a block "now" is the block's timestamp.
                                             if ((blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)) >= Globals.PathAuditRulesHeight)
                                             {
-                                                var lastUpdateBlock = BlockchainData.GetBlockByHeight(treiRec.LatestBlockHeight);
-                                                if (lastUpdateBlock != null)
-                                                    lastUpdateTime = LedgerIntegrityRules.NowForWaitRules(blockTime) - lastUpdateBlock.Timestamp;
+                                                if (BlockchainData.StoredBlockTimeAt(treiRec.LatestBlockHeight) is { } lastUpdateBlockTime)
+                                                    lastUpdateTime = LedgerIntegrityRules.NowForWaitRules(blockTime) - lastUpdateBlockTime;
                                             }
 
                                             if (lastUpdateTime < 43200)
@@ -3153,9 +3161,6 @@ namespace VerifiedXCore.Services
                                                 if (!urlValid)
                                                     return (txResult, "The URL in this TX has already been used. URLs must be unique.");
                                             }
-
-                                            if (treiRec.OwnerAddress != txRequest.FromAddress)
-                                                return (txResult, "You must be the valid owner of this shop.");
                                         }
                                         else
                                         {

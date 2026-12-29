@@ -149,16 +149,17 @@ namespace VerifiedXCore.BrowserWalletServices
                 {
                     var (w, says) = found;
                     var pinned = w.State == Bitcoin.Attestation.VaultWithdrawalState.Pinned;
+                    var held = w.State == Bitcoin.Attestation.VaultWithdrawalState.Held;
                     return (object)new
                     {
                         requestHash = w.RequestHash,
                         requester = w.Requester,
-                        state = !pinned ? "waiting for coins" : says.NewestIsRelease ? "being given up, awaiting Bitcoin" : "awaiting Bitcoin",
+                        state = held ? "waiting for its payment to be confirmed" : !pinned ? "waiting for coins" : says.NewestIsRelease ? "being given up, awaiting Bitcoin" : "awaiting Bitcoin",
                         amount = w.AmountSats / Bitcoin.Attestation.BtcAttestBalance.SatsPerBtc,
                         feeRate = says.Pays ?? w.FeeRate,
-                        bitcoinTxid = says.NewestTxid,
+                        bitcoinTxid = held ? null : says.NewestTxid,
                         waitingFor = pinned ? null : w.WaitingReason,
-                        canCancel = !pinned,
+                        canCancel = !pinned && !held,
                         canRaiseFee = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForPayment(says) && !says.LiveRelease,
                         canRelease = pinned && Bitcoin.Attestation.BtcWithdrawals.HasRoomForRelease(says),
                         releasing = pinned && says.LiveRelease,

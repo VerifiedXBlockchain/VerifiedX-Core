@@ -41,6 +41,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>Tip age at which rung 0 opens: every existing self-heal runs first.</summary>
         public const long ElectSeconds = 300;
+        /// <summary>
+        /// How long the chain may stand still before what the committee says and shows no longer keeps an election closed (rules 2 and 3).
+        /// Three of its members can show certificates of as many blocks as they like and give nobody one, or answer that they are casting
+        /// and make none; only a block ends a stall. By then a validator that is merely behind has had five minutes more than an election
+        /// needs to take the block shown, and one that announced its maintenance is covered by the hold (rule 4).
+        /// </summary>
+        public const long CommitteeWordSeconds = 2 * ElectSeconds;
         /// <summary>A further rung opens every this many seconds.</summary>
         public const long RungSeconds = 60;
         /// <summary>A validator that saw a ratified rung signs no other for this long.</summary>
@@ -62,12 +69,33 @@ namespace VerifiedXCore.Services
         /// How long this node's chain has stood still: from the tip's timestamp, or from when this node committed it if that
         /// is later. A validator crafts its next block once, right after the tip, so the block that ends a stall is dated
         /// before it, and by its timestamp alone the first block of an elected committee would already look stalled.
+        /// Another block at a height this node was at before is no progress (<see cref="NoteReached"/>): a committee that certified two
+        /// would otherwise put the election off for good by moving the validators from one to the other.
         /// </summary>
         public static long StallSeconds()
         {
             var tip = Globals.LastBlock;
             if (tip == null || tip.Height < 0) return long.MaxValue;
-            return Math.Max(0, TimeUtil.GetTime() - Math.Max(tip.Timestamp, Globals.LastBlockAddedTimestamp));
+            var since = Math.Max(tip.Timestamp, Globals.LastBlockAddedTimestamp);
+            if (_reached is { } r && tip.Height <= r.Height)
+                since = Math.Min(since, tip.Hash == r.Hash ? Math.Max(tip.Timestamp, r.At) : r.At);
+            return Math.Max(0, TimeUtil.GetTime() - since);
+        }
+
+        /// <summary>The highest block this node took since it started, and when: where the stall is counted from.</summary>
+        private sealed record Reached(long Height, string Hash, long At);
+        private static volatile Reached? _reached;
+        /// <summary>The elections whose first block counted as progress. Each needs two thirds of the electors, so there are few.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _electionsBegun = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A block was stored as the tip (BlockchainData.AddBlock). It is progress when it is higher than any before it, and when it
+        /// carries an emergency election for the first time: the elected committee's blocks take the place of others at their heights.
+        /// </summary>
+        internal static void NoteReached(Block block, long at)
+        {
+            var elected = block.MembershipRecord is { ChangeType: EmergencyElectionChangeType } r && _electionsBegun.TryAdd(r.RecordHash ?? "", 1);
+            if (elected || _reached is not { } before || block.Height > before.Height) _reached = new Reached(block.Height, block.Hash ?? "", at);
         }
 
         /// <summary>
@@ -252,9 +280,25 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The one candidate that asks the electors for their signatures on later rung <paramref name="rung"/> of scheme 2, null for rung 0. A later rung can be any of
+        /// many records, by whom it replaces, and an elector signs one of them only: whoever asks first with a list of its own has that signature, and nobody else gets it.
+        /// So nobody but this one is answered (VreeService.SignRung). One that does not collect, or asks for a rung of no use, costs its own rung: the next has
+        /// another one a minute later. The candidates below the first five in turn, and for every third rung one of the first five, as those are often the ones that are down.
+        /// Where fewer than three are below them, all in turn from there: those few may be down as well, and would have two rungs of three.
+        /// </summary>
+        public static string? CollectorOf(IReadOnlyList<string> ranked, int rung)
+        {
+            if (rung <= 0 || ranked.Count == 0) return null;
+            var below = ranked.Count - RungSize;
+            if (below < 3) return ranked[(RungSize - 1 + rung % ranked.Count) % ranked.Count];
+            return rung % 3 == 0 ? ranked[(rung / 3 - 1) % RungSize] : ranked[RungSize + (rung - rung / 3 - 1) % below];
+        }
+
+        /// <summary>
         /// The candidates a probe found down at the tip: no answer, an answer at another height, or one silenced past the tip
         /// (it would sit seated and sign nothing, as a restarted node under its floor does). A member of a rung of this
-        /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>).
+        /// election already in force must also be casting there, as the committee must (<see cref="CommitteeUnreachable"/>); its word
+        /// counts for a limited time (<see cref="NeverBegan"/>).
         /// A candidate whose address was not probed is not found down.
         /// </summary>
         public static HashSet<string> DownAmong(IEnumerable<(string Address, string Ip, bool Seated)> candidates, IEnumerable<NetworkStallSurvey.Reply> replies, long tipHeight)
@@ -277,6 +321,12 @@ namespace VerifiedXCore.Services
 
         /// <summary>A block from block storage. Test seam.</summary>
         internal static Func<long, Block?> BlockAt = BlockchainData.GetBlockByHeight;
+
+        /// <summary>A stored block's hash alone, where nothing else of the block is used. Test seam.</summary>
+        internal static Func<long, string?> HashAt = BlockchainData.StoredBlockHashAt;
+
+        /// <summary>A stored block's time alone, where nothing else of the block is used. Test seam.</summary>
+        internal static Func<long, long?> TimeAt = BlockchainData.StoredBlockTimeAt;
 
         /// <summary>
         /// Whether an address is no elector of an epoch whose bond height is <paramref name="bondHeight"/> because it was
@@ -423,6 +473,11 @@ namespace VerifiedXCore.Services
             _carriedVerdicts.Clear();
             _ratifiedSeen.Clear();
             _ratifiedNoted.Clear();
+            _reached = null;
+            _electionsBegun.Clear();
+            _toPassOn.Clear();
+            _resetTaken = null;
+            _firstRungSigned = null;
         }
 
         private static ElectionEpoch? BuildEpoch(string changeType, string epochHash, string? seed, long anchor, long bondHeight, HashSet<string> excluded)
@@ -845,6 +900,9 @@ namespace VerifiedXCore.Services
 
             /// <summary>Whether rung <paramref name="rung"/> of this election is under scheme 2.</summary>
             public bool ReplacesUnreachable(int rung) => VreeElection.ReplacesUnreachable(EffectiveFor(Math.Max(rung, 0)));
+
+            /// <summary>The one that collects rung <paramref name="rung"/> (<see cref="VreeElection.CollectorOf"/>), or null where the rung is one record only, the same for whoever asks.</summary>
+            public string? CollectorOf(int rung) => ReplacesUnreachable(rung) ? VreeElection.CollectorOf(Epoch.Ranked, rung) : null;
         }
 
         /// <summary>The rung open at a tip age. A rotation's rung 0 is open from the lapse; its later rungs start on the stall clock, one up.</summary>
@@ -942,9 +1000,11 @@ namespace VerifiedXCore.Services
                 return $"rule 1: {closed}";
             if (!facts.SurveyFresh)
                 return "rule 8: survey of the network is not fresh yet";
-            if (facts.VerifiedEvidenceAgainstTip)
+            // Rules 2 and 3 take the committee's word, so they count for a limited time.
+            var word = view.TipAgeSeconds < CommitteeWordSeconds;
+            if (word && facts.VerifiedEvidenceAgainstTip)
                 return "rule 2: a certified block above or beside this tip was verified";
-            if (!view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
+            if (word && !view.IsRotation && !facts.CommitteeUnreachable && !view.GoverningLapsed && !facts.FinalityCensored && !facts.TermEnded)
                 return "rule 3: the committee is reachable";
             if (facts.HoldActive)
                 return "rule 4: a maintenance hold is active";
@@ -989,7 +1049,7 @@ namespace VerifiedXCore.Services
         /// before its effective height (the tip, when the chain stopped first). Of the holds issued at a stalled tip only
         /// the first counts, and each is capped at <see cref="MaxHoldSeconds"/>, so a live committee cannot chain them past that.
         /// </summary>
-        public static bool HoldActive(IEnumerable<CasterMembershipRecord> records, long tipHeight, long tipTimestamp, long nowUnix, Func<long, Block?> blockAt)
+        public static bool HoldActive(IEnumerable<CasterMembershipRecord> records, long tipHeight, long tipTimestamp, long nowUnix, Func<long, long?> timeAt)
         {
             var holds = records.Where(IsHoldRecord).OrderBy(r => r.RecordSeq).ToList();
             var firstAtTip = holds.FirstOrDefault(h => h.EffectiveFromHeight - 1 >= tipHeight);
@@ -998,7 +1058,7 @@ namespace VerifiedXCore.Services
                 var anchor = hold.EffectiveFromHeight - 1;
                 if (anchor >= tipHeight && !ReferenceEquals(hold, firstAtTip))
                     continue;
-                var anchorTime = anchor >= tipHeight ? tipTimestamp : blockAt(anchor)?.Timestamp;
+                var anchorTime = anchor >= tipHeight ? tipTimestamp : timeAt(anchor);
                 if (anchorTime != null && nowUnix - anchorTime < Math.Min(hold.HoldSeconds, MaxHoldSeconds))
                     return true;
             }
@@ -1059,6 +1119,11 @@ namespace VerifiedXCore.Services
             for (var hops = 0; r != null && IsHoldRecord(r) && hops < 64; hops++) r = bySeq(r.RecordSeq - 1);
             return r;
         }
+
+        /// <summary>The record this node holds of the election <paramref name="epochHash"/>, under what its committee signed over it; null when none was ratified here.</summary>
+        internal static CasterMembershipRecord? RatifiedIn(string epochHash) =>
+            CasterMembershipStore.HeldElection() is { } record && IsElectionRecord(record)
+            && ConsensusMessageFormatter.NormalizeHash(record.EpochHash) == ConsensusMessageFormatter.NormalizeHash(epochHash) ? record : null;
 
         /// <summary>
         /// Whether <paramref name="head"/> has not taken over yet and members must not act on it: a rotation replaces the
@@ -1132,7 +1197,8 @@ namespace VerifiedXCore.Services
             }
             // Node-local, and never changes the answer: the electors' signatures this check verified, an elector's two texts
             // for one rung making evidence. The watcher verifies nothing itself, so a junk record costs no more than before.
-            EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
+            using (NodeStateFaultException.ReadingOwnRecord())
+                EvidenceWatcher.SawElectionRecord(epoch, c, payload, verified);
             return refusal ?? (verified.Count >= need ? null : $"signatures {verified.Count}/{need} from the electorate");
         }
 
@@ -1346,11 +1412,11 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
             if (tip == null || tip.Height < 0 || !Active(effective)) return null;
-            var refusal = StandRefusal(r, tip, out openRung, out var carrier, out var fromBlockTimesAlone);
+            var refusal = StandRefusal(r, tip, out openRung, out var fromBlockTimesAlone);
             // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
             if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
-            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (effective <= tip.Height && BlockchainData.StoredElectionHashAt(effective) is { } carried && string.Equals(carried, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
             if (fromBlockTimesAlone) { undecided = true; return null; }
             return refusal;
         }
@@ -1358,14 +1424,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
         /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
-        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
-        /// this node's block at the effective height, when it holds one at or below the tip; <paramref name="fromBlockTimesAlone"/>
+        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="fromBlockTimesAlone"/>
         /// when the refusal reads a stall of blocks this node holds from their times only, with no arrival time of its own.
         /// </summary>
-        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier, out bool fromBlockTimesAlone)
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out bool fromBlockTimesAlone)
         {
             openRung = -1;
-            carrier = null;
             fromBlockTimesAlone = false;
             var effective = r.EffectiveFromHeight;
             var rotation = r.ChangeType == ScheduledRotationChangeType;
@@ -1381,26 +1445,26 @@ namespace VerifiedXCore.Services
                 openRung = openNow + 1;
                 return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
             }
-            carrier = BlockAt(effective);
-            var stalled = BlockAt(effective - 1);
+            var carrierTime = TimeAt(effective);
+            var stalledTime = TimeAt(effective - 1);
             // Whether this node took E - 1 on time: within the most a producer may stamp ahead of the clock of E - 1's own time.
-            var tookStallOnTime = stalled != null && ArrivalAt(effective - 1) is { } tookE1 && tookE1 - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds;
-            long? arrived = carrier == null ? null
-                : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
-                    ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
+            var tookStallOnTime = stalledTime != null && ArrivalAt(effective - 1) is { } tookE1 && tookE1 - stalledTime <= BlockValidatorService.FutureBlockAllowanceSeconds;
+            long? arrived = carrierTime == null ? null
+                : effective < tip.Height ? (TimeAt(effective + 1) is { } next
+                    ? Math.Max(next, effective + 1 < tip.Height ? TimeAt(effective + 2) ?? next : next) : null)
                 // For E at the tip, when this node took it stands in for the blocks after it, only if it took E - 1 on time: one
                 // that took E - 1 late (catching up, or after a restart) would read its own lag as the stall.
-                : tookStallOnTime && ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;
+                : tookStallOnTime && ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrierTime.Value, tookTip) : carrierTime;
             // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came. Only
             // when it took E - 1 on time, within the most a producer may stamp ahead of the clock of E - 1's own time: one that
             // took it later was catching up (whatever it counted itself as), and its times say nothing of the stall. Then the
             // reading is the blocks' alone, so undecided. Stamping E - 1 early only makes it look taken late; E's own arrival is
             // not gated, so a stall the producers after it stamp short is still read from when this node took E.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
-                && (stalled == null || tookStall - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds)
+                && (stalledTime == null || tookStall - stalledTime <= BlockValidatorService.FutureBlockAllowanceSeconds)
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
-            if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
-            stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
+            if ((stalledTime == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
+            stood = Math.Max(stalledTime != null && arrived != null ? arrived.Value - stalledTime.Value : 0, seen ?? 0);
             fromBlockTimesAlone = seen == null;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
@@ -1463,6 +1527,7 @@ namespace VerifiedXCore.Services
         /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
         internal static long? ArrivalAt(long height)
         {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
             try { return Arrivals()?.FindById(height)?.At; }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
         }
@@ -1535,8 +1600,8 @@ namespace VerifiedXCore.Services
 
         private static CarriedVerdict JudgeCarriedUncached(Block block, CasterMembershipRecord r, CasterMembershipRecord prev, Func<long, CasterMembershipRecord?> bySeq)
         {
-            var parent = BlockAt(block.Height - 1);
-            if (parent == null || parent.Hash != block.PrevHash) return CarriedVerdict.CannotJudge;
+            var parentHash = HashAt(block.Height - 1);
+            if (parentHash == null || parentHash != block.PrevHash) return CarriedVerdict.CannotJudge;
             if (!string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return CarriedVerdict.Invalid;
             // From the burn height a carried record, as any other, seats no address slashed below this block, and a signer so
             // slashed counts for nothing (ContentRefusal, ValidateBootstrapReset). The electorate and its ranking stay as the
@@ -1579,8 +1644,8 @@ namespace VerifiedXCore.Services
             if (!Active(r.EffectiveFromHeight)) return "elections are not active at its height";
             var carrier = BlockAt(r.EffectiveFromHeight);
             if (carrier == null) return $"this chain has no block at {r.EffectiveFromHeight}";
-            var parent = BlockAt(r.EffectiveFromHeight - 1);
-            if (parent == null || parent.Hash != carrier.PrevHash) return "this chain's block before it is not here";
+            var parentHash = HashAt(r.EffectiveFromHeight - 1);
+            if (parentHash == null || parentHash != carrier.PrevHash) return "this chain's block before it is not here";
             if (!string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase)) return "prevRecordHash mismatch";
             ElectionEpoch? epoch;
             if (r.ChangeType == EmergencyElectionChangeType)
@@ -1680,13 +1745,97 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether a seed reset of the same predecessor may take the place of this record: a sibling, so the rung that never
         /// started leaves the record chain altogether. On top of it the reset would strand every node that does not hold
-        /// that one rung, and no block would ever carry it. The election outranks the reset until the time has passed.
+        /// that one rung, and no block would ever carry it. The election outranks the reset until the time has passed, and after that while it has its own time to begin
+        /// (<see cref="HasItsTime"/>): the seeds propose their reset every few minutes, and anyone can announce one they signed.
         /// </summary>
         public static bool ResetMayReplace(CasterMembershipRecord head, CasterMembershipRecord reset, long tipHeight, long tipAgeSeconds) =>
             ElectionNotStarted(head, tipHeight) && reset.ChangeType == CasterMembershipStore.BootstrapResetChangeType
             && reset.RecordSeq == head.RecordSeq && reset.EffectiveFromHeight == tipHeight + 1
             && string.Equals(reset.PrevRecordHash, head.PrevRecordHash, StringComparison.OrdinalIgnoreCase)
-            && tipAgeSeconds >= ResetAfterElectionSeconds;
+            && tipAgeSeconds >= ResetAfterElectionSeconds && !HasItsTime(head);
+
+        /// <summary>
+        /// How long an election keeps the seeds' reset out past <see cref="ResetAfterElectionSeconds"/>, and the reset an election that was made before it. Those who are there
+        /// begin within seconds of hearing of it. An election that never begins gets ten minutes from the electors (<see cref="CommitteeWordSeconds"/>), so the seeds have the rest of them.
+        /// </summary>
+        internal const long BeginSeconds = 300;
+
+        /// <summary>A later rung is collected in the two minutes after it opens (VreeService.RungsToCollect), and signed from the minute before it.</summary>
+        private const int RungsOpen = 3;
+
+        /// <summary>The first rung this node signed, and when it did, if it had neither signed it nor seen it ratified before.</summary>
+        private sealed record FirstRungSigned(string RecordHash, long At);
+        private static volatile FirstRungSigned? _firstRungSigned;
+        internal static void NoteFirstRungSigned(CasterMembershipRecord record) => _firstRungSigned = new FirstRungSigned(ConsensusMessageFormatter.NormalizeHash(record.RecordHash), TimeUtil.GetTime());
+
+        /// <summary>
+        /// When this rung opened by the tip's own time: nobody signs it a minute before that (rule 6), whoever shows it when. Rung 0 is collected late too, so its number does not say
+        /// when it was made: it counts from when this node signed it, and as made long ago if it did not or no longer knows.
+        /// </summary>
+        private static long OpenedAt(CasterMembershipRecord election) =>
+            election.Rung <= 0 ? _firstRungSigned is { } signed && signed.RecordHash == ConsensusMessageFormatter.NormalizeHash(election.RecordHash) ? signed.At : 0
+            : (Globals.LastBlock?.Timestamp ?? 0) + ElectSeconds + RungSeconds * (election.Rung - (election.ChangeType == ScheduledRotationChangeType ? 1L : 0L));
+
+        /// <summary>
+        /// Whether this election has its time to begin still: from when its rung opened, or from when this node saw it first if that was later (<see cref="CountsFromSeen"/>).
+        /// </summary>
+        private static bool HasItsTime(CasterMembershipRecord election)
+        {
+            var from = OpenedAt(election);
+            if (_ratifiedNoted.TryGetValue(ConsensusMessageFormatter.NormalizeHash(election.RecordHash), out var seen) && CountsFromSeen(election, seen.At)) from = Math.Max(from, seen.At);
+            return TimeUtil.GetTime() - from < BeginSeconds;
+        }
+
+        /// <summary>
+        /// Whether an election seen first at this time may have been made then. Its members take it so whatever its rung: a collector that restarted since the chain stopped is some rungs
+        /// behind, and they are to begin. Any other elector does unless nobody collected the rung any more by its own clock. A node that is no elector, as a seed may be, goes by the tip's
+        /// time as well, which a restart does not change: it could be shown one after the other of those that never began.
+        /// </summary>
+        private static bool CountsFromSeen(CasterMembershipRecord election, long seenAt)
+        {
+            var (self, rotation) = (Globals.ValidatorAddress ?? "", election.ChangeType == ScheduledRotationChangeType);
+            return election.Casters.Any(c => c.Address == self)
+                || (CollectedStill(election.Rung, rotation, seenAt, StallSeconds())
+                    && (CollectedStill(election.Rung, rotation, seenAt, TipTimestampAgeSeconds()) || VreeService.CurrentView()?.Epoch.Electors.ContainsKey(self) == true));
+        }
+
+        /// <summary>Whether somebody may still have collected this rung at that time, on a chain that has stood for <paramref name="stood"/> seconds by now.</summary>
+        private static bool CollectedStill(int rung, bool rotation, long at, long stood) => rung <= 0 || rung + RungsOpen > ClockRungAt(stood - (TimeUtil.GetTime() - at), rotation);
+
+        /// <summary>
+        /// When this node took the seeds' reset of a stall: the first time and the last. The time before <see cref="ResetAfterElectionSeconds"/> does not count, as any election
+        /// outranks it then. <paramref name="Holds"/>: it was taken after that, and the electors leave the seeds the time after the first to produce (<see cref="WithinRatifiedHold"/>).
+        /// </summary>
+        private sealed record ResetTaken(string RecordHash, long First, long Last, bool Holds);
+        private static volatile ResetTaken? _resetTaken;
+        private static ResetTaken? TakenAt(CasterMembershipRecord reset) => _resetTaken is { } taken && taken.RecordHash == ConsensusMessageFormatter.NormalizeHash(reset.RecordHash) ? taken : null;
+
+        /// <summary>This node put a record in. If it is the seeds' reset it has its time from now (<see cref="MayTakeResetsPlace"/>).</summary>
+        internal static void NoteTaken(CasterMembershipRecord record, long tipAgeSeconds)
+        {
+            if (record.ChangeType != CasterMembershipStore.BootstrapResetChangeType) return;
+            var hash = ConsensusMessageFormatter.NormalizeHash(record.RecordHash);
+            var from = TimeUtil.GetTime() + Math.Max(0, ResetAfterElectionSeconds - tipAgeSeconds);
+            var before = TakenAt(record);
+            _resetTaken = new ResetTaken(hash, before?.First ?? from, from, before?.Holds == true || tipAgeSeconds >= ResetAfterElectionSeconds);
+        }
+
+        /// <summary>
+        /// Whether an election takes the place of the seeds' reset of the same stall that this node holds. Until <see cref="ResetAfterElectionSeconds"/> it outranks it. After that
+        /// the reset is there because the elections so far led to nothing, and whoever holds one of those can announce it again at any time: it must not undo the reset.
+        /// An election takes the place that has its time to begin still (<see cref="HasItsTime"/>) and can (<see cref="CanBegin"/>). For five minutes from the first time this node
+        /// took the reset it must have been made since, too, and its rung says when that was: it was still collected when the reset came. Not for longer, however often the reset
+        /// is taken again: its seeds may not answer either. Any other election takes it once the reset had five minutes since it was taken last: with five electors there
+        /// is no other. A reset held from before a restart counts from the first time an election asks for its place.
+        /// </summary>
+        internal static bool MayTakeResetsPlace(CasterMembershipRecord election, CasterMembershipRecord reset, long tipAgeSeconds)
+        {
+            if (tipAgeSeconds < ResetAfterElectionSeconds) return true;
+            var now = TimeUtil.GetTime();
+            var taken = TakenAt(reset) ?? (_resetTaken = new ResetTaken(ConsensusMessageFormatter.NormalizeHash(reset.RecordHash), now, now, false));
+            if (!HasItsTime(election) || !CanBegin(election)) return now - taken.Last >= BeginSeconds;
+            return now - taken.First >= BeginSeconds || OpenedAt(election) + RungsOpen * RungSeconds > taken.First;
+        }
 
         /// <summary>Whether a record is a ratified rung that has not produced its first block.</summary>
         public static bool ElectionNotStarted(CasterMembershipRecord? record, long tipHeight) =>
@@ -1696,28 +1845,156 @@ namespace VerifiedXCore.Services
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _ratifiedSeen = new(StringComparer.Ordinal);
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _ratifiedNoted = new(StringComparer.Ordinal);
+        /// <summary>A ratified record this node saw: when it saw it first, the height its members begin at, which rung it is and the members it seats.</summary>
+        private sealed record Rung(string EpochHash, long At, long From, int Number, List<string> Members);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Rung> _ratifiedNoted = new(StringComparer.Ordinal);
+        /// <summary>The rungs seen that have not begun, until this node has passed them on (<see cref="TakeToPassOn"/>).</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CasterMembershipRecord> _toPassOn = new(StringComparer.Ordinal);
 
-        /// <summary>This node saw a valid ratified record for the election bound to this hash. Each record starts the hold once: replaying an old one must not extend it for ever.</summary>
-        public static void NoteRatified(string? epochHash, string? recordHash, long? nowUnix = null)
+        /// <summary>As below, for a ratified record whose members are to begin: they have a limited time for it from now (<see cref="NeverBegan"/>), also when this node holds another rung.</summary>
+        public static void NoteRatified(CasterMembershipRecord record) => NoteRatified(record.EpochHash, record.RecordHash, null, record);
+
+        /// <summary>
+        /// This node saw a valid ratified record for the election bound to this hash. Each record starts the hold once: replaying an old one must not
+        /// extend it for ever. Nor must one rung after another with the same members: one that seats nobody new starts no hold, and nor does one whose members
+        /// cannot begin (<see cref="CanBegin"/>). Those that never began could have themselves elected again with one new member at a time. Nor does one that nobody
+        /// collects any more by this node's clock: whoever kept some back could show the next as each hold ends.
+        /// </summary>
+        public static void NoteRatified(string? epochHash, string? recordHash, long? nowUnix = null, CasterMembershipRecord? record = null)
         {
             if (string.IsNullOrEmpty(epochHash) || string.IsNullOrEmpty(recordHash)) return;
             // The signed payload lowercases the epoch hash, so a relay can recase it: key on the canonical spelling.
             epochHash = ConsensusMessageFormatter.NormalizeHash(epochHash);
             recordHash = ConsensusMessageFormatter.NormalizeHash(recordHash);
-            if (_ratifiedSeen.Count > 64) { _ratifiedSeen.Clear(); _ratifiedNoted.Clear(); }
-            if (_ratifiedNoted.TryAdd(recordHash, 1))
-                _ratifiedSeen[epochHash] = nowUnix ?? TimeUtil.GetTime();
+            if (_ratifiedSeen.Count > 64) { _ratifiedSeen.Clear(); _ratifiedNoted.Clear(); _toPassOn.Clear(); }
+            var now = nowUnix ?? TimeUtil.GetTime();
+            var members = record?.Casters?.Select(c => c.Address).ToList() ?? new List<string>();
+            var seated = _ratifiedNoted.Values.Where(r => r.EpochHash == epochHash).SelectMany(r => r.Members).ToHashSet(StringComparer.Ordinal);
+            if (!_ratifiedNoted.TryAdd(recordHash, new Rung(epochHash, now, record?.EffectiveFromHeight ?? -1, record?.Rung ?? 0, members))) return;
+            if (members.Count == 0 || (!members.All(seated.Contains) && CanBegin(record!) && CollectedStill(record!.Rung, record.ChangeType == ScheduledRotationChangeType, now, StallSeconds()))) _ratifiedSeen[epochHash] = now;
+            else _ratifiedSeen.TryAdd(epochHash, now - RatifiedHoldSeconds);                             // seen, and its hold is over (WithinRatifiedHold)
+            if (ElectionNotStarted(record, Globals.LastBlock?.Height ?? -1)) _toPassOn[recordHash] = record!;
         }
 
-        /// <summary>Whether a ratified rung of this election was seen within the hold. A record held from before a restart counts from the restart.</summary>
+        /// <summary>
+        /// Whether a quorum of these members can make a block, for all this node knows: its own fresh probe did not find so many of them down, those that had their time without
+        /// beginning among them (<see cref="NeverBegan"/>). Without a fresh probe it goes by the members of all rungs it saw that long ago.
+        /// </summary>
+        private static bool CanBegin(CasterMembershipRecord record)
+        {
+            var down = VreeService.FoundDown() ?? _ratifiedNoted.Values
+                .Where(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight && TimeUtil.GetTime() - r.At >= CommitteeWordSeconds)
+                .SelectMany(r => r.Members).ToHashSet(StringComparer.Ordinal);
+            return record.Casters.Count(c => !down.Contains(c.Address)) >= ConsensusQuorum.Required(record.Casters.Count);
+        }
+
+        /// <summary>Whether this node saw this very record ratified, held here or not.</summary>
+        internal static bool SawRecord(CasterMembershipRecord record) => _ratifiedNoted.ContainsKey(ConsensusMessageFormatter.NormalizeHash(record.RecordHash));
+
+        /// <summary>Whether this node saw a ratified rung of the election <paramref name="epochHash"/> for the block at <paramref name="height"/>, also one it does not hold (<see cref="RatifiedIn"/>): it does not seat this node, and another record has its place.</summary>
+        internal static bool SawRatified(string epochHash, long height) =>
+            RatifiedIn(epochHash)?.EffectiveFromHeight == height || _ratifiedNoted.Values.Any(r => r.From == height && r.EpochHash == ConsensusMessageFormatter.NormalizeHash(epochHash));
+
+        /// <summary>
+        /// Whether rung 0 of this election still has its turn to come for the block at <paramref name="height"/>: no rung was ratified for it, or one was that had its
+        /// time and never began (<see cref="NeverBegan"/>), and rung 0 was not. It has one turn whatever a later rung is about to do: the five that one
+        /// seats may collect nothing, or some electors may know of a rung the others do not, and then they agree on no later one.
+        /// </summary>
+        internal static bool FirstRungIsDue(string epochHash, long height)
+        {
+            if (!SawRatified(epochHash, height)) return true;
+            var seen = _ratifiedNoted.Values.Where(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(epochHash) && r.From == height).ToList();
+            return seen.Any(r => TimeUtil.GetTime() - r.At >= CommitteeWordSeconds) && seen.All(r => r.Number > 0);
+        }
+
+        /// <summary>
+        /// Whether this node holds a ratified rung of this election with these very members for the same height, which leaves no need for this one. A member that
+        /// collected it as well sent everyone the same five again each minute. A rung it only saw does not count: one the chain went on without is held by nobody,
+        /// and may have to be collected again. Nor does a later one with other members: when those never begin, the first five may be the only others there are.
+        /// Nor does it when a later one was seen: then it is their turn again, and only a rung of its own says when they had it (<see cref="NeverBegan"/>).
+        /// </summary>
+        internal static bool HoldsSameMembers(CasterMembershipRecord record) =>
+            RatifiedIn(record.EpochHash) is { } held && held.EffectiveFromHeight == record.EffectiveFromHeight
+                && held.Casters.Select(c => c.Address).ToHashSet(StringComparer.Ordinal).SetEquals(record.Casters.Select(c => c.Address))
+                && (held.Rung == record.Rung || !_ratifiedNoted.Values.Any(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight && r.Number > held.Rung));
+
+        /// <summary>
+        /// Whether the rung of this election that was seen last has these very members and they have their time to begin still. The collector of a later rung goes by that when it
+        /// has no place in the rung: it holds an earlier one then, or none (<see cref="HoldsSameMembers"/>), and would have the same five ratified again. While it holds the seeds' reset
+        /// it goes by that for the three minutes after it took it, with a place in the rung or not, or the same five would take the seeds' time to produce. After them it does
+        /// not: a rung made before the reset does not take its place (<see cref="MayTakeResetsPlace"/>). One that was shown when nobody collected it any more does
+        /// not count, unless it seats this node: its members give it its time (<see cref="CountsFromSeen"/>).
+        /// </summary>
+        internal static bool SameMembersHaveTheirTime(CasterMembershipRecord record, bool seatsThisNode) =>
+            (CasterMembershipStore.HeldElection() is { ChangeType: CasterMembershipStore.BootstrapResetChangeType } reset ? TimeUtil.GetTime() - (TakenAt(reset)?.Last ?? 0) < RatifiedHoldSeconds : !seatsThisNode)
+            && _ratifiedNoted.Values.Where(r => r.EpochHash == ConsensusMessageFormatter.NormalizeHash(record.EpochHash) && r.From == record.EffectiveFromHeight
+                && (r.Members.Contains(Globals.ValidatorAddress ?? "") || CollectedStill(r.Number, record.ChangeType == ScheduledRotationChangeType, r.At, StallSeconds()))).MaxBy(r => r.Number) is { } last
+                && TimeUtil.GetTime() - last.At < CommitteeWordSeconds && last.Members.ToHashSet(StringComparer.Ordinal).SetEquals(record.Casters.Select(c => c.Address));
+
+        /// <summary>The rungs of this election seen since the last call, each once; those of other elections are dropped.</summary>
+        internal static List<CasterMembershipRecord> TakeToPassOn(string epochHash)
+        {
+            var seen = new List<CasterMembershipRecord>();
+            foreach (var hash in _toPassOn.Keys.ToList())
+                if (_toPassOn.TryRemove(hash, out var record) && ConsensusMessageFormatter.NormalizeHash(record.EpochHash) == ConsensusMessageFormatter.NormalizeHash(epochHash)) seen.Add(record);
+            return seen;
+        }
+
+        /// <summary>
+        /// Whether a ratified rung of this election was seen within the hold. A record held from before a restart counts from the restart. The same after this node took the seeds'
+        /// reset past <see cref="ResetAfterElectionSeconds"/>, once, for the seeds to produce.
+        /// </summary>
         public static bool WithinRatifiedHold(CasterMembershipRecord? head, string epochHash, long nowUnix)
         {
             epochHash = ConsensusMessageFormatter.NormalizeHash(epochHash);
             head = UnderHolds(head, CasterMembershipStore.GetBySeq);
+            if (head?.ChangeType == CasterMembershipStore.BootstrapResetChangeType && TakenAt(head) is { Holds: true } taken && nowUnix - taken.First < RatifiedHoldSeconds)
+                return true;
             if (IsElectionRecord(head) && ConsensusMessageFormatter.NormalizeHash(head!.EpochHash) == epochHash && !_ratifiedSeen.ContainsKey(epochHash))
                 _ratifiedSeen[epochHash] = nowUnix;
             return _ratifiedSeen.TryGetValue(epochHash, out var seen) && nowUnix - seen < RatifiedHoldSeconds;
+        }
+
+        /// <summary>
+        /// The members of this election's rungs that were ratified and made no block for <see cref="CommitteeWordSeconds"/> since: for a later rung
+        /// they are down, whatever they answer (<see cref="DownAmong"/>). Three of them can say that they are casting and never begin.
+        /// Read from every rung this node saw, each from when it saw it first, and not only from the one it holds: a node keeps an earlier rung than one
+        /// that does not seat it, and the same five may be ratified again for one rung after the other. One held from before a restart counts from there.
+        /// The latest rung always counts, and each one before it while that leaves five to elect. With only the latest, two such rungs would take each other's
+        /// place for good. With all of them few electors run out: the last five would stay for good, and those that were off when the first rungs were to begin
+        /// would never get their turn.
+        /// A later rung has to replace somebody, so the first of the ranking is down too once some rung never began and none of the first five sat in one that counts.
+        /// Not while it sits itself in the rung seen last and that has its time still: an earlier one running out must not take a seat from those elected since.
+        /// Nor later than twice that time after the first rung seen: rungs that were ratified before and are shown one after the other would put it off again and again.
+        /// Asked of the rungs alone, not of who answers: a dishonest one could answer some electors and not others, and they would never agree on whom to replace.
+        /// So it is from the lapse, ratified or not, while a rotation's rung 0 cannot take effect at the next block (the last committee stopped before the handover,
+        /// or the chain went on without the rung), and where it could, once it is collected no more (VreeService.RungsToCollect) and no rung was ratified. Only one,
+        /// as few electors leave few to take a place, and those are for the members that are off.
+        /// </summary>
+        internal static HashSet<string> NeverBegan(CasterMembershipRecord? head, ElectionView view, long nowUnix)
+        {
+            var epochHash = ConsensusMessageFormatter.NormalizeHash(view.Epoch.EpochHash);
+            var seen = _ratifiedNoted.Values.ToList();
+            head = UnderHolds(head, CasterMembershipStore.GetBySeq);
+            if (IsElectionRecord(head) && !_ratifiedNoted.ContainsKey(ConsensusMessageFormatter.NormalizeHash(head!.RecordHash)) && _ratifiedSeen.TryGetValue(epochHash, out var since))
+                seen.Add(new Rung(ConsensusMessageFormatter.NormalizeHash(head.EpochHash), since, head.EffectiveFromHeight, head.Rung, head.Casters.Select(c => c.Address).ToList()));
+
+            seen = seen.Where(r => r.EpochHash == epochHash && r.From == view.TipHeight + 1).ToList();
+            var last = seen.OrderBy(r => r.At).ThenBy(r => r.Number).LastOrDefault();
+            var firstHasItsTime = last != null && nowUnix - last.At < CommitteeWordSeconds && nowUnix - seen.Min(r => r.At) < 2 * CommitteeWordSeconds
+                && view.Epoch.Ranked.Take(1).Any(last.Members.Contains);
+
+            var never = new HashSet<string>(StringComparer.Ordinal);
+            if (view.TipAgeSeconds >= CommitteeWordSeconds)
+                foreach (var rung in seen.Where(r => nowUnix - r.At >= CommitteeWordSeconds).OrderByDescending(r => r.Number))
+                {
+                    if (never.Count > 0 && view.Epoch.Ranked.Count(a => !never.Contains(a) && !rung.Members.Contains(a)) < RungSize) break;
+                    never.UnionWith(rung.Members);
+                }
+            if ((never.Count > 0 && !firstHasItsTime && !Composition(view.Epoch.Ranked, null).Any(never.Contains))
+                || (view.IsRotation && view.TipHeight >= view.LapseHeight && (view.EffectiveFor(0) != view.TipHeight + 1 || (view.ClockRung > 1 && !SawRatified(epochHash, view.TipHeight + 1)))))
+                never.UnionWith(view.Epoch.Ranked.Take(1));
+            return never;
         }
     }
 }

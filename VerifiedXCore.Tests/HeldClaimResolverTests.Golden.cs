@@ -58,8 +58,7 @@ namespace VerifiedXCore.Tests
             Assert.All(sent, b => Assert.True(SignatureService.VerifySignature(_casters[0].Address, text, (string)JObject.Parse(b)["Signature"]!)));
 
             // What this caster answers it signed: the same fields, the signature over the same text.
-            var controller = new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
-            var answer = JObject.Parse((string)((OkObjectResult)controller.GetSignedBlock(H).Result!).Value!);
+            var answer = JObject.Parse(TextOfTheRoute());
             Assert.Equal(new[] { "Height", "Hash", "Block", "Signature" }, answer.Properties().Select(p => p.Name));
             Assert.True(SignatureService.VerifySignature(_casters[0].Address, text, (string)answer["Signature"]!));
 

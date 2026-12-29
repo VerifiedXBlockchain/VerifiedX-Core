@@ -34,7 +34,8 @@ import collections, glob, json, os, re, shutil, subprocess, sys, time
 
 DOTNET = os.environ.get("DOTNET") or shutil.which("dotnet") or r"C:\Program Files\dotnet\dotnet.exe"
 CLASS_OF = re.compile(r"VerifiedXCore\.Tests\.([A-Za-z0-9_]+)\.")
-TIMED = re.compile(r"\s+(?:Passed|Failed|Skipped) VerifiedXCore\.Tests\.([A-Za-z0-9_]+)\..*\[(<?\s*\d+(?:\.\d+)?) ?(ms|s|m)\]")
+# VSTest also prints compound durations such as "[4 m 47 s]".
+TIMED = re.compile(r"\s+(?:Passed|Failed|Skipped) VerifiedXCore\.Tests\.([A-Za-z0-9_]+)\..*\[<?\s*((?:\d+ *[hms] +){0,3}\d+(?:\.\d+)? *(?:ms|[smh]))\]")
 REPORTED = re.compile(r"^\s+(?:Passed|Failed|Skipped) VerifiedXCore\.Tests\.([A-Za-z0-9_]+)\.", re.M)
 
 
@@ -208,6 +209,11 @@ def class_weights(home, timing_logs, by_class):
     return {c: max(weight.get(c, 0.25 * k), 0.05 * k) for c, k in by_class.items()}
 
 
+def seconds(duration):
+    scale = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(float(value) * scale[unit] for value, unit in re.findall(r"(\d+(?:\.\d+)?) *(ms|[hms])", duration))
+
+
 def measure(logs):
     """Seconds per class in these logs: summed within a log, and a class in several logs counted once (its longest)."""
     measured = {}
@@ -216,8 +222,7 @@ def measure(logs):
         for line in open(timing, encoding="utf-8", errors="replace"):
             m = TIMED.match(line)
             if m:
-                v = float(m.group(2).lstrip("<").strip()); u = m.group(3)
-                one[m.group(1)] += v / 1000 if u == "ms" else v * 60 if u == "m" else v
+                one[m.group(1)] += seconds(m.group(2))
         for c, v in one.items(): measured[c] = max(measured.get(c, 0.0), v)
     return measured
 
@@ -234,8 +239,7 @@ def wall_measure(log):
     for line in text.splitlines():
         m = TIMED.match(line)
         if m:
-            v = float(m.group(2).lstrip("<").strip()); u = m.group(3)
-            own[m.group(1)] += v / 1000 if u == "ms" else v * 60 if u == "m" else v
+            own[m.group(1)] += seconds(m.group(2))
             count[m.group(1)] += 1
     t = re.search(r"Total time:\s+([\d.]+)\s+(Minutes|Seconds)", text)
     if not t or not count: return dict(own)

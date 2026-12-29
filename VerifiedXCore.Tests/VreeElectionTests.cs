@@ -45,6 +45,8 @@ namespace VerifiedXCore.Tests
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly Func<long, Block?> _priorBlockAt = VreeElection.BlockAt;
+        private readonly Func<long, string?> _priorStoredHashAt = VreeElection.HashAt;
+        private readonly Func<long, long?> _priorTimeAt = VreeElection.TimeAt;
         private readonly Func<(string Address, PrivateKey? Key, string PublicKey)> _priorLocalKey = VreeService.LocalKey;
         private readonly Func<string, string, Task<string?>> _priorGet = VreeService.HttpGet;
         private readonly Func<string, string, string, Task<string?>> _priorPost = VreeService.HttpPost;
@@ -86,6 +88,8 @@ namespace VerifiedXCore.Tests
             VrfSeed.ActiveAt = _ => Validators();
             VreeElection.ElectorEligible = (a, _) => !_unaged.Contains(a);
             VreeElection.BlockAt = h => _blocks.TryGetValue(h, out var b) ? b : new Block { Height = h, Hash = VrfSeed.BlockHashAt(h), Timestamp = TimeUtil.GetTime() - 1000 };
+            VreeElection.HashAt = h => VreeElection.BlockAt(h)?.Hash;
+            VreeElection.TimeAt = h => VreeElection.BlockAt(h)?.Timestamp;
             VreeService.LocalKey = () => _who.Value is { } m ? (m.Address, m.Key, m.Pub) : ("", null, "");
             VreeService.HttpGet = (_, _) => Task.FromResult<string?>(null);
             VreeService.HttpPost = (_, _, _) => Task.FromResult<string?>(null);
@@ -115,6 +119,8 @@ namespace VerifiedXCore.Tests
             VrfSeed.ActiveAt = _priorActiveAt;
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.BlockAt = _priorBlockAt;
+            VreeElection.HashAt = _priorStoredHashAt;
+            VreeElection.TimeAt = _priorTimeAt;
             VreeService.LocalKey = _priorLocalKey;
             VreeService.HttpGet = _priorGet;
             VreeService.HttpPost = _priorPost;
@@ -419,8 +425,8 @@ namespace VerifiedXCore.Tests
         {
             const long tipTime = 1_000_000;
             var anchor = new Block { Height = H - 3, Timestamp = tipTime - 36 };
-            Assert.True(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 500, _ => anchor));
-            Assert.False(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 600, _ => anchor));
+            Assert.True(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 500, _ => anchor.Timestamp));
+            Assert.False(VreeElection.HoldActive(new[] { Hold(4, H - 2, 600) }, H, tipTime, tipTime + 600, _ => anchor.Timestamp));
         }
 
         [Fact]
@@ -689,7 +695,7 @@ namespace VerifiedXCore.Tests
         {
             var rung0 = Ratified(0);
             Assert.True(CasterMembershipStore.TryAppend(rung0, out _));
-            StallAt(H, 700);
+            StallAt(H, 580);                                                                         // rung 3 is collected for a few seconds more
             var rung3 = Ratified(3);
             Assert.Equal(rung0.RecordSeq, rung3.RecordSeq);
             Assert.Equal(rung0.PrevRecordHash, rung3.PrevRecordHash);
@@ -805,6 +811,9 @@ namespace VerifiedXCore.Tests
 
             // A sibling of the rung: the same predecessor and the next block. Any rung's holder takes it, and the rung is gone from the record chain.
             var reset = Ordinary(rung0.RecordSeq, H + 1, rung0.PrevRecordHash, _committee.Take(3), CasterMembershipStore.BootstrapResetChangeType);
+            Assert.False(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds));     // it was ratified a moment ago
+            VreeElection.ClearCachesForTests();
+            VreeElection.NoteRatified(rung0.EpochHash, rung0.RecordHash, TimeUtil.GetTime() - VreeElection.BeginSeconds, rung0);
             Assert.True(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds));
             Assert.False(VreeElection.ResetMayReplace(rung0, reset, H, VreeElection.ResetAfterElectionSeconds - 1)); // the election outranks it until then
             Assert.False(VreeElection.ResetMayReplace(rung0, reset, H + 1, VreeElection.ResetAfterElectionSeconds)); // started
@@ -2483,8 +2492,9 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task test_drill_4_one_way_a_validator_that_acknowledges_a_block_above_its_tip_refuses_to_sign()
         {
-            // The validator's tip stopped at H; the casters' probes still reach it, with H + 2.
-            StallAt(H, 400);
+            // The validator's tip stopped at H; the casters' probes still reach it, with H + 2. While the blocks may still come it
+            // acknowledges them, and no election is open.
+            StallAt(H, 290);
             var committee = _committee;
             var ahead = BlockAt(H + 2, "p", 5, committee.Take(3));
             _who.Value = _electors[0];
@@ -2493,7 +2503,17 @@ namespace VerifiedXCore.Tests
             var answer = await VreeService.AnswerProbeAsync(ProbeFor(ahead, committee[0].Address), null);
 
             Assert.True(answer.Ack);
-            Assert.Contains("rule 2", VreeService.AnswerSignature(H, 0).Refusal);
+            Assert.Contains("no election is open", VreeService.AnswerSignature(H, 0).Refusal);
+
+            // Then it does neither, until what the committee shows no longer counts: never both.
+            foreach (var (stood, signs) in new[] { (310, false), (590, false), (610, true) })
+            {
+                StallAt(H, stood);
+                VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true);
+                Assert.False((await VreeService.AnswerProbeAsync(ProbeFor(ahead, committee[0].Address), null)).Ack);
+                var signed = VreeService.AnswerSignature(H, 0);
+                Assert.True(signs ? signed.Signature.Length > 0 : signed.Refusal.StartsWith("rule 2"), signed.Refusal);
+            }
         }
 
         [Fact]

@@ -4273,7 +4273,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             else
                 height = VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.GetByTransactionHash(paymentReference, scUID)?.RequestBlockHeight ?? 0;
             if (height <= 0) return null;
-            return VerifiedXCore.Data.BlockchainData.GetBlockByHeight(height)?.Timestamp;
+            return VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(height);
         }
 
         internal static async Task<(bool Ok, string Reason)> CheckPriorSignedTransactionAsync(string scUID, string withdrawalRequestHash, string? requestedTxId, IEnumerable<string>? requestedOutpoints = null)
