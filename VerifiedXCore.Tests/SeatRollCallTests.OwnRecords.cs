@@ -43,6 +43,8 @@ namespace VerifiedXCore.Tests
         private int _sent;
         private readonly HashSet<int> _off = new();
         private Func<int, bool> _casts = _ => true;
+        /// <summary>What a seat's node answers to a path and its query instead of what it would; null where it answers as it would.</summary>
+        private Func<int, string, string, HttpResponseMessage?>? _answers;
 
         private static readonly FieldInfo ResetHere = typeof(VreeElection).GetField("_resetTaken", BindingFlags.NonPublic | BindingFlags.Static)!;
         private static readonly FieldInfo ReachedHere = typeof(VreeElection).GetField("_reached", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -86,7 +88,7 @@ namespace VerifiedXCore.Tests
             VreeField("_survey").SetValue(null, node.Survey);
             ResetHere.SetValue(null, node.Reset);
             SignedHere.SetValue(null, node.Signed);
-            foreach (var asked in new[] { "_electorViews", "_collected" }) ((IDictionary)VreeField(asked).GetValue(null)!).Clear();      // what another node was told
+            ((IDictionary)VreeField("_collected").GetValue(null)!).Clear();                          // what another node was told
             foreach (var (name, entries) in node.Seen)
             {
                 SeenHere(name).Clear();
@@ -140,6 +142,7 @@ namespace VerifiedXCore.Tests
                 var seat = Enumerable.Range(0, _net._seats.Count).First(i => AddressOf(i) == request.RequestUri!.Host);
                 var path = request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", "");
                 if (_net._off.Contains(seat)) throw new HttpRequestException("off");
+                if (_net._answers?.Invoke(seat, path, request.RequestUri.Query) is { } instead) return instead;
                 HttpResponseMessage Says(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
                 if (path == "AnnounceMembershipRecord")
                 {
@@ -177,9 +180,18 @@ namespace VerifiedXCore.Tests
             StoodFor(stood);
         }
 
+        /// <summary>What the electors asked each other for a rung, and the marks each gave, are this much longer ago. Both are kept by node.</summary>
+        private static void AskedEarlier(long seconds)
+        {
+            foreach (var views in ((IDictionary)VreeField("_electorViews").GetValue(null)!).Values) views!.GetType().GetField("At")!.SetValue(views, (long)views.GetType().GetField("At")!.GetValue(views)! - seconds);
+            var marks = (System.Collections.Concurrent.ConcurrentDictionary<string, (long At, string Mark)>)VreeField("_marks").GetValue(null)!;
+            foreach (var (rung, last) in marks.ToArray()) marks[rung] = (last.At - seconds, last.Mark);
+        }
+
         private void StoodFor(long seconds)
         {
             var later = seconds - _stood;
+            AskedEarlier(later);
             foreach (var seen in _own.Values.Select(n => n.Seen))
             {
                 seen["_ratifiedSeen"] = seen["_ratifiedSeen"].Select(e => new DictionaryEntry(e.Key, (long)e.Value! - later)).ToList();
