@@ -51,6 +51,22 @@ namespace VerifiedXCore.Data
         private readonly HashSet<string> _retired = new(StringComparer.Ordinal);
         private readonly HashSet<string> _notBurnable = new(StringComparer.Ordinal);
 
+        private readonly Dictionary<string, ISet<string>> _registered = new(StringComparer.Ordinal);
+
+        internal void CheckedRegistration(CandidateFacts facts, string? refusal)
+        {
+            if (facts.Registration is not ({ } reason, { Length: > 0 } key) || reason != refusal || _tip != CandidateFacts.TipNow()) return;
+            if (!_registered.TryGetValue(reason, out var keys))
+                _registered[reason] = keys = reason == TransactionValidatorService.ShopIdTaken
+                    ? new SortedSet<string>(Comparer<string>.Create((a, b) => DbContext.DB_DecShopStateTrei.Collation.Compare(a, b)))
+                    : new HashSet<string>(StringComparer.Ordinal);
+            keys.Add(key);
+        }
+
+        internal string? RegistrationRefusal(CandidateFacts facts) =>
+            facts.Registration is ({ } reason, { Length: > 0 } key) && _tip == CandidateFacts.TipNow()
+            && _registered.TryGetValue(reason, out var keys) && keys.Contains(key) ? reason : null;
+
         /// <summary>During this proposal the first full check can establish a contract fact for other payments.
         /// For Mint() only a confirmed stored header distinguishes a frozen contract from a refused submitted body.</summary>
         internal void CheckedPayment(Transaction tx, string? refusal, string? frozenUid = null)

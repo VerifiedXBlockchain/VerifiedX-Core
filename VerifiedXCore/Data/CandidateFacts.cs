@@ -80,6 +80,7 @@ namespace VerifiedXCore.Data
         public bool OverContractsNamed { get; }
         /// <summary>The Bitcoin address a BTC name create or transfer gives its name to, as the producer's pass reads it (TransactionData.NameCallOf); null for any other.</summary>
         public string? BtcNameAddress { get; }
+        internal (string? Reason, string? Key) Registration { get; }
         /// <summary>What a registration claims, as the producer keys it (TransactionData.ClaimOf), empty for any other.</summary>
         public string NameClaim { get; }
         /// <summary>The reserve call the pool's passes tell apart (MempoolSizeUtility.ReserveCallOf), empty for any other.</summary>
@@ -196,6 +197,20 @@ namespace VerifiedXCore.Data
                 }, Credits);
             NameClaim = TransactionData.ClaimOf(tx, forCache: true);
             BtcNameAddress = tx.TransactionType == TransactionType.ADNR ? Safe(() => TransactionData.NameCallOf(tx)?.BtcAddress, null) : null;
+            if (tx.TransactionType == TransactionType.ADNR && !Globals.BadADNRTxList.Contains(tx.Hash)
+                || tx.TransactionType == TransactionType.DSTR && !Globals.BadDSTList.Contains(tx.Hash))
+                Registration = Safe<(string?, string?)>(() =>
+                {
+                    var call = ConsensusData.ParseObjectNoDates(tx.Data, height);
+                    var function = (string?)call["Function"];
+                    return (tx.TransactionType, function) switch
+                    {
+                        (TransactionType.ADNR, "AdnrTransfer()") => (TransactionValidatorService.NameRecipientTaken, tx.ToAddress),
+                        (TransactionType.ADNR, "BTCAdnrCreate()" or "BTCAdnrTransfer()") => (TransactionValidatorService.NameAddressTaken, TransactionData.BtcNameTargetAddress(function, call)),
+                        (TransactionType.DSTR, "DecShopCreate()") => (TransactionValidatorService.ShopIdTaken, call["DecShop"]?.ToObject<DecShop>()?.UniqueId),
+                        _ => default
+                    };
+                }, default);
             ReserveCall = MempoolSizeUtility.ReserveCallOf(tx, forCache: true);
             // Attestations and the casters' bridge rows name their vault as part of the protocol.
             // Keep their place in the proposal. MayReadCode still describes the block's own checks.

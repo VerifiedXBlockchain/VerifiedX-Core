@@ -2602,7 +2602,7 @@ namespace VerifiedXCore.Services
                                     var addressCheck = adnrList.FindOne(x => x.Address == txRequest.FromAddress);
                                     if (addressCheck != null)
                                     {
-                                        return (txResult, "Address is already associated with an active DNR");
+                                        return (txResult, NameAddressTaken);
                                     }
 
                                     if (txRequest.ToAddress != "Adnr_Base")
@@ -2650,7 +2650,7 @@ namespace VerifiedXCore.Services
                                     var toAddressCheck = adnrList.FindOne(x => x.Address == txRequest.ToAddress);
                                     if (toAddressCheck != null)
                                     {
-                                        return (txResult, "To Address is already associated with a DNR.");
+                                        return (txResult, NameRecipientTaken);
                                     }
                                 }
                             }
@@ -2689,7 +2689,7 @@ namespace VerifiedXCore.Services
                                     var addressCheck = adnrList.FindOne(x => x.BTCAddress == btcAddress);
                                     if (addressCheck != null)
                                     {
-                                        return (txResult, "Address is already associated with an active DNR");
+                                        return (txResult, NameAddressTaken);
                                     }
 
                                     if (txRequest.ToAddress != "Adnr_Base")
@@ -2753,7 +2753,7 @@ namespace VerifiedXCore.Services
                                     var toAddressCheck = adnrList.FindOne(x => x.BTCAddress == BTCToAddress);
                                     if (toAddressCheck != null)
                                     {
-                                        return (txResult, "Address is already associated with an active DNR");
+                                        return (txResult, NameAddressTaken);
                                     }
 
                                     //From BtcNameSignerOwnsAddressHeight the receiving Bitcoin key accepts the name for the new owner.
@@ -3140,7 +3140,7 @@ namespace VerifiedXCore.Services
                                             return (txResult, "The URL in this TX has already been used. URLs must be unique.");
                                         var recExist = DecShop.GetDecShopStateTreiLeaf(decshop.UniqueId);
                                         if (recExist != null)
-                                            return (txResult, "This record has already been inserted to trei. Rejecting.");
+                                            return (txResult, ShopIdTaken);
                                     }
                                     if (function == "DecShopUpdate()")
                                     {
@@ -5099,6 +5099,9 @@ namespace VerifiedXCore.Services
 
         }
 
+        internal const string NameRecipientTaken = "To Address is already associated with a DNR.";
+        internal const string NameAddressTaken = "Address is already associated with an active DNR";
+        internal const string ShopIdTaken = "This record has already been inserted to trei. Rejecting.";
         internal const string NegativeFeeReason = "A transaction's fee cannot be negative.";
 
         internal const string NoWithdrawalRequestPrefix = "No withdrawal request ";

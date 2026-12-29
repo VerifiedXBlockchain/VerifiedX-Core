@@ -1314,12 +1314,12 @@ namespace VerifiedXCore.Data
                     PrecheckingForTests?.Invoke(tx);
                 // The full check can use a downloaded block's clock. Even after the lane's
                 // precheck time is spent, a local proposal must keep the recovery deadline.
-                var shared = precheck.PaymentRefusal(facts);
+                var shared = precheck.PaymentRefusal(facts) ?? precheck.RegistrationRefusal(facts);
                 var refusal = shared ?? (judgeDeath ? precheck.DeadReason(tx, facts)
                     : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null);
                 if (refusal is { } dead)
                 {
-                    // A refusal learned from another payment belongs to this proposal alone,
+                    // A refusal learned from another transaction belongs to this proposal alone,
                     // including when the removal allowance leaves this row in the pool.
                     if (shared == null) facts.Dead(dead);
                     lastDeadReason = dead; // logged as it is removed (RemoveDead)
@@ -2199,6 +2199,7 @@ namespace VerifiedXCore.Data
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
                                     (bool, string) txVerify;
+                                    var registration = tx.TransactionType is TransactionType.ADNR or TransactionType.DSTR ? CandidateFacts.Of(tx) : null;
                                     receipts.FrozenPaymentUid = null;
                                     using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
                                         txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx, proposalReceipts: receipts);
@@ -2208,6 +2209,7 @@ namespace VerifiedXCore.Data
                                         continue; // stays in the pool for a later block
                                     }
                                     if (!txVerify.Item1) precheck.CheckedPayment(tx, txVerify.Item2, receipts.FrozenPaymentUid);
+                                    if (!txVerify.Item1 && registration != null) precheck.CheckedRegistration(registration, txVerify.Item2);
                                     var refusedForTests = txVerify.Item1 ? FullCheckRefusalForTests?.Invoke(tx) : null;
                                     if (refusedForTests != null)
                                         txVerify = (false, refusedForTests);
