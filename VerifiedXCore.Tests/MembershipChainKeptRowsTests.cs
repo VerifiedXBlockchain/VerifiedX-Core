@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -57,6 +58,9 @@ namespace VerifiedXCore.Tests
             {
                 Assert.Equal(Named(Carried(h)), Named(MembershipChain.ChainAt(h)));
                 Assert.Equal(Named(Carried(h)), Named(MembershipChain.ChainBefore(h)));
+                var bySeq = MembershipChain.BySeqAt(h);
+                foreach (var seq in Enumerable.Range(0, Carried(h).Count + 6)) // from below the anchor to past the last
+                    Assert.Equal(Carried(h).LastOrDefault(r => r.RecordSeq == seq)?.RecordHash, bySeq(seq)?.RecordHash);
             }
             var changes = BlockchainData.GetBlocks().FindAll().ToList().Where(b => b.MembershipRun is { Count: > 0 }).Select(b => b.Height + 1).OrderBy(h => h).ToList();
             Assert.Equal(changes, MembershipChain.ChangeHeights(from - 1, Tip + 1));
@@ -170,6 +174,54 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Somebody asks while the next block is stored, and has read all of its answer when that block became the tip and was rolled back
+        /// again. Others ask from then on, without a pause: none of them is given that answer, not even as it is finished.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerFinishedAfterARollback_IsSeenByNobody()
+        {
+            var (anchor, demotion) = await StartAtTheAnchor();
+            var reads = BridgeStoreReads.OpenBlocks("rsrv_membership_chain");
+            var (rounds, wrong) = (0, 0);
+            for (; rounds < 100 && wrong == 0; rounds++)
+            {
+                var next = After("carrier", demotion, tip: false);
+                DbContext.DB.GetCollection<MembershipChain.ChainRow>("rsrv_membership_chain").Upsert(new MembershipChain.ChainRow { Id = next.Height + 1, BlockHash = "no block's", IsRun = true });
+                MembershipChain.WriteRow(new Block { Height = 9_000_000 }); // forgets the answers kept, as the next block's row does
+                var (back, done, late, blocks) = (false, false, Environment.CurrentManagedThreadId, 0);
+                var others = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+                {
+                    while (!Volatile.Read(ref done))
+                        if (Volatile.Read(ref back) && InForce(5_000_000) != anchor.RecordHash) Interlocked.Increment(ref wrong);
+                })).ToList();
+                others.ForEach(t => t.Start());
+                reads.BeforeQuery = read =>
+                {
+                    if (Environment.CurrentManagedThreadId != late) return;
+                    blocks = read.Collection == DbContext.RSRV_BLOCKS ? blocks + 1 : 0;
+                    if (blocks < 2) return; // the carrier's row is read and believed; the row after it is the last one looked at
+                    reads.BeforeQuery = null;
+                    Globals.LastBlock = next;
+                    BlockchainData.GetBlocks().DeleteMany(b => b.Height == next.Height);
+                    BlockRollbackUtility.RefreshInMemoryTip(next.Height - 1);
+                    Volatile.Write(ref back, true);
+                    Thread.Sleep(1);
+                };
+                try
+                {
+                    Assert.Equal(demotion.RecordHash, InForce(5_000_000)); // what the late reading saw
+                    Assert.Null(reads.BeforeQuery);
+                }
+                finally
+                {
+                    Volatile.Write(ref done, true); // or they would go on asking while the next test runs
+                    others.ForEach(t => t.Join());
+                }
+            }
+            Assert.True(wrong == 0, $"seen {wrong} time(s) in round {rounds}");
+        }
+
+        /// <summary>
         /// Somebody asks while two blocks are being removed and has read that the first is gone when both are back, the very same ones,
         /// and the next block is there. What that reading found is not what later blocks build on, nor when it had looked at the tip before
         /// any of that happened and keeps its rows only after it.
@@ -224,6 +276,49 @@ namespace VerifiedXCore.Tests
             if (!theSameBlock) After("the one after it", null);
 
             Assert.Equal(theSameBlock ? demotion.RecordHash : anchor.RecordHash, InForce(5_000_001));
+        }
+
+        /// <summary>A chain's records that counts how many of them are looked at.</summary>
+        private sealed class Looked : IReadOnlyList<CasterMembershipRecord>
+        {
+            private readonly List<CasterMembershipRecord> _records;
+            public long At;
+            public Looked(IEnumerable<CasterMembershipRecord> records) => _records = records.ToList();
+            public CasterMembershipRecord this[int index] { get { At++; return _records[index]; } }
+            public int Count => _records.Count;
+            public IEnumerator<CasterMembershipRecord> GetEnumerator() { foreach (var r in _records) { At++; yield return r; } }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        /// <summary>
+        /// The committee's term is walked back over ten thousand records to the one that began it: a few records are looked at for each
+        /// step, not all of those after it.
+        /// </summary>
+        [Fact]
+        public void ALongTerm_IsWalkedBackWithoutGoingThroughTheListForEachStep()
+        {
+            const int records = 10_000;
+            var chain = new Looked(Enumerable.Range(3, records).Select(seq => new CasterMembershipRecord
+            {
+                RecordSeq = seq, ChangeType = seq == 3 ? VreeElection.EmergencyElectionChangeType : "Promotion", LapseHeight = seq == 3 ? 5_000 : 0,
+            }));
+            var term = VreeElection.TermOf(chain[^1], seq => MembershipChain.BySeq(chain, seq));
+            Assert.Equal(3, term!.RecordSeq);
+            Assert.InRange(chain.At, records, 16 * records);
+        }
+
+        /// <summary>A look-up by number gives what a search from the list's end gives: also where a number is missing, or there twice.</summary>
+        [Fact]
+        public void ALookUpByNumber_GivesTheLastRecordOfThatNumber()
+        {
+            var random = new Random(1);
+            for (var round = 0; round < 300; round++)
+            {
+                var seq = (long)random.Next(5);
+                var chain = Enumerable.Range(0, random.Next(20)).Select(i => new CasterMembershipRecord { RecordSeq = seq += random.Next(8) switch { 0 => 0, 1 => 2, _ => 1 }, RecordHash = $"{i}" }).ToList();
+                for (var asked = -1L; asked <= seq + 2; asked++)
+                    Assert.Same(chain.LastOrDefault(r => r.RecordSeq == asked), MembershipChain.BySeq(chain, asked));
+            }
         }
 
         /// <summary>A snapshot is restored to below blocks that carried records, and other blocks take their heights.</summary>
