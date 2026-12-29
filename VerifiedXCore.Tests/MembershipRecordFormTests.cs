@@ -167,6 +167,24 @@ namespace VerifiedXCore.Tests
             IsAsSigned(honest, CasterMembershipStore.GetCurrent());
         }
 
+        /// <summary>An earlier build kept signatures of any number of others, each no longer than a signature. They go when the next record comes in, and the record stays as its members signed it.</summary>
+        [Fact]
+        public async Task ManyOthersSignatures_AnEarlierBuildStored_GoWithTheNextRecord()
+        {
+            await HoldsTheFour();
+            var honest = Demotion(Tip + 1);
+            var stored = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(honest))!;
+            stored.Signatures.InsertRange(0, Enumerable.Range(0, 300).Select(i => new RecordSignature { SignerAddress = $"xOther{i}", Signature = honest.Signatures[0].Signature }));
+            Hold(stored);
+            Assert.True(CasterMembershipStore.GetCurrent()!.Signatures.Count > 300);
+
+            Announce(honest); // nothing new to take
+
+            IsAsSigned(honest, InTheStore(honest.RecordSeq));
+            IsAsSigned(honest, CasterMembershipStore.GetBySeq(honest.RecordSeq));
+            IsAsSigned(honest, CasterMembershipStore.GetCurrent());
+        }
+
         /// <summary>The longest text an honest record signs is a key of 130 characters. One past the limit is not taken, whoever signed it, and is not passed on.</summary>
         [Theory]
         [InlineData(MembershipRecordForm.MaxTextChars, true)]

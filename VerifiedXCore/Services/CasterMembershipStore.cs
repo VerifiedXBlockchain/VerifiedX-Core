@@ -523,7 +523,7 @@ namespace VerifiedXCore.Services
         /// <summary>Records with seq &gt; sinceSeq, ordered ascending (for peer catch-up).</summary>
         public static List<CasterMembershipRecord> GetSince(long sinceSeq) => GetSince(sinceSeq, null);
 
-        /// <param name="untidy">Takes the sequences of the records whose stored copy holds more than what is read of it.</param>
+        /// <param name="untidy">Takes the sequences of the records whose stored copy holds more than it is stored with now (<see cref="HoldsMore"/>).</param>
         private static List<CasterMembershipRecord> GetSince(long sinceSeq, List<long>? untidy)
         {
             var col = Collection();
@@ -531,15 +531,21 @@ namespace VerifiedXCore.Services
             var records = col.Query().Where(x => x.RecordSeq > sinceSeq).OrderBy(x => x.RecordSeq).ToList();
             for (var i = 0; i < records.Count; i++)
             {
-                var read = AsRead(records[i])!;
-                if (!ReferenceEquals(read, records[i])) untidy?.Add(read.RecordSeq);
-                records[i] = read;
+                if (untidy != null && HoldsMore(records[i], i > 0 ? records[i - 1] : null)) untidy.Add(records[i].RecordSeq);
+                records[i] = AsRead(records[i])!;
             }
             return records;
         }
 
         /// <summary>A stored record as it is used: one an earlier build stored may hold texts nothing signs, which are read past (MembershipRecordForm.Cut).</summary>
         private static CasterMembershipRecord? AsRead(CasterMembershipRecord? r) => r == null ? null : MembershipRecordForm.Cut(r);
+
+        /// <summary>
+        /// Whether a stored record holds texts nothing signs, or more signatures than there are members to sign it (<paramref name="prev"/>'s,
+        /// or the seeds). No signature is checked to ask.
+        /// </summary>
+        private static bool HoldsMore(CasterMembershipRecord held, CasterMembershipRecord? prev) => !ReferenceEquals(AsRead(held), held)
+            || MembershipRecordForm.SignersOf(held, prev?.RecordSeq == held.RecordSeq - 1 ? prev : null) is { Count: > 0 } signers && held.Signatures?.Count > signers.Count;
 
         /// <summary>
         /// The one way a record goes into the store: as MembershipRecordForm.Stored keeps it, judged against the record stored
@@ -564,7 +570,7 @@ namespace VerifiedXCore.Services
             {
                 if (Collection() is not { } col) return;
                 foreach (var seq in untidy)
-                    if (col.FindById(seq) is { } held && !ReferenceEquals(MembershipRecordForm.Cut(held), held))
+                    if (col.FindById(seq) is { } held && HoldsMore(held, col.FindById(seq - 1)))
                     {
                         BeginsToWrite();
                         Put(col, held);
@@ -579,7 +585,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The stored records, oldest first and by their sequence, as they stood at <paramref name="At"/> (<see cref="AsStored"/>). <paramref name="InOrder"/> is null where they could not all be read.
-        /// <paramref name="Untidy"/>: the sequences whose stored copy holds more than what is read of it (<see cref="AsRead"/>).
+        /// <paramref name="Untidy"/>: the sequences whose stored copy holds more than it is stored with now (<see cref="HoldsMore"/>).
         /// </summary>
         private sealed record AllRecords((LiteDB.LiteDatabase? Db, long Change) At, List<CasterMembershipRecord>? InOrder, Dictionary<long, CasterMembershipRecord> BySeq, List<long> Untidy)
         {
