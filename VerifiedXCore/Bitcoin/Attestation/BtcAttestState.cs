@@ -1999,12 +1999,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // Up to a 40-byte witness program, with its version and length. Two hex characters per byte.
         internal const int AddressScriptChars = 2 * (2 + 40);
 
-        // Only a transaction kept for this vault counts against its rekey turn.
-        internal static IEnumerable<VaultPaymentRow> PaymentsPayingKeyScript(string vault, string script, LiteDatabase? db = null)
+        // Charge each script link before looking up the vault's payment, including a miss.
+        // If the turn stops the scan, its caller must discard the partial answer.
+        internal static IEnumerable<VaultPaymentRow> PaymentsPayingKeyScript(string vault, string script, LiteDatabase? db = null, Func<bool>? takeLink = null)
         {
             var store = db ?? Db;
             foreach (var txid in TransactionsPayingKeyScript(script, store))
+            {
+                if (takeLink != null && !takeLink()) yield break;
                 if (Payment(txid, vault, store) is { } payment) yield return payment;
+            }
         }
 
         // Rebuild beside the payment totals, closing the reader before writing

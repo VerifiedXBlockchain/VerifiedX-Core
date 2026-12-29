@@ -642,7 +642,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The scripts of one part. The same ordered read supplies its stamps and its own-output set.
         /// Only the count and stamp on the row survive the part. A restart thus resumes at the same key.</summary>
-        private sealed class PartKeys
+        internal sealed class PartKeys
         {
             private readonly string _vault;
             private readonly LiteDatabase? _db;
@@ -707,7 +707,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             /// <summary>Each mark needs a suffix of the same interval. Extend it backwards only
             /// when a mark needs earlier keys. Remember hits in descending key order, so a miss is
-            /// never visited again. Each distinct mark still counts all its payments, before
+            /// never visited again. Each link counts once per part. Each distinct mark counts its hits again, before
             /// filtering by vault and window and removing duplicates.</summary>
             public List<VaultPaymentRow>? Paying((int Count, string? Stamp) mark)
             {
@@ -717,11 +717,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (mark.Count <= _lastUnindexed || _prefixes[mark.Count] != mark.Stamp) return null;
                 var collation = (_db ?? BtcAttestStore.Db).Collation;
                 var found = new Dictionary<string, VaultPaymentRow>(StringComparer.Ordinal);
-                bool Take(VaultPaymentRow payment)
+                bool Charge(long units)
                 {
-                    // An index may return these in either order. Charge exactly one over on overflow.
+                    // Links and payment rows share the reserve in FitsMark. Charge exactly one over on overflow.
                     var before = _payments;
-                    var next = Math.Min(limit + 1, before + PaymentUnits(payment));
+                    var next = Math.Min(limit + 1, before + units);
                     if (!Fits(next - before))
                     {
                         Units = Math.Max(Units, _room);
@@ -730,7 +730,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     _payments = next;
                     Units += _payments - before;
-                    if (_payments > limit) return false;
+                    return _payments <= limit;
+                }
+                bool TakeLink() => Charge(1);
+                bool Take(VaultPaymentRow payment)
+                {
+                    if (!Charge(PaymentUnits(payment))) return false;
                     if (!string.IsNullOrEmpty(payment.SmartContractUID) && collation.Compare(payment.SmartContractUID, _vault) == 0 && payment.SeenAtVfxHeight >= _seenFrom)
                         found[payment.Id] = payment;
                     return true;
@@ -745,11 +750,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (Spent) { Recheck = true; return null; }
                     Units++; // one index lookup, including a miss
                     var added = _rows[--_from];
-                    foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(_vault, added.ScriptHex, _db))
+                    foreach (var payment in BtcAttestStore.PaymentsPayingKeyScript(_vault, added.ScriptHex, _db, TakeLink))
                     {
                         if (!Take(payment)) return null;
                         _hits.Add((_from, payment));
                     }
+                    if (Recheck || _payments > limit) return null;
                 }
                 return found.Values.OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
             }

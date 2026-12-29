@@ -165,7 +165,7 @@ namespace VerifiedXCore.Tests
             finally { RestoreLargeRekeyHeights(prior); }
         }
 
-        // The lookup for a newly added key has two units. One input and fifteen outputs fit
+        // One unit for the link leaves two for the payment. One input and fifteen outputs fit
         // with the payment itself. One more output needs a fresh pass from the first payment.
         [Theory]
         [InlineData(15, false)]
@@ -191,7 +191,7 @@ namespace VerifiedXCore.Tests
                 for (var b = 0; b < 12 && Row().MatchMark is not { Pass: > 0, UptoHeight: > 0 }; b++) await Apply(Tip + 1);
                 var first = Row().MatchMark!;
                 Assert.True(first.Pass > 0 && first.UptoHeight > 0);
-                BtcWithdrawals.MarkUnitsForTests = 2;
+                BtcWithdrawals.MarkUnitsForTests = 3;
                 await Mine(RekeyTx(vault, proof));
                 await Apply(Tip + 1);
                 var next = Row().MatchMark!;
