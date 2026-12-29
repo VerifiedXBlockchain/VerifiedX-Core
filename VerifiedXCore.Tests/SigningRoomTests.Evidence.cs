@@ -2,6 +2,7 @@ using System.Net;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.FROST.Models;
 using VerifiedXCore.Bitcoin.Models;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using Xunit;
 
@@ -67,6 +68,33 @@ namespace VerifiedXCore.Tests
                 await ShareGiven(start, Signers[0]);
                 return true;
             });
+            Assert.NotEmpty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, vault.Request.Hash, throwIfUnreadable: true));
+        }
+
+        /// <summary>
+        /// A disk that does not take the record in time: the holder says that it cannot give its share, soon enough for the node that leads the
+        /// run to hear it, and gives none. Once the disk writes again, the next run has the share.
+        /// </summary>
+        [Fact]
+        public async Task WhileTheRecordIsNotOnDisk_TheHolderAnswersInTimeThatItGivesNoShare()
+        {
+            Assert.True(FrostSignedWithdrawalEvidence.DiskWait < FrostMPCService.SigningRound2Grace / 2);
+            var vault = await WatchedVaultWithAWithdrawal();
+            var start = await Taken(StartOf(vault.Uid, vault.Script, vault.Request.Hash, vault.Pinned, Signers[0]));
+            var release = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            try
+            {
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                var (code, body) = await Round2(start, Signers[0]);
+                Assert.True(code == HttpStatusCode.ServiceUnavailable, $"{(int)code} {body}");
+                Assert.True(took.Elapsed < FrostMPCService.SigningRound2Grace, $"{took.Elapsed}");
+                Assert.Empty(FrostSessionStorage.SigningSessions[start.SessionId].Round2Shares);
+                took.Restart(); // the first wait still goes on: the next record waits no longer for it
+                Assert.False(FrostSignedWithdrawalEvidence.Record(vault.Uid, "another payment", "tx", null));
+                Assert.True(took.Elapsed < FrostMPCService.SigningRound2Grace, $"{took.Elapsed}");
+            }
+            finally { release(); }
+            await ShareGiven(await Taken(StartOf(vault.Uid, vault.Script, vault.Request.Hash, vault.Pinned, Signers[0])), Signers[0]);
             Assert.NotEmpty(FrostSignedWithdrawalEvidence.ForPayment(vault.Uid, vault.Request.Hash, throwIfUnreadable: true));
         }
     }

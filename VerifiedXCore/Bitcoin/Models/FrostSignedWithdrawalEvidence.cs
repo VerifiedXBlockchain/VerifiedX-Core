@@ -265,10 +265,36 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static Action? BeforeRecordForTests;
 
         /// <summary>
+        /// How long a signing waits for its record to be on disk. The node that leads the run hears in time that there is no share then, goes on
+        /// with the others and does not take it for one held back: less than the shortest time it gives a holder
+        /// (half of FrostMPCService.SigningRound2Grace).
+        /// </summary>
+        internal static TimeSpan DiskWait = TimeSpan.FromSeconds(4);
+
+        // A wait for the disk that took longer than its signing had. While it goes on no other is started: a disk that hangs holds one thread.
+        private static Task _late = Task.CompletedTask;
+
+        private static bool OnDiskInTime(LiteDatabase db)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            if (Task.WaitAny(new[] { _late }, DiskWait) < 0) return false;
+            var wait = Task.Factory.StartNew(() =>
+            {
+                using var unit = DbBackgroundWork.Enter(); // it may outlast this call: the stores stay open for it
+                if (unit.Entered) db.WaitForLog();
+                return unit.Entered;
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            var left = DiskWait - waited.Elapsed;
+            if (Task.WaitAny(new Task[] { wait }, left > TimeSpan.Zero ? left : TimeSpan.Zero) < 0) { _late = wait; return false; }
+            return wait.GetAwaiter().GetResult(); // a writer that failed says so
+        }
+
+        /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
         /// that shared no coin with it then met no record of it, and both could pay. A record without a transaction id
-        /// is completed by the first one that names one.
+        /// is completed by the first one that names one. True once the record is on disk; false also when that takes longer than
+        /// <see cref="DiskWait"/>.
         /// </summary>
         public static bool Record(string scUID, string withdrawalRequestHash, string? btcTxId, IEnumerable<string>? outpoints)
         {
@@ -294,8 +320,9 @@ namespace VerifiedXCore.Bitcoin.Models
                     if (rec.Id == 0) c.Insert(rec);
                     else if (!c.Update(rec)) return false;
                 }
-                DbContext.DB_vBTC.WaitForLog();
-                return true;
+                if (OnDiskInTime(DbContext.DB_vBTC)) return true;
+                ErrorLogUtility.LogError($"The signing record for {scUID}/{withdrawalRequestHash} was not on disk within {DiskWait.TotalSeconds} seconds.", "FrostSignedWithdrawalEvidence");
+                return false;
             }
             catch (Exception ex)
             {
