@@ -662,9 +662,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task Bootstrap_ChecksTheSlotsAndReadsTheTipAfterTheBlockFinishes(bool slotMade)
+        [InlineData(false, 41)]
+        [InlineData(true, 41)]
+        [InlineData(false, 29)]
+        public async Task Bootstrap_ChecksTheSlotsAndReadsTheTipAfterTheBlockFinishes(bool slotMade, long height)
         {
             SeedAccount("alice", 100m, stamp: 35);
             Globals.LastBlock = new Block { Height = 40, Hash = "before" };
@@ -675,13 +676,19 @@ namespace VerifiedXCore.Tests
             {
                 copying = StateSnapshotService.BootstrapAsync();
                 Assert.False(copying.IsCompleted);
-                Globals.LastBlock = new Block { Height = 41, Hash = "after" };
-                if (slotMade) await StateSnapshotService.UpdateCycleAsync(41, "after");
+                Globals.LastBlock = new Block { Height = height, Hash = "after" };
+                if (slotMade) await StateSnapshotService.UpdateCycleAsync(height, "after");
             }
             finally { gate.Release(); }
             await copying.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, gate.CurrentCount);
+            if (height == 29)
+            {
+                Assert.False(StateSnapshotService.HasValidSlot()); // rollback below the first snapshot height
+                return;
+            }
             var slot = Assert.Single(StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid));
-            Assert.Equal((41L, "after"), (slot.Height, slot.BlockHash));
+            Assert.Equal((height, "after"), (slot.Height, slot.BlockHash));
         }
 
         [Fact]
