@@ -146,9 +146,9 @@ namespace VerifiedXCore.Tests
             finally { VerifiedXCore.Bitcoin.FROST.FrostHolderIdentity.ForgetForTests(); }
         }
 
-        /// <summary>The quick look at a name passes every address, and nothing else that the full check refuses for its characters, length or checksum.</summary>
+        /// <summary>The check for long lists of names answers as the full check of an address does.</summary>
         [Fact]
-        public void TheQuickLookAtAName_PassesWhatTheFullCheckPasses()
+        public void TheCheckForLongListsOfNames_AnswersAsTheFullOne()
         {
             var random = new Random(1);
             var passed = 0;
@@ -160,10 +160,7 @@ namespace VerifiedXCore.Tests
                 foreach (var name in new[] { address, new string(spoiled), address[..^1], address + "1", "1" + address, new string('z', 26 + i % 10), new string('1', 26 + i % 10), "" })
                 {
                     var full = VerifiedXCore.Utilities.AddressValidateUtility.ValidateRBXAddress(name);
-                    var quick = VerifiedXCore.Utilities.AddressValidateUtility.CanBeAddress(name);
-                    Assert.True(quick || !full, name);
-                    // (The full check asks besides for the one spelling of the bytes, which leading ones and zero bytes can break.)
-                    if (quick && !full) Assert.StartsWith("1", name);
+                    Assert.Equal(full, VerifiedXCore.Utilities.AddressValidateUtility.IsAddressAmongNames(name));
                     if (full) passed++;
                 }
             }

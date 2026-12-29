@@ -87,11 +87,11 @@ namespace VerifiedXCore.Utilities
 			return true;
 		}
 
-		/// <summary>
-		/// Whether a name can be an address: it decodes to one's bytes and their checksum is right, both of which <see cref="ValidateRBXAddress"/>
-		/// asks for too. For a long list of names: nothing is thrown for one that is none, and little is done for it.
-		/// </summary>
-		internal static bool CanBeAddress(string name)
+		/// <summary><see cref="ValidateRBXAddress"/> for each of a long list of names: little is done for one that is no address, and nothing thrown.</summary>
+		internal static bool IsAddressAmongNames(string name) => CanBeAddress(name) && ValidateRBXAddress(name);
+
+		/// <summary>Whether a name decodes to an address's bytes and their checksum is right, both of which <see cref="ValidateRBXAddress"/> asks for too.</summary>
+		private static bool CanBeAddress(string name)
 		{
 			if (name.Length < 26 || name.Length > 35) return false;
 			Span<uint> number = stackalloc uint[7]; // the lowest 32 bits first, for the 200 bits of an address

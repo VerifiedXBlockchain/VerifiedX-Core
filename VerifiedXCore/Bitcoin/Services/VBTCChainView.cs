@@ -91,7 +91,12 @@ namespace VerifiedXCore.Bitcoin.Services
             var each = names?.Distinct(StringComparer.Ordinal).ToList();
             var tooMuch = each != null && (each.Count > most || each.Any(n => n?.Length > longest));
             if (tooMuch || each?.Count != names?.Count)
-                names = FROST.FrostDkgAttestation.Canonical(each!.Select(n => TokenAccount.Cut(n, longest))).Take(most).ToList();
+            {
+                names = FROST.FrostDkgAttestation.Canonical(each!.Select(n => TokenAccount.Cut(n, longest)));
+                // Of too many names the addresses stay first: a holder that votes or signs is one of them.
+                if (names.Count > most)
+                    names = FROST.FrostDkgAttestation.Canonical(names.Where(AddressValidateUtility.IsAddressAmongNames).Concat(names).Distinct(StringComparer.Ordinal).Take(most));
+            }
             var kept = new TokenizationV2Feature
             {
                 AssetName = "", AssetTicker = "", ImageBase = "", CeremonyId = "", LinkedContractUID = null,

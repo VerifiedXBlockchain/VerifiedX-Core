@@ -25,7 +25,10 @@ namespace VerifiedXCore.Tests
         private static string OneNameOf(int characters) =>
             $"names = \"{new string('x', characters >> 15)}\"\n" + string.Concat(Enumerable.Repeat("names = names + names\n", 15));
 
-        private static readonly string AThousandNames = $"names = \"{string.Join(",", Enumerable.Range(1, 1_000).Select(i => $"xNobody{i:D4}"))}\"";
+        private static readonly string[] AThousandNames = Enumerable.Range(1, 1_000).Select(i => $"ANobody{i:D4}").ToArray();
+
+        /// <summary>A line of a contract's code that puts a thousand names in "names", and the ceremony's holders after them in every order.</summary>
+        private string AThousandNamesAndTheSigners => $"names = \"{string.Join(",", AThousandNames.Concat(Signers.Select(s => s.Address)))}\"";
 
         /// <summary>The creation of a vault whose code names its ceremony's holders to a check, and what <paramref name="names"/> makes to the apply.</summary>
         private VfxTx CreationNamingOthers(FrostDkgAttestation.Proof made, string names)
@@ -70,20 +73,24 @@ namespace VerifiedXCore.Tests
                 Globals.VbtcV2DkgAttestationHeight = 1;
                 await Start();
                 var (made, usual) = (CeremonyOf(Signers), CeremonyOf(Signers));
-                var create = CreationNamingOthers(made, characters > 0 ? OneNameOf(characters) : AThousandNames);
+                var create = CreationNamingOthers(made, characters > 0 ? OneNameOf(characters) : AThousandNamesAndTheSigners);
                 var (ok, why) = await Verify(create, Tip + 1);
                 Assert.True(ok, why);
                 await Apply(Tip + 1, create, CreationWith(usual, FrostDkgAttestation.Encode(usual)));
 
                 var row = BtcAttestStore.ScriptRowForVault(made.ContractUID)!;
                 Assert.Equal((made.TaprootAddress, made.GroupPublicKey, made.Threshold), (row.DepositAddress, row.GroupKeyHex, row.MinSigners));
-                Assert.Equal(characters > 0 ? 1 : 1_000, row.Holders.Count);
+                Assert.Equal(characters > 0 ? 1 : 1_000 + Signers.Count, row.Holders.Count);
                 Assert.Equal(characters >> 15 << 15, characters > 0 ? row.Holders[0].Length : 0);
                 var asStored = RowOf(made.ContractUID);
 
                 var cut = JudgedBy(made.ContractUID);
                 var kept = VBTCChainView.GetVault(made.ContractUID)!.Feature.ValidatorAddressesSnapshot;
-                Assert.Equal(row.Holders.Take(FrostDkgAttestation.MaxParticipants + 1).Select(n => n.Length > 64 ? n[..64] : n), kept);
+                Assert.Equal(characters > 0 ? new[] { row.Holders[0][..64] }
+                    : AThousandNames.Take(FrostDkgAttestation.MaxParticipants + 1 - Signers.Count).Concat(Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal)), kept);
+                // Whoever holds it by the names the code gives votes, as for the usual vault of the same holders.
+                Assert.NotEmpty(JudgedBy(usual.ContractUID).Voters);
+                Assert.Equal(characters > 0 ? "" : JudgedBy(usual.ContractUID).Voters, cut.Voters);
                 Assert.InRange(KeptOf(made), 1, KeptOf(usual) + (characters > 0 ? 1_000 : 60_000));
                 Assert.InRange(KeptOf(made), 1, VBTCChainView.MostEntryBytes);
 

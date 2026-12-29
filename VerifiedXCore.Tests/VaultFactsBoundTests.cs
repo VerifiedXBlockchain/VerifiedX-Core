@@ -198,15 +198,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault can name more holders than any ceremony has, in names no address has. It is kept with one name too many, each no longer than
-        /// an address can be, and its code is not run again.
+        /// an address can be, the addresses among them first, and its code is not run again.
         /// </summary>
         [Fact]
         public void AVaultThatNamesMoreThanAnyCeremonyHas_IsKeptWithOneNameTooMany()
         {
-            var many = Enumerable.Range(0, 12_000).Select(i => "xVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).ToList();
+            var many = Enumerable.Range(0, 12_000).Select(i => "AVaultFactsHolder" + i.ToString("D6") + new string('h', 64)).Append(_owner.Address).ToList();
             var uid = StoreVault(many);
             var kept = VBTCChainView.GetVault(uid)!.Feature;
-            Assert.Equal(many.Take(FrostDkgAttestation.MaxParticipants + 1).Select(n => n[..64]), kept.ValidatorAddressesSnapshot);
+            Assert.Equal(many.Take(FrostDkgAttestation.MaxParticipants).Select(n => n[..64]).Append(_owner.Address), kept.ValidatorAddressesSnapshot);
             Assert.InRange(VBTCChainView.KeptForTests(uid)!.Value, 1, VBTCChainView.MostEntryBytes);
             Assert.Equal(0, RunsOf(() => Assert.Same(kept, VBTCChainView.GetVault(uid)!.Feature)));
             Assert.Equal(many, VBTCChainView.GetVaultAsWritten(uid)!.Feature.ValidatorAddressesSnapshot);

@@ -110,7 +110,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static IEnumerable<string> HoldersToKeep(IReadOnlyCollection<string> holders)
         {
             var asACeremonyHas = holders.Count <= FrostDkgAttestation.MaxParticipants;
-            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || (AddressValidateUtility.CanBeAddress(h) && AddressValidateUtility.ValidateRBXAddress(h))));
+            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || AddressValidateUtility.IsAddressAmongNames(h)));
         }
 
         /// <summary>How many of a key's holders sign together.</summary>
