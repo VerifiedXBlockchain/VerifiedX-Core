@@ -43,13 +43,19 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(101, false)]
-        [InlineData(101, true)]
-        [InlineData(300, false)]
-        [InlineData(300, true)]
-        [InlineData(1000, false)]
-        [InlineData(1000, true)]
-        public async Task BookingWindow_OneReadForManyDestinationsAlsoAfterRestore(int count, bool budgeted)
+        [InlineData(101, false, false)]
+        [InlineData(101, false, true)]
+        [InlineData(101, true, false)]
+        [InlineData(101, true, true)]
+        [InlineData(300, false, false)]
+        [InlineData(300, false, true)]
+        [InlineData(300, true, false)]
+        [InlineData(300, true, true)]
+        [InlineData(1000, false, false)]
+        [InlineData(1000, false, true)]
+        [InlineData(1000, true, false)]
+        [InlineData(1000, true, true)]
+        public async Task BookingWindow_OneReadForManyDestinationsAlsoAfterRestore(int count, bool budgeted, bool paid)
         {
             var limits = BudgetHeights();
             var prior = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
@@ -72,7 +78,7 @@ namespace VerifiedXCore.Tests
                     }
 
                 using var counts = CountedAttestStore.Install();
-                void Check(bool paid)
+                void Check()
                 {
                     KeptPaymentsCache.ForgetAll();
                     counts.Reset();
@@ -87,11 +93,13 @@ namespace VerifiedXCore.Tests
                     Console.WriteLine($"Booking window {count}, paid {paid}, budgeted {budgeted}: {counts.Queries(BtcAttestStore.Payments)} query, {counts.Documents(BtcAttestStore.Payments)} rows");
                 }
 
-                Check(false);
-                using (StateWriteContext.WritingAt(Tip))
+                if (paid)
+                {
+                    using var write = StateWriteContext.WritingAt(Tip);
                     for (int n = 1; n <= count; n++)
                         BtcAttestStore.SavePayment(BookingPayment(uid, count + n, count + 1 - n, Tip, (BookingAddress(n), 50_000)));
-                Check(true);
+                }
+                Check();
                 await StateSnapshotService.UpdateCycleAsync(Tip);
                 var slot = StateSnapshotService.GetSlots().First(x => x.Height == Tip);
                 var from = AppliedBlocks.Count;
@@ -106,14 +114,14 @@ namespace VerifiedXCore.Tests
                 var queries = counts.Queries(BtcAttestStore.Payments);
                 Console.WriteLine($"Request and retry {count}: {queries} queries, {counts.Documents(BtcAttestStore.Payments)} rows");
                 Assert.Equal(2, queries);
-                Assert.Equal(4 * count, counts.Documents(BtcAttestStore.Payments));
+                Assert.Equal((paid ? 4 : 2) * count, counts.Documents(BtcAttestStore.Payments));
                 Assert.Equal(0, counts.OverlappingQueries);
                 Assert.Equal(VaultWithdrawalState.Waiting, Row(request, uid).State);
                 var expected = AttestState();
                 BlockRollbackUtility.WipeChainDerivedState();
                 Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
                 Globals.LastBlock = AppliedBlocks[from - 1];
-                Check(true);
+                Check();
                 KeptPaymentsCache.ForgetAll();
                 counts.Reset();
                 foreach (var block in AppliedBlocks.Skip(from))
@@ -132,6 +140,7 @@ namespace VerifiedXCore.Tests
                 Console.WriteLine($"Replay {count}: {counts.Queries(BtcAttestStore.Payments)} queries, {counts.Documents(BtcAttestStore.Payments)} rows");
                 Assert.Equal(0, counts.OverlappingQueries);
                 Assert.Equal(2, counts.Queries(BtcAttestStore.Payments));
+                Assert.Equal((paid ? 4 : 2) * count, counts.Documents(BtcAttestStore.Payments));
                 Assert.Equal(expected, AttestState());
             }
             finally
@@ -319,6 +328,64 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = prior;
+                RestoreBudgetHeights(limits);
+            }
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(1700)]
+        public async Task BookingWindow_AHundredBookingsAlongsideHolds(int count)
+        {
+            var limits = BudgetHeights();
+            var prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight);
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = (1, 1, 1);
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var uid = vault.Uid;
+                await OwnerBalanceHeld(uid, vault.Script);
+                await MineAndReport(Pay(null, Enumerable.Range(0, 100).Select(_ => (vault.Script, 20_000L)).ToArray()));
+                var coins = BtcAttestStore.FreeCoinsOf(uid);
+                Assert.Equal(100, coins.Count);
+                var requests = coins.Select(_ => Request(uid, 15_000, 10)).ToArray();
+                var payments = coins.Select(coin => Spending(coin, (Destination, 14_000L), (vault.Script, 5_000L))).ToArray();
+                await MineAndReport(payments);
+                var bookings = requests.Select((request, i) =>
+                {
+                    var txid = payments[i].GetHash().ToString();
+                    var message = BtcPaymentBookingAttest.Message(uid, txid, request.Hash);
+                    return BtcPaymentBooking.Create(request, uid, txid, Signers.Take(3).Select(v => new BtcPaymentBooking.Attestation
+                    {
+                        ValidatorAddress = v.Address,
+                        Signature = SignatureService.CreateSignature(message, v.Key, v.Pub),
+                    }));
+                }).ToArray();
+                using (StateWriteContext.WritingAt(Tip))
+                    for (int n = 1; n <= count; n++)
+                    {
+                        var row = HeldForBooking(uid, $"held-{n:D5}", BookingAddress(n), 51_000);
+                        row.HeldUntilVfxHeight = Tip + 500;
+                        row.RequestVfxHeight = Tip;
+                        BtcAttestStore.SaveWithdrawal(row);
+                    }
+                using var counts = CountedAttestStore.Install();
+                KeptPaymentsCache.ForgetAll();
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                await ValidThenApply(Next(retry: false), bookings);
+                Console.WriteLine($"100 bookings alongside {count} holds: {counts.Queries(BtcAttestStore.Payments)} queries, {counts.Documents(BtcAttestStore.Payments)} rows, {counts.OverlappingQueries} overlaps, {timer.ElapsedMilliseconds} ms");
+                Assert.Equal(0, counts.OverlappingQueries);
+                Assert.Equal(0, counts.KeyPaymentQueries);
+                // Four point reads per booking plus one read of the 100-payment window.
+                Assert.Equal(401, counts.Queries(BtcAttestStore.Payments));
+                Assert.Equal(500, counts.Documents(BtcAttestStore.Payments));
+                Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, uid).State));
+            }
+            finally
+            {
+                (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight) = prior;
                 RestoreBudgetHeights(limits);
             }
         }
