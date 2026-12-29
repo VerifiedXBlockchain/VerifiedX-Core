@@ -89,6 +89,47 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A record keeps the destinations of its past withdrawals, so many records can be large. A snapshot copies them a few megabytes at a time,
+        /// also over the copy the slot held before, with every entry as it is, and a restore brings them back so.
+        /// </summary>
+        [Fact]
+        public async Task ASnapshotOfVaultsWithLongWithdrawalHistories_HoldsAFewRecordsAtATime_AndCopiesEachWhole()
+        {
+            LocalOwner();
+            const int records = 16, entries = 100, chars = 28_000;
+            for (var i = 0; i < records; i++)
+            {
+                var uid = NewUid();
+                State(uid, "code");
+                VBTCContractV2.GetDb().Insert(new VBTCContractV2
+                {
+                    SmartContractUID = uid, OwnerAddress = _owner, DepositAddress = "tb1qfixture", ValidatorAddressesSnapshot = Holders.ToList(), Balance = i,
+                    WithdrawalHistory = Enumerable.Range(0, entries).Select(n => new VBTCWithdrawalHistory { RequestHash = $"{i}:{n}", BTCDestination = new string((char)('a' + (i + n) % 26), chars), Amount = 0.1M }).ToList(),
+                });
+            }
+            static Dictionary<long, string> Hashes(IEnumerable<LiteDB.BsonDocument> docs) =>
+                docs.ToDictionary(d => d["_id"].AsInt64, d => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(LiteDB.BsonSerializer.Serialize(d))));
+            var before = Hashes(Stored());
+            OpenStoresAgain();
+
+            const int cycles = SnapshotManifest.SlotCount + 1;              // each slot filled, and one filled over what it held
+            var (held, _) = await HeldWhile(async () =>
+            {
+                for (var i = 1; i <= cycles; i++) await StateSnapshotService.UpdateCycleAsync(100 + 10 * i, "tip" + i);
+                return 0;
+            });
+
+            _out.WriteLine($"held at most {held / 1e6:N0} MB over {records} records of {1.0 * entries * chars / 1e6:N1} MB each");
+            Assert.True(held < 80_000_000, $"{held}");                      // the same for 12 records and for 96
+            Assert.Equal(before, Hashes(Stored()));
+            var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 100 + 10 * cycles).SlotId;
+            Assert.Equal(before, Hashes(DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c").FindAll()));
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
+            Assert.Equal(before, Hashes(Stored()));
+        }
+
+        /// <summary>
         /// Records stored under other kinds of ids than this build gives stop neither the start pass, nor the snapshot, nor the contract ids: they stay
         /// and are copied as they are, beside the records of an earlier build, which are brought to their form.
         /// </summary>

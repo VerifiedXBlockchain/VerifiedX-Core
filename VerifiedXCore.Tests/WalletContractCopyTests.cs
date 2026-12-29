@@ -2862,6 +2862,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(copies, SmartContractMain.SmartContractData.GetSCs().Count());
         }
 
+        /// <summary>The stores as a start finds them: closed and opened again, with nothing of them read yet.</summary>
+        private static void OpenStoresAgain()
+        {
+            WaitForBackgroundSaves();
+            DbContext.CloseDB();
+            DbContext.Initialize();
+        }
+
         /// <summary>V1 records an earlier build kept with long texts: the start pass reads them one at a time too.</summary>
         [Fact]
         public async Task TheStartPass_HoldsOneV1RecordAtATime_NotEveryRecord()
@@ -2875,13 +2883,40 @@ namespace VerifiedXCore.Tests
                 State(uid, Plain(uid));
                 db.Insert(new TokenizedBitcoin { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "v1", TokenDescription = new string((char)('a' + i), chars) });
             }
-            Assert.Equal(records, db.FindAll().Count()); // read once: the store's own page cache is warm
+            OpenStoresAgain();
 
             var (held, _) = await HeldWhile(async () => { await StartupService.UpdateSCOwnership(); return 0; });
 
             _out.WriteLine($"held at most {held / 1e6:N0} MB while the pass ran over {records} V1 records of {2.0 * chars / 1e6:N0} MB each");
             Assert.True(held < 6L * 2 * chars, $"{held}");
-            Assert.Equal(records, db.Count());
+            Assert.Equal(records, TokenizedBitcoin.GetDb()!.Count());
+            Assert.All(TokenizedBitcoin.GetDb()!.FindAll(), r => Assert.True(TokenizedBitcoin.IsBounded(r)));
+        }
+
+        /// <summary>A start pass that ends early has cut the V1 records it came past, so the next one begins with less.</summary>
+        [Fact]
+        public async Task AStartPassThatEndsEarly_HasCutTheV1RecordsItRead()
+        {
+            LocalOwner();
+            var uids = Enumerable.Range(0, 3).Select(_ => NewUid()).ToList();
+            foreach (var uid in uids) State(uid, Plain(uid));
+            TokenizedBitcoin Long(string uid) => new() { SmartContractUID = uid, RBXAddress = _owner, DepositAddress = "tb1qfixture", TokenName = "v1", TokenDescription = new string('D', 300_000), Balance = 2M };
+            TokenizedBitcoin.GetDb()!.Insert(Long(uids[0]));
+            TokenizedBitcoin.GetDb()!.Insert(Long(new string('i', 200_000)));                  // under an id no contract can have
+            var unread = DbContext.DB_Assets.GetCollection(DbContext.RSRV_BITCOIN_TOKENS);
+            unread.Insert(new LiteDB.BsonDocument { ["_id"] = 3L, ["SmartContractUID"] = uids[1], ["Balance"] = "no number" }); // one the pass stops at
+            TokenizedBitcoin.GetDb()!.Insert(Long(uids[2]));
+
+            await Record.ExceptionAsync(() => StartupService.UpdateSCOwnership());
+
+            var first = TokenizedBitcoin.GetDb()!.FindById(1L);
+            Assert.Equal((uids[0], TokenizedBitcoin.MaxRecordedNameChars, 2M), (first.SmartContractUID, first.TokenDescription.Length, first.Balance));
+            Assert.Null(TokenizedBitcoin.GetDb()!.FindById(2L));
+
+            unread.Delete(3L);
+            await StartupService.UpdateSCOwnership();
+            Assert.Equal(new[] { uids[0], uids[2] }, TokenizedBitcoin.GetDb()!.FindAll().Select(r => r.SmartContractUID));
+            Assert.All(TokenizedBitcoin.GetDb()!.FindAll(), r => Assert.True(TokenizedBitcoin.IsBounded(r)));
         }
     }
 }
