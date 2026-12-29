@@ -1312,6 +1312,88 @@ namespace VerifiedXCore.Tests
             Assert.True(await first);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACheckpointCanWaitForStartupOnlyIfNoWriteFailed(bool lockTimeout)
+        {
+            var attempted = false;
+            DbContext.DB_Peers = WatchedStore.InPlaceOf(DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME, (call, _) =>
+            {
+                if (call != "Checkpoint") return;
+                attempted = true;
+                if (lockTimeout) throw new LiteException(LiteException.LOCK_TIMEOUT, "reader still open");
+                throw new IOException("write failed");
+            });
+            Pay(7M);
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(attempted);
+            Assert.Equal(lockTimeout, _markAtTheEnd);
+            Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            var stores = new[] { (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME), (DbContext.DB_Config, DbContext.RSRV_DB_CONFIG) }.Take(count).ToArray();
+            foreach (var (db, _) in stores)
+            {
+                var rows = db.GetCollection("at_exit");
+                rows.Insert(new BsonDocument { ["_id"] = 1 });
+                rows.Insert(new BsonDocument { ["_id"] = 2 });
+            }
+
+            using var release = new ManualResetEventSlim();
+            using var closed = new ManualResetEventSlim();
+            var reading = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Factory.StartNew(() =>
+            {
+                var cursors = new List<IEnumerator<BsonDocument>>();
+                try
+                {
+                    foreach (var (db, _) in stores)
+                    {
+                        var cursor = db.GetCollection("at_exit").FindAll().GetEnumerator();
+                        cursors.Add(cursor);
+                        Assert.True(cursor.MoveNext());
+                    }
+                    reading.SetResult(true);
+                    Assert.True(release.Wait(20_000));
+                }
+                finally { foreach (var cursor in cursors) cursor.Dispose(); }
+            }, TaskCreationOptions.LongRunning);
+
+            try
+            {
+                await Task.WhenAny(reading.Task, reader).WaitAsync(TimeSpan.FromSeconds(10));
+                if (reader.IsCompleted) await reader;
+                foreach (var (db, _) in stores) db.GetCollection("at_exit").Insert(new BsonDocument { ["_id"] = 3 });
+                Pay(7M);
+                NodeShutdown.Limit = TimeSpan.FromSeconds(5);
+                NodeShutdown.StoresClosedForTests = closed.Set;
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended(12);
+                Assert.False(reader.IsCompleted);
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+                foreach (var (_, file) in stores)
+                    Assert.Equal(3, FromFiles(_filesAtTheEnd, file, db => db.GetCollection("at_exit").Count()));
+            }
+            finally
+            {
+                release.Set();
+                await reader;
+                if (NodeShutdown.StoresClosedForTests != null) Assert.True(closed.Wait(10_000));
+                NodeShutdown.StoresClosedForTests = null;
+            }
+            await CheckStartFromExitFiles();
+        }
+
         /// <summary>The start read the mark this way before too: this shows that the new way out gives it one it takes, quickly.</summary>
         [Fact]
         public async Task ANormalStopAndStart_AsksForNoRestore_AndAnUncleanOneDoes()
@@ -1324,6 +1406,11 @@ namespace VerifiedXCore.Tests
             await Ended();
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"an ordinary stop took {clock.Elapsed}");
 
+            await CheckStartFromExitFiles();
+        }
+
+        private async Task CheckStartFromExitFiles()
+        {
             NodeShutdown.ResetForTests();
             // Reopen the fixture from the copy made at process exit, before test teardown closes the stores.
             DbContext.CloseDB();
