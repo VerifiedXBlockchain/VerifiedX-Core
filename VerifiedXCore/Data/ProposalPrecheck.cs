@@ -445,13 +445,15 @@ namespace VerifiedXCore.Data
         {
             var (function, uid) = facts.Dispatched;
             if (function == null || string.IsNullOrEmpty(uid) || !_references.TryGetValue(uid, out var named)
-                || named.Fields is not { } state || named.Refusal != null) return null;
+                || named.Refusal != null) return null;
+            var state = named.Fields;
 
             if (tx.TransactionType == TransactionType.NFT_SALE)
             {
                 var start = function is "Sale_Start()" or "M_Sale_Start()";
                 var finish = function is "Sale_Complete()" or "M_Sale_Complete()";
                 if (!start && !finish && function != "Sale_Cancel()") return null;
+                if (state == null) return "SC does not exist.";
                 if (state.IsToken || (finish ? state.NextOwner : state.Owner) != tx.FromAddress
                     || (start ? state.Locked || state.NextOwner != null : !state.Locked || state.NextOwner == null))
                     return "the sale no longer agrees with the contract";
@@ -483,6 +485,7 @@ namespace VerifiedXCore.Data
                 case "Update()":
                 case "Transfer()":
                 case "Burn()":
+                    if (state == null) return "SC does not exist.";
                     if (state.Owner != tx.FromAddress || state.Locked || (function != "Burn()" && state.NextOwner != null)
                         || (function != "Update()" && state.IsToken))
                         return "the contract is no longer available to its sender";
@@ -490,10 +493,11 @@ namespace VerifiedXCore.Data
                 case "Evolve()":
                 case "Devolve()":
                 case "ChangeEvolveStateSpecific()":
+                    if (state == null) return "SC does not exist.";
                     return state.Locked || state.Minter != tx.FromAddress || state.Owner != tx.ToAddress
                         ? "the change no longer names the minter and owner of an unlocked contract" : null;
             }
-            if (!PausedRefused.Contains(function) && function != "TokenPause()") return null;
+            if (state == null || (!PausedRefused.Contains(function) && function != "TokenPause()")) return null;
             if (!_tokens.TryGetValue(uid, out var token))
             {
                 var details = SmartContractStateTrei.ProposalToken(uid);

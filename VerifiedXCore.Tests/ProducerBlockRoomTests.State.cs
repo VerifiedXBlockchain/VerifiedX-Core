@@ -17,6 +17,46 @@ namespace VerifiedXCore.Tests
 {
     public partial class ProducerBlockRoomTests
     {
+        [Fact]
+        public async Task OnlyCallsThatNeedAnExistingContractAreRefusedWhenItIsMissing()
+        {
+            var prior = SmartContractStateTrei.HeaderReadForTests;
+            try
+            {
+                await Start();
+                var precheck = new ProposalPrecheck(Tip + 1);
+                var from = Funded();
+                var uid = TokenUid(799);
+                var reads = 0;
+                SmartContractStateTrei.HeaderReadForTests = key => { if (key == uid) reads++; };
+                Transaction Call(string function, TransactionType type)
+                {
+                    var call = new { Function = function, ContractUID = uid };
+                    return Sign(new Transaction
+                    {
+                        FromAddress = from.Address, ToAddress = from.Address, TransactionType = type,
+                        Data = type == TransactionType.NFT_SALE ? JsonConvert.SerializeObject(call) : JsonConvert.SerializeObject(new[] { call })
+                    }, from);
+                }
+                foreach (var function in new[] { "Transfer()", "Update()", "Burn()", "Evolve()", "Devolve()", "ChangeEvolveStateSpecific()" })
+                    Assert.Equal("SC does not exist.", precheck.DeadReason(Call(function, TransactionType.NFT_TX)));
+                foreach (var function in new[] { "Sale_Cancel()", "Sale_Start()", "M_Sale_Start()", "Sale_Complete()", "M_Sale_Complete()" })
+                    Assert.Equal("SC does not exist.", precheck.DeadReason(Call(function, TransactionType.NFT_SALE)));
+                Assert.Equal(1, reads); // All eleven calls share the proposal reference.
+                Assert.Null(precheck.DeadReason(Call("Mint()", TransactionType.NFT_MINT)));
+                Assert.Equal(2, reads); // Creation checks the contract header separately.
+                Assert.Null(precheck.DeadReason(Call("TokenMint()", TransactionType.FTKN_TX)));
+                Assert.Equal(2, reads);
+                Assert.Null(precheck.DeadReason(AMintAt(1M)));
+                Assert.Null(precheck.DeadReason(AVaultCreation(1)));
+            }
+            finally
+            {
+                SmartContractStateTrei.HeaderReadForTests = prior;
+                RestoreLanes();
+            }
+        }
+
         // Each row passes on its original state. A different sender keeps a valid call of the same kind.
         [Theory]
         [InlineData("TokenBurn()")]
