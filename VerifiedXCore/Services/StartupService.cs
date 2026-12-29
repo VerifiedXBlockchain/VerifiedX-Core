@@ -929,6 +929,7 @@ namespace VerifiedXCore.Services
             {
                 var poolList = pool.FindAll().ToList();
                 var leftThePool = new List<string?>();
+                poolList.ForEach(SenderWaitingLimit.Remember);
                 poolList.ForEach(MempoolSizeUtility.ReadAhead);
                 foreach(var tx in poolList)
                 {

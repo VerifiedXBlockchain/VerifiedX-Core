@@ -462,6 +462,7 @@ namespace VerifiedXCore.Data
         /// <summary>Keeps facts read ahead (<see cref="ReadAhead"/>) for the row just taken; reads them now when there are none.</summary>
         public static void Keep(Transaction tx, CandidateFacts? read)
         {
+            SenderWaitingLimit.Remember(tx);
             // A row just taken into the pool: facts kept for its hash from another text give way to its own.
             if (!string.IsNullOrEmpty(tx?.Hash) && ByHash.TryGetValue(tx.Hash, out var held) && !held.ReadFrom(tx))
                 ByHash.TryRemove(new KeyValuePair<string, CandidateFacts>(tx.Hash, held));
@@ -479,13 +480,14 @@ namespace VerifiedXCore.Data
 
         public static void Forget(string? hash)
         {
-            if (!string.IsNullOrEmpty(hash)) { ByHash.TryRemove(hash, out _); Ahead.TryRemove(hash, out _); }
+            if (!string.IsNullOrEmpty(hash)) { ByHash.TryRemove(hash, out _); Ahead.TryRemove(hash, out _); SenderWaitingLimit.Forget(hash); }
         }
 
         /// <summary>Drops the facts of every row the pool no longer holds.</summary>
         public static void KeepOnly(ICollection<string> live)
         {
             ReadRuleHeights();
+            SenderWaitingLimit.KeepOnly(live);
             foreach (var gone in Ahead.Keys.Where(h => !live.Contains(h)).ToList())
                 Ahead.TryRemove(gone, out _);
             foreach (var gone in ByHash.Keys.Where(h => !live.Contains(h)).ToList())

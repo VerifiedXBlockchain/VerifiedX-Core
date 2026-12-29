@@ -77,11 +77,12 @@ namespace VerifiedXCore.Tests
             foreach (var kind in kinds)
                 for (var i = 0; i < each; i++)
                 {
-                    // Signed by the sender and taken in by the pool's own insert, as a peer's or the wallet's is.
+                    // Seed the full historical pool, including rows above the current admission allowance.
                     var row = Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M, fee: Fee);
                     row.Build();
                     row.Signature = SignatureService.CreateSignature(row.Hash, SenderKey, SenderPub);
-                    Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(row, Pool, out var refused), refused);
+                    Assert.NotNull(Pool.InsertSafe(row));
+                    MempoolEvictionUtility.NoteInserted(row);
                 }
         }
 

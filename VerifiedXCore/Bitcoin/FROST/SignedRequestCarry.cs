@@ -105,6 +105,14 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// <summary>The requests held now.</summary>
         public static List<Carried> Held() => Coll()?.FindAll().ToList() ?? new List<Carried>();
 
+        /// <summary>A request this node is putting back after a rewind still needs its place in the pool.</summary>
+        internal static bool HoldsRequest(Transaction tx)
+        {
+            if (tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST || string.IsNullOrEmpty(tx.Hash)) return false;
+            var row = Coll()?.FindOne(x => x.TxHash == tx.Hash);
+            return row != null && TransactionOf(row) is { } held && TransactionData.SameHashedFields(held, tx);
+        }
+
         /// <summary>The transaction a row holds; null when it cannot be read back.</summary>
         private static Transaction? TransactionOf(Carried row)
         {

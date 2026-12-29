@@ -483,6 +483,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
             var TransactionPool = GetPool();
+            if (SenderWaitingLimit.Refusal(transaction, TransactionPool) != null) return false;
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the
             // routes of this node that send their own (every vBTC route, local and raw) did not, so this node never
@@ -505,7 +506,7 @@ namespace VerifiedXCore.Data
             lock (MempoolEvictionUtility.AdmitLock)
             {
                 if (MempoolEvictionUtility.RecoveryPastDeadline(transaction, facts)) return false;
-                if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
+                if (MempoolEvictionUtility.SenderLimitRefusal(transaction, TransactionPool) is { } overLimit)
                 {
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
                     return false;
@@ -556,16 +557,20 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static List<WaitingRow> WaitingRows(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
         {
-            // Mapped by the pool's own mapper, as a Find maps a row (text kept as stored).
-            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
-            var rows = pool.Query().Where(filter)
-                .Select(WaitingRowFields)
-                .ToEnumerable()
-                .Select(doc => mapper.ToObject<Transaction>(doc))
+            return WaitingFields(pool, filter)
                 .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating))
                 .ToList();
-            Interlocked.Add(ref _waitingRowsReadForTests, rows.Count);
-            return rows;
+        }
+
+        /// <summary>Read only the fields of the rows the caller reaches, in the pool's index order.</summary>
+        internal static IEnumerable<Transaction> WaitingFields(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
+        {
+            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
+            foreach (var doc in pool.Query().Where(filter).Select(WaitingRowFields).ToEnumerable())
+            {
+                Interlocked.Increment(ref _waitingRowsReadForTests);
+                yield return mapper.ToObject<Transaction>(doc);
+            }
         }
 
         /// <summary>How many waiting rows <see cref="WaitingRows"/> has read (tests).</summary>
@@ -791,7 +796,7 @@ namespace VerifiedXCore.Data
 
         // Field by field and case-sensitive: the hash preimage concatenates fields without separators, so two transactions
         // can share it, and the mempool lookup ignores case.
-        private static bool SameHashedFields(Transaction a, Transaction b) =>
+        internal static bool SameHashedFields(Transaction a, Transaction b) =>
             string.Equals(a.Hash, b.Hash, StringComparison.Ordinal)
             && string.Equals(a.Signature, b.Signature, StringComparison.Ordinal)
             && a.Timestamp == b.Timestamp
@@ -2715,6 +2720,7 @@ namespace VerifiedXCore.Data
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
                 var mark = MempoolEvictionUtility.ArrivalMark;
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full) return (full, false);
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
@@ -2768,6 +2774,11 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
+                {
+                    if (RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
+                    return new(true, true, false, full);
+                }
                 // Nothing the rules say of a plain payment depends on what waits: judged again, it is only compared with that.
                 if (judged == 0 || tx.TransactionType != TransactionType.TX)
                 {
