@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
     /// snapshot fast-recovery layer inert with no error.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class DbContextInitializeTests : IDisposable
+    public partial class DbContextInitializeTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;

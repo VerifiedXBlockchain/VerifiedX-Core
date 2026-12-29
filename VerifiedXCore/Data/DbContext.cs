@@ -240,9 +240,22 @@ namespace VerifiedXCore.Data
             ? $"The free page list in {Path.GetFileName(file)} points to the header. Stop the node and keep the database, its log and all backups. Do not delete the files. Contact support for recovery before restarting."
             : null;
 
+        // Finish recovery before even an index build can commit. After an interrupted
+        // write the log can contain pages of an unfinished transaction whose number
+        // the reopened engine may use again. Only committed pages belong in the file.
+        internal static void CheckpointAtOpen(ILiteEngine engine, string file)
+        {
+            try { engine.Checkpoint(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not checkpoint {Path.GetFileName(file)} at startup. {ex.Message}", "DbContext.OpenEngine()");
+            }
+        }
+
         internal static LiteEngine OpenEngine(string file, int? reportedHeadForTests = null)
         {
             var engine = new LiteEngine(new EngineSettings { Filename = file });
+            CheckpointAtOpen(engine, file);
             try
             {
                 using var info = engine.Query("$database", new LiteDB.Query());

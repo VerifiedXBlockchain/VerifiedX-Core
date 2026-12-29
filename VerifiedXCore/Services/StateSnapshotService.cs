@@ -864,8 +864,16 @@ namespace VerifiedXCore.Services
         {
             for (int slot = 1; slot <= SnapshotManifest.AnchorSlot1000; slot++)
                 foreach (var spec in Specs)
-                    if (spec.TombstoneTag != null)
-                        EnsureDeletionIndex(spec, store.GetCollection(SlotCollName(slot, spec.Tag)));
+                {
+                    if (spec.TombstoneTag == null) continue;
+                    var table = SlotCollName(slot, spec.Tag);
+                    try { EnsureDeletionIndex(spec, store.GetCollection(table)); }
+                    catch (Exception ex)
+                    {
+                        ErrorLogUtility.LogError($"The snapshot store holds copies only. Could not index {table} at startup. Deletions in this slot may be slower. {ex.Message}",
+                            "StateSnapshotService.EnsureDeletionIndexes()");
+                    }
+                }
         }
 
         private static void EnsureDeletionIndex(SnapColl spec, ILiteCollection<BsonDocument> dest)
