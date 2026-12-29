@@ -326,7 +326,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A producer that took such a record puts it on its block below the height, as before. From it no block may carry one, so the
-        /// producer leaves it out and its block is taken.
+        /// producer leaves it out and its block is taken. The committee still changes: the record the next block carries in its place
+        /// governs, and takes its place in this node's store.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -341,6 +342,14 @@ namespace VerifiedXCore.Tests
             MembershipChain.AttachPending(block);
             Assert.Equal(fromTheHeight ? null : hold.RecordHash, block.MembershipRun?.Single().RecordHash);
             Assert.True(await Take(NextBlock(Casters.Take(3), block.MembershipRun)));
+            if (!fromTheHeight) { Assert.Equal(hold.RecordHash, MembershipChain.RecordFor(Tip + 1)!.RecordHash); return; }
+
+            var demotion = Demotion(Tip + 1);
+            Assert.Equal(hold.RecordSeq, demotion.RecordSeq);
+            Assert.True(await Take(NextBlock(Casters.Take(3), new List<CasterMembershipRecord> { demotion })));
+            IsAsSigned(demotion, MembershipChain.RecordFor(Tip + 1));
+            IsAsSigned(demotion, InTheStore(demotion.RecordSeq));
+            Assert.True(await Take(NextBlock(Casters.Take(2), null)));                                           // two of the three that are left
         }
 
         // ── Records a block carries ──────────────────────────────────────────────────────────────
