@@ -1098,7 +1098,7 @@ namespace VerifiedXCore.Services
                                     skip = true;
                                 }
                             }
-                            catch{ }
+                            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
                             try
                             {
@@ -1109,7 +1109,7 @@ namespace VerifiedXCore.Services
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                             
 
                             if (!string.IsNullOrWhiteSpace(function))
@@ -2941,10 +2941,7 @@ namespace VerifiedXCore.Services
                                                             return (txResult, "Topic is larger than the 2800 limit.");
                                                         }
                                                     }
-                                                    catch
-                                                    {
-
-                                                    }
+                                                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
                                                 }
                                             }
                                         }
@@ -5263,12 +5260,12 @@ namespace VerifiedXCore.Services
                 foreach (var t in block?.Transactions ?? new List<Transaction>())
                 {
                     if (t.TransactionType != TransactionType.VOTE_TOPIC || string.IsNullOrEmpty(t.Data)) continue;
-                    var written = JObject.Parse(t.Data)["Topic"]?.ToObject<TopicTrei>();
+                    var written = TextReads.ObjectParse(t.Data)["Topic"]?.ToObject<TopicTrei>();
                     if (written != null && written.TopicUID == topic.TopicUID)
                         return written.VotingEndDate.Kind == DateTimeKind.Unspecified;
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return true;
         }
 
@@ -5391,6 +5388,7 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
                 // No refusal here: the transaction's own rules read the same data the same way further down and answer for it.
                 ErrorLogUtility.LogError($"Failed to read the entry limit of a {txRequest.TransactionType} transaction: {ex}", "TransactionValidatorService.EntryLimitRefusal()");
             }

@@ -47,7 +47,7 @@ namespace VerifiedXCore.Services
                 if (first != null)
                     return ((string?)first["Function"], (string?)first["ContractUID"], (string?)first["Data"], (string?)first["MD5List"]);
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
             try
             {
@@ -55,7 +55,7 @@ namespace VerifiedXCore.Services
                 return (obj["Function"]?.ToObject<string?>(), obj["ContractUID"]?.ToObject<string?>(),
                         obj["Data"]?.ToObject<string?>(), obj["MD5List"]?.ToObject<string?>());
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
             return (null, null, null, null);
         }
@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
                             obj["Data"]?.ToObject<string?>(), obj["MD5List"]?.ToObject<string?>());
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return (null, null, null, null);
         }
 

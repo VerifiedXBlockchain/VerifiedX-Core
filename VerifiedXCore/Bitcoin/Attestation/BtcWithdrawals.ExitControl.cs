@@ -160,7 +160,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return new ExitControl(j["BurnHash"]!.ToObject<string>()!, j["Action"]!.ToObject<string>()!,
                     j["FeeRate"]?.ToObject<long>() ?? 0, j["Signature"]!.ToObject<string>()!);
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>The transaction's data for a control (canonical: keys in one order, so every copy hashes alike).</summary>
@@ -354,7 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC) return null;
             try { return BurnKey((string?)ConsensusData.ParseObject(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)["BaseBurnTxHash"]); }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
     }
 }

@@ -10,10 +10,12 @@ namespace VerifiedXCore.Tests
     /// One of the node's databases, opened so that a test is told of each call it makes of its engine, before it is made: which one
     /// (Query, Update, ...) and on which collection. Opened after DbContext.Initialize in the place of the one there; closed with the others.
     /// </summary>
-    public class WatchedStore : DispatchProxy
+    public class WatchedStore : DispatchProxy, ILogWait
     {
         private ILiteEngine _inner = null!;
         private Action<string, string?> _called = null!;
+
+        public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
 
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called)
         {

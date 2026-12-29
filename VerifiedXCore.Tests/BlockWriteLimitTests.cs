@@ -239,6 +239,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Nor do payments that carry no text but write a large row, to an account of many tokens: they wait their turn with the dear calls, one
+        /// of every sender's after the other, and what a sender sent after one comes after it.
+        /// </summary>
+        [Theory]
+        [InlineData(Globals.MaxTransactionsPerBlock, 0)]
+        [InlineData(Globals.MaxTransactionsPerBlock, 40)]
+        [InlineData(8_500, 0)]                                                                                           // as many as wait at most, with the rest
+        public void APoolFullOfPaymentsThatWriteALargeRow_HoldsBackNoOtherPayment(int large, int dearCalls)
+        {
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "full", Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000) });
+            var flood = Enumerable.Range(0, large).Select(s => Tx(TransactionType.TX, "flood" + s, to: "full")).ToList();
+            var each = UnitsOf(flood[0]);
+            Assert.InRange(each, BlockWriteLimit.UnitsOfASmallCall + 1, 30);
+            var payments = Enumerable.Range(0, 1_400).Select(i => Pay("p" + i)).ToList();
+            var after = Enumerable.Range(0, 100).Select(s => Pay("flood" + s, 1)).ToList();
+            var dear = Enumerable.Range(0, dearCalls).Select(s => Vaults("dear" + s, 25)).ToList();
+            var kept = Produced(flood.Concat(payments).Concat(after).Concat(dear));
+            Assert.All(payments, tx => Assert.Contains(tx, kept));
+            Assert.InRange(UnitsOf(kept.ToArray()), BlockWriteLimit.MaxUnits - 151, BlockWriteLimit.MaxUnits);
+            if (dearCalls == 0) Assert.InRange(kept.Count(flood.Contains), 3_200 / each - 12, 3_200 / each);
+            else Assert.InRange(kept.Count(flood.Contains), 50, 3_200 / each);                       // and those of the dear calls whose turn is drawn
+        }
+
+        /// <summary>
         /// Recoveries by the thousand, which cost next to nothing, hold back neither one that matters for long nor what the bridge pays out:
         /// each is a few rows, whatever its reserve holds, and the bridge's have a part of their own.
         /// </summary>
@@ -382,6 +406,31 @@ namespace VerifiedXCore.Tests
                     Assert.False(taken);
                     Assert.Equal(rule, StepsSince(since).Any(s => s.Contains("transactionCap")));
                 }
+            }
+            finally { Globals.BlockWriteLimitHeight = prior; }
+        }
+
+        /// <summary>A recovery ends in a block after the Recover()'s: the contracts it handed over then leave the wallet that holds the reserve.</summary>
+        [Fact]
+        public async System.Threading.Tasks.Task ARecoveryThatEndsInABlock_TakesItsContractsOutOfTheReservesWallet()
+        {
+            const string reserve = "xRBXreserveA11111111111111111111AA", recovery = "RrecoveryA1111111111111111111111AA", uid = "000000000000000000000000000000aa:1700000000";
+            var prior = Globals.BlockWriteLimitHeight;
+            try
+            {
+                await Start();
+                Globals.BlockWriteLimitHeight = Tip;
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = reserve, Balance = 1M, Nonce = 0, RecoveryAccount = recovery, StateRoot = "" });
+                SmartContractStateTrei.GetSCST()!.InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = reserve, ContractData = "x", Nonce = 0 });
+                new ReserveRecovery { Id = ReserveRecovery.IdOf(reserve), Reserve = reserve, Recovery = recovery, Height = Tip, Timestamp = Globals.LastBlock.Timestamp, Open = true, Drawn = new string('a', 64) }.Save();
+                ReserveAccount.GetReserveAccountsDb()!.InsertSafe(new ReserveAccount { Address = reserve, PublicKey = "p", EncryptedDecryptKey = "k" });
+                SmartContractMain.SmartContractData.GetSCs().InsertSafe(new SmartContractMain { SmartContractUID = uid, Name = "one", Description = "d", MinterAddress = reserve, IsPublished = true });
+                Assert.NotNull(SmartContractMain.SmartContractData.GetSmartContract(uid));
+
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Casters.Take(4), null)), false));
+                Assert.Null(ReserveRecovery.OpenOf(reserve));
+                Assert.Equal(recovery, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
+                Assert.True(System.Threading.SpinWait.SpinUntil(() => SmartContractMain.SmartContractData.GetSmartContract(uid) == null, TimeSpan.FromSeconds(10)), "the reserve's wallet still has it");
             }
             finally { Globals.BlockWriteLimitHeight = prior; }
         }

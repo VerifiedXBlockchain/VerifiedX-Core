@@ -972,36 +972,20 @@ namespace VerifiedXCore.Commands
             //}
         }
 
-        public static string CreateHDWallet()
+        public static string CreateHDWallet() => CreateHDWallet(out _);
+
+        internal static string CreateHDWallet(out bool created)
         {
+            created = false;
             Console.WriteLine("How many words do you want? (12 or 24)");
             var strengthStr = Console.ReadLine();
-            if (!string.IsNullOrWhiteSpace(strengthStr))
-            {
-                if (strengthStr == "12")
-                {
-                    var strength = Convert.ToInt32(strengthStr);
-                    var mnemonic = HDWallet.HDWalletData.CreateHDWallet(strength, BIP39Wordlist.English);
-                    if (mnemonic.Item1)
-                        Globals.HDWallet = true; // a refusal must not clear the flag
+            if (strengthStr is not ("12" or "24"))
+                return "Unexpected entry detected. Please try again.";
 
-                    return mnemonic.Item2;
-                }
-                else if(strengthStr == "24")
-                {
-                    var strength = Convert.ToInt32(strengthStr);
-                    var mnemonic = HDWallet.HDWalletData.CreateHDWallet(strength, BIP39Wordlist.English);
-                    if (mnemonic.Item1)
-                        Globals.HDWallet = true; // a refusal must not clear the flag
-
-                    return mnemonic.Item2;
-                }
-                else
-                {
-                    return "Unexpected entry detected. Please try again.";
-                }
-            }
-            return "Unexpected entry detected. Please try again.";
+            var result = HDWallet.HDWalletData.CreateHDWallet(Convert.ToInt32(strengthStr), BIP39Wordlist.English);
+            created = result.Item1;
+            if (created) Globals.HDWallet = true; // a refusal must not clear the flag
+            return result.Item2;
         }
         public static async Task ValidatorInfo()
         {

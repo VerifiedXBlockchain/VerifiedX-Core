@@ -226,6 +226,23 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
+        /// Whether this node was out of memory: the one fault of its own (<see cref="IsNodeLocalFault"/>) there is in reading a text it
+        /// already has. For a reader of Data, which answers for what the Data says and lets this through: it is noted
+        /// (<see cref="NodeStateFaultException.Watch"/>), so what a catch on the way makes of it is known to be no verdict. Looks at no
+        /// stack, as such a reader is asked for every transaction.
+        /// </summary>
+        internal static bool IsOutOfMemory(Exception? ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                if (e is not OutOfMemoryException) continue;
+                _ = new NodeStateFaultException($"this node was out of memory: {e.Message}", e);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Whether an exception comes from what a transaction says: neither a fault of this node's storage or process
         /// (<see cref="IsNodeLocalFault"/>) nor of its environment (a cancellation or a network call, whose answer depends on
         /// the node). Such a throw happens on every node alike, so it is the transaction's fault and no node's.
@@ -526,10 +543,10 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {lostWrites} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (refusals.StoreWasFull || refusals.StoreFailed)
+                if (refusals.StoreWasFull || refusals.StoreFailed || refusals.LackedMemory)
                 {
                     NoteApplyStepFailed(block.Height, refusals.Seen!);
-                    ErrorLogUtility.LogError($"Block {block.Height}: a store of this node {(refusals.StoreWasFull ? "stayed full" : "could not be read")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
+                    ErrorLogUtility.LogError($"Block {block.Height}: {(refusals.StoreWasFull ? "a store of this node stayed full" : refusals.StoreFailed ? "a store of this node could not be read" : "this node was out of memory")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
                     return false;
                 }
                 if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
@@ -910,7 +927,7 @@ namespace VerifiedXCore.Data
                                     skip = true;
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             try
                             {
@@ -921,7 +938,7 @@ namespace VerifiedXCore.Data
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             if (!string.IsNullOrWhiteSpace(function))
                             {
@@ -1179,7 +1196,7 @@ namespace VerifiedXCore.Data
                                 // and new nodes during a mixed-fleet window). xRBX never reaches
                                 // here for multi — the validator rejects reserve multi senders.
                                 string? vbtcV2Fn = null;
-                                try { vbtcV2Fn = ConsensusData.ParseObject(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch { }
+                                try { vbtcV2Fn = ConsensusData.ParseObject(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                                 if (vbtcV2Fn == Bitcoin.Services.VBTCService.MultiTransferFunction && block.Height >= Globals.V2TransferMultiHeight)
                                     TransferVBTCV2Multi(tx, block.Height);
@@ -1209,7 +1226,7 @@ namespace VerifiedXCore.Data
                             // run a binary that knows this Function before the first multi request
                             // is mined; an older binary rejects the shape and forks.
                             string? vbtcWdFn = null;
-                            try { vbtcWdFn = ConsensusData.ParseObjectNoDates(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch { }
+                            try { vbtcWdFn = ConsensusData.ParseObjectNoDates(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             if (vbtcWdFn == Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
                                 RequestVBTCV2WithdrawalMulti(tx);
@@ -1639,7 +1656,8 @@ namespace VerifiedXCore.Data
                             vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                             vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                         }
-                        catch { }
+                        // Not for want of memory: that says nothing of the row, which every other node settles. It stays pending, and the state is marked.
+                        catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                         // A watched vault's ledger names at most so many addresses: judged now that it falls due, as other
                         // transfers sent meanwhile may have filled it (fourth review, round 6). The sender keeps its vBTC.
@@ -1724,13 +1742,13 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull || refusals.StoreFailed ? 1 : 0);
+            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull || refusals.StoreFailed || refusals.LackedMemory ? 1 : 0);
             if (lostWrites > 0)
             {
                 // Writes the settlement omitted are missing until a rebuild or a restore (a rebuild counts the false as a
                 // fault of this node's storage).
                 appliedCleanly = false;
-                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {lostWrites} write(s) to the state failed on this node's storage.");
+                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {lostWrites} write(s) to the state failed on this node's storage, or were left out for a fault of it.");
             }
             return appliedCleanly;
         }
@@ -2794,7 +2812,7 @@ namespace VerifiedXCore.Data
                     skip = true;
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
             
             try
             {
@@ -2807,7 +2825,7 @@ namespace VerifiedXCore.Data
                     md5List = jobj["MD5List"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
             
             if (!string.IsNullOrWhiteSpace(scUID))
             {
@@ -3973,7 +3991,7 @@ namespace VerifiedXCore.Data
                 amountVal = (decimal?)scData["Amount"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             try
             {
@@ -3985,7 +4003,7 @@ namespace VerifiedXCore.Data
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             if (amountVal.HasValue)
             {
@@ -4077,7 +4095,7 @@ namespace VerifiedXCore.Data
                 amountVal = (decimal?)scData["Amount"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             try
             {
@@ -4089,7 +4107,7 @@ namespace VerifiedXCore.Data
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             if (amountVal.HasValue)
             {

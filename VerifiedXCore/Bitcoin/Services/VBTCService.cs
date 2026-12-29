@@ -1427,6 +1427,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                     else
                     {
+                        using var send = NodeShutdown.BeginSend();
                         await TransactionData.AddTxToWallet(tokenTx, true);
                         await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
                         await TransactionData.AddToPool(tokenTx);
@@ -1575,7 +1576,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
@@ -1909,6 +1910,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(tokenTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(tokenTx, true);
                     await AccountData.UpdateLocalBalance(fromAddress, tokenTx.Fee + tokenTx.Amount);
                     await TransactionData.AddToPool(tokenTx);
@@ -2049,6 +2051,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(withdrawalTx, true);
                     await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
                     await TransactionData.AddToPool(withdrawalTx);
@@ -2147,7 +2150,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
@@ -2248,6 +2251,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     result = CheckPendingWithdrawalDebits(withdrawalTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(withdrawalTx, true);
                     await AccountData.UpdateLocalBalance(requestorAddress, withdrawalTx.Fee + withdrawalTx.Amount);
                     await TransactionData.AddToPool(withdrawalTx);
@@ -2757,7 +2761,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, string.Empty, string.Empty, $"Withdrawal request already completed: {withdrawalRequestHash}", null);
                 }
 
-                await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight);
+                if (!await FROST.FrostSigningAuthorization.WaitForRequestToSettleAsync(withdrawalRequest.RequestBlockHeight))
+                    return (false, string.Empty, string.Empty, "The node is closing: nothing was signed. Complete the withdrawal again once it runs.", null);
 
                 // Reclaim deferral (VbtcWithdrawalConcurrencyHeight): this withdrawal's tx took back coins of a
                 // withheld transaction, which could still replace it until it confirms, so its COMPLETE waits.
@@ -3290,6 +3295,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(completionTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(completionTx, true);
                     await AccountData.UpdateLocalBalance(fromAddress, completionTx.Fee + completionTx.Amount);
                     await TransactionData.AddToPool(completionTx);
@@ -3580,6 +3586,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(cancelTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     // A validator does not take the cancellation of a withdrawal it signed a payment for: said here, not after it was sent.
                     if (VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(cancelTx) is { } signedFor) return (false, signedFor);
                     await TransactionData.AddTxToWallet(cancelTx, true);
@@ -3672,6 +3679,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     SCLogUtility.Log($"vBTC V2 withdrawal {(release ? "release" : "fee bump")} refused: {scUID} / {withdrawalRequestHash}. Result: {result.Item2}", "VBTCService.BumpWithdrawalFee()");
                     return (false, result.Item2);
                 }
+                using var send = NodeShutdown.BeginSend();
                 await TransactionData.AddTxToWallet(bumpTx, true);
                 await AccountData.UpdateLocalBalance(requestorAddress, bumpTx.Fee + bumpTx.Amount);
                 await TransactionData.AddToPool(bumpTx);
@@ -4149,6 +4157,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 var result = await TransactionValidatorService.VerifyTX(unlockTx);
                 if (result.Item1)
                 {
+                    using var send = NodeShutdown.BeginSend();
                     await TransactionData.AddTxToWallet(unlockTx, true);
                     await AccountData.UpdateLocalBalance(ownerAddress, unlockTx.Fee + unlockTx.Amount);
                     await TransactionData.AddToPool(unlockTx);

@@ -749,6 +749,29 @@ namespace VerifiedXCore.Data
             }
         }
 
+        /// <summary>Every open store, by the name of its property here.</summary>
+        internal static List<(string Name, LiteDatabase Db)> Stores() =>
+            typeof(DbContext).GetProperties(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Where(p => p.PropertyType == typeof(LiteDatabase))
+                .Select(p => (p.Name, Db: (LiteDatabase?)p.GetValue(null)))
+                .Where(x => x.Db != null).Select(x => (x.Name, x.Db!)).ToList();
+
+        /// <summary>
+        /// Makes a write and puts it on disk before it returns. A commit only hands its pages to the store's log writer; a
+        /// checkpoint returns once they are in the data file. Null when it went through, or why not.
+        /// </summary>
+        internal static string? SaveOnDisk(LiteDatabase db, Action write)
+        {
+            try
+            {
+                write();
+                db.WaitForLog();
+                db.Checkpoint();
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
         public static void CloseDB()
         {
             Services.StateSnapshotService.StopRebuild(); // no background snapshot copy may read a store being closed

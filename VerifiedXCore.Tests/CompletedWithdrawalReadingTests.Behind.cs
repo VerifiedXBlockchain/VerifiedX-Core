@@ -24,11 +24,20 @@ namespace VerifiedXCore.Tests
     {
         private static readonly ConcurrentDictionary<int, BlockHeader> _mined = new();
 
-        /// <summary>The header of the block at a height, from 900 on: each is mined on the one before it.</summary>
-        private static string Header(int height)
+        private static readonly ConcurrentDictionary<(int Fork, int Height), BlockHeader> _minedOnFork = new();
+
+        /// <summary>The header of the block at a height, from 900 on: each is mined on the one before it. With a <paramref name="fork"/>, those from that height on are others.</summary>
+        private static string Header(int height, int fork = int.MaxValue)
         {
             lock (_mined)
             {
+                if (height >= fork)
+                {
+                    _ = Header(fork - 1);
+                    for (var h = fork; h <= height; h++)
+                        if (!_minedOnFork.ContainsKey((fork, h))) _minedOnFork[(fork, h)] = MinedOn((h == fork ? _mined[h - 1] : _minedOnFork[(fork, h - 1)]).GetHash());
+                    return Hex(_minedOnFork[(fork, height)]);
+                }
                 for (var h = 900; h <= height; h++)
                     if (!_mined.ContainsKey(h)) _mined[h] = MinedOn(h == 900 ? uint256.Zero : _mined[h - 1].GetHash());
                 return Hex(_mined[height]);
@@ -363,8 +372,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// That a server was put back is told by a count, whatever time an answer has. What it said before does not count, also when it is dated an hour later, and what it
-        /// says since does.
+        /// That a server was put back is told by a count, whatever time an answer has. A history from before does not count, also when it is dated an hour later. Without one from
+        /// before, what it says since counts.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -386,19 +395,15 @@ namespace VerifiedXCore.Tests
             _server.Confirm(withdrawal.Txid, historyBefore ? 0 : 80);
             if (historyBefore) _server.Balance = 100_000_000;
             await Probe(_server);
-            if (!historyBefore) AnHourLater();
             Assert.Equal(historyBefore ? NotVerified : Left, await OwnerNeeds(0.95M, _vault));
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
 
-            // (So is dated what was noted until now.)
+            // (So is dated the history there is.)
             static void AnHourLater()
             {
                 var hidden = BindingFlags.Static | BindingFlags.NonPublic;
                 var histories = (Dictionary<string, DepositHistory>)typeof(DepositBalanceLookup).GetField("_histories", hidden)!.GetValue(null)!;
                 foreach (var (address, history) in histories.ToList()) histories[address] = history with { AtUtc = history.AtUtc.AddHours(1) };
-                foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
-                    foreach (var time in blocks!.GetType().GetFields().Where(f => f.FieldType == typeof(DateTime)))
-                        time.SetValue(blocks, ((DateTime)time.GetValue(blocks)!).AddHours(1));
             }
         }
 
@@ -445,7 +450,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task PutBacks_AreAllCounted_AndNotedOnTheServerFirst()
         {
-            var (before, falls, missed) = (PutBacks, 0L, 0L);
+            var (before, said, missed) = (PutBacks, 0L, 0L);
             var until = Environment.TickCount64 + 600;
             var several = Enumerable.Range(0, 4).Select(k => Task.Factory.StartNew(() =>
             {
@@ -453,13 +458,13 @@ namespace VerifiedXCore.Tests
                 {
                     SaidLastBlock($"server {k % 2}", 1_000);
                     var count = PutBacks;
+                    Interlocked.Add(ref said, 2);
                     if (SaidLastBlock($"server {k % 2}", 980)) continue;
-                    Interlocked.Increment(ref falls);
                     if (!PutBackSince($"server {k % 2}", count)) Interlocked.Increment(ref missed);
                 }
             }, TaskCreationOptions.LongRunning)).ToArray();
             await Task.WhenAll(several);
-            Assert.Equal((falls, 0L), (PutBacks - before, missed));
+            Assert.Equal((said, 0L), (PutBacks - before, missed));
 
             SaidLastBlock("alone", 1_000);
             SaidLastBlock("alone", 980);
@@ -467,7 +472,7 @@ namespace VerifiedXCore.Tests
             var looks = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
             {
                 while (!Volatile.Read(ref stop))
-                    if (!PutBackSince("alone", PutBacks - 1)) Interlocked.Increment(ref missed);
+                    if (!PutBackSince("alone", PutBacks - 2)) Interlocked.Increment(ref missed);
             }, TaskCreationOptions.LongRunning)).ToArray();
             for (until = Environment.TickCount64 + 600; Environment.TickCount64 < until;)
             {
@@ -488,7 +493,7 @@ namespace VerifiedXCore.Tests
             foreach (var (btc, asked) in new[] { (1M, 1), (1M, 1), (0.9M, 2) })
             {
                 if (asked == 2) _server.Balance = 90_000_000;
-                look.Of = new Dictionary<string, DateTime> { [_server.Settings.Label] = asked == 1 ? DateTime.MinValue : RunningTime.UtcNow };
+                look.Of = new Dictionary<string, BalancesFrom> { [_server.Settings.Label] = new(asked == 1 ? DateTime.MinValue : RunningTime.UtcNow, 0) };
                 Assert.Equal((btc, asked), ((await look.BalanceAsync(null, null)).ConfirmedBtc, _server.Balances));
             }
         }
@@ -549,7 +554,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             using var second = new BitcoinServer(_server, 7, 90_000_000) { NoHistory = !histories }; // (three confirmations there)
             Use(second);
-            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            Assert.Equal(histories ? Left : NotVerified, await OwnerNeeds(0.9M, _vault)); // (without a history it counts from six on)
             second.Balance = 100_000_000;
             second.Confirm(withdrawal.Txid, 0);
             second.Tip += blocksLater;
@@ -726,8 +731,8 @@ namespace VerifiedXCore.Tests
             var hidden = BindingFlags.Static | BindingFlags.NonPublic;
             foreach (var blocks in ((System.Collections.IDictionary)typeof(CompletedWithdrawalConfirmation).GetField("_blocksOf", hidden)!.GetValue(null)!).Values)
             {
-                var found = (ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations)>)blocks!.GetType().GetField("Withdrawals")!.GetValue(blocks)!;
-                foreach (var (withdrawal, was) in found) found[withdrawal] = (was.AtUtc - by, was.Confirmations);
+                var found = (ConcurrentDictionary<uint256, (DateTime AtUtc, int Confirmations, int Height)>)blocks!.GetType().GetField("Withdrawals")!.GetValue(blocks)!;
+                foreach (var (withdrawal, was) in found) found[withdrawal] = was with { AtUtc = was.AtUtc - by };
             }
         }
 

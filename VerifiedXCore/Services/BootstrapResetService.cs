@@ -251,9 +251,9 @@ namespace VerifiedXCore.Services
             };
             candidate.RecordHash = CasterMembershipStore.ComputeRecordHash(candidate);
 
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash))
+            if (CasterMembershipStore.SigningRefusal(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash) is { } signingRefusal)
             {
-                CasterLogUtility.Log($"BOOTSTRAP-RESET: refusing to propose — already signed a different set at seq {candidate.RecordSeq}.", "BOOTSTRAP-RESET");
+                CasterLogUtility.Log($"BOOTSTRAP-RESET: refused bootstrap reset at seq {candidate.RecordSeq} — {signingRefusal}.", "BOOTSTRAP-RESET");
                 return;
             }
             var payload = CasterMembershipStore.CanonicalPayload(candidate);
