@@ -1838,7 +1838,7 @@ namespace VerifiedXCore.Services
                                                                 if (otherTxs.Count() > 0)
                                                                 {
                                                                     decimal xferBurnAmount = 0.0M;
-                                                                    var originaljobj = JObject.Parse(blkTransaction.Data);
+                                                                    var originaljobj = TextReads.ObjectParse(blkTransaction.Data);
                                                                     var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
                                                                     var amount = originaljobj["Amount"]?.ToObject<decimal?>();
 
@@ -2040,9 +2040,10 @@ namespace VerifiedXCore.Services
                             return result;//block rejected due to bad transaction(s)
                         }
 
-                        // No refusal, but a store had no room for a query, or failed at one, and a catch answered for it: a guard may
-                        // have passed what it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
-                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                        // No refusal, but a store had no room for a query, or failed at one, or this node was out of memory, and a catch
+                        // answered for it: a guard may have passed what it refuses on the other nodes. No verdict now; the block is judged
+                        // again when it is next offered.
+                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                         {
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-storeFull", nodeFaults.Seen?.Message ?? "");
                             return result;
@@ -2375,6 +2376,11 @@ namespace VerifiedXCore.Services
                                 }
                                 catch { }
                             }
+
+                            // Each reserve of this wallet the block names, as sender or receiver: its figures worked out once from the
+                            // state the block left, after both passes (the receive pass adds an incoming amount to what the send
+                            // pass set, and a record of a send says nothing of what the pool's upkeep gave back meanwhile).
+                            await TransactionData.ReconcileReserveWallets(block.Transactions.SelectMany(t => new[] { t.FromAddress, t.ToAddress }));
                         }
 
                     }
@@ -2419,11 +2425,7 @@ namespace VerifiedXCore.Services
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
                         // A slot to be retaken whole is copied in the background, never while a synced node's block waits.
-                        var anchor = StateSnapshotService.AnchorDue(block.Height);
-                        if (anchor != 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, anchor, rebuildInBackground: Globals.IsChainSynced);
-                        else if (Globals.IsChainSynced)
-                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
+                        await StateSnapshotService.UpdateDueCycleAsync(block.Height, block.Hash);
                     }
 
                     // Wave 4: publish during bootstrap too — bootstrap blocks carry seed attestations.
@@ -2670,7 +2672,7 @@ namespace VerifiedXCore.Services
                 if (!ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return result;
 
-                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                     return result; // no verdict, as in ValidateBlock
 
                 result = true;

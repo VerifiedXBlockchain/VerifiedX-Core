@@ -37,7 +37,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             if (string.IsNullOrWhiteSpace(data)) { reason = "a re-key carries no data"; return false; }
             try { rekey = JsonConvert.DeserializeObject<BtcRekey>(data, Canonical); }
-            catch (Exception ex) { reason = $"the re-key does not parse: {ex.Message}"; return false; }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { reason = $"the re-key does not parse: {ex.Message}"; return false; } // that one is this node's own: the re-key is lost here alone
             if (rekey == null) { reason = "the re-key does not parse"; return false; }
             if (!string.Equals(rekey.ToCanonicalJson(), data, StringComparison.Ordinal))
             {
@@ -100,6 +100,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return VBTCChainView.GetVault(key.SmartContractUID)?.Feature.ValidatorAddressesSnapshot?
                        .Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).OrderBy(a => a, StringComparer.Ordinal).ToList()
                    ?? new List<string>();
+        }
+
+        /// <summary>
+        /// Those of a key's holders that a list kept in memory names, for whoever asks it for an address. The key's row holds every name the
+        /// vault's code gave, however many and however long: a name longer than an address can be is left out, and of more names than any
+        /// key ceremony has every one that is no address. Nobody asks for those, so it answers as the row does.
+        /// </summary>
+        internal static IEnumerable<string> HoldersToKeep(IReadOnlyCollection<string> holders)
+        {
+            var asACeremonyHas = holders.Count <= FrostDkgAttestation.MaxParticipants;
+            return holders.Where(h => h?.Length <= FrostDkgAttestation.MaxNameChars && (asACeremonyHas || AddressValidateUtility.IsAddressAmongNames(h)));
         }
 
         /// <summary>How many of a key's holders sign together.</summary>
@@ -661,6 +672,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             internal readonly record struct ListingRange(long First, long End, bool Open);
 
+            /// <summary>Per address, when a key lists it, of the names <see cref="HoldersToKeep"/> gives.</summary>
             internal Dictionary<string, ListingRange[]> Listing { get; private init; } = new(StringComparer.Ordinal);
 
             // A first key can take its holders from a contract which changes independently of the
@@ -856,13 +868,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
                     if (key.Holders is not { Count: > 0 })
                     {
-                        fromContract.Add((key, span));
+                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
                         continue;
                     }
                     var start = holders.Count;
-                    foreach (var holder in key.Holders)
+                    foreach (var holder in HoldersToKeep(key.Holders))
                     {
-                        if (holder == null) continue;
                         if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         holders.Add(spans);
                     }
@@ -1178,7 +1189,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // judges it alike; a key that fell due before the height has none kept and is not held to one. Before the
             // height it was read from this node's block store, and skipped where the node does not hold that block.
             var dueTime = vfxHeight >= Globals.RekeyDueTimeHeight ? replaced.RekeyDueSinceTimestamp
-                : VerifiedXCore.Data.BlockchainData.GetBlockByHeight(replaced.RekeyDueSinceVfxHeight)?.Timestamp ?? 0;
+                : VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(replaced.RekeyDueSinceVfxHeight) ?? 0;
             // The block at RekeyDueTimeBackfillHeight gives a key that fell due before RekeyDueTimeHeight its time as the block
             // starts, after its re-keys were judged against the key as the block before left it (no time). It judges its own
             // re-keys that way in its apply too, so one it carries is applied, not passed over; the time binds from the next block.
@@ -1282,7 +1293,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = headers.FindById(h);
                 if (row == null || !row.Active) break;
                 try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
-                catch { break; }
+                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); break; }
                 first = h;
             }
             return first;

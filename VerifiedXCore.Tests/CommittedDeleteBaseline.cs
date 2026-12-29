@@ -7,7 +7,7 @@ namespace VerifiedXCore.Tests
     {
         public static readonly Dictionary<string, int> Allowed = new()
         {
-            ["Bitcoin/Attestation/BtcAttestState.cs"] = 2,
+            ["Bitcoin/Attestation/BtcAttestState.cs"] = 1,
             ["Bitcoin/Attestation/BtcAttestTxValidator.cs"] = 2,
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 5,
             ["Bitcoin/Attestation/FixedWithdrawal.cs"] = 2,
@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
             ["Data/BlockchainData.cs"] = 1,
             ["Data/DbContext.cs"] = 7,
             ["Data/StateData.cs"] = 1,
-            ["Data/TransactionData.cs"] = 10,
+            ["Data/TransactionData.cs"] = 11,
             ["Models/Adnr.cs"] = 1,
             ["Models/DST/Bid.cs"] = 3,
             ["Models/SmartContractStateTrei.cs"] = 1,
@@ -37,15 +37,16 @@ namespace VerifiedXCore.Tests
             ["Services/BlockValidatorService.cs"] = 3,
             ["Services/CheckpointAccumulator.cs"] = 21,
             ["Services/Finality.cs"] = 1,
+            ["Services/SeatRollCallService.cs"] = 2,
             ["Services/SlashDigest.cs"] = 2,
             ["Services/SlashingEvidence.cs"] = 4,
             ["Services/SmartContractService.cs"] = 8,
-            ["Services/StartupService.cs"] = 8,
-            ["Services/StateSnapshotService.cs"] = 9,
+            ["Services/StartupService.cs"] = 9,
+            ["Services/StateSnapshotService.cs"] = 11,
             ["Services/StateTreiStatusService.cs"] = 1,
             ["Services/TransactionValidatorService.cs"] = 1,
             ["Services/ValidatorService.cs"] = 6,
-            ["Utilities/BlockRollbackUtility.cs"] = 31,
+            ["Utilities/BlockRollbackUtility.cs"] = 13,
             ["Utilities/SnapshotRestoreUtility.cs"] = 2,
         };
     }

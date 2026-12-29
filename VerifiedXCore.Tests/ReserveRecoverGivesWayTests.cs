@@ -142,6 +142,22 @@ namespace VerifiedXCore.Tests
         private static string[] Sorted(params Transaction[] txs) => txs.Select(x => x.Hash).OrderBy(h => h, StringComparer.Ordinal).ToArray();
 
         [Fact]
+        public async Task SenderRoom_AFullReserveCanStillRecover()
+        {
+            var pool = TransactionData.GetPool();
+            var sends = Enumerable.Range(0, 150).Select(i => ReserveSend(i)).ToList();
+            Assert.Equal(150, pool.InsertBulk(sends));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var next = ReserveSend(150);
+            Assert.Contains("150", SenderWaitingLimit.Refusal(next, pool));
+            Assert.False(await PeerTakes(next));
+            var recover = Recover(151);
+            Assert.True(await PeerTakes(recover));
+            Assert.Equal(Sorted(recover), Pooled());
+            Assert.Contains(await TransactionData.ProcessTxPool(), tx => tx.Hash == recover.Hash);
+        }
+
+        [Fact]
         public async Task AValidRecover_IsTakenBesideItsReservesWaitingSends_AndTakesTheirPlace()
         {
             var send = ReserveSend(0);
@@ -254,6 +270,19 @@ namespace VerifiedXCore.Tests
             cheap.Build();
             cheap.Signature = SignatureService.CreateSignature(cheap.Hash, _vault.Key, _vault.Pub);
             var before = MempoolEvictionUtility.RecoverCheckLookups;
+            var pool = TransactionData.GetPool();
+            lock (MempoolEvictionUtility.AdmitLock)
+                Assert.Null(MempoolEvictionUtility.WaitingRecoverRefusal(cheap, pool));
+            Assert.Equal(before, MempoolEvictionUtility.RecoverCheckLookups);
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(cheap, pool, out var full));
+            Assert.Contains("150", full);
+
+            // Keep the same large callbacks, leaving room to reach fee and recovery checks at admission.
+            foreach (var row in pool.Find(x => x.FromAddress == _reserve).Skip(30).ToList())
+            {
+                Assert.True(pool.Delete(row.Id));
+                MempoolEvictionUtility.NoteRemoved(row);
+            }
             Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(cheap, TransactionData.GetPool(), out var why));
             Assert.Contains("fee", why, StringComparison.OrdinalIgnoreCase);
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(ReserveSend(1), TransactionData.GetPool()));
@@ -282,9 +311,10 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AWaitingRecoverPastItsTime_GivesWayToTheOwnersNewOne()
         {
-            // As a node takes it while it downloads blocks (no age check then): a Recover() around a recovery signature 700 s old.
-            var dead = Recover(0, signedAt: TimeUtil.GetTime() - 700);
+            // A signature can expire while the transaction is already waiting.
+            var dead = Recover(0, signedAt: TimeUtil.GetTime() - 597);
             Waiting(dead);
+            await Task.Delay(4_000);
 
             var fresh = Recover(1);
             Assert.True(await PeerTakes(fresh));
@@ -294,12 +324,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>No block takes a Recover() signed more than ten minutes ago: its reserve's next transaction is taken beside it, by a peer and on the raw route.</summary>
         [Theory]
-        [InlineData(700, true)]
+        [InlineData(597, true)]
         [InlineData(500, false)]
         public async Task AWaitingRecoverPastItsTime_KeepsNoOtherTransactionOfItsReserveOut(int signedSecondsAgo, bool taken)
         {
             var recover = Recover(0, signedAt: TimeUtil.GetTime() - signedSecondsAgo);
             Waiting(recover);
+            await Task.Delay(4_000); // only the first signature has expired
             var (atAPeer, raw) = (ReserveSend(1), ReserveSend(2, 0.0002M));
 
             Assert.Equal(taken, await PeerTakes(atAPeer));

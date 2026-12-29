@@ -442,8 +442,7 @@ namespace VerifiedXCore.Utilities
                 DbContext.DB_AccountStateTrei.Checkpoint();
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
-                try { StateSnapshotService.InvalidateAbove(targetHeight); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"[RollbackBlocksFast] Could not invalidate snapshot slots above {targetHeight}: {ex.Message}", "BlockRollbackUtility.RollbackBlocksFast"); }
+                StateSnapshotService.InvalidateAbove(targetHeight);
 
                 // Step 5 + 6: Update Globals.LastBlock to the new tip and clear stale in-memory
                 // queues (shared with SnapshotRestoreUtility).
@@ -641,7 +640,7 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var removedTimes = blocksToRemove.Select(b => b.Timestamp).ToList();
-                var targetTime = BlockchainData.GetBlockByHeight(targetHeight)?.Timestamp;
+                var targetTime = BlockchainData.StoredBlockTimeAt(targetHeight);
                 if (removedTimes.Count > 0)
                 {
                     var latest = removedTimes.Max();
@@ -772,65 +771,131 @@ namespace VerifiedXCore.Utilities
                 }
             }
 
+            // A clear can finish without an error while one index still reaches a row.
+            // Read both ends of the primary index and of each other index on the table.
+            var cleared = new Dictionary<LiteDatabase, HashSet<string>>();
+            void CheckEmpty(LiteDatabase db, string name)
+            {
+                var rows = db.GetCollection(name);
+                var keys = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", name))
+                    .Select(index => index["expression"].AsString).Prepend("$._id").Distinct(StringComparer.Ordinal);
+                foreach (var key in keys)
+                {
+                    var order = BsonExpression.Create(key);
+                    if (rows.Query().OrderBy(order).Limit(1).FirstOrDefault() != null
+                        || rows.Query().OrderByDescending(order).Limit(1).FirstOrDefault() != null)
+                        throw new System.IO.IOException($"Rows remain in {name} through {key}.");
+                }
+                if (!cleared.TryGetValue(db, out var tables))
+                    cleared.Add(db, tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                tables.Add(name);
+            }
+
+            // An empty index need not reach every stored row. Read the file once after
+            // all its clears. Ignore data pages belonging to tables that the node keeps.
+            void CheckDataPages(LiteDatabase db)
+            {
+                if (db == null || !cleared.Remove(db, out var tables)) return;
+                Attempt($"Data pages for {string.Join(", ", tables)}", () =>
+                {
+                    // A full dump holds on to the pages it reads. Finish each reader before
+                    // opening the next. Local tables can reuse pages or grow past this boundary.
+                    var last = db.GetCollection("$database").FindAll().Single()["lastPageID"];
+                    if (!last.IsInt32 || last.AsInt32 < 0) throw new System.IO.IOException("Missing or invalid last page ID.");
+                    for (long id = 0; id <= last.AsInt32; id++)
+                    {
+                        var query = "$dump({pageID:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture) + "})";
+                        var page = db.GetCollection(query).FindAll().Single();
+                        if (!page["pageID"].IsInt32 || page["pageID"].AsInt32 != id)
+                            throw new System.IO.IOException($"Expected page {id} while checking cleared tables.");
+                        if (page["pageType"].AsString != "Data") continue;
+                        var name = page["collection"].AsString;
+                        if (!tables.Remove(name)) continue;
+                        failed.Add(name);
+                        Console.WriteLine($"[WipeChainDerivedState] Data pages remain in {name}.");
+                    }
+                });
+            }
+
+            void Clear(LiteDatabase db, string name, string? label = null) => Attempt(label ?? name, () =>
+            {
+                db.GetCollection(name).DeleteAll();
+                CheckEmpty(db, name);
+            });
+
             // Keep the collection lock. DeleteAllSafe logs failures and otherwise returns
             // the same result as an empty collection.
-            void ClearLocked(string name, Action clear) => Attempt(name, () =>
+            void ClearLocked(LiteDatabase db, string name, Action clear) => Attempt(name, () =>
             {
                 using var errors = new DbExtensions.FailureScope(name);
                 clear();
                 if (errors.Count != 0) throw new System.IO.IOException($"Delete failed for {name}.");
+                CheckEmpty(db, name);
             });
 
             static ILiteCollection<T> Required<T>(ILiteCollection<T>? rows) =>
                 rows ?? throw new System.IO.IOException("The collection could not be opened.");
 
             // Leave state_trei_status in the account file. It records the stop across a restart.
-            ClearLocked(DbContext.RSRV_ASTATE_TREI, () => Required(StateData.GetAccountStateTrei()).DeleteAllSafe());
-            ClearLocked(DbContext.RSRV_WSTATE_TREI, () => Required(WorldTrei.GetWorldTrei()).DeleteAllSafe());
+            ClearLocked(DbContext.DB_AccountStateTrei, DbContext.RSRV_ASTATE_TREI, () => Required(StateData.GetAccountStateTrei()).DeleteAllSafe());
+            ClearLocked(DbContext.DB_WorldStateTrei, DbContext.RSRV_WSTATE_TREI, () => Required(WorldTrei.GetWorldTrei()).DeleteAllSafe());
             Attempt("SmartContractStateTrei", () =>
             {
                 var db = DbContext.DB_SmartContractStateTrei;
                 foreach (var name in db.GetCollectionNames().ToList())
-                    Attempt($"SmartContractStateTrei.{name}", () => db.GetCollection(name).DeleteAll());
+                    Clear(db, name, $"SmartContractStateTrei.{name}");
             });
             Attempt("DecShopStateTrei", () =>
             {
                 var db = DbContext.DB_DecShopStateTrei;
                 foreach (var name in db.GetCollectionNames().ToList())
-                    Attempt($"DecShopStateTrei.{name}", () => db.GetCollection(name).DeleteAll());
+                    Clear(db, name, $"DecShopStateTrei.{name}");
             });
-            ClearLocked(DbContext.RSRV_TOPIC_TREI, () => Required(TopicTrei.GetTopics()).DeleteAllSafe());
-            ClearLocked(DbContext.RSRV_VOTE, () => Required(Vote.GetVotes()).DeleteAllSafe());
-            Attempt(DbContext.RSRV_TOKEN_VOTE, () => DbContext.DB_Wallet.GetCollection(DbContext.RSRV_TOKEN_VOTE).DeleteAll());
-            ClearLocked(DbContext.RSRV_DNR, () => Required(Adnr.GetAdnr()).DeleteAllSafe());
-            Attempt(DbContext.RSRV_BITCOIN_ADNR, () => DbContext.DB_DNR.GetCollection(DbContext.RSRV_BITCOIN_ADNR).DeleteAll());
-            ClearLocked(DbContext.RSRV_RESERVE_TRANSACTIONS, () => Required(ReserveTransactions.GetReserveTransactionsDb()).DeleteAllSafe());
-            Attempt(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK, () => DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll());
-            Attempt(ReserveRecovery.CollectionName, () => DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll());
-            Attempt(DbContext.RSRV_TOKENIZED_WITHDRAWALS, () => DbContext.DB_TokenizedWithdrawals.GetCollection(DbContext.RSRV_TOKENIZED_WITHDRAWALS).DeleteAll());
+            ClearLocked(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI, () => Required(TopicTrei.GetTopics()).DeleteAllSafe());
+            ClearLocked(DbContext.DB_Vote, DbContext.RSRV_VOTE, () => Required(Vote.GetVotes()).DeleteAllSafe());
+            Clear(DbContext.DB_Wallet, DbContext.RSRV_TOKEN_VOTE);
+            ClearLocked(DbContext.DB_DNR, DbContext.RSRV_DNR, () => Required(Adnr.GetAdnr()).DeleteAllSafe());
+            Clear(DbContext.DB_DNR, DbContext.RSRV_BITCOIN_ADNR);
+            ClearLocked(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS, () => Required(ReserveTransactions.GetReserveTransactionsDb()).DeleteAllSafe());
+            Clear(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK);
+            Clear(DbContext.DB_Reserve, ReserveRecovery.CollectionName);
+            Clear(DbContext.DB_TokenizedWithdrawals, DbContext.RSRV_TOKENIZED_WITHDRAWALS);
 
             // Only chain records in these stores. Keep the local key shares, backups and bridge tracking.
             var beforeWithdrawals = failed.Count;
-            Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).DeleteAll());
-            Attempt(DbContext.RSRV_VBTC_V2_CANCELLATIONS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll());
-            Attempt(DbContext.RSRV_VBTC_V2_VALIDATORS, () => DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll());
-            Attempt(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll());
-            Attempt(VBTCBridgeLockState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll());
+            Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () =>
+            {
+                StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS));
+                CheckEmpty(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            });
+            Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CANCELLATIONS);
+            Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_VALIDATORS);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeLockState.CollectionName);
             VBTCBridgeLockState.NoteChanged();
-            Attempt(VBTCBridgeBtcExitState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll());
-            Attempt(VBTCBridgeConsumedBurn.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName).DeleteAll());
-            Attempt(VBTCBridgeRefundState.CollectionName, () => DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeRefundState.CollectionName).DeleteAll());
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeBtcExitState.CollectionName);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeConsumedBurn.CollectionName);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeRefundState.CollectionName);
+            CheckDataPages(DbContext.DB_vBTC);
+            CheckDataPages(DbContext.DB_VBTCWithdrawalRequests);
             Attempt("vBTC checkpoint", () => DbContext.DB_vBTC.Checkpoint());
             Attempt("withdrawal checkpoint", () => DbContext.DB_VBTCWithdrawalRequests.Checkpoint());
             WithdrawalStoreWiped = failed.Count == beforeWithdrawals;
 
-            Attempt("DB_BtcAttest", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll(DbContext.DB_BtcAttest, Attempt));
+            Attempt("DB_BtcAttest", () =>
+            {
+                var db = DbContext.DB_BtcAttest;
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeForReplay(db, name =>
+                    Clear(db, name, $"DB_BtcAttest.{name}"));
+            });
 
             // Replay inserts the commitments again. Leave the local shielded wallets intact.
-            Attempt(PrivacyDbContext.PRIV_COMMITMENTS, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_COMMITMENTS).DeleteAll());
-            Attempt(PrivacyDbContext.PRIV_NULLIFIERS, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_NULLIFIERS).DeleteAll());
-            Attempt(PrivacyDbContext.PRIV_POOL_STATE, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_POOL_STATE).DeleteAll());
-            Attempt(PrivacyDbContext.PRIV_MERKLE_NODES, () => DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_MERKLE_NODES).DeleteAll());
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_COMMITMENTS);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_NULLIFIERS);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_POOL_STATE);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_MERKLE_NODES);
+
+            foreach (var db in cleared.Keys.ToList()) CheckDataPages(db);
 
             Attempt("AccountStateTrei checkpoint", () => DbContext.DB_AccountStateTrei.Checkpoint());
             Attempt("WorldTrei checkpoint", () => DbContext.DB_WorldStateTrei.Checkpoint());

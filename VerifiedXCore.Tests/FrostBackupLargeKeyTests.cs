@@ -258,7 +258,8 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task A_backup_for_a_key_with_146_holders_is_sent_kept_by_the_peer_and_recovered()
         {
-            var share = Share("vault-146-holders:1", 146);
+            // A key whose vault is on chain, so that the copy can be checked. The peer is one of its holders.
+            var share = TestVaultKey.Deal("vault-146-holders:1", Enumerable.Range(0, 144).Select(i => "x" + Hex(i + 1, 33)).Append(Peer).Append(_me)).OnChain().Share(_me);
 
             var (sent, failed) = await FrostKeyBackupService.BroadcastBackupToValidators(_me, share.SmartContractUID, share, ThePeer());
 

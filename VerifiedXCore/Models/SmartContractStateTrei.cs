@@ -107,6 +107,20 @@ namespace VerifiedXCore.Models
         /// <summary>Called with the UID each time a header is read (tests count reads).</summary>
         internal static Action<string>? HeaderReadForTests;
 
+        internal sealed record ProposalFields(string Uid, string Owner, string Minter, string? NextOwner, bool Locked,
+            bool IsToken, bool KeyRevealed, bool Moved, int? Holders, string? SaleKey);
+
+        /// <summary>The same oldest row as verification uses, without contract code, ledger or lists.</summary>
+        internal static ProposalFields? ProposalReference(string uid)
+        {
+            HeaderReadForTests?.Invoke(uid);
+            var f = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.MinterAddress, x.NextOwner, x.IsLocked,
+                    x.IsToken, x.KeyRevealed, x.LedgerMoved, x.LedgerHolders, x.SaleKey }).FirstOrDefault();
+            return f == null ? null : new(f.SmartContractUID, f.OwnerAddress, f.MinterAddress, f.NextOwner, f.IsLocked,
+                f.IsToken == true, f.KeyRevealed, f.LedgerMoved == true, f.LedgerHolders, f.SaleKey);
+        }
+
         /// <summary>
         /// The contract's header: who holds it, whether it is changing hands, its code; not its ledger. A vault's ledger
         /// is a list inside its state document, one row a holder, and <see cref="GetSmartContractState"/> builds every row
@@ -146,6 +160,8 @@ namespace VerifiedXCore.Models
         /// </summary>
         internal const string OwnerIndexName = "OwnedByChange";
         internal static readonly string OwnerIndexExpression = ChangeOrder.IndexBy("$.OwnerAddress", "FORMAT($._id, 'D19')");
+        internal const string OwnerIdIndexName = "OwnedById";
+        internal static readonly string OwnerIdIndexExpression = ChangeOrder.IndexById("$.OwnerAddress", "FORMAT($._id, 'D19')");
         internal const string TokenOwnerIndexName = "TokenOwnedByChange";
         internal static readonly string TokenOwnerIndexExpression = ChangeOrder.IndexBy("$.TokenDetails.ContractOwner", "FORMAT($._id, 'D19')");
         internal const string MinterIndexName = "MintedByChange";
@@ -252,6 +268,16 @@ namespace VerifiedXCore.Models
             return row?.PurchaseKeys?.Count ?? 0;
         }
 
+        /// <summary>Only the token rules of the oldest contract, without its code or ledger.</summary>
+        internal static TokenDetails? ProposalToken(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault();
+            return row?.TokenDetails;
+        }
+
         /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>
         internal static (string? Buyer, string? Key)? GetSale(string smartContractUID)
         {
@@ -289,6 +315,24 @@ namespace VerifiedXCore.Models
             return owned.Count > 0 ? OneByOne(owned).Where(contract => contract.OwnerAddress == address) : null; // not one that has changed hands since
         }
 
+        /// <summary>Read at most one page of the owner's contracts. The ordered index supplies only ids ahead of those reads.</summary>
+        internal static IEnumerable<SmartContractStateTrei> GetSmartContractsOwnedByAddress(string address, long after, out long? next)
+        {
+            // Resume in id order even when an earlier row has changed more recently.
+            var from = after > 0 ? ChangeOrder.Start(address) + ChangeOrder.Number(after) : "";
+            var ids = ChangeOrder.After(GetSCST, OwnerIdIndexExpression, address, from,
+                    q => q.Select(x => new { x.Id, x.OwnerAddress }), c => ChangeOrder.Start(c.OwnerAddress) + ChangeOrder.Number(c.Id))
+                .Where(c => c.Row.OwnerAddress == address && c.Row.Id > after)
+                .Select(c => c.Row.Id).Take(WalletRecordPage.Size + 1).ToList();
+            next = null;
+            if (ids.Count > WalletRecordPage.Size)
+            {
+                ids.RemoveAt(WalletRecordPage.Size);
+                next = ids[^1];
+            }
+            return OneByOne(ids).Where(contract => contract.OwnerAddress == address);
+        }
+
         /// <summary>
         /// The address's contracts and those whose ledger names it, in the order they were made: an answer that ends before the last goes on
         /// in a later one, with the id of the contract it got to as <paramref name="after"/>. Only the ids are found ahead. Each contract is read
@@ -300,10 +344,12 @@ namespace VerifiedXCore.Models
                 .Select(id => (id, GetSCST()?.FindById(id) is { } c && (c.OwnerAddress == address || VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Names(c, address)) ? c : null));
 
         /// <summary>The ids of the contracts <paramref name="address"/> owns.</summary>
-        private static List<long> OwnedBy(string address) =>
+        private static List<long> OwnedBy(string address) => OwnedIds(address).Distinct().OrderBy(id => id).ToList();
+
+        private static IEnumerable<long> OwnedIds(string address) =>
             ChangeOrder.After(GetSCST, OwnerIndexExpression, address, "", q => q.Select(x => new { x.Id, x.OwnerAddress, x.LastModifiedHeight }),
                     c => ChangeOrder.Key(c.OwnerAddress, c.LastModifiedHeight, ChangeOrder.Number(c.Id)))
-                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id).Distinct().OrderBy(id => id).ToList();
+                .Where(c => c.Row.OwnerAddress == address).Select(c => c.Row.Id);
 
         /// <summary>
         /// The ids of the contracts whose ledger names <paramref name="address"/>, found by the index of the holders, and, until all ledgers have

@@ -168,6 +168,82 @@ namespace VerifiedXCore.Tests
             NothingSigned();
         }
 
+        /// <summary>A copy checked earlier says nothing of another with its hash in the round either; the same copy, read again, is not checked twice.</summary>
+        [Fact]
+        public async Task TheRoundsBlock_IsJudgedByItsOwnCopy()
+        {
+            using var required = NothingHeardYet();
+            var a = NextBlock(3, 1_000);
+            var judged = 0;
+            ConsensusCertificateHelper.TakesAtTip = b => { judged++; return Task.FromResult(b.ValidatorSignature != "spoiled"); };
+            Assert.Null(await ConsensusCertificateHelper.WhyNotSign(a));
+            await ConsensusCertificateHelper.TryAttachCertificateAsync(Spoiled(a), a.Validator, maxPollRounds: 0);
+            NothingSigned();
+            Assert.Equal(2, judged);
+
+            await ConsensusCertificateHelper.TryAttachCertificateAsync(Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(Newtonsoft.Json.JsonConvert.SerializeObject(a))!, a.Validator, maxPollRounds: 0);
+            Assert.Equal(a.Hash, AttestationGuard.SignedAt(H));
+            Assert.Equal(2, judged);
+        }
+
+        /// <summary>
+        /// This caster kept a block with its complete certificate, and its chain lost the block again. It commits it with that
+        /// certificate: no other caster has to answer or to sign a second time. The others are still offered the block without it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACertifiedBlockItsChainLost_IsCommittedWithItsOwnCertificate(bool othersAnswer)
+        {
+            using var required = NothingHeardYet();
+            var a = NextBlock(3, 1_000);
+            a.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = H, BlockHash = a.Hash, WinnerAddress = a.Validator, PrevHash = a.PrevHash,
+                Attestations = new[] { 1, 2, 3 }.Select(i => new CasterAttestation { CasterAddress = _casters[i].Address, Signature = SignedBy(i, a) }).ToList(),
+            };
+            AttestationGuard.UseDatabaseStoreForTests();
+            Assert.True(AttestationGuard.TryClaim(a));
+            AttestationGuard.ForgetMemoryForTests();
+            HeldClaimResolver.AskPeer = (_, height, _) => Task.FromResult(othersAnswer ? new Answer { Height = height } : null);
+
+            await HeldClaimResolver.ResolveAsync(H);
+
+            Finished(a);
+            Assert.Null(HeldClaimResolver.Own(H).Block!.ConsensusCertificate);
+        }
+
+        /// <summary>
+        /// Signature text may hold spaces that the check skips. One too long to be passed on with a block counts for no certificate,
+        /// whether it is pushed or asked for: the certificate made here holds where the block arrives too.
+        /// </summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(200, true)]
+        [InlineData(600, false)]
+        public async Task ASignatureTooLongToBePassedOn_IsNotCounted(int spaces, bool counted)
+        {
+            using var required = NothingHeardYet();
+            var a = NextBlock(3, 1_000);
+            string Padded(int i) => SignedBy(i, a).Insert(4, new string(' ', spaces));
+            ActionResult<string> Push(int i, string signature) => new ValidatorController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } }
+                .SubmitAttestation(new SubmitAttestationRequest { BlockHeight = H, BlockHash = a.Hash, WinnerAddress = a.Validator, PrevHash = a.PrevHash, CasterAddress = _casters[i].Address, Signature = signature });
+            HoldersSignAgain(a, 1, 2);
+            _storedByIp[_casters[2].Ip].Single().Signature = Padded(2);
+
+            Assert.Equal(counted, await ConsensusCertificateHelper.TryAttachCertificateAsync(a, a.Validator, maxPollRounds: 1));
+            Assert.Equal(counted, Push(2, Padded(2)).Result is OkResult);
+            if (!counted)
+            {
+                Push(2, SignedBy(2, a));   // the long one pushed first does not keep the caster's own out
+                Assert.True(await ConsensusCertificateHelper.TryAttachCertificateAsync(a, a.Validator, maxPollRounds: 1));
+            }
+            Assert.True(ConsensusCertificateVerifier.HasValidCertificate(a));
+            var passedOn = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(Newtonsoft.Json.JsonConvert.SerializeObject(a))!;
+            BlockStaging.TrimCertificate(passedOn);
+            Assert.True(ConsensusCertificateVerifier.HasValidCertificate(passedOn));
+        }
+
         [Fact]
         public async Task BeforeItSignsTheRoundsBlock_ACasterFinishesTheOneTwoOthersSigned()
         {

@@ -229,6 +229,143 @@ namespace VerifiedXCore.Tests
 
         // ── Tests ────────────────────────────────────────────────────────────────────────────────
 
+        [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(true, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, true, true)]
+        [InlineData(true, true, true)]
+        public async Task AMissedSnapshotChangeRequiresReplayWhenInvalidationAlsoFails(bool settlement, bool invalidationFails, bool killedBeforeMark)
+        {
+            await StartTheChain();
+            const string uid = "2fa1c9d2e4b84f55a5f0a4b1c2d3e4f5:1700000003";
+            var owner = Casters[4];
+            using (StateWriteContext.WritingAt(Tip))
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+                {
+                    SmartContractUID = uid, MinterAddress = owner.Address, OwnerAddress = owner.Address,
+                    ContractData = VbtcTestContracts.BuildContractData(uid, owner.Address, null),
+                });
+            await BlocksThrough(DueAt - 1);
+            StateSnapshotService.StopRebuild();
+            StateSnapshotService.ForgetRebuildForTests();
+            StateSnapshotService.InvalidateAbove(-1);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            Assert.Equal(Tip, StateSnapshotService.PickVerifiedSlotForRestore(Tip)?.Height);
+
+            // The same block on a healthy store supplies the live rows and the next commitment.
+            var block = settlement ? Made() : Made(Signed(owner, owner.Address, 0, DueAt, type: TransactionType.NFT_BURN,
+                data: new[] { new { Function = "Burn()", ContractUID = uid } }));
+            await Take(block);
+            if (!settlement) Assert.Null(SmartContractStateTrei.GetSmartContractState(uid));
+            AssertSettled();
+            var rows = Rows();
+            var later = await BlocksThrough(117);
+            var commitments = Commitments(Tip);
+            Assert.Contains(commitments, c => c.StartsWith("115 ", StringComparison.Ordinal));
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(DueAt - 1));
+            Assert.NotNull(SmartContractStateTrei.GetSmartContractState(uid));
+
+            var table = settlement ? DbContext.RSRV_RESERVE_STATUS_CHANGES : DbContext.RSRV_STATE_TOMBSTONES;
+            var (records, marks, stops) = (0, 0, 0);
+            var refusing = false;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (!refusing) return;
+                if (method == "Insert" && name == table)
+                {
+                    records++;
+                    throw new System.IO.IOException("The change could not be saved.");
+                }
+                if (invalidationFails && method == "Upsert" && name == DbContext.RSRV_SNAPSHOT_MANIFEST)
+                {
+                    marks++;
+                    throw new System.IO.IOException("The slots could not be invalidated.");
+                }
+            });
+
+            var (again, write) = (StateTreiStatusService.WriteAgainMs, StateTreiStatusService.BeforeMarkWriteForTests);
+            using var copied = new System.Threading.ManualResetEventSlim();
+            using var release = new System.Threading.ManualResetEventSlim();
+            var copying = 0;
+            try
+            {
+                StateSnapshotService.BackgroundCopyDoneForTests = slot =>
+                {
+                    copying = slot;
+                    copied.Set();
+                    release.Wait(TimeSpan.FromSeconds(30));
+                };
+                await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash, rebuildInBackground: true);
+                Assert.True(copied.Wait(TimeSpan.FromSeconds(30)));
+                StateTreiStatusService.WriteAgainMs = 300_000;
+                StateTreiStatusService.BeforeMarkWriteForTests = status =>
+                {
+                    if (status.IncompleteApply != true) return;
+                    stops++;
+                    if (killedBeforeMark) throw new System.IO.IOException("The account store refused the stop.");
+                };
+                if (killedBeforeMark) Assert.True(await Settings.RecordStartAsync());
+                refusing = true;
+                await Take(block);
+                refusing = false;
+                Assert.True(records > 0);
+                if (!invalidationFails)
+                {
+                    Assert.Equal(0, stops);
+                    Assert.True(StateTreiStatusService.IsSynced());
+                    Assert.False(StateSnapshotService.HasValidSlot());
+                    return;
+                }
+                Assert.True(marks > 0);
+                Assert.True(stops > 0);
+                Assert.True(StateTreiStatusService.NeedsRepair());
+                Assert.False(StateTreiStatusService.IsSynced());
+                release.Set();
+                await StateSnapshotService.RebuildCopy!.WaitAsync(TimeSpan.FromSeconds(30));
+                await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash, rebuildInBackground: true);
+                await StateSnapshotService.UpdateAnchorCycleAsync(Tip, Globals.LastBlock.Hash, SnapshotManifest.AnchorSlot100);
+                Assert.All(StateSnapshotService.GetSlots(), slot => Assert.True(slot.Height < DueAt));
+                Assert.NotEqual(SnapshotSlotStatus.Valid, SnapshotManifest.GetManifest()!.FindById(copying).Status);
+            }
+            finally
+            {
+                refusing = false;
+                release.Set();
+                StateSnapshotService.BackgroundCopyDoneForTests = null;
+                StateSnapshotService.StopRebuild();
+                StateSnapshotService.ForgetRebuildForTests();
+                (StateTreiStatusService.WriteAgainMs, StateTreiStatusService.BeforeMarkWriteForTests) = (again, write);
+            }
+
+            ProbationWhileRunningTests.StartAgain(); // discard unwritten process state
+            Assert.Equal(!killedBeforeMark, StateTreiStatusService.NeedsRepair());
+            if (killedBeforeMark)
+            {
+                Assert.False(Settings.GetSettings()!.CorrectShutdown);
+                // RunSettingChecks marks this before its 15-second startup wait.
+                StateTreiStatusService.SetFailed("Improper shutdown");
+            }
+            Assert.False(StateTreiStatusService.IsSynced());
+            var resyncing = Globals.IsResyncing;
+            try
+            {
+                Globals.IsResyncing = true; // skip peer download
+                await StartupService.DownloadBlocksOnStart();
+            }
+            finally { Globals.IsResyncing = resyncing; }
+            Assert.True(StateTreiStatusService.IsSynced());
+            if (!settlement) Assert.Null(SmartContractStateTrei.GetSmartContractState(uid));
+            AssertSettled();
+            var settled = ReserveTransactions.GetReserveTransactionsDb()!.FindAll().ToList();
+            Assert.Equal(3, settled.Count);
+            Assert.All(settled, row => Assert.Equal(ReserveTransactionStatus.Confirmed, row.ReserveTransactionStatus));
+            AssertSame(rows, Rows());
+            foreach (var next in later) await Take(next);
+            Assert.Equal(commitments, Commitments(Tip));
+        }
+
         [Fact]
         public async Task ARebuildAtStartup_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment()
         {
@@ -546,6 +683,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AFailedSnapshotMarkStopsTheFastRollback()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            StateSnapshotService.InvalidateAbove(-1);
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(Tip));
+            var attempts = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (name == DbContext.RSRV_SNAPSHOT_MANIFEST && method == "Upsert")
+                {
+                    attempts++;
+                    throw new System.IO.IOException("The slot could not be marked.");
+                }
+            });
+
+            var ok = await BlockRollbackUtility.RollbackBlocksFast(1);
+            Assert.True(attempts > 0);
+            Assert.False(ok);
+            Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+        }
+
+        [Fact]
         public async Task APaymentRollbackPreservesTheProbationTimestamp()
         {
             await StartTheChain();
@@ -558,6 +722,128 @@ namespace VerifiedXCore.Tests
             Assert.False(after.IsSynced);
             Assert.Equal(before.LastFailureReason, after.LastFailureReason);
             Assert.Equal(before.LastSyncTime, after.LastSyncTime);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StartupRestore_TakesTheSameStateWithOrWithoutALongApply(bool longApply)
+        {
+            await StartTheChain();
+            await BlocksThrough(DueAt - 1);
+            StateSnapshotService.InvalidateAbove(-1);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var block = Made();
+            await Take(block);
+            var rows = Rows();
+            var later = await BlocksThrough(117);
+            var commitments = Commitments(Tip);
+            Assert.Contains(commitments, c => c.StartsWith("115 ", StringComparison.Ordinal));
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(DueAt - 1));
+            if (!longApply) await Take(block);
+
+            var before = Globals.IsResyncing;
+            using var release = new System.Threading.ManualResetEventSlim();
+            var applying = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replays = 0;
+            Task? validation = null;
+            Task? startup = null;
+            try
+            {
+                StateTreiStatusService.SetFailed("Improper shutdown");
+                StateData.ApplyStepForTests = height =>
+                {
+                    if (height != DueAt) return;
+                    if (longApply && applying.TrySetResult(true))
+                    {
+                        if (!release.Wait(TimeSpan.FromSeconds(90))) throw new TimeoutException("Block was never released.");
+                    }
+                    else replays++;
+                };
+                if (longApply)
+                {
+                    validation = Task.Run(() => Take(block));
+                    await applying.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                }
+                Globals.IsResyncing = true; // skip peer downloads
+                startup = StartupService.DownloadBlocksOnStart();
+                if (longApply)
+                {
+                    Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                    await Task.Delay(TimeSpan.FromSeconds(31));
+                    Assert.True(ForkRecoveryUtility.IsRecoveryInProgress);
+                    Assert.False(startup.IsCompleted);
+                    Assert.Equal(0, replays);
+                }
+            }
+            finally
+            {
+                release.Set();
+                try
+                {
+                    if (validation != null) await validation;
+                    if (startup != null) await startup.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                finally
+                {
+                    StateData.ApplyStepForTests = null;
+                    Globals.IsResyncing = before;
+                }
+            }
+            Assert.Equal(1, replays);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.Equal(DueAt, Tip);
+            AssertSettled();
+            AssertSame(rows, Rows());
+            foreach (var next in later) await Take(next);
+            Assert.Equal(commitments, Commitments(Tip));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StartupRestore_RereadsStatusAndTipAfterAnotherRecovery(bool repaired)
+        {
+            await StartTheChain();
+            await BlocksThrough(109);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await BlocksThrough(115);
+            var original = Rows();
+            await BlocksThrough(117);
+            StateSnapshotService.InvalidateAbove(109);
+            StateTreiStatusService.SetFailed("Improper shutdown");
+            var before = Globals.IsResyncing;
+            var replays = new List<long>();
+            try
+            {
+                Globals.IsResyncing = true;
+                Assert.True(ForkRecoveryUtility.TryEnterRecovery());
+                Task startup;
+                try
+                {
+                    startup = StartupService.DownloadBlocksOnStart();
+                    Assert.False(startup.IsCompleted);
+                    Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(115));
+                    if (!repaired) StateTreiStatusService.SetFailed("Still awaiting restore");
+                    StateData.ApplyStepForTests = replays.Add;
+                }
+                finally { ForkRecoveryUtility.ExitRecovery(); }
+                await startup.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                Globals.IsResyncing = before;
+            }
+            Assert.Equal(!repaired, replays.Contains(115));
+            if (repaired) Assert.Empty(replays);
+            Assert.Equal(115, Tip);
+            AssertSame(original, Rows());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
         }
 
         [Fact]

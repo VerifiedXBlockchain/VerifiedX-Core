@@ -103,13 +103,22 @@ namespace VerifiedXCore.Tests
             finally { ServePosts(); }
         }
 
-        /// <summary>The node's real server, this process its validator.</summary>
+        /// <summary>
+        /// The node's real server, this process its validator. Its sockets have no send buffer: Windows takes an answer of any size into one at
+        /// once, the server is done with it, and the one asking still gets it whole long after. Without one an answer goes as fast as it is read.
+        /// </summary>
         private static IHost RealServer(int port)
         {
             var limits = new FrostConnectionLimits(() => Array.Empty<string>());
             limits.ReadValidators();
             return new HostBuilder()
-                .ConfigureWebHost(web => web.UseKestrel(options => FrostServer.ConfigureKestrel(options, port, limits)).UseStartup<FrostStartup>())
+                .ConfigureWebHost(web => web.UseKestrel(options => FrostServer.ConfigureKestrel(options, port, limits))
+                    .UseSockets(sockets => sockets.CreateBoundListenSocket = at =>
+                    {
+                        var listener = Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportOptions.CreateDefaultBoundListenSocket(at);
+                        listener.SendBufferSize = 0;
+                        return listener;
+                    }).UseStartup<FrostStartup>())
                 .Build();
         }
 
@@ -387,9 +396,12 @@ namespace VerifiedXCore.Tests
                 await client.ConnectAsync(IPAddress.Loopback, port);
                 await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
                     $"POST /frost/dkg/round2/{session.SessionId} HTTP/1.1\r\nHost: frost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
-                await Task.Delay(TimeSpan.FromSeconds(30)); // nothing read meanwhile
+                var first = new byte["HTTP/1.1 200".Length];
+                using (var answered = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+                    for (int read = 0, more = 1; read < first.Length && more > 0; read += more) more = await client.GetStream().ReadAsync(first.AsMemory(read), answered.Token);
+                Assert.Equal("HTTP/1.1 200", Encoding.ASCII.GetString(first));
+                await Task.Delay(TimeSpan.FromSeconds(30)); // nothing else read meanwhile
                 var (bytes, whole) = await DrainAsync(client);
-                Assert.True(bytes > 0, "no answer was sent");
                 Assert.False(whole, $"an answer nobody read for 30 seconds was still being sent ({bytes} bytes)");
             }
             finally

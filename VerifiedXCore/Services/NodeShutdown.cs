@@ -405,6 +405,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static string? CloseStores(TimeSpan wait)
         {
+            var elapsed = Stopwatch.StartNew();
             if (DbContext.DB_Settings == null) return null;          // no store was opened yet
             StateSnapshotService.StopRebuild();
             DbBackgroundWork.BeginClose(wait, out var inside);        // not ended: no unit of background work enters again
@@ -412,13 +413,22 @@ namespace VerifiedXCore.Services
 
             // A mark of the state held in this process alone goes with it: written first. One that fails does not keep the others from the disk.
             string? failed = StateTreiStatusService.WriteBeforeStop() ? null : "the record of the state could not be written";
-            var stores = DbContext.Stores().Where(x => !ReferenceEquals(x.Db, DbContext.DB_Settings)).ToList();
+            var stores = DbContext.Stores();
             foreach (var store in stores)
             {
-                // A checkpoint waits for transactions on other threads. A failed writer must
-                // also be reported when the engine has no confirmed pages to checkpoint.
-                try { store.Db.WaitForLog(); store.Db.Checkpoint(); }
+                try { store.Db.WaitForLog(); }
                 catch (Exception ex) { failed ??= $"{store.Name}: {ex.Message}"; }
+            }
+
+            // Startup checkpoints every store. An open reader can hold the exclusive lock
+            // out for a minute. Only start moves within the first two seconds or
+            // half the time left, whichever comes first.
+            var rooms = stores.Select(store => StoreRoom.EngineAtExit(store.Db)).OfType<StoreRoom>().ToList();
+            var remaining = wait - elapsed.Elapsed;
+            if (failed == null && remaining > TimeSpan.Zero)
+            {
+                var budget = TimeSpan.FromMilliseconds(Math.Min(2000, remaining.TotalMilliseconds / 2));
+                failed = MoveLogs(stores, budget);
             }
             BeforeTheMarkForTests?.Invoke();
             // Repeat only the log waits, never the checkpoints. The outer deadline still
@@ -427,7 +437,7 @@ namespace VerifiedXCore.Services
             {
                 lock (LastLogWait)
                 {
-                    if (_activeStoreWrites != 0)
+                    if (_activeStoreWrites != 0 || rooms.Any(room => room.HasUncommittedWrite))
                     {
                         // Recheck the shutdown deadline even if the last writer never returns.
                         Monitor.Wait(LastLogWait, 100);
@@ -458,6 +468,32 @@ namespace VerifiedXCore.Services
                 }
             }
             return "the stores did not close in time";
+        }
+
+        // Don't start more moves once the shared budget expires. Finish any
+        // write already under way so its result always precedes the clean mark.
+        private static string? MoveLogs(List<(string Name, LiteDB.LiteDatabase Db)> stores, TimeSpan budget)
+        {
+            var clock = Stopwatch.StartNew();
+            foreach (var store in stores)
+            {
+                if (clock.Elapsed >= budget)
+                {
+                    ErrorLogUtility.LogError("Checkpoint time ended. Remaining logs will be moved at startup.", "NodeShutdown.CloseStores()");
+                    break;
+                }
+                try
+                {
+                    if (!StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(store.Db)))
+                        LogUtility.Log($"{store.Name}: leaving the busy store's log for startup.", "NodeShutdown.CloseStores()");
+                }
+                catch (LiteDB.LiteException ex) when (ex.ErrorCode == LiteDB.LiteException.LOCK_TIMEOUT)
+                {
+                    ErrorLogUtility.LogError($"{store.Name}: leaving the log for startup. {ex.Message}", "NodeShutdown.CloseStores()");
+                }
+                catch (Exception ex) { return $"{store.Name}: {ex.Message}"; }
+            }
+            return null;
         }
 
         private static async Task WaitForOwnProofsAsync()

@@ -160,7 +160,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return new ExitControl(j["BurnHash"]!.ToObject<string>()!, j["Action"]!.ToObject<string>()!,
                     j["FeeRate"]?.ToObject<long>() ?? 0, j["Signature"]!.ToObject<string>()!);
             }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
 
         /// <summary>The transaction's data for a control (canonical: keys in one order, so every copy hashes alike).</summary>
@@ -334,15 +334,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool ExitControlInMempool(string burnHash, string? exceptHash) =>
             ControlledBurns.Naming(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, BurnKey(burnHash), exceptHash).Any();
 
-        /// <summary>The burn whose exit each waiting control is of.</summary>
-        internal static readonly WaitingKeys ControlledBurns = new(static (tx, height) => ParseExitControl(tx.Data, height) is { } held ? new[] { BurnKey(held.BurnHash) } : null);
+        /// <summary>
+        /// Whether a control waits in the mempool that <paramref name="control"/> does not go in beside: any other of the burn, but for a
+        /// cancellation only another cancellation. A rate that waited kept the cancellation out for as long as its holder sent a higher
+        /// one after each. None is taken while a cancellation waits, and a block takes one control of a burn, so at most the one rate that
+        /// waited is mined before it.
+        /// </summary>
+        internal static bool ExitControlWaitsFor(ExitControl control, string? exceptHash) =>
+            ControlledBurns.Naming(TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, control.Action == CancelAction ? CancelledKey(control.BurnHash) : BurnKey(control.BurnHash), exceptHash).Any();
+
+        private static string CancelledKey(string burnHash) => CancelAction + ":" + BurnKey(burnHash);
+
+        /// <summary>The burn whose exit each waiting control is of, and once more for a cancellation, as one.</summary>
+        internal static readonly WaitingKeys ControlledBurns = new(static (tx, height) => ParseExitControl(tx.Data, height) is not { } held ? null
+            : held.Action == CancelAction ? new[] { BurnKey(held.BurnHash), CancelledKey(held.BurnHash) } : new[] { BurnKey(held.BurnHash) });
 
         /// <summary>The burn an exit to Bitcoin transaction redeems, or null.</summary>
         internal static string? ExitBurnOf(Transaction tx)
         {
             if (tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC) return null;
             try { return BurnKey((string?)ConsensusData.ParseObject(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)["BaseBurnTxHash"]); }
-            catch { return null; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
     }
 }

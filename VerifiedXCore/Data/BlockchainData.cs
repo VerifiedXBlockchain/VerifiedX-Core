@@ -654,6 +654,45 @@ namespace VerifiedXCore.Data
             return hash.IsString ? hash.AsString : GetBlockByHeight(height)?.Hash;
         }
 
+        /// <summary>
+        /// The time of this node's block at <paramref name="height"/>, or null when it holds none: what <c>GetBlockByHeight(height)?.Timestamp</c>
+        /// gives, read as <see cref="StoredBlockHashAt"/> reads the hash. A stored time that is missing or of another kind is read with the whole block.
+        /// </summary>
+        internal static long? StoredBlockTimeAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select("{ t: $.Timestamp }").Limit(1).ToList();
+            if (held.Count == 0) return null;
+            var time = held[0]["t"];
+            return time.IsInt64 ? time.AsInt64 : GetBlockByHeight(height)?.Timestamp;
+        }
+
+        /// <summary>
+        /// The hash of the election record this node's block at <paramref name="height"/> carries, or null when it holds none or the block carries
+        /// none: what <c>GetBlockByHeight(height)?.MembershipRecord?.RecordHash</c> gives, read as <see cref="StoredBlockHashAt"/> reads the block's own.
+        /// </summary>
+        internal static string? StoredElectionHashAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select("{ r: $.MembershipRecord.RecordHash }").Limit(1).ToList();
+            if (held.Count == 0 || held[0]["r"].IsNull) return null;
+            return held[0]["r"].IsString ? held[0]["r"].AsString : GetBlockByHeight(height)?.MembershipRecord?.RecordHash;
+        }
+
+        /// <summary>A stored block's fields, all but its transactions.</summary>
+        private static readonly string AllButTheTransactions = "{ " + string.Join(", ", typeof(Block).GetProperties()
+            .Where(p => p.CanWrite && p.Name != nameof(Block.Transactions)).Select(p => $"{p.Name}: $.{p.Name}")) + " }";
+
+        /// <summary>
+        /// This node's block at <paramref name="height"/> without its transactions (<see cref="Block.Transactions"/> is null), or null when it holds
+        /// none: in all else what <see cref="GetBlockByHeight"/> gives. For whoever uses a block's header, its certificate or the committee records it carries.
+        /// </summary>
+        internal static Block? StoredBlockWithoutTransactionsAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select(AllButTheTransactions).Limit(1).ToList();
+            if (held.Count == 0) return null;
+            foreach (var missing in held[0].Where(f => f.Value.IsNull).Select(f => f.Key).ToList()) held[0].Remove(missing); // a field the row has not is asked for all the same
+            return DbContext.DB.Mapper.ToObject<Block>(held[0]);
+        }
+
         /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
         public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
             GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
@@ -675,8 +714,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static long? PathAuditRulesBlockTime(long height, long judgedAt)
         {
-            var block = GetBlockByHeight(height);
-            if (block != null) return block.Timestamp;
+            if (StoredBlockTimeAt(height) is { } held) return held;
             if (judgedAt <= height || Globals.PathAuditRulesHeight != Globals.PathAuditRulesTimesHeight) return null;
             if (height == Globals.PathAuditRulesHeight - 1) return Globals.PathAuditRulesPriorBlockTime;
             if (height == Globals.PathAuditRulesHeight) return Globals.PathAuditRulesBlockTime;
@@ -708,10 +746,14 @@ namespace VerifiedXCore.Data
             var block = blocks.Query().Where(x => x.Hash == hash).FirstOrDefault();
             return block;
         }
+        /// <summary>
+        /// The stored block with the highest height. Never the one stored last by its id: the store makes an id from the clock,
+        /// so after the clock was set back a newer block has a lower one, and a restart took an old block for the tip.
+        /// </summary>
         public static Block GetLastBlock()
         {
             var blockchain = GetBlocks();
-            var block = blockchain.FindOne(LiteDB.Query.All(LiteDB.Query.Descending));
+            var block = blockchain.FindOne(LiteDB.Query.All("Height", LiteDB.Query.Descending));
             return block;
         }
         public static long GetHeight()
@@ -852,11 +894,11 @@ namespace VerifiedXCore.Data
             try
             {
                 var blocks = GetBlocks();
-                var blockCheck = blocks.Find(Query.All(Query.Descending)).Take(100).Where(x => x.Height == block.Height).FirstOrDefault();
                 // Validation takes only the block after the tip, so a block stored at this height means the store is ahead
                 // of the tip. Returning as though this block had been stored let its caller apply its state again.
-                if (blockCheck != null)
-                    throw new BlockNotStoredException(block.Height, $"the store already holds block {blockCheck.Hash} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
+                // Whether there is one is asked of the index: no stored block is read, and one without a hash counts too.
+                if (blocks.Exists(DbQuery.EQ("Height", block.Height)))
+                    throw new BlockNotStoredException(block.Height, $"the store already holds block {StoredBlockHashAt(block.Height)} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
@@ -882,7 +924,7 @@ namespace VerifiedXCore.Data
                 var currentTime = TimeUtil.GetTime();
                 Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
                 Globals.LastBlockAddedTimestamp = currentTime;
-                VreeElection.NoteArrival(block.Height, currentTime);
+                VreeElection.NoteArrival(block.Height, currentTime, block.Timestamp);
                 VreeElection.NoteReached(block, currentTime);
 
                 Blockchain.AddBlockHeader(block);

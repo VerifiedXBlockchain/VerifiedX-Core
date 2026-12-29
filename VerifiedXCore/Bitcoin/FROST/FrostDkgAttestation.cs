@@ -34,6 +34,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     {
         public const string ProofType = "DKG_ATTESTED_V2";
         public const int MaxParticipants = 512;
+
+        /// <summary>Only the name in a diagnostic is shortened. The checks use the original participant.</summary>
+        internal static string ParticipantForMessage(string name) => VerifiedXCore.Models.TokenAccount.Cut(name, 64);
         /// <summary>A public ceremony must include at least this share of the eligible validators.</summary>
         public const double PublicParticipationShare = 0.90;
         /// <summary>FROST minimum: a threshold key needs at least three participants.</summary>
@@ -172,7 +175,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var participant in canonicalParticipants)
             {
                 if (!proof.Round1Proofs.TryGetValue(participant, out var round1) || round1 == null || !PossessionSignatureHolds(round1, message, out var term))
-                    return $"The key ceremony proof has no valid possession signature from participant {participant}.";
+                    return $"The key ceremony proof has no valid possession signature from participant {ParticipantForMessage(participant)}.";
                 terms.Add(term!);
             }
             if (!NBitcoin.Secp256k1.ECPubKey.TryCombine(NBitcoin.Secp256k1.Context.Instance, terms, out var sum) || sum == null)
@@ -472,12 +475,63 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         public static Proof? ParseProof(string? base64)
         {
-            try
-            {
-                if (string.IsNullOrEmpty(base64)) return null;
-                return JsonConvert.DeserializeObject<Proof>(Encoding.UTF8.GetString(Convert.FromBase64String(base64)));
-            }
+            try { return VerifiedXCore.Utilities.TextReads.Parsed(base64, Read); }
             catch { return null; }
+        }
+
+        private static Proof? Read(string? base64) =>
+            string.IsNullOrEmpty(base64) ? null : JsonConvert.DeserializeObject<Proof>(Encoding.UTF8.GetString(Convert.FromBase64String(base64)));
+
+        /// <summary>The most names a node keeps in memory of a vault's: one more than a ceremony has is still too many to who counts them.</summary>
+        internal const int MostNamesKept = MaxParticipants + 1;
+        /// <summary>The most characters a node keeps of such a name. An address has fewer, so a longer one is nobody's, cut or not.</summary>
+        internal const int MaxNameChars = 64;
+        /// <summary>The most characters a node keeps in memory of an address or a key of a vault's.</summary>
+        internal const int MaxValueChars = 256;
+
+        /// <summary>The most characters a proof of so many participants takes as a ceremony writes it (about 900 for each, less without the possession proofs).</summary>
+        internal static int MostProofChars(int participants) => 4_096 + 1_500 * Math.Min(participants, MaxParticipants);
+
+        /// <summary>
+        /// A vault's proof as a node keeps it in memory: the contract's own text when it is no longer than its ceremony writes, else the
+        /// text of what it parses to, without what no ceremony writes. Its readers parse it, and read the same from either. A longer text
+        /// that is no proof is none to any of them, and "" here. A lack of memory is passed on, never taken for the text's fault.
+        /// </summary>
+        internal static string? ProofToKeep(string? text)
+        {
+            if (text == null || text.Length <= MostProofChars(0)) return text;
+            Proof? proof;
+            try { proof = Read(text); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { proof = null; }
+            if (proof == null) return "";
+            if (text.Length <= MostProofChars(proof.Participants?.Count ?? 0)) return text;
+
+            // A name or a value cut is still none that a ceremony has. Nor is one with a character that takes more than one in the text, up to
+            // six for a control character: each is a '?' here, which nothing a ceremony writes has, so the text stays as short as one of its.
+            const int most = MostNamesKept, name = MaxNameChars, value = MaxValueChars, signature = 512;
+            static bool Plain(char c) => c is >= ' ' and <= '~' and not '"' and not '\\';
+            static string Cut(string? s, int length)
+            {
+                var cut = VerifiedXCore.Models.TokenAccount.Cut(s!, length);
+                return cut == null || cut.All(Plain) ? cut! : string.Concat(cut.Select(c => Plain(c) ? c : '?'));
+            }
+            var participants = (proof.Participants ?? new()).Take(most).Where(p => p?.Length <= name && p.All(Plain)).ToHashSet(StringComparer.Ordinal);
+            return Encode(new Proof
+            {
+                ProofType = Cut(proof.ProofType, name), ContractUID = Cut(proof.ContractUID, value), GroupPublicKey = Cut(proof.GroupPublicKey, value),
+                TaprootAddress = Cut(proof.TaprootAddress, value), Owner = Cut(proof.Owner, value), Threshold = proof.Threshold,
+                Participants = proof.Participants?.Take(most).Select(p => Cut(p, name)).ToList()!,
+                // (Base64 skips white space, so a signature that verifies can be written with any amount of it.)
+                Attestations = proof.Attestations?.Take(most).Select(a => a == null ? a! : new Attestation
+                {
+                    ValidatorAddress = Cut(a.ValidatorAddress, name),
+                    Signature = a.Signature == null ? null! : Cut(string.Concat(a.Signature.Where(c => !char.IsWhiteSpace(c))), signature),
+                }).ToList()!,
+                PublicKeyPackageHash = Cut(proof.PublicKeyPackageHash, value),
+                // A ceremony writes one for each participant, in hex: any other entry is left out.
+                Round1Proofs = proof.Round1Proofs?.Where(r => participants.Contains(r.Key) && r.Value is { ConstantTerm.Length: 66, PossessionSignature.Length: 128 }
+                    && r.Value.ConstantTerm.All(Uri.IsHexDigit) && r.Value.PossessionSignature.All(Uri.IsHexDigit)).ToDictionary(r => r.Key, r => r.Value),
+            });
         }
 
         public static bool Verify(Attestation? a, string contractUid, string groupPublicKey, string taprootAddress, string owner, int threshold, IEnumerable<string> participants, string? rekeyOf = null, string? keyPackageHash = null) =>
@@ -777,7 +831,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 : EligibleSet(feature.IsS3C, judgedAt, activeAtPreviousBlock);
             var notEligible = canonical.FirstOrDefault(p => !eligible.Contains(p));
             if (notEligible != null)
-                return $"vBTC V2 contract key ceremony participant {notEligible} is not an eligible validator.";
+                return $"vBTC V2 contract key ceremony participant {ParticipantForMessage(notEligible)} is not an eligible validator.";
 
             // Participation: a public ceremony includes nearly every eligible validator; an S3C ceremony is its own pool.
             var share = rekeyOf != null ? rekeyParticipationShare ?? RekeyParticipationShare : PublicParticipationShare;
@@ -796,7 +850,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             foreach (var p in canonical)
             {
                 if (!byAddress.TryGetValue(p, out var a) || !Verify(a, contractUid, groupKey, address, owner, proof.Threshold, canonical, rekeyOf, proof.PublicKeyPackageHash))
-                    return $"vBTC V2 contract DKG proof has no valid attestation from participant {p}.";
+                    return $"vBTC V2 contract DKG proof has no valid attestation from participant {ParticipantForMessage(p)}.";
             }
             return requireKeyPossession ? KeyPossessionRefusal(proof, canonical, groupKey, contractUid, owner) : null;
         }

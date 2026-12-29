@@ -104,7 +104,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                 }
                 catch { amounts.Clear(); }
-                foreach (var id in BridgeIntraBlockGuard.AllocatedLockIds(data))
+                List<string> locks;
+                try { locks = BridgeIntraBlockGuard.AllocatedLockIds(data); }
+                catch (Exception ex) when (StateData.IsOutOfMemory(ex)) { continue; } // as Data that does not read: at worst the plan waits its turn on one of its locks
+                foreach (var id in locks)
                 {
                     decimal? draw = amounts.TryGetValue(id, out var amount) ? amount : null;
                     drawn[id] = drawn.TryGetValue(id, out var before) && before is decimal b && draw is decimal d ? b + d
@@ -512,6 +515,29 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         public static List<PoolUnlockAllocation>? ComputeExitAllocationPlan(decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination = null, string? forBurn = null) =>
             Reserving(forBurn, height, pool => ExitPlanOn(pool, exitAmountBtc, excludeContractUIDs, height, btcDestination));
+
+        /// <summary>
+        /// The plan for an exit made again after a rewind while a payment signed for it may still confirm: exactly
+        /// <paramref name="satsByVault"/> of each of those vaults, on whichever of their locks can give it
+        /// (SignedRequestCarry.ExitPartsToKeep), and the rest of the amount of others, as any exit's. Null when one of them cannot now, or no others can.
+        /// </summary>
+        public static List<PoolUnlockAllocation>? ComputeExitPlanOn(IReadOnlyDictionary<string, long> satsByVault, decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination = null, string? forBurn = null) =>
+            Reserving(forBurn, height, pool =>
+            {
+                var cannotSignAt = new Attestation.BtcVaultKeys.CannotSignAt(height);
+                var plan = new List<PoolUnlockAllocation>();
+                foreach (var (vault, sats) in satsByVault.OrderBy(p => p.Key, StringComparer.Ordinal))
+                {
+                    if (cannotSignAt.Refusal(vault) != null) return null;
+                    var own = PlanCandidates(sats / Attestation.BtcAttestBalance.SatsPerBtc, null, pool.Where(l => l.SmartContractUID == vault).ToList(), KeepsLockMinimum(height)).FirstOrDefault(p => p != null);
+                    if (own == null) return null;
+                    plan.AddRange(own);
+                }
+                var rest = exitAmountBtc - plan.Sum(a => a.UnlockAmount);
+                if (rest == 0) return Fitting(plan);
+                if (rest < 0 || ExitPlanOn(pool.Where(l => !satsByVault.ContainsKey(l.SmartContractUID)).ToList(), rest, excludeContractUIDs, height, btcDestination) is not { } others) return null;
+                return Fitting(plan.Concat(others).ToList());
+            });
 
         private static List<PoolUnlockAllocation>? ExitPlanOn(List<VBTCBridgeLockState> pool, decimal exitAmountBtc, HashSet<string>? excludeContractUIDs, long height, string? btcDestination)
         {

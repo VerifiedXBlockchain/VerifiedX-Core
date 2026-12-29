@@ -289,6 +289,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, null, UnsupportedMessageVersionReason);
                 if (NotReadyToAttest() is { } notReady)
                     return (false, null, notReady);
+                if (FROST.SignedRequestCarry.GiveBackRefusal(refund) is { } paidInBitcoin)
+                {
+                    LogUtility.Log($"[BridgeAttest] REJECT refund {refund.RefundId}: {paidInBitcoin}", TAG);
+                    return (false, null, paidInBitcoin);
+                }
                 // A refund mints on Base with no VFX lock behind it, and the casters' votes alone recorded it: each validator
                 // reads the burn on Base itself before signing. The burner must be the refund's recipient, and the refund
                 // the whole burn, or for one part of a split exit (its id the burn's with "#" and the vault) no more than it.

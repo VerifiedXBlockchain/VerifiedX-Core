@@ -333,6 +333,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The account check reads the record of a vault only when it comes to it: a deposit address written while the one before waits for its answer
+        /// is the one asked for.
+        /// </summary>
+        [Fact]
+        public async Task TheAccountCheck_ReadsAVaultsRecord_OnceTheOneBeforeWasAnswered()
+        {
+            BitcoinAccount.GetBitcoin()!.DeleteAll();
+            var addresses = Enumerable.Range(0, 3).Select(_ => new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net)).ToArray();
+            static string HashOf(BitcoinAddress address) => Convert.ToHexString(SHA256.HashData(address.ScriptPubKey.ToBytes()).Reverse().ToArray()).ToLowerInvariant();
+            for (var i = 0; i < 2; i++)
+                TokenizedBitcoin.GetDb()!.Insert(new TokenizedBitcoin { SmartContractUID = "atr:" + i, RBXAddress = "xOwner", DepositAddress = addresses[i].ToString(), TokenName = "vBTC", TokenDescription = "d" });
+            var asked = new ConcurrentQueue<string>();
+            _server.BalanceAsked = of =>
+            {
+                if (asked.IsEmpty)
+                {
+                    var second = TokenizedBitcoin.GetDb()!.FindById(2L);
+                    second.DepositAddress = addresses[2].ToString();
+                    TokenizedBitcoin.GetDb()!.Update(second);
+                }
+                asked.Enqueue(of);
+            };
+
+            await AccountCheckPass();
+
+            Assert.Equal(new[] { HashOf(addresses[0]), HashOf(addresses[2]) }, asked.Distinct());
+        }
+
+        /// <summary>
         /// The account check over an address of the wallet and over the deposit address of a vault. Payments with an output that pays no address end no pass; one that
         /// waited is marked once it is in a block, and keeps its text; and the check goes on where it ended though the balance is as it was.
         /// </summary>
@@ -479,6 +508,8 @@ namespace VerifiedXCore.Tests
             public long Unconfirmed { get; set; }
             /// <summary>The next question with this method, or for this transaction, gets no answer.</summary>
             public string? DropsOnce { get; set; }
+            /// <summary>Told of whose balance is asked, before the answer.</summary>
+            public Action<string>? BalanceAsked { get; set; }
             /// <summary>So many of the next questions for a header get no answer.</summary>
             public int HeadersLost { get; set; }
             public long BytesGiven => Interlocked.Read(ref _bytesGiven);
@@ -497,6 +528,7 @@ namespace VerifiedXCore.Tests
                 {
                     case "server.version": return new JArray("Loopback", "1.4");
                     case "blockchain.scripthash.get_balance":
+                        BalanceAsked?.Invoke((string)p[0]!);
                         return new JObject { ["confirmed"] = _listed.Where(t => Its(_transactions[t].Outputs[0]) && !Spent(t)).Sum(t => _transactions[t].Outputs[0].Value.Satoshi), ["unconfirmed"] = Unconfirmed };
                     case "blockchain.scripthash.listunspent":
                         return new JArray(_listed.Where(t => !Spent(t)).SelectMany(t => _transactions[t].Outputs.AsIndexedOutputs().Where(o => Its(o.TxOut))

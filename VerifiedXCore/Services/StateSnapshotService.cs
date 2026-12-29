@@ -62,6 +62,10 @@ namespace VerifiedXCore.Services
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
         private const string CheckpointCommitmentTag = "fncommit";
+        private const string VaultRecordsTag = "vbtcv2c";
+
+        /// <summary>The open store whose vault records were all found in their small form since it was opened and last restored into. Every write keeps it.</summary>
+        private static LiteDatabase? _smallVaultRecords;
 
         /// <summary>
         /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
@@ -115,7 +119,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName, DiffTracked = true, KeyField = "_id", TombstoneTag = StateTombstone.COLL_BRIDGE_EXITS },
             new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName, DiffTracked = true },
-            new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
+            new SnapColl { Tag = VaultRecordsTag, SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by
             // stamp, not whole. Their rows are never deleted (a status changes instead), so no tombstones are needed.
@@ -220,12 +224,9 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static bool VerifySlotAnchor(SnapshotManifest slot)
         {
-            if (string.IsNullOrEmpty(slot.BlockHash))
-                return true;
-
             try
             {
-                return BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
+                return AnchorMatches(slot);
             }
             catch (Exception ex)
             {
@@ -233,6 +234,10 @@ namespace VerifiedXCore.Services
                 return false; // can't prove it's clean → don't use it
             }
         }
+
+        // A different hash proves a slot is stale. A failed read proves nothing about it.
+        private static bool AnchorMatches(SnapshotManifest slot) =>
+            string.IsNullOrEmpty(slot.BlockHash) || BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
 
         /// <summary>
         /// Newest usable slot at or below the target whose block-hash anchor matches the local
@@ -309,7 +314,7 @@ namespace VerifiedXCore.Services
 
         // ── Snapshot creation ───────────────────────────────────────────────────────────────
 
-        /// <summary>A rebuild runs, or one began, while this slot was copied (a copy outside the block lock, at start).</summary>
+        /// <summary>A rebuild runs, or one began, while this slot was copied.</summary>
         private static bool RebuildOverlapped(long height, long rebuildsBefore) =>
             WithdrawalStoreBeingRebuilt(height) || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted != rebuildsBefore;
 
@@ -325,6 +330,18 @@ namespace VerifiedXCore.Services
             return true;
         }
 
+        // On anchor heights a fine cycle can take the anchor's turn. Both decisions belong to the same block.
+        private sealed record Rotation(List<SnapshotManifest> Slots, int? Kept);
+
+        internal static Task UpdateDueCycleAsync(long height, string? blockHash)
+        {
+            var anchor = AnchorDue(height, out var rotation);
+            if (!anchor.HasValue) return Task.CompletedTask;
+            if (anchor.Value != 0)
+                return UpdateAnchorCycleAsync(height, blockHash, anchor.Value, Globals.IsChainSynced, rotation);
+            return Globals.IsChainSynced ? UpdateCycleAsync(height, blockHash, true, rotation) : Task.CompletedTask;
+        }
+
         /// <summary>
         /// Per-cadence roll-forward, called synchronously from the block commit path (inside the
         /// block-processing lock, so no UpdateTreis can run concurrently). Rolls the oldest slot
@@ -333,11 +350,14 @@ namespace VerifiedXCore.Services
         /// </summary>
         /// <param name="rebuildInBackground">From the block path: a slot to be retaken whole is copied by a background task
         /// (and finished by a later cycle) instead of here, and the oldest usable slot is rolled forward meanwhile.</param>
-        public static Task UpdateCycleAsync(long height, string? blockHash = null, bool rebuildInBackground = false)
+        public static Task UpdateCycleAsync(long height, string? blockHash = null, bool rebuildInBackground = false) =>
+            UpdateCycleAsync(height, blockHash, rebuildInBackground, null);
+
+        private static Task UpdateCycleAsync(long height, string? blockHash, bool rebuildInBackground, Rotation? rotation)
         {
             // An anchor cycle that went to finishing another slot is this cycle's work instead.
             if (rebuildInBackground && !_isSnapshotting && Interlocked.Exchange(ref _anchorPending, 0) is var pendingAnchor && pendingAnchor != 0)
-                return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, rebuildInBackground: true);
+                return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, true, rotation, deferred: true);
             if (_isSnapshotting) return Task.CompletedTask;
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null)
@@ -382,17 +402,19 @@ namespace VerifiedXCore.Services
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 // A slot copied in the background since an earlier cycle is finished first: that is this cycle's work.
-                if (rebuildInBackground && FinishRebuild(height, blockHash))
+                var manifests = rotation?.Slots ?? GetSlots();
+                if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
                     return Task.CompletedTask;
 
                 // Wave 5: anchor slots (ids > SlotCount) have their own cadence — the fine
                 // 10-block rotation only cycles slots 1..SlotCount.
-                var slots = GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
+                var slots = manifests.Where(x => x.SlotId <= SnapshotManifest.SlotCount).ToList();
 
                 // Prefer rebuilding a broken/stale slot; otherwise roll the oldest forward.
-                var kept = KeptForTheLastFinalBlock(height);
+                var kept = rotation == null ? KeptForTheLastFinalBlock(height, manifests) : rotation.Kept;
                 var slot = slots.FirstOrDefault(x => !IsUsable(x))
-                        ?? slots.Where(x => x.SlotId != kept).OrderBy(x => x.Height).First();
+                        ?? slots.Where(x => kept.HasValue && x.SlotId != kept).OrderBy(x => x.Height).FirstOrDefault();
+                if (slot == null) return Task.CompletedTask;
 
                 // A slot whose anchor block is gone or replaced (a fast rollback across its height) holds a dead branch's
                 // state: a diff from its height would keep that state and re-anchor it to the canonical block. Rebuild it.
@@ -400,6 +422,7 @@ namespace VerifiedXCore.Services
                 if (fullCopy && rebuildInBackground)
                 {
                     StartRebuild(slot, height);
+                    if (!kept.HasValue) return Task.CompletedTask;
                     // Meanwhile the oldest slot that can be rolled forward is, while a newer one stays below it: a fork
                     // into the last cycle's blocks still finds a slot at or below its target.
                     var rebuilding = slot.SlotId;
@@ -411,7 +434,7 @@ namespace VerifiedXCore.Services
                 else if (rebuildInBackground && _rebuild == null)
                 {
                     // An anchor slot whose own cycle found a rebuild running is retaken from here, so it is not left empty.
-                    var anchor = GetSlots().FirstOrDefault(x => x.SlotId > SnapshotManifest.SlotCount && NeedsFullCopy(x));
+                    var anchor = manifests.FirstOrDefault(x => x.SlotId > SnapshotManifest.SlotCount && x.SlotId != kept && NeedsFullCopy(x));
                     if (anchor != null) StartRebuild(anchor, height);
                 }
                 var previousHeight = slot.Height;
@@ -435,7 +458,7 @@ namespace VerifiedXCore.Services
                     try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
                 }
                 MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
-                PruneTombstones();
+                PruneTombstones(manifests);
 
                 sw.Stop();
                 LogUtility.Log(
@@ -456,20 +479,19 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The slot no cycle takes anew, or 0. A node may have to go back to any block from the last final one on (Finality.RollbackRefusal),
+        /// The slot no cycle takes anew, 0 when none is needed, or null when the choice could not be read. A node may have to go back to any block from the last final one on (Finality.RollbackRefusal),
         /// however late it learns so and whatever became final meanwhile, and only a slot at or below that block takes it to each of
         /// them (SnapshotRestoreUtility). The others go on in turn. It is the 1000-block slot until its next turn; then, or when that one is above the last
         /// final block, the newest one at or below it; and while there is none, the oldest, which that block reaches first.
         /// </summary>
-        private static int KeptForTheLastFinalBlock(long height)
+        private static int? KeptForTheLastFinalBlock(long height, List<SnapshotManifest> manifests)
         {
             if (height + 1 < Globals.FinalityEnforceHeight) return 0;
             try
             {
-                // A mark that cannot be read now may hold a later final block than the state: a slot at or below the state's lies below both.
-                var final = Finality.FinalThrough() ?? (Finality.LastFinal() is { } last ? FinalityVote.HeightOf(last.Epoch) : -1);
+                if (Finality.FinalThrough() is not long final) return null;
                 if (final < 0) return 0;
-                var slots = GetSlots().Where(x => IsUsable(x) && VerifySlotAnchor(x)).OrderBy(x => x.Height).ToList();
+                var slots = manifests.Where(x => IsUsable(x) && AnchorMatches(x)).OrderBy(x => x.Height).ToList();
                 var below = slots.FindAll(x => x.Height <= final);
                 var kept = below.Find(x => x.SlotId == SnapshotManifest.AnchorSlot1000 && height - x.Height < SnapshotManifest.AnchorCadence1000);
                 return (kept ?? below.LastOrDefault() ?? slots.FirstOrDefault())?.SlotId ?? 0;
@@ -477,7 +499,7 @@ namespace VerifiedXCore.Services
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"[Snapshot] Which slot to keep at height {height} could not be read: {ex.Message}", "StateSnapshotService.KeptForTheLastFinalBlock");
-                return 0; // taken in turn, as ever
+                return null;
             }
         }
 
@@ -491,16 +513,33 @@ namespace VerifiedXCore.Services
         /// it could be ahead of that block at every turn, and the kept one would fall further and further behind.</item>
         /// </list>
         /// </summary>
-        public static int AnchorDue(long height)
+        public static int AnchorDue(long height) => AnchorDue(height, out _) ?? 0;
+
+        private static int? AnchorDue(long height, out Rotation? rotation)
         {
+            rotation = null;
             if (height % SnapshotManifest.AnchorCadence100 != 0) return 0;
             var turn = height % SnapshotManifest.AnchorCadence1000 == 0;
             if (height < Globals.FinalityEnforceHeight) return !Globals.IsChainSynced ? 0 : turn ? SnapshotManifest.AnchorSlot1000 : SnapshotManifest.AnchorSlot100;
 
-            var slots = GetSlots();
+            List<SnapshotManifest> slots;
+            try { slots = GetSlots(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Snapshot] Cannot read slots at {height}: {ex.Message}", "StateSnapshotService.AnchorDue");
+                return null;
+            }
+            if (slots.Count == 0) return null;
             // Null for one to be taken whole.
             long? Age(int slotId) => slots.Find(x => x.SlotId == slotId && IsUsable(x)) is { } slot ? height - slot.Height : null;
-            var kept = KeptForTheLastFinalBlock(height);
+            var kept = KeptForTheLastFinalBlock(height, slots);
+            rotation = new Rotation(slots, kept);
+            if (!kept.HasValue)
+            {
+                if (turn && Age(SnapshotManifest.AnchorSlot1000) == null) return SnapshotManifest.AnchorSlot1000;
+                if (Age(SnapshotManifest.AnchorSlot100) == null) return SnapshotManifest.AnchorSlot100;
+                return 0; // a fine cycle may still fill an empty slot from this same decision
+            }
             var deep = turn || Age(SnapshotManifest.AnchorSlot1000) >= SnapshotManifest.AnchorCadence1000;
             if (deep && kept != SnapshotManifest.AnchorSlot1000) return SnapshotManifest.AnchorSlot1000;
             var stays = (deep || !Globals.IsChainSynced) && Age(SnapshotManifest.AnchorSlot100) < SnapshotManifest.AnchorCadence1000;
@@ -513,7 +552,10 @@ namespace VerifiedXCore.Services
         /// dirty-state guards as the fine cycle; after the first full copy each refresh is a
         /// cheap diff (LastModifiedHeight-tracked collections diff across any gap).
         /// </summary>
-        public static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground = false)
+        public static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground = false) =>
+            UpdateAnchorCycleAsync(height, blockHash, anchorSlotId, rebuildInBackground, null);
+
+        private static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground, Rotation? rotation, bool deferred = false)
         {
             if (_isSnapshotting) return Task.CompletedTask;
             if (height < MinSnapshotHeight) return Task.CompletedTask;
@@ -532,13 +574,31 @@ namespace VerifiedXCore.Services
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var col = SnapshotManifest.GetManifest();
                 if (col == null) return Task.CompletedTask;
-                if (rebuildInBackground && FinishRebuild(height, blockHash))
+                var manifests = rotation?.Slots ?? GetSlots();
+                // A scheduled turn also satisfies a pending request for the same anchor.
+                Interlocked.CompareExchange(ref _anchorPending, 0, anchorSlotId);
+                var finishing = _rebuild?.SlotId;
+                if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
                 {
-                    Volatile.Write(ref _anchorPending, anchorSlotId); // the next cycle takes this anchor
+                    if (finishing != anchorSlotId) Volatile.Write(ref _anchorPending, anchorSlotId);
                     return Task.CompletedTask;
                 }
 
-                var slot = col.FindById(anchorSlotId);
+                var slot = manifests.FirstOrDefault(x => x.SlotId == anchorSlotId);
+                // A deferred turn was chosen in an earlier block. Recheck before replacing a usable copy.
+                if (deferred && slot != null && IsUsable(slot))
+                {
+                    var kept = rotation == null ? KeptForTheLastFinalBlock(height, manifests) : rotation.Kept;
+                    if (!kept.HasValue)
+                    {
+                        Volatile.Write(ref _anchorPending, anchorSlotId);
+                        // A deferred turn must leave room for a fresh copy while the mark stays unreadable.
+                        var empty = manifests.FirstOrDefault(x => x.SlotId <= SnapshotManifest.SlotCount && !IsUsable(x));
+                        if (empty != null) StartRebuild(empty, height);
+                        return Task.CompletedTask;
+                    }
+                    if (kept == anchorSlotId) return Task.CompletedTask;
+                }
                 if (slot == null)
                 {
                     slot = new SnapshotManifest { SlotId = anchorSlotId, Height = 0, Status = SnapshotSlotStatus.Empty, UpdatedUtc = DateTime.UtcNow };
@@ -593,20 +653,27 @@ namespace VerifiedXCore.Services
         /// right after a successful ResetTreis so the genesis-replay work is never repeated).
         /// Gated on StateTreiStatus being synced. No-op when a usable slot already exists.
         /// </summary>
-        public static Task BootstrapAsync()
+        public static async Task BootstrapAsync()
         {
-            if (HasValidSlot()) return Task.CompletedTask;
-            var height = Globals.LastBlock.Height;
-            if (height < MinSnapshotHeight) return Task.CompletedTask;
-            LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {height}...", "StateSnapshotService");
-            return UpdateCycleAsync(height, Globals.LastBlock.Hash);
+            // Startup can be taking blocks already. The slot and its anchor must describe the same tip.
+            var gate = BlockValidatorService.ValidateBlockSemaphore;
+            await gate.WaitAsync();
+            try
+            {
+                if (HasValidSlot()) return;
+                var tip = Globals.LastBlock;
+                if (tip.Height < MinSnapshotHeight) return;
+                LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {tip.Height}...", "StateSnapshotService");
+                await UpdateCycleAsync(tip.Height, tip.Hash);
+            }
+            finally { gate.Release(); }
         }
 
         // ── Rebuilds off the block path ──────────────────────────────────────────────────────
 
         /// <summary>A slot is retaken whole when it is not usable, has no anchor, or its anchor block was replaced.</summary>
         private static bool NeedsFullCopy(SnapshotManifest slot) =>
-            !IsUsable(slot) || slot.Height <= 0 || string.IsNullOrEmpty(slot.BlockHash) || !VerifySlotAnchor(slot);
+            !IsUsable(slot) || slot.Height <= 0 || string.IsNullOrEmpty(slot.BlockHash) || !AnchorMatches(slot);
 
         /// <summary>
         /// A slot being retaken off the block path. Its stamped collections are copied by a background task while blocks go
@@ -629,7 +696,7 @@ namespace VerifiedXCore.Services
         /// <summary>Moved by every replacement of the state outside a block's apply (InvalidateAbove): a copy that overlapped one is discarded.</summary>
         private static int _stateGeneration;
 
-        /// <summary>The most rows, and about the most bytes, a background copy reads and writes at a time, each in its own short transaction.</summary>
+        /// <summary>The most rows, and about the most bytes, a copy in pages (<see cref="Page"/>) reads and writes at a time, each in its own short transaction.</summary>
         private const int RebuildPageRows = 500;
         private const int RebuildPageBytes = 4 * 1024 * 1024;
 
@@ -712,14 +779,19 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null) return true; // as FullCopy: a store that is not open has nothing to copy
             var source = sourceDb.GetCollection(spec.SourceColl);
-            if (!EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag)), rebuild)) return false;
-            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), rebuild)) return false;
-
+            bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
+            if (!EmptyInPages(dest, Stopped)) return false;
+            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+            return FillInPages(source, dest, Stopped);
+        }
+
+        private static bool FillInPages(ILiteCollection<BsonDocument> source, ILiteCollection<BsonDocument> dest, Func<bool> stopped)
+        {
             BsonValue? after = null;
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 dest.Insert(page);
@@ -727,15 +799,29 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, SlotRebuild rebuild)
+        /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
+        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
                 col.DeleteMany(DbQuery.In("_id", ids));
             }
+        }
+
+        /// <summary>
+        /// Empties the wallet's vault records, or a slot's copy of them, one at a time, as one can be long. The first id alone is read, so
+        /// a record damaged on disk goes with the others, and never the next ones: a damaged pointer in the id index can lead back, and a
+        /// read through all of them would then not end. From the first the store cannot delete, what is left goes as in any other collection,
+        /// and again as long as rows go: with a damaged key in the index the store finds some only once others are gone.
+        /// </summary>
+        internal static void EmptyVaultRecords(ILiteCollection<BsonDocument> col)
+        {
+            try { while (col.Query().Select("{ _id }").Limit(1).ToList() is { Count: > 0 } first && col.Delete(first[0]["_id"])) { } }
+            catch { } // the next line says so if the store cannot go on
+            while (col.DeleteAll() > 0) { }
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
@@ -757,13 +843,13 @@ namespace VerifiedXCore.Services
         /// began, the small collections whole) and marks it valid. A copy that failed or overlapped a replacement of the state
         /// is dropped, and the slot is retaken again. True when a slot was finished.
         /// </summary>
-        private static bool FinishRebuild(long height, string? blockHash)
+        private static bool FinishRebuild(long height, string? blockHash, List<SnapshotManifest> manifests)
         {
             var rebuild = _rebuild;
             if (rebuild == null || !rebuild.Copy.IsCompleted) return false;
             _rebuild = null;
 
-            var slot = GetSlots().FirstOrDefault(x => x.SlotId == rebuild.SlotId);
+            var slot = manifests.FirstOrDefault(x => x.SlotId == rebuild.SlotId);
             var copied = rebuild.Copy.Status == TaskStatus.RanToCompletion && rebuild.Copy.Result;
             if (!copied || RebuildIsStale(rebuild) || slot == null || slot.Status != SnapshotSlotStatus.Updating || height < rebuild.BaseHeight)
             {
@@ -785,7 +871,7 @@ namespace VerifiedXCore.Services
                 try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
             }
             MarkSlot(slot, RebuildOverlapped(height, rebuild.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
-            PruneTombstones();
+            PruneTombstones(manifests);
             LogUtility.Log($"[Snapshot] Slot {slot.SlotId} retaken from height {rebuild.BaseHeight} and finished at {height} in {sw.ElapsedMilliseconds} ms.", "StateSnapshotService");
             return true;
         }
@@ -797,8 +883,24 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
 
+            // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
+            if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
+            {
+                _smallVaultRecords = null; // the next one looks again when there was anything to do
+                try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
+            }
+
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
+
+            // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
+            if (spec.Tag == VaultRecordsTag)
+            {
+                EmptyVaultRecords(dest);
+                FillInPages(source, dest, static () => false);
+                return;
+            }
 
             dest.DeleteAll();
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
@@ -877,13 +979,13 @@ namespace VerifiedXCore.Services
             TryCheckpoint();
         }
 
-        private static void PruneTombstones()
+        private static void PruneTombstones(List<SnapshotManifest> manifests)
         {
             try
             {
                 var tombstones = StateTombstone.GetTombstones();
                 if (tombstones == null) return;
-                var usable = GetSlots().Where(IsUsable).ToList();
+                var usable = manifests.Where(IsUsable).ToList();
                 if (usable.Count < SnapshotManifest.SlotCount) return; // every slot must consume a tombstone before it can go
                 var minHeight = usable.Min(x => x.Height);
                 var rebuild = _rebuild; // a slot being retaken still needs every record above the height its copy began at
@@ -936,16 +1038,12 @@ namespace VerifiedXCore.Services
 
                 var snap = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
                 var live = sourceDb.GetCollection(spec.SourceColl);
-                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
-                // The wallet's own records of vaults can be written by its background work after the wipe: one made meanwhile gives way,
-                // whether it has the number of one that is put back or is for the same vault.
-                var putBack = spec.SourceColl == DbContext.RSRV_VBTC_V2_CONTRACTS ? new HashSet<BsonValue>() : null;
-                void Write(List<BsonDocument> rows)
+                if (spec.Tag == VaultRecordsTag)
                 {
-                    if (putBack == null) { live.Insert(rows); return; }
-                    live.Upsert(rows);
-                    putBack.UnionWith(rows.Select(r => r["_id"]));
+                    PutVaultRecordsBack(snap, live);
+                    continue;
                 }
+                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
 
                 var batch = new List<BsonDocument>(2000);
                 foreach (var doc in snap.FindAll())
@@ -955,15 +1053,33 @@ namespace VerifiedXCore.Services
                     batch.Add(doc);
                     if (batch.Count >= 2000)
                     {
-                        Write(batch);
+                        live.Insert(batch);
                         batch.Clear();
                     }
                 }
                 if (batch.Count > 0)
-                    Write(batch);
-                if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
+                    live.Insert(batch);
             }
             return true;
+        }
+
+        /// <summary>
+        /// The wallet's own records of vaults, one at a time: a slot an earlier build filled holds them whole. Each is brought to the form a
+        /// record keeps, as at the start, and one under an id too long for any contract on the chain is not put back. The wallet's background
+        /// work can write records after the wipe: one made meanwhile gives way, whether it has the number of one that is put back or is for the
+        /// same vault.
+        /// </summary>
+        private static void PutVaultRecordsBack(ILiteCollection<BsonDocument> snap, ILiteCollection<BsonDocument> live)
+        {
+            _smallVaultRecords = null;
+            var putBack = new HashSet<BsonValue>();
+            foreach (var id in WalletRecordPage.AllIds(snap))
+            {
+                if (snap.FindById(id) is not { } record || !VBTCContractV2.CutStored(record)) continue;
+                live.Upsert(record);
+                putBack.Add(id);
+            }
+            VBTCContractV2.DropMadeBeside(putBack);
         }
 
         /// <summary>A slot's reserve rows' statuses changed since each was copied in, by row id.</summary>

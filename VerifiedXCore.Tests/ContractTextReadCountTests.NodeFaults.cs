@@ -510,5 +510,38 @@ namespace VerifiedXCore.Tests
             Assert.Equal((false, false, false), (vault, v1, timeless));
             Assert.Equal((true, false, true), (VBTCService.IsVbtcV2Contract(row), VBTCService.IsVbtcV1Contract(row), LedgerIntegrityRules.ContractCodeIsTimeless(row.ContractData)));
         }
+
+        /// <summary>
+        /// Nor is what leaves a vault, whichever read of it fails and whatever catch answers for that: a transfer the node remembers, one with too
+        /// much text for that, which the block's own check reads again, and a withdrawal request.
+        /// </summary>
+        [Theory]
+        [InlineData("ReadVbtcV2TransferOutflows", 0)]
+        [InlineData("ReadVbtcV2TransferOutflows", VBTCService.MaxRememberedOutflowData)]
+        [InlineData("GetVbtcV2WithdrawalOutflows", 0)]
+        public async Task WhatLeavesAVaultAndCannotBeReadNow_IsNoVerdictOnItsBlock(string reader, int pad)
+        {
+            await Start();
+            var prior = Globals.SameBlockReadsHeight;
+            (Globals.BitcoinAttestationHeight, Globals.SameBlockReadsHeight) = (1, Tip + 1);
+            try
+            {
+                var (vault, by) = (Watched(Casters[0]), Casters[0]);
+                var tx = reader == "ReadVbtcV2TransferOutflows" ? TransferFrom(by, Casters[1], vault) : new VfxTx
+                {
+                    ToAddress = by.Address, TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+                    Data = new JObject { ["Function"] = "VBTCWithdrawalRequest()", ["ContractUID"] = vault, ["BTCAddress"] = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", ["Amount"] = 0.01M, ["FeeRate"] = 10 }.ToString(),
+                };
+                tx.Data += new string(' ', pad);
+                var (block, tip, failures) = (NextBlock(null, null, Signed(tx, by)), Tip, 0);
+                for (bool failed = true, taken = false; failed; failures += failed ? 1 : 0)
+                {
+                    failed = await RawSendWaitingOverspendTests.OutOfMemoryIn(reader, async () => taken = await BlockValidatorService.ValidateBlock(Relayed(block), false), only: failures + 1) > 0;
+                    Assert.Equal((!failed, failed ? tip : tip + 1, false), (taken, Tip, BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash)));
+                }
+                Assert.InRange(failures, pad > 0 ? 6 : 3, 40);
+            }
+            finally { Globals.SameBlockReadsHeight = prior; }
+        }
     }
 }

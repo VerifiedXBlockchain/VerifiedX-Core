@@ -74,9 +74,13 @@ namespace VerifiedXCore.Tests
 
         private static string Hex(long height) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("block" + height))).ToLowerInvariant();
 
+        private static readonly long FirstStamp = VerifiedXCore.Utilities.TimeUtil.GetTime() + 86_400;
+        /// <summary>The time of a block of these tests: one second a block and always a day ahead of the clock, whatever the date, as Finality.NoteFinal compares the two.</summary>
+        private static long Stamp(long height) => FirstStamp + height;
+
         private static async Task Apply(long height, params Transaction[] txs)
         {
-            var block = new Block { Height = height, Hash = Hex(height), PrevHash = Hex(height - 1), StateRoot = "root" + height, Timestamp = 1_800_000_000L + height, Transactions = txs.ToList() };
+            var block = new Block { Height = height, Hash = Hex(height), PrevHash = Hex(height - 1), StateRoot = "root" + height, Timestamp = Stamp(height), Transactions = txs.ToList() };
             BlockchainData.GetBlocks().InsertSafe(block);
             Assert.True(await StateData.UpdateTreis(block));
             Globals.LastBlock = block;

@@ -1874,9 +1874,10 @@ namespace VerifiedXCore.Services
             }
             catch (Exception ex)
             {
-                // The store failed its own check (LiteDB's ENSURE) under the kept value: what it holds is not vouched for, so the value
-                // is dropped and the next checkpoint builds it whole, as after an update that did not finish.
-                if (StateData.IsLiteDbIntegrityFailure(ex))
+                // The store failed its own check (LiteDB's ENSURE) under the kept value, or a row it reads for it is damaged: what it holds
+                // is not vouched for, so the value is dropped and the next checkpoint builds it whole, as after an update that did not
+                // finish. A damaged row left there would fail that checkpoint, and with it the block's apply.
+                if (StateData.IsLiteDbIntegrityFailure(ex) || StateData.IsRowUnreadable(ex))
                 {
                     _rebuildNext = true;
                     try { if ((db ?? BtcAttestStore.Db) is { } kept) Meta(kept).Delete(1); }
@@ -1960,6 +1961,16 @@ namespace VerifiedXCore.Services
             var d = BtcAttestStore.Db;
             if (d == null || Meta(d).FindById(1) == null) return;
             Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
+        }
+
+        // A state repair clears and checks these tables with the other attestation tables.
+        // Ordinary checkpoint changes still choose their indexes at the new height.
+        internal static void WipeForReplay(LiteDatabase d, Action<string> clear)
+        {
+            foreach (var name in new[] { MetaCollection, ElementsCollection, UndoCollection, FoldsCollection, LaterCollection, RemovedCollection })
+                clear(name);
+            IndexedSources.Remove(d);
+            _through = (d, -1);
         }
 
         /// <summary>Drops the kept value, its elements and the noted removals (a wipe of the chain-derived state).</summary>

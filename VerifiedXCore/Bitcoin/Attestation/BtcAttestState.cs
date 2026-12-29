@@ -583,6 +583,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(OwedShareIndexName, OwedShareIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal owed-share index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(SettledByUnfixedIndexName, SettledByUnfixedIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal unfixed-payment index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             var payments = db.GetCollection<VaultPaymentRow>(Payments);
             payments.EnsureIndex(x => x.SmartContractUID);
             // A vault's kept payments still claimable are read without the vault's older ones, which are kept for good.
@@ -1131,6 +1133,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// The index on a row settled by a transaction the chain never fixed for it: "vault|script"; null for every other row, and for a vault UID over 200 characters. Such a
+        /// transaction is marked (<see cref="VaultPin.ByUnfixedPayment"/>) from a height on only; before, it is one written in the block that settled the row, which none the chain fixes is.
+        /// Settled again after a Bitcoin reorganisation, the row shows it by its own transactions on other coins, which it gave up then.
+        /// </summary>
+        internal const string SettledByUnfixedIndexExpression = "IIF($.State = 'Settled' AND (($.Pins[*].ByUnfixedPayment ANY = true) OR ($.Pins[*].PinnedAtVfxHeight ANY = $.ClosedAtVfxHeight) OR ($.Pins[*].Dead ANY = true)) AND LENGTH($.SmartContractUID) <= 200, $.SmartContractUID + '|' + $.DestinationScriptHex, null)";
+        internal const string SettledByUnfixedIndexName = "SettledByUnfixed";
+
+        /// <summary>
+        /// The vault's withdrawals and exit parts to one address, by its script as the rows spell it, that a transaction the chain never fixed for them settled.
+        /// Only a rewind makes them, so there are few; read through <see cref="SettledByUnfixedIndexExpression"/>, none of the vault's other settled rows, which are kept for good, are loaded.
+        /// </summary>
+        public static List<VaultWithdrawalRow> SettledByUnfixedTo(string scUID, string scriptHex, LiteDatabase? db = null)
+        {
+            if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(scriptHex)) return new List<VaultWithdrawalRow>();
+            var d = db ?? Db;
+            var rows = scUID.Length > 200 ? WithdrawalsOf(scUID, VaultWithdrawalState.Settled, db)
+                : d.GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(SettledByUnfixedIndexExpression, scUID + "|" + scriptHex)).ToList();
+            return rows.Where(x => x.State == VaultWithdrawalState.Settled && x.Pins.Any(p => p.Txid == x.SettledTxid ? p.ByUnfixedPayment == true || p.PinnedAtVfxHeight == x.ClosedAtVfxHeight : p.Dead) && d.Collation.Compare(x.SmartContractUID, scUID) == 0
+                && x.DestinationScriptHex == scriptHex).ToList();
+        }
+
+        /// <summary>
         /// The index on a withdrawal whose share is still owed back (<see cref="VaultWithdrawalRow.ShareReturnDueBitcoinHeight"/>
         /// above 0): its vault UID when that is at most 200 characters, '|long' for a longer one; every row with nothing
         /// owed under '|none'. A vault's owed shares are then read without stepping through every other row.
@@ -1509,17 +1533,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
-            WipeAll(d, (_, clear) => clear());
+            WipeTables(name => d.GetCollection(name).DeleteAll(), () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
         }
 
-        internal static void WipeAll(LiteDatabase d, Action<string, Action> attempt)
+        internal static void WipeForReplay(LiteDatabase d, Action<string> clear) =>
+            WipeTables(clear, () => VerifiedXCore.Services.CheckpointAccumulator.WipeForReplay(d, clear));
+
+        private static void WipeTables(Action<string> clear, Action clearCheckpoint)
         {
             try
             {
-                foreach (var name in AllCollections)
-                    attempt($"DB_BtcAttest.{name}", () => d.GetCollection(name).DeleteAll());
-                attempt($"DB_BtcAttest.{FixedFigures.Collection}", () => d.GetCollection(FixedFigures.Collection).DeleteAll());
-                attempt("DB_BtcAttest.CheckpointAccumulator", () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
+                foreach (var name in AllCollections) clear(name);
+                clear(FixedFigures.Collection);
+                clearCheckpoint();
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

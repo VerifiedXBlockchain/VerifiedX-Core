@@ -406,13 +406,19 @@ namespace VerifiedXCore.Tests
             }) { IsBackground = true };
             other.Start();
             open.Wait();
-            await NodeShutdown.ExitAsync(0, "test");
-            await Ended();
-            Assert.False(_markAtTheEnd);
-            end.Set();
-            other.Join();
-            Assert.True(closed.Wait(10_000));
-            NodeShutdown.StoresClosedForTests = null;
+            try
+            {
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.False(_markAtTheEnd);
+            }
+            finally
+            {
+                end.Set();
+                other.Join();
+                Assert.True(closed.Wait(10_000));
+                NodeShutdown.StoresClosedForTests = null;
+            }
         }
 
         [Fact]
@@ -438,6 +444,91 @@ namespace VerifiedXCore.Tests
         }
 
         // ── Work on the state outside a block ────────────────────────────────────────────────────
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExitWaitsForTransactionFailureRecoveryAndRefusesALateStart(bool exitFirst)
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            StateTreiStatusService.SetSynced(Tip);
+            StateSnapshotService.InvalidateAbove(-1);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            Assert.Equal(Tip, StateSnapshotService.PickVerifiedSlotForRestore(Tip)!.Height);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            var tip = Globals.LastBlock;
+            var before = StateTreiStatusService.GetStatus()!;
+            var last = typeof(BlockValidatorService).GetField("_lastTxFailRestoreHeight", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var exhausted = typeof(BlockValidatorService).GetField("_lastRecoveryExhaustedLogUtc", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var prior = last.GetValue(null);
+            var priorLog = exhausted.GetValue(null);
+            using var replay = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim(exitFirst);
+            using var closing = new ManualResetEventSlim();
+            NodeShutdown.BeforeStoresCloseForTests = closing.Set;
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h != tip.Height) return;
+                replay.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException("Replay was not released.");
+            };
+
+            Task Recover() => BlockValidatorService.RecoverAfterTransactionFailures(tip.Height, tip.Hash);
+            Task recovery = Task.CompletedTask;
+            Task leaving = Task.CompletedTask;
+            last.SetValue(null, -1L);
+            try
+            {
+                if (exitFirst)
+                {
+                    // Keep the stores open while a separate caller tries to begin a restore.
+                    using var other = NodeShutdown.BeginStateWork();
+                    Assert.NotNull(other);
+                    using (ExecutionContext.SuppressFlow()) leaving = Task.Run(() => NodeShutdown.ExitAsync(0, "test"));
+                    Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+                    using (ExecutionContext.SuppressFlow()) recovery = Task.Run(Recover);
+                    await recovery;
+                    Assert.False(replay.IsSet);
+                    Assert.Equal(-1L, (long)last.GetValue(null)!);
+                    var after = StateTreiStatusService.GetStatus()!;
+                    Assert.Equal(before.LastFailureReason, after.LastFailureReason);
+                    Assert.Equal(before.LastSyncTime, after.LastSyncTime);
+                    Assert.Equal(before.IsSynced, after.IsSynced);
+                }
+                else
+                {
+                    recovery = Task.Run(Recover);
+                    Assert.True(replay.Wait(TimeSpan.FromSeconds(20)));
+                    Assert.True(SnapshotRestoreUtility.IsRestoreRunning);
+                    leaving = NodeShutdown.ExitAsync(0, "test");
+                    Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+                    Assert.False(closing.Wait(1000));
+                    Assert.False(_ended.Task.IsCompleted);
+                    release.Set();
+                    await recovery;
+                    Assert.Equal(tip.Height, (long)last.GetValue(null)!);
+                }
+                Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+                Assert.Equal(priorLog, exhausted.GetValue(null));
+                await leaving;
+                Assert.Equal(0, await Ended());
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(1M, ReceivedIn(_filesAtTheEnd));
+            }
+            finally
+            {
+                release.Set();
+                try { await Task.WhenAll(recovery, leaving); }
+                finally
+                {
+                    StateData.ApplyStepForTests = null;
+                    NodeShutdown.BeforeStoresCloseForTests = null;
+                    last.SetValue(null, prior);
+                    exhausted.SetValue(null, priorLog);
+                }
+            }
+        }
 
         [Fact]
         public async Task ARollbackOrRestoreUnderWay_IsWaitedFor_AndNoneBeginsOnTheWayOut()
@@ -1312,6 +1403,195 @@ namespace VerifiedXCore.Tests
             Assert.True(await first);
         }
 
+        private sealed class DataFile : MemoryStream
+        {
+            public Action? BeforeWrite;
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                BeforeWrite?.Invoke();
+                base.Write(buffer, offset, count);
+            }
+
+            public LiteDatabase Open()
+            {
+                var db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings
+                {
+                    DataStream = this, LogStream = new MemoryStream()
+                })));
+                db.GetCollection("entries").Insert(new BsonDocument { ["_id"] = 1 });
+                db.WaitForLog();
+                return db;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneLongMoveUsesTheWholeBudget_AndItsWriteMustSucceed(bool fail)
+        {
+            using var first = new DataFile();
+            using var second = new DataFile();
+            using var peers = first.Open();
+            using var bans = second.Open();
+            var saved = (DbContext.DB_Peers, DbContext.DB_Banlist);
+            (DbContext.DB_Peers, DbContext.DB_Banlist) = (peers, bans);
+            var completed = false;
+            var next = false;
+            try
+            {
+                var stores = DbContext.Stores();
+                Assert.True(stores.FindIndex(x => x.Db == peers) < stores.FindIndex(x => x.Db == bans));
+                NodeShutdown.Limit = TimeSpan.FromSeconds(8);
+                first.BeforeWrite = () =>
+                {
+                    first.BeforeWrite = null;
+                    Thread.Sleep(2200);
+                    completed = true;
+                    if (fail) throw new IOException("checkpoint write failed");
+                };
+                second.BeforeWrite = () => next = true;
+                Pay(7M);
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.True(completed);
+                Assert.False(next);
+                Assert.Equal(!fail, _markAtTheEnd);
+                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+            }
+            finally
+            {
+                first.BeforeWrite = second.BeforeWrite = null;
+                (DbContext.DB_Peers, DbContext.DB_Banlist) = saved;
+            }
+        }
+
+        [Fact]
+        public async Task ACheckpointWriteThatFailsAfterTheBudget_LeavesTheMarkUnset()
+        {
+            NodeShutdown.Limit = TimeSpan.FromSeconds(4);
+            using var finished = new ManualResetEventSlim();
+            DbContext.DB_Peers = WatchedStore.InPlaceOf(DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME, (call, _) =>
+            {
+                if (call != "Checkpoint") return;
+                Thread.Sleep(2300);
+                finished.Set();
+                throw new IOException("late write failed");
+            });
+            Pay(7M);
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(finished.Wait(5_000));
+            Assert.False(_markAtTheEnd);
+            Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACheckpointCanWaitForStartupOnlyIfNoWriteFailed(bool lockTimeout)
+        {
+            var attempted = false;
+            DbContext.DB_Peers = WatchedStore.InPlaceOf(DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME, (call, _) =>
+            {
+                if (call != "Checkpoint") return;
+                attempted = true;
+                if (lockTimeout) throw new LiteException(LiteException.LOCK_TIMEOUT, "reader still open");
+                throw new IOException("write failed");
+            });
+            Pay(7M);
+            await NodeShutdown.ExitAsync(0, "test");
+            await Ended();
+            Assert.True(attempted);
+            Assert.Equal(lockTimeout, _markAtTheEnd);
+            Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+        }
+
+        [Theory]
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(1, true)]
+        [InlineData(1, false, true)]
+        public async Task AReadLeftOpenAtExit_DoesNotPreventACleanStartOrLoseAnyCommit(int count, bool explicitRead, bool heldMark = false)
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Tip);
+            if (heldMark)
+            {
+                StateTreiStatusService.SetRebuildStarted();
+                StateTreiStatusService.BeforeMarkWriteForTests = _ => throw new IOException("retry the record at exit");
+                try { StateTreiStatusService.SetSynced(Tip); }
+                finally { StateTreiStatusService.BeforeMarkWriteForTests = null; }
+                Assert.False(DbContext.DB_AccountStateTrei.GetCollection<StateTreiStatus>("state_trei_status").FindAll().Single().IsSynced);
+            }
+            var stores = heldMark ? new[] { (DbContext.DB_AccountStateTrei, DbContext.RSRV_DB_ASTATE_TREI) }
+                : new[] { (DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME), (DbContext.DB_Config, DbContext.RSRV_DB_CONFIG) }.Take(count).ToArray();
+            foreach (var (db, _) in stores)
+            {
+                var rows = db.GetCollection("at_exit");
+                rows.Insert(new BsonDocument { ["_id"] = 1 });
+                rows.Insert(new BsonDocument { ["_id"] = 2 });
+            }
+
+            using var release = new ManualResetEventSlim();
+            using var closed = new ManualResetEventSlim();
+            var reading = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Factory.StartNew(() =>
+            {
+                var cursors = new List<IEnumerator<BsonDocument>>();
+                try
+                {
+                    foreach (var (db, _) in stores)
+                    {
+                        if (explicitRead) Assert.True(db.BeginTrans());
+                        var cursor = db.GetCollection("at_exit").FindAll().GetEnumerator();
+                        cursors.Add(cursor);
+                        Assert.True(cursor.MoveNext());
+                    }
+                    reading.SetResult(true);
+                    Assert.True(release.Wait(20_000));
+                }
+                finally
+                {
+                    foreach (var cursor in cursors) cursor.Dispose();
+                    if (explicitRead) foreach (var (db, _) in stores) db.Rollback();
+                }
+            }, TaskCreationOptions.LongRunning);
+
+            try
+            {
+                await Task.WhenAny(reading.Task, reader).WaitAsync(TimeSpan.FromSeconds(10));
+                if (reader.IsCompleted) await reader;
+                foreach (var (db, _) in stores) db.GetCollection("at_exit").Insert(new BsonDocument { ["_id"] = 3 });
+                Pay(7M);
+                NodeShutdown.Limit = TimeSpan.FromSeconds(5);
+                NodeShutdown.StoresClosedForTests = closed.Set;
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended(12);
+                Assert.False(reader.IsCompleted);
+                Assert.True(_markAtTheEnd);
+                // Leave the account log in this copy untouched until startup reads it.
+                if (!heldMark)
+                {
+                    Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+                    foreach (var (_, file) in stores)
+                        Assert.Equal(3, FromFiles(_filesAtTheEnd, file, db => db.GetCollection("at_exit").Count()));
+                }
+            }
+            finally
+            {
+                release.Set();
+                await reader;
+                if (NodeShutdown.StoresClosedForTests != null) Assert.True(closed.Wait(10_000));
+                NodeShutdown.StoresClosedForTests = null;
+            }
+            await CheckStartFromExitFiles();
+            if (heldMark)
+            {
+                Assert.Equal(7M, DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI).FindOne(x => x.Key == _receiver.Address)?.Balance);
+                Assert.Equal(3, DbContext.DB_AccountStateTrei.GetCollection("at_exit").Count());
+            }
+        }
+
         /// <summary>The start read the mark this way before too: this shows that the new way out gives it one it takes, quickly.</summary>
         [Fact]
         public async Task ANormalStopAndStart_AsksForNoRestore_AndAnUncleanOneDoes()
@@ -1324,6 +1604,11 @@ namespace VerifiedXCore.Tests
             await Ended();
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), $"an ordinary stop took {clock.Elapsed}");
 
+            await CheckStartFromExitFiles();
+        }
+
+        private async Task CheckStartFromExitFiles()
+        {
             NodeShutdown.ResetForTests();
             // Reopen the fixture from the copy made at process exit, before test teardown closes the stores.
             DbContext.CloseDB();

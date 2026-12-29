@@ -187,7 +187,24 @@ namespace VerifiedXCore.Services
 
         private static LiteDB.ILiteCollection<KeptOrder>? Rows() => DbContext.DB_Config?.GetCollection<KeptOrder>(Collection);
 
-        private static List<KeptOrder> KeptUnsafe() => _kept ??= Rows()?.FindAll().ToList() ?? new List<KeptOrder>();
+        private static List<KeptOrder> KeptUnsafe() => _kept ??= Rows() is { } rows ? Readable(rows) : new List<KeptOrder>();
+
+        /// <summary>
+        /// The kept orders, but for one that cannot be read: it would hold up every block, as the orders are asked for at each. The peers
+        /// that keep it bring it again, and it is then written in the place of this row. A store that cannot be read now is asked again.
+        /// </summary>
+        private static List<KeptOrder> Readable(LiteDB.ILiteCollection<KeptOrder> rows) => NodeStateFaultException.OnRead("the orders that end a committee's term", () =>
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            var kept = new List<KeptOrder>();
+            foreach (var id in DbContext.DB_Config!.GetCollection(Collection).Query().Select("$._id").ToEnumerable().Select(k => k["_id"]).ToList())
+                try { if (rows.FindById(id) is { } row) kept.Add(row); }
+                catch (Exception ex) when (StateData.IsRowUnreadable(ex))
+                {
+                    ErrorLogUtility.LogError($"The kept order {id} that ends a committee's term cannot be read and is left out: {ex.Message}", "TermEnd.Readable()");
+                }
+            return kept;
+        });
 
         /// <summary>The orders this node keeps, the newest first.</summary>
         internal static List<KeptOrder> Kept()
@@ -234,25 +251,32 @@ namespace VerifiedXCore.Services
         /// The order that ends the term of the committee in office on this node's chain, or null: of those that stand, the one that ends it
         /// first. One stands while its checkpoint is this chain's, nothing at or above its end is final, and the committee of the next
         /// block is the one it was signed against: a chain that carries the election has answered it. Asked for every block and
-        /// probe, so the answer is kept until the tip or the orders change.
+        /// probe, so the answer is kept until the tip or the orders change. Not one given while the store did not say what is final:
+        /// then none stands for this caller, and the next one asks again.
         /// </summary>
-        internal static TermEndOrder? Standing()
+        internal static TermEndOrder? Standing() => Standing(out _);
+
+        /// <param name="known">False when this node could not read what is final, so the answer says nothing.</param>
+        private static TermEndOrder? Standing(out bool known)
         {
+            known = true;
             lock (Sync)
             {
                 var kept = KeptUnsafe();
                 if (kept.Count == 0 || Globals.LastBlock is not { } tip) return null;
                 var on = (tip.Height, tip.Hash ?? "", StateData.StateAppliedThrough, _changes);
                 if (_found is { } found && found.On == on) return found.Order;
-                var order = kept.Where(k => !k.GivenUp && Stands(k.Order, tip.Height)).OrderBy(k => k.Order.EndsAt).FirstOrDefault()?.Order;
+                if (Finality.FinalThrough() is not long final) { known = false; return null; }
+                var order = kept.Where(k => !k.GivenUp && Stands(k.Order, tip.Height, final)).OrderBy(k => k.Order.EndsAt).FirstOrDefault()?.Order;
                 _found = new Found(on, order);
                 return order;
             }
         }
 
-        private static bool Stands(TermEndOrder order, long tip) =>
-            Active(order.EndsAt) && order.Checkpoint <= tip && OnThisChain(order) && Finality.FinalThrough() is long final && final < order.EndsAt
-            && SameTerm(order.Checkpoint, tip, out _);
+        private static bool Stands(TermEndOrder order, long tip) => Finality.FinalThrough() is long final && Stands(order, tip, final);
+
+        private static bool Stands(TermEndOrder order, long tip, long final) =>
+            Active(order.EndsAt) && order.Checkpoint <= tip && OnThisChain(order) && final < order.EndsAt && SameTerm(order.Checkpoint, tip, out _);
 
         /// <summary>
         /// The kept orders against the committee this node's chain is still under, whether it follows them or gave them up: a branch
@@ -277,7 +301,11 @@ namespace VerifiedXCore.Services
         {
             lock (Sync)
             {
-                if (!Waiting) { _waitingSince = null; return false; }
+                if (!IsWaiting(out var known))
+                {
+                    if (known) _waitingSince = null; // or a store that is full now and then would make the wait longer
+                    return false;
+                }
                 var now = Seconds();
                 if (now - (_waitingSince ??= now) < WaitsSeconds) return true;
                 var tip = Globals.LastBlock?.Height ?? -1;
@@ -309,7 +337,9 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Whether this node's tip is at the end of the term or past it: it takes no more of this committee's blocks, though its peers go on.</summary>
-        internal static bool Waiting => Standing() is { } order && (Globals.LastBlock?.Height ?? -1) >= order.EndsAt - 1;
+        internal static bool Waiting => IsWaiting(out _);
+
+        private static bool IsWaiting(out bool known) => Standing(out known) is { } order && (Globals.LastBlock?.Height ?? -1) >= order.EndsAt - 1;
 
         /// <summary>
         /// Whether the committee that sits by <paramref name="record"/> makes no block at <paramref name="height"/> any more, as its term

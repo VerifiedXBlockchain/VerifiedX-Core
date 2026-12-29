@@ -194,6 +194,117 @@ namespace VerifiedXCore.Tests
 
         // ── Consensus: single request ───────────────────────────────────────────────────────────
 
+        [Theory]
+        [InlineData(0, false)]
+        [InlineData(40_000, false)]
+        [InlineData(80_000, true)]
+        [InlineData(90_000, true)]
+        public async Task AHolderWithdrawal_UsesTheMovedBalanceAndTheExistingNameLookup(int heldSats, bool covered)
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests);
+            const string uid = "conc:held";
+            var tx = SingleRequest(uid, 0.0008M, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                SeedContract(uid, ("+", Requestor, heldSats / 100_000_000M));
+                Assert.Equal(1, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.Equal(covered, valid);
+                if (!covered) Assert.Contains("Insufficient vBTC balance", reason);
+
+                CandidateFacts.Note(tx);
+                var reads = 0;
+                SmartContractStateTrei.HeaderReadForTests = key => { if (key == uid) reads++; };
+                var check = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                var refusal = check.DeadReason(tx);
+                Assert.Equal(1, reads);
+                if (covered) Assert.Null(refusal);
+                else Assert.Contains("vBTC balance", refusal);
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests) = prior;
+                CandidateFacts.Forget(tx.Hash);
+            }
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(9)]
+        [InlineData(-1)]
+        public async Task AWithdrawalChecksEachMovedLedgerOnceIncludingTheLastInput(int shortAt)
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests);
+            var inputs = Enumerable.Range(0, VBTCService.MaxMultiWithdrawalInputs).Select(i => ($"conc:held{i}", 0.0008M)).ToArray();
+            var tx = MultiRequest(inputs, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                for (var i = 0; i < inputs.Length; i++)
+                    SeedContract(inputs[i].Item1, ("+", Requestor, i == shortAt ? 0.0007M : 0.0008M));
+                Assert.Equal(inputs.Length, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                var (valid, reason) = await TransactionValidatorService.VerifyTX(tx);
+                Assert.Equal(shortAt < 0, valid);
+                if (!valid) Assert.Contains("Insufficient vBTC balance for withdrawal input " + inputs[shortAt].Item1, reason);
+                CandidateFacts.Note(tx);
+                var reads = new List<string>();
+                SmartContractStateTrei.HeaderReadForTests = key => reads.Add(key);
+                var check = new ProposalPrecheck(Globals.LastBlock.Height + 1);
+                var refusal = check.DeadReason(tx);
+                Assert.Equal(refusal, check.DeadReason(tx));
+                Assert.Equal(inputs.Select(i => i.Item1).OrderBy(id => id), reads.OrderBy(id => id));
+                if (shortAt < 0) Assert.Null(refusal);
+                else Assert.Contains("vBTC balance", refusal);
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight, SmartContractStateTrei.HeaderReadForTests) = prior;
+                CandidateFacts.Forget(tx.Hash);
+            }
+        }
+
+        [Fact]
+        public async Task AHolderWithdrawal_ChecksAnEmbeddedLedgerAndLeavesAnOwnerToTheFullCheck()
+        {
+            ConcurrencyOn();
+            var prior = (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight);
+            const string uid = "conc:embedded";
+            var single = SingleRequest(uid, 0.0008M, 30);
+            var multi = MultiRequest(new[] { (uid, 0.0008M), ("conc:other", 0.0008M) }, 30);
+            try
+            {
+                Globals.VaultLedgerHeight = Globals.WithdrawalEscrowHeight = 1;
+                SeedContract(uid, ("+", Requestor, 0.001M));
+                SeedContract("conc:other", ("+", OtherHolder, 0.001M));
+                var height = Globals.LastBlock.Height + 1;
+                Assert.True((await TransactionValidatorService.VerifyTX(single)).Item1);
+                Assert.Null(new ProposalPrecheck(height).DeadReason(single));
+                var (valid, refusal) = await TransactionValidatorService.VerifyTX(multi);
+                Assert.False(valid);
+                Assert.Contains("Insufficient vBTC balance for withdrawal input conc:other", refusal);
+                Assert.Contains("vBTC balance", new ProposalPrecheck(height).DeadReason(multi));
+                Assert.Equal(2, Bitcoin.Attestation.VaultLedgerStore.MoveAll(TestHeight));
+                Assert.Contains("vBTC balance", new ProposalPrecheck(height).DeadReason(multi));
+
+                var other = SmartContractStateTrei.GetSmartContractState("conc:other")!;
+                other.OwnerAddress = Requestor;
+                SmartContractStateTrei.GetSCST().UpdateSafe(other);
+                var owner = SingleRequest("conc:other", 0.0008M, 30);
+                Assert.Null(new ProposalPrecheck(height).DeadReason(multi));
+                try { Assert.Null(new ProposalPrecheck(height).DeadReason(owner)); }
+                finally { CandidateFacts.Forget(owner.Hash); }
+            }
+            finally
+            {
+                (Globals.VaultLedgerHeight, Globals.WithdrawalEscrowHeight) = prior;
+                CandidateFacts.Forget(single.Hash);
+                CandidateFacts.Forget(multi.Hash);
+            }
+        }
+
         [Fact]
         public async Task Single_Active_DustRequestRejectedAtConsensus()
         {
@@ -226,7 +337,9 @@ namespace VerifiedXCore.Tests
             SeedContract("conc:shared", ("+", Requestor, 0.001M), ("+", OtherHolder, 0.001M));
             SeedOpenRequest("conc:shared", OtherHolder, "otherholderhash");
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(SingleRequest("conc:shared", 0.0008M, 30));
+            var request = SingleRequest("conc:shared", 0.0008M, 30);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(request);
+            Assert.Null(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(request));
 
             Assert.True(ok, message);
         }
@@ -239,7 +352,9 @@ namespace VerifiedXCore.Tests
             SeedContract("conc:legacyshared", ("+", Requestor, 0.001M), ("+", OtherHolder, 0.001M));
             SeedOpenRequest("conc:legacyshared", OtherHolder, "legacyotherhash");
 
-            var (ok, message) = await TransactionValidatorService.VerifyTX(SingleRequest("conc:legacyshared", 0.0008M, 30));
+            var request = SingleRequest("conc:legacyshared", 0.0008M, 30);
+            var (ok, message) = await TransactionValidatorService.VerifyTX(request);
+            Assert.NotNull(new ProposalPrecheck(Globals.LastBlock.Height + 1).DeadReason(request));
 
             Assert.False(ok);
             Assert.Contains("A withdrawal is already in progress", message);
@@ -285,6 +400,7 @@ namespace VerifiedXCore.Tests
                 Globals.LastBlock = new Block { Height = block - 1 };
                 var (inMempool, whyMempool) = await TransactionValidatorService.VerifyTX(request);
                 var (live, whyLive) = await TransactionValidatorService.VerifyTX(request, false, true, false, null, false, block);
+                Assert.Equal(live, new ProposalPrecheck(block).DeadReason(request) == null);
                 Assert.True(live == fromTheGate, whyLive);
                 Assert.True(inMempool == live, $"mempool {inMempool} ({whyMempool}), block {live} ({whyLive})");
                 if (!live) Assert.Contains("repeat-request cooldown", whyLive);

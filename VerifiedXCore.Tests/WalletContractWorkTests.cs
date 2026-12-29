@@ -63,6 +63,20 @@ namespace VerifiedXCore.Tests
         /// <summary>Everything the blocks left for the wallet so far is done.</summary>
         private static Task Drained() => WalletContractWork.RunAsync("", () => Task.CompletedTask);
 
+        /// <summary>A piece that fails is noted by what its transaction names. When this node has no memory to read that, those after it run all the same.</summary>
+        [Fact]
+        public async Task APieceThatFails_WhileItsTransactionCannotBeRead_HoldsUpNoneAfterIt()
+        {
+            await StartWithAnAddressHere();
+            var sent = Signed(new VfxTx { ToAddress = _elsewhere.Address, TransactionType = TransactionType.FTKN_TX, Data = JsonConvert.SerializeObject(new { Function = "TokenTransfer()", ContractUID = NewUid(), FromAddress = _here.Address, ToAddress = _elsewhere.Address, Amount = 1M }) }, _here, 0);
+            Task Within(Task piece) => Task.WhenAny(piece, Task.Delay(TimeSpan.FromSeconds(10)));
+            var failed = await RawSendWaitingOverspendTests.OutOfMemoryIn("ReadDebits", () => Within(WalletContractWork.RunAsync(sent, _here.Address, () => throw new InvalidOperationException("this piece fails"))));
+            Assert.True(failed > 0);
+            var ran = false;
+            await Within(WalletContractWork.RunAsync(_here.Address, () => { ran = true; return Task.CompletedTask; }));
+            Assert.True(ran);
+        }
+
         private async Task StartWithAnAddressHere()
         {
             await Start();
