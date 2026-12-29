@@ -1423,6 +1423,10 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            // Settlement runs outside UpdateTreis. Rows due together share the vault's keys
+            // and figures but still read the balance left by each earlier transfer.
+            using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
+            using var vaultKeys = Bitcoin.Attestation.VaultKeyCheckReads.Open();
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
