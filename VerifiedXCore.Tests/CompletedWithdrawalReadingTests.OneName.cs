@@ -74,6 +74,13 @@ namespace VerifiedXCore.Tests
         [InlineData(3, 998, true, 1)]
         [InlineData(3, 999, true, 0)]
         [InlineData(4, 998, true, 0)]
+        [InlineData(3, 1_000, true, 0)] // (a fork of three blocks, and on to one of five)
+        [InlineData(5, 1_000, true, 0)]
+        [InlineData(5, 1_000, true, 1)]
+        [InlineData(4, 1_001, true, 0)]
+        [InlineData(10, 995, true, 0)]
+        [InlineData(10, 995, false, 0)]
+        [InlineData(10, 995, false, 1)]
         [InlineData(10, 991, true, 0)]
         [InlineData(10, 991, false, 0)]
         [InlineData(10, 991, false, 1)]
@@ -104,35 +111,72 @@ namespace VerifiedXCore.Tests
             Assert.Contains(Left, said);
         }
 
-        /// <summary>Which balance goes with which history, for every fork of one or two blocks, each block the withdrawal can be in and every pair of machines: none that has the coin still in it.</summary>
+        /// <summary>
+        /// Which balance goes with which history, and with what was found without one: for every fork of up to five blocks, each block the withdrawal can be in on either branch, or in
+        /// none, and every pair of machines. None goes that has the coin still in it.
+        /// </summary>
         [Fact]
-        public void EveryForkOfTwoBlocks_GivesNoCoinTwice()
+        public void EveryForkOfUpToFiveBlocks_GivesNoCoinTwice()
         {
-            const int fork = 100;
+            const int fork = 100, none = int.MaxValue;
             var (without, goes) = (0, 0);
-            foreach (var length in new[] { 1, 2 })
+            for (var length = 1; length <= 5; length++)
             {
-                var machines = Enumerable.Range(fork - 1, 8).Select(h => (Other: false, Tip: new LastBlock(h, $"a{h}", $"a{h - 1}")))
+                var machines = Enumerable.Range(fork - 1, 18).Select(h => (Other: false, Tip: new LastBlock(h, $"a{h}", $"a{h - 1}")))
                     .Concat(Enumerable.Range(fork, length).Select(h => (Other: true, Tip: new LastBlock(h, $"b{h}", h == fork ? $"a{h - 1}" : $"b{h - 1}")))).ToList();
-                foreach (var (inOther, height) in Enumerable.Range(fork - 1, 6).Select(h => (false, h)).Concat(Enumerable.Range(fork, length).Select(h => (true, h))))
+                var places = (from a in Enumerable.Range(fork, 10).Append(none) from b in Enumerable.Range(fork, length).Append(none) select (A: a, B: b)).Append((fork - 1, fork - 1));
+                foreach (var (a, b) in places)
                 {
-                    bool Has((bool Other, LastBlock Tip) machine) => machine.Tip.Height >= height && (height < fork || machine.Other == inOther);
-                    foreach (var balance in machines)
-                    {
-                        foreach (var history in machines.Where(Has))
+                    int Place((bool Other, LastBlock Tip) machine) => machine.Other ? b : a;
+                    bool Has((bool Other, LastBlock Tip) machine) => machine.Tip.Height >= Place(machine);
+                    foreach (var shows in machines.Where(Has))
+                        foreach (var balance in machines)
                         {
-                            var taken = new BalancesFrom(default, height, history.Tip).Has(default, balance.Tip);
-                            Assert.False(taken && !Has(balance), $"withdrawal in {(inOther ? "b" : "a")}{height}, history of {history.Tip.Hash}, balance of {balance.Tip.Hash}");
+                            var what = $"withdrawal in a{a} and b{b}, shown by {shows.Tip.Hash}, balance of {balance.Tip.Hash}";
+                            var taken = new BalancesFrom(default, Place(shows), shows.Tip).Has(default, balance.Tip);
+                            Assert.False(taken && !Has(balance), what);
+                            if (balance == shows || (!balance.Other && !shows.Other && balance.Tip.Height == shows.Tip.Height + 1)) Assert.True(taken, what);
                             if (!Has(balance)) without++;
                             if (taken) goes++;
-                            if (balance == history) Assert.True(taken);
+                            // Without a history it counts from six confirmations on.
+                            Assert.False(shows.Tip.Height >= Place(shows) + 5 && !Has(balance) && new BalancesFrom(default, Place(shows)).Has(default, balance.Tip), what + ", without a history");
                         }
-                        // Without a history a withdrawal counts from six blocks on: it is in none of a branch that is given up.
-                        Assert.False(!inOther && new BalancesFrom(default, height).Has(default, balance.Tip) && !Has(balance), $"withdrawal in {(inOther ? "b" : "a")}{height}, balance of {balance.Tip.Hash}");
-                    }
                 }
             }
-            Assert.True(without > 50 && goes > 100, $"{without} {goes}");
+            Assert.True(without > 5_000 && goes > 5_000, $"{without} {goes}");
+        }
+
+        /// <summary>
+        /// The withdrawal is in a block of both branches, a later one on the branch that goes on. Another server had it deep, so what it pays is known. The two machines of this name are
+        /// far behind: one was left on the other branch, just after its block, and one is on the right one, just before it. What was found on the first says nothing of the second.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 0)]
+        [InlineData(true, 1)]
+        [InlineData(false, 0)]
+        [InlineData(false, 1)]
+        public async Task InABlockOfBothBranches_GivesNoCoinTwice(bool histories, int first)
+        {
+            var withdrawal = Withdrawal(10, 8);
+            Completed(withdrawal);
+            (_server.Balance, _server.Tip) = (90_000_000, 1_010);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            using var left = new BitcoinServer(_server) { Fork = 1_000, Tip = 1_000, NoHistory = !histories };
+            left.Confirm(withdrawal.Txid, 1);
+            using var before = new BitcoinServer(_server) { Balance = 100_000_000, Tip = 1_002, NoHistory = !histories };
+            before.Confirm(withdrawal.Txid, 0);
+            using var name = new BitcoinServer { Machines = first == 0 ? new[] { left, before } : new[] { before, left } };
+            Use(name);
+            for (var i = 0; i < 16; i++)
+            {
+                HalfAMinuteLater();
+                if (i % 5 == 4) DepositBalanceLookup.ClearCache();
+                if (i % 3 == 1) await new Client(name.Settings).GetServerVersion(); // (someone else is served by the next one)
+                var most = await OwnerNeeds(0.95M, _vault);
+                Assert.True(most.Status == OwnerDepositStatus.Unverifiable || most.DepositBalance <= 0.9M, $"{i}: {most}");
+            }
+            Use(_server);
+            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
         }
 
         /// <summary>
@@ -326,8 +370,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// It goes back by three blocks, says there that it has the withdrawal in one of its last, and comes to its old height again on other blocks, which do not have it. Its balance is
-        /// taken once two blocks have come after the withdrawal's: before that it could be on another branch.
+        /// A server without histories has the withdrawal in one of its last blocks, goes back by three, still has it there, and comes to its old height again on other blocks, which do not
+        /// have it. Its balance is taken once the withdrawal is six blocks deep there: before that it can be on a branch that is given up.
         /// </summary>
         [Fact]
         public async Task BackAndUpToTheSameHeightOnOtherBlocks_GivesNoCoinTwice()
@@ -336,17 +380,15 @@ namespace VerifiedXCore.Tests
             Completed(withdrawal);
             (_server.Balance, _server.NoHistory) = (90_000_000, true);
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
-            using var second = new BitcoinServer(_server, 3, 90_000_000) { NoHistory = true }; // (at 997, with five confirmations)
+            using var second = new BitcoinServer(_server, 3, 90_000_000) { NoHistory = true };
             Use(second);
-            await Probe(second);
-            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
-            foreach (var (tip, confirmations, balance) in new[] { (994, 2, 90_000_000L), (995, 3, 90_000_000L), (997, 0, 100_000_000L) })
+            foreach (var (tip, confirmations, balance) in new[] { (997, 5, 90_000_000L), (994, 2, 90_000_000L), (997, 0, 100_000_000L), (998, 6, 90_000_000L) })
             {
                 (second.Tip, second.Balance) = (tip, balance);
                 second.Confirm(withdrawal.Txid, confirmations);
                 HalfAMinuteLater();
                 await Probe(second);
-                Assert.Equal(confirmations > 2 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
+                Assert.Equal(confirmations == 6 ? Left : NotVerified, await OwnerNeeds(confirmations > 0 ? 0.9M : 0.95M, _vault));
             }
         }
 

@@ -554,7 +554,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
             using var second = new BitcoinServer(_server, 7, 90_000_000) { NoHistory = !histories }; // (three confirmations there)
             Use(second);
-            Assert.Equal(Left, await OwnerNeeds(0.9M, _vault));
+            Assert.Equal(histories ? Left : NotVerified, await OwnerNeeds(0.9M, _vault)); // (without a history it counts from six on)
             second.Balance = 100_000_000;
             second.Confirm(withdrawal.Txid, 0);
             second.Tip += blocksLater;

@@ -31,19 +31,17 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
     /// <summary>
     /// Which balances of a server are without the withdrawals that count as gone from a vault: those asked for after a time, of a machine that had the withdrawals' blocks. The
     /// server's name does not say which machine it was: it can stand for several, and one can be put back to an earlier state.
-    /// When Bitcoin forks, two can have different blocks at one height, for a block or two. A machine whose last block is that near to the latest block with one of the withdrawals can be
-    /// on the other branch, and so can who showed the withdrawals (<paramref name="Shown"/>, null when it was no history). Then both have to name the same block, that one or a later one.
+    /// When Bitcoin forks, two can have different blocks at one height. Until the latest block with one of the withdrawals is deep, the machine can be on the other branch, and so can who
+    /// showed the withdrawals (<paramref name="Shown"/>, null when it was no history: they were deep there). Then both have to name the same block, that one or a later one.
     /// </summary>
     public readonly record struct BalancesFrom(DateTime AtUtc, int Height, LastBlock? Shown = null)
     {
-        /// <summary>The most blocks of a branch that is given up. A machine on a longer one is not told from the others.</summary>
-        private const int LongestFork = 2;
-
         public bool Has(DateTime askedAtUtc, LastBlock? tip) => askedAtUtc >= AtUtc && (tip?.Height ?? 0) >= Height && (Height == 0 || HasTheSameBlock(tip!.Value));
 
         private bool HasTheSameBlock(LastBlock last)
         {
-            if (last.Height >= Height + LongestFork && (Shown?.Height ?? int.MaxValue) >= Height + LongestFork) return true;
+            var deep = Height + CompletedWithdrawalConfirmation.CacheAfterConfirmations - 1;
+            if (last.Height >= deep && (Shown?.Height ?? deep) >= deep) return true;
             return Shown is { } shown && (shown.Hash == null || last.Hash == null || shown.Shares(last, Height)); // (one that gives no header goes by the height)
         }
     }

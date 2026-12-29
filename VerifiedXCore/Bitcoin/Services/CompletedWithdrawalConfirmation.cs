@@ -467,9 +467,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         _notAsked.Enqueue(txid);
             }
 
+            /// <summary>(One that is not deep there yet can be in a block of a branch that is given up: it takes a history, with its last block, to tell. Until then it counts as not there.)</summary>
             private void Take(string txid, DateTime atUtc, int confirmations, int height)
             {
-                if (confirmations < 1) Lacks++;
+                if (confirmations < CacheAfterConfirmations) Lacks++;
                 else if (Has.Add(txid)) From = new(atUtc > From.AtUtc ? atUtc : From.AtUtc, Math.Max(From.Height, height));
             }
 
