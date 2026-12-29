@@ -81,7 +81,7 @@ namespace VerifiedXCore.Services
         /// <summary>A rebuild, a restore or a rollback left the state as of the stored block at <paramref name="height"/>.</summary>
         internal static void DoneThrough(long height)
         {
-            try { End(height, BlockchainData.GetBlockByHeight(height)?.Hash ?? "", Step.Done); }
+            try { End(height, BlockchainData.StoredBlockHashAt(height) ?? "", Step.Done); }
             catch (Exception ex) { NotWritten(height, Step.Done, ex); }
         }
 

@@ -560,6 +560,10 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// How the last run ended, and the record of this one. <paramref name="skipStateSync"/>: the "skip" argument, which leaves out the wait
+        /// after an improper stop only. The state such a stop may have left is flagged with it too.
+        /// </summary>
         internal static async Task RunSettingChecks(bool skipStateSync = false)
         {
             Settings? settings = null;
@@ -577,7 +581,7 @@ namespace VerifiedXCore.Services
                     // The StateTreiStatus flag is only written by a full rebuild, so it stays stale-green
                     // and can't detect this. Force an integrity rebuild: mark the state trie not-synced
                     // so DownloadBlocksOnStart runs ResetTreis before syncing blocks.
-                    if (!Debugger.IsAttached && !skipStateSync && Globals.LastBlock.Height > 0)
+                    if (!Debugger.IsAttached && Globals.LastBlock.Height > 0)
                     {
                         ErrorLogUtility.LogError(
                             "[STARTUP] Improper shutdown detected — state trie may be inconsistent with the chain. " +

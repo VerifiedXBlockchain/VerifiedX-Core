@@ -142,6 +142,52 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
         }
 
+        /// <summary>
+        /// The files copied for other nodes ("snapshot") leave the settings out, which hold how the last run ended. Those of a run that was cut
+        /// off are not copied; those of one that ended in order are, and a node started from them holds the same state.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheChainsFiles_AreCopiedForOtherNodes_OnlyAfterARunThatEndedInOrder(bool inOrder)
+        {
+            await StartTheChain();
+            Assert.True(await Settings.RecordStartAsync());
+            await BlocksThrough(DueAt - 1);
+            StateSnapshotService.InvalidateAbove(-1);
+            if (!inOrder) BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == DueAt && s == BlockApplyRecord.Step.Applying) KeepFiles(); };
+            await BlocksThrough(DueAt);
+            BlockApplyRecord.BeforeStepForTests = null;
+            var rows = Rows();
+            if (inOrder)
+            {
+                Settings.MarkCleanShutdown();
+                KeepFiles();
+            }
+            DbContext.CloseDB();
+            Copy(KeptFiles, Files);
+
+            await LocalDbSnapshotService.CreateChainSnapshotAsync();
+
+            var copies = Path.Combine(Files, "snapshots");
+            var made = Directory.Exists(copies) ? Directory.GetDirectories(copies) : Array.Empty<string>();
+            DbContext.Initialize();
+            Assert.Equal(inOrder, Settings.GetSettings()!.CorrectShutdown); // this node's own mark is as it was
+            if (!inOrder)
+            {
+                Assert.Empty(made);
+                return;
+            }
+            var copy = Assert.Single(made);
+            Assert.False(File.Exists(Path.Combine(copy, DbContext.RSRV_DB_SETTINGS)));
+            DbContext.CloseDB();
+            foreach (var file in Directory.GetFiles(copy)) File.Copy(file, Path.Combine(KeptFiles, Path.GetFileName(file)), overwrite: true);
+            await StartAgain();
+            Assert.Equal(DueAt, Tip);
+            AssertSame(rows, Rows());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+        }
+
         [Fact]
         public async Task AStateHoldingABlockTheStoreLost_IsFlaggedForARepair()
         {
