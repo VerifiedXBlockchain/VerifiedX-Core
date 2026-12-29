@@ -115,7 +115,7 @@ namespace VerifiedXCore.Tests
             using var reopened = CountedAttestStore.Install();
             db = BtcAttestStore.Db;
             Check();
-            BtcAttestStore.WipeAll(db);
+            VerifiedXCore.Utilities.BlockRollbackUtility.WipeChainDerivedState();
             Check();
             Assert.Empty(db.GetCollection(BtcAttestStore.KeyCoins).FindAll());
             Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));

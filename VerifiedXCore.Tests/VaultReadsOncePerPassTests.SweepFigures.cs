@@ -21,11 +21,14 @@ namespace VerifiedXCore.Tests
                 SmartContractUID = uid, Generation = 1, ScriptHex = "5120" + new string('e', 64), RekeyDueSinceVfxHeight = Tip
             };
             BtcAttestStore.SaveScript(script);
+            var meta = BtcAttestStore.GetMeta() ?? new AttestationMetaRow { EventsThroughHeight = 4000 };
+            BtcAttestStore.SaveMeta(meta);
             var point = BtcAttestStore.OutpointKey(7123.ToString("x64"), 0);
             BtcAttestStore.SaveCoin(new VaultCoinRow
             {
                 SmartContractUID = uid, ScriptHex = script.ScriptHex, Outpoint = point,
-                CreatedInHeight = 1, ValueSats = 10_000_000, Status = VaultCoinStatus.Unspent
+                CreatedInHeight = meta.EventsThroughHeight, CreditedAtVfxHeight = Tip,
+                RequiredDepthAtCredit = BtcDepositMaturity.MostRequired, ValueSats = 10_000_000, Status = VaultCoinStatus.Unspent
             }, null);
             var prior = Globals.VaultAccountingV3Height;
             Globals.VaultAccountingV3Height = 0;
@@ -36,6 +39,7 @@ namespace VerifiedXCore.Tests
                 var withoutLock = Fees();
                 Assert.Equal(BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepMaxFeeRate, withoutLock);
                 var young = BtcDepositMaturity.YoungSats(uid);
+                Assert.Equal(10_000_000, young);
                 var before = VaultFigureReads.ReadsInScope;
                 var version = BtcAttestStore.WritesVersion;
                 var state = new SmartContractStateTrei { SmartContractUID = uid, LedgerMoved = true };
