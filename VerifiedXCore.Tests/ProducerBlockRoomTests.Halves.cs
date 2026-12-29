@@ -572,6 +572,62 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// With nonces enforced the pool takes only the next of a sender's transactions. One sender's transfer of a token that twenty
+        /// others also move, its mint at fifty times the smallest fee and a row that reads no code, sent one after another or waiting
+        /// together since before that rule, beside more mints at five times that fee than the part holds: the proposal checks none
+        /// before an earlier one, a peer takes and applies every block, and all three are applied within five.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WithNoncesEnforced_BlocksApplyASendersRowsOfBothKinds_InTheirOrder(bool waitedTogether)
+        {
+            var priorNonces = Globals.TXHeightRule4;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var token = TokenUid(43);
+                Token(token);
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 5, 1_100, "shop");
+                for (var i = 0; i < 20; i++) Assert.True(await PeerTakes(Transfer(Holder(token), token, AKey().Address, Now - 100 + i)));
+                for (long bytes = 0; bytes < 300 * 1024;) { var t = AMintAt(5M, Now - 60); Assert.True(await PeerTakes(t)); bytes += PooledBytes(t); }
+                var (sender, to, uid) = (Holder(token), AKey().Address, NewContractUid());
+                var rows = new[]
+                {
+                    Transfer(sender, token, to, Now - 20),
+                    SignAtFee(new Transaction { FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Nonce = 1, TransactionType = TransactionType.NFT_MINT,
+                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, sender.Address, null, name: "Plain"), MD5List = "NA" } }) }, sender, 50M, Now - 19),
+                    Sign(new Transaction { FromAddress = sender.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 2, TransactionType = TransactionType.RESERVE }, sender, Now - 18),
+                };
+                if (waitedTogether) foreach (var t in rows) Assert.True(await PeerTakes(t));
+                Globals.TXHeightRule4 = Tip - 1;
+                var offered = new List<long>();
+                TransactionData.FullCheckingForTests = tx => { if (tx.FromAddress == sender.Address) offered.Add(tx.Nonce); };
+
+                var next = 0;
+                for (var block = 1; block <= 5 && next < rows.Length; block++)
+                {
+                    await PeersTopUp(others, 5, 1_100, "shop");
+                    foreach (var t in rows.Skip(next).Where(t => !InPool(t))) Assert.Equal(t.Nonce == next, await PeerTakes(t));
+                    offered.Clear();
+
+                    var own = (await CraftAndRelay()).Transactions.Where(t => t.FromAddress == sender.Address).ToList();
+
+                    Assert.Equal(Enumerable.Range(next, offered.Count).Select(n => (long)n), offered);
+                    if (own.Count > 0) Assert.Equal(rows[next++].Hash, Assert.Single(own).Hash);
+                    Assert.Equal(next, StateData.GetSpecificAccountStateTrei(sender.Address)!.Nonce);
+                }
+                Assert.Equal(rows.Length, next);
+                Assert.NotNull(SmartContractStateTrei.GetSmartContractState(uid));
+                Assert.Equal(1M, Assert.Single(StateData.GetSpecificAccountStateTrei(to)!.TokenAccounts!).Balance);
+            }
+            finally { Globals.TXHeightRule4 = priorNonces; RestoreLanes(); }
+        }
+
+        /// <summary>
         /// A block crafted with the crowd, a full payments lane and twenty mints waiting holds the mints, keeps within its room,
         /// and a peer takes and applies it.
         /// </summary>
