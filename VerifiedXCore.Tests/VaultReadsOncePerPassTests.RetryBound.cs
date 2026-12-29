@@ -70,10 +70,22 @@ namespace VerifiedXCore.Tests
                         Ref = reference, SmartContractUID = "v", RequestHash = Guid.NewGuid().ToString("N"), AmountSats = 1_000, RequestVfxHeight = 7,
                         State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason, HeldSinceVfxHeight = 5,
                     });
+                using var counts = CountedAttestStore.Install();
                 var taken = BtcAttestStore.HeldInOrder(10).Select(r => r.Ref).ToList();
                 var expected = fromTheHeight ? refs.OrderBy(BtcAttestStore.OrderTagOf, StringComparer.Ordinal) : refs.OrderBy(r => r, StringComparer.Ordinal);
                 Assert.Equal(expected.Take(10), taken);
                 Assert.Equal(expected.Take(10), BtcAttestStore.OldestHeldOf("v", 10, _ => true).Select(r => r.Ref));
+                Assert.Equal(0, counts.OverlappingQueries);
+                var considered = 0;
+                var page = BtcAttestStore.WaitingInRetryOrderAfter(null, 10, row =>
+                {
+                    Assert.NotNull(BtcAttestStore.Withdrawal(row.Ref));
+                    return ++considered > 13;
+                }, 40);
+                Assert.Equal(expected.Take(23), page.Rows.Select(r => r.Ref));
+                Assert.False(page.End);
+                Assert.Equal(0, counts.OverlappingQueries);
+                Assert.Equal(0, counts.OpenReaders);
             }
             finally { Globals.WithdrawalMatchBudgetHeight = prior; }
         }

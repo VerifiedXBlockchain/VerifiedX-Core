@@ -10,6 +10,26 @@ namespace VerifiedXCore.Tests
     public partial class VaultReadsOncePerPassTests
     {
         [Fact]
+        public async Task SweepCoinsAreReadBeforeTheirKeys()
+        {
+            var prior = Globals.SweepAndStepAgreeHeight;
+            try
+            {
+                await Start();
+                Globals.SweepAndStepAgreeHeight = 1;
+                var vault = await VaultOfKeys(1);
+                await MineAndReport(Pay(vault.Script, 100_000));
+                await AddKey(vault.Uid);
+                using var counts = CountedAttestStore.Install();
+                Assert.True(BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1) > 0);
+                Assert.True(counts.Documents(BtcAttestStore.Coins) > 0);
+                Assert.Equal(0, counts.OverlappingQueries);
+                Assert.Equal(0, counts.OpenReaders);
+            }
+            finally { Globals.SweepAndStepAgreeHeight = prior; }
+        }
+
+        [Fact]
         public async Task WatchingAndKeepingBackSweepFees_RequireOnlyTheEndOfTheKeyList()
         {
             await Start();

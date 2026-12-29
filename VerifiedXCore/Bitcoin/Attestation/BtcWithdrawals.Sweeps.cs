@@ -314,9 +314,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Add(key!.ScriptHex, pinned.Says.NewestChangeSats);
             }
             var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
-            // Only those worth their input, of the keys that move; below that height the order they come in counts, so all are read.
+            // KeyOf may open a query, so finish the coin ranges first. Below
+            // the height the order they come in counts, so all are read.
             var free = movableOnly
-                ? BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db)
+                ? BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db).ToList()
                 : BtcAttestStore.FreeCoinsOf(scUID, db);
             foreach (var coin in free)
             {

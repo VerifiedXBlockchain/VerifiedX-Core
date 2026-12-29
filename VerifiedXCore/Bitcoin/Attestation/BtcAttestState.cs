@@ -1538,8 +1538,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The held rows in order after the key <paramref name="after"/> (<see cref="InKeyOrder"/>), at most <paramref name="most"/>; whether the end was reached.</summary>
         internal static (List<VaultWithdrawalRow> Rows, bool End) HeldInOrderAfter(string? after, int most, LiteDatabase? db = null) =>
-            Taken(InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), HeldOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 2),
-                AboveAll(D19(long.MaxValue) + "|" + D19(long.MaxValue)), HeldOrderKeys, after, () => Interlocked.Increment(ref _heldRowsRead)), _ => true, most, most);
+            HeldPage(InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), HeldOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 2),
+                AboveAll(D19(long.MaxValue) + "|" + D19(long.MaxValue)), HeldOrderKeys, after, () => Interlocked.Increment(ref _heldRowsRead)), most);
 
         /// <summary>A held row's key in the held rows' order, as the index holds it and as this node orders it (<see cref="InKeyOrder"/>); null for any other row.</summary>
         private static (string Index, string Order)? HeldOrderKeys(VaultWithdrawalRow x) =>
@@ -1588,7 +1588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // one group, ordered here by ref. Finish that group so the next page does not sort it all again.
             string? tied = null;
             foreach (var row in InKeyOrder(d.GetCollection<VaultWithdrawalRow>(Withdrawals), ReportRetryExpression, from, to,
-                         Place, after, () => Interlocked.Increment(ref _waitingRowsRead), r => VaultKeyOf(r.SmartContractUID) + "|" + Place(r)!.Value.Index))
+                         Place, after, () => Interlocked.Increment(ref _waitingRowsRead)))
             {
                 var place = Place(row)!.Value;
                 if (tied != null && tied != place.Index) break;
@@ -1614,9 +1614,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The waiting rows in the retry's order after the key <paramref name="after"/> (<see cref="InKeyOrder"/>): at most <paramref name="most"/>
         /// that <paramref name="take"/> accepts, no more than <paramref name="mostRead"/> given; whether the end was reached.
         /// </summary>
-        internal static (List<VaultWithdrawalRow> Rows, bool End) WaitingInRetryOrderAfter(string? after, int most, Func<VaultWithdrawalRow, bool> take, int mostRead, LiteDatabase? db = null) =>
-            Taken(InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), RetryOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 3),
-                AboveAll("1|" + D19(long.MaxValue) + "|" + D19(long.MaxValue)), RetryOrderKeys, after, () => Interlocked.Increment(ref _waitingRowsRead)), take, most, mostRead);
+        internal static (List<VaultWithdrawalRow> Rows, bool End) WaitingInRetryOrderAfter(string? after, int most, Func<VaultWithdrawalRow, bool> take, int mostRead, LiteDatabase? db = null)
+        {
+            // The decision can ask the store about a payment. Close the page
+            // before calling it. Only the rows considered advance the pass.
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            var given = new List<VaultWithdrawalRow>();
+            var accepted = 0;
+            while (given.Count < mostRead && accepted < most)
+            {
+                var size = Math.Min(most, mostRead - given.Count);
+                var page = InKeyOrder(col, RetryOrderIndexExpression, after == null ? "0" : IndexKeyAt(after, 3),
+                    AboveAll("1|" + D19(long.MaxValue) + "|" + D19(long.MaxValue)), RetryOrderKeys, after,
+                    () => Interlocked.Increment(ref _waitingRowsRead)).Take(size).ToList();
+                foreach (var row in page)
+                {
+                    given.Add(row);
+                    if (take(row) && ++accepted == most) return (given, false);
+                }
+                if (page.Count < size) return (given, true);
+                after = RetryOrderKey(page[^1]);
+            }
+            return (given, false);
+        }
 
         private static (string Index, string Order)? RetryOrderKeys(VaultWithdrawalRow x) => x.State == VaultWithdrawalState.Waiting
             ? Keys($"{(x.IsBridgeExit ? "0" : "1")}|{D19(1_000_000_000_000_000 - x.FeeRate)}|{D19(x.RequestVfxHeight)}", x.OrderTag, x.Ref) : null;
@@ -1676,52 +1696,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The rows of a whole-key index from <paramref name="from"/> to <paramref name="to"/> (keys as the index holds them, after a vault's
         /// where the index has one), in this node's order (<paramref name="keysOf"/>; null for a row not in it), those at or before
         /// <paramref name="after"/> passed over. The store's order is followed: for whole keys it is this one on every node. A row with no
-        /// tag is given with every row of its index key, read together and ordered here; the next of them the store gives are passed over.
+        /// tag is read with its contiguous group of equal index keys, then ordered here by reference.
         /// Every row read from the store is counted (<paramref name="read"/>), as many times as it is read.
         /// </summary>
         private static IEnumerable<T> InKeyOrder<T>(ILiteCollection<T> col, string expression, string from, string to, Func<T, (string Index, string Order)?> keysOf,
-            string? after, Action read, Func<T, string>? indexWithVault = null)
+            string? after, Action read)
         {
             string? group = null;
+            var tied = new List<(T Row, string Order)>();
             foreach (var x in col.Query().Where(DbQuery.Between(expression, from, to)).OrderBy(BsonExpression.Create(expression)).ToEnumerable())
             {
                 read();
                 if (keysOf(x) is not { } keys) continue;
-                if (keys.Index == keys.Order)
+                if (tied.Count > 0 && keys.Index != group)
                 {
-                    if (after == null || string.CompareOrdinal(keys.Order, after) > 0) yield return x;
-                    continue;
+                    foreach (var t in tied.OrderBy(t => t.Order, StringComparer.Ordinal)) yield return t.Row;
+                    tied.Clear();
                 }
-                var stored = indexWithVault?.Invoke(x) ?? keys.Index;
-                if (stored == group) continue; // given with its group
-                group = stored;
-                var tied = new List<(T Row, string Order)>();
-                foreach (var t in col.Find(DbQuery.EQ(expression, stored)))
+                if (after != null && string.CompareOrdinal(keys.Order, after) <= 0) continue;
+                if (keys.Index == keys.Order) yield return x;
+                else
                 {
-                    read();
-                    if (keysOf(t) is { } k && k.Index == keys.Index && k.Index != k.Order) tied.Add((t, k.Order));
+                    group = keys.Index;
+                    tied.Add((x, keys.Order));
                 }
-                foreach (var t in tied.OrderBy(t => t.Order, StringComparer.Ordinal))
-                    if (after == null || string.CompareOrdinal(t.Order, after) > 0) yield return t.Row;
             }
+            foreach (var t in tied.OrderBy(t => t.Order, StringComparer.Ordinal)) yield return t.Row;
         }
 
-        /// <summary>
-        /// From rows in order: those up to the <paramref name="most"/>th that <paramref name="take"/> accepts, no more than <paramref name="mostRead"/>
-        /// (the ones refused among them too, for the caller to pass over and its place to move past); whether the end was reached. Counted
-        /// by the rows given, as every node gives the same.
-        /// </summary>
-        private static (List<VaultWithdrawalRow> Rows, bool End) Taken(IEnumerable<VaultWithdrawalRow> rows, Func<VaultWithdrawalRow, bool> take, int most, int mostRead)
+        private static (List<VaultWithdrawalRow> Rows, bool End) HeldPage(IEnumerable<VaultWithdrawalRow> rows, int most)
         {
-            var given = new List<VaultWithdrawalRow>();
-            var accepted = 0;
-            foreach (var x in rows)
-            {
-                given.Add(x);
-                if (take(x)) accepted++;
-                if (accepted >= most || given.Count >= mostRead) return (given, false); // not read past the last given
-            }
-            return (given, true);
+            var page = rows.Take(most).ToList();
+            return (page, page.Count < most);
         }
 
         /// <summary>The index on a row's place in the large vaults' turns (<see cref="VaultWithdrawalRow.TurnKey"/>); '' for every other row.</summary>
@@ -1769,7 +1775,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var found = new List<VaultWithdrawalRow>();
             var gone = 0;
             foreach (var x in InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), HeldVaultIndexExpression, key + "|" + D19(0), AboveAll(key + "|" + D19(long.MaxValue)),
-                         KeysOf, null, () => { }, x => VaultKeyOf(x.SmartContractUID) + "|" + KeysOf(x)!.Value.Index))
+                         KeysOf, null, () => { }))
             {
                 if (++gone > mostRead) break;
                 if (!string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal) || !take(x)) continue;
@@ -2037,7 +2043,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (string Index, string Order)? KeysOf(VaultPaymentRow p) => Keys(D19(p.LastModifiedHeight), p.OrderTag, p.Id);
             var from = vaultKey + "|" + (after == null ? D19(afterHeight) : IndexKeyAt(after, 1));
             foreach (var row in InKeyOrder(d.GetCollection<VaultPaymentRow>(Payments), PaymentChangedIdIndexExpression, from, AboveAll(vaultKey + "|" + D19(long.MaxValue)),
-                         KeysOf, after, () => { }, p => VaultKeyOf(p.SmartContractUID) + "|" + KeysOf(p)!.Value.Index))
+                         KeysOf, after, () => { }))
             {
                 if (string.IsNullOrEmpty(row.SmartContractUID) || collation.Compare(row.SmartContractUID, scUID) != 0) continue;
                 var key = KeysOf(row)!.Value.Order;
