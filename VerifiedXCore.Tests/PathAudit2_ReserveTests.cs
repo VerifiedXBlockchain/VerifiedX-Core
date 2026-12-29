@@ -675,14 +675,38 @@ namespace VerifiedXCore.Tests
                         ScriptHex = Script(keys), Status = VaultCoinStatus.Unspent
                     }, null);
                 }
-                var sends = new List<Transaction>();
-                for (int i = 0; i < 20; i++)
+                // A reserve can have only one transfer pending on this vault. The
+                // owner and nineteen holders each send one, due in the same block.
+                var sends = new List<Transaction> { SendVbtc(_recipient.Address, 0.05M, 30) };
+                var vault = Vault;
+                vault.SCStateTreiTokenizationTXes = new List<SmartContractStateTreiTokenizationTX>();
+                for (int i = 1; i < 20; i++)
                 {
-                    var send = SendVbtc(_recipient.Address, 0.05M, 30);
-                    await Mine(0, send);
-                    Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(send));
+                    PrivateKey key;
+                    string pub, holder;
+                    do
+                    {
+                        key = new PrivateKey("secp256k1");
+                        pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                        holder = ReserveAccount.GetHumanAddress(pub);
+                    } while (!holder.StartsWith("xRBX", StringComparison.Ordinal));
+                    StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = holder, Balance = 100M, RecoveryAccount = _later.Address });
+                    vault.SCStateTreiTokenizationTXes.Add(new SmartContractStateTreiTokenizationTX { Amount = 0.05M, FromAddress = "+", ToAddress = holder });
+                    vault.SCStateTreiTokenizationTXes.Add(new SmartContractStateTreiTokenizationTX { Amount = -0.05M, FromAddress = _reserve.Address, ToAddress = "-" });
+                    var send = new Transaction
+                    {
+                        Timestamp = _now, FromAddress = holder, ToAddress = _recipient.Address, UnlockTime = _now + 30 * Hour,
+                        TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                        Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = _vault, FromAddress = holder, ToAddress = _recipient.Address, Amount = 0.05M })
+                    };
+                    send.Fee = FeeCalcService.CalculateTXFee(send);
+                    send.Build();
+                    send.Signature = SignatureService.CreateSignature(send.Hash, key, pub);
                     sends.Add(send);
                 }
+                SmartContractStateTrei.GetSCST().Update(vault);
+                await Mine(0, sends.ToArray());
+                Assert.All(sends, tx => Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(tx)));
                 using (StateWriteContext.WritingAt(_height))
                     for (int i = 1; i < keys; i++)
                         BtcAttestStore.SaveScript(new VaultDepositScriptRow
@@ -697,12 +721,14 @@ namespace VerifiedXCore.Tests
                 await ReserveService.Run();
                 var reads = BtcAttestStore.EndKeyCallsForTests - ends;
                 var documents = counts.Documents(BtcAttestStore.Scripts);
-                Console.WriteLine($"20 settlements with {keys} keys, {reads} key end lookups and {documents} key rows");
+                var queries = counts.Queries(BtcAttestStore.Scripts);
+                Console.WriteLine($"20 settlements with {keys} keys, {reads} key end lookups, {queries} queries and {documents} key rows");
                 Assert.All(sends, tx => Assert.Equal(ReserveTransactionStatus.Confirmed, StatusOf(tx)));
                 Assert.Equal(1M, Held(_recipient.Address));
                 Assert.Equal(0.5M, VerifiedXCore.Bitcoin.Services.VBTCService.AttestedOwnerSpendable(Vault, _reserve.Address, _height));
                 Assert.Equal(1, reads);
                 Assert.InRange(documents, 1, 4);
+                Assert.InRange(queries, 1, 8);
             }
             finally { (Globals.VaultFeesBookedHeight, Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior; }
         }
