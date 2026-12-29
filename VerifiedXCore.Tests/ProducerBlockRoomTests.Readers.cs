@@ -446,8 +446,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Two vault creations of about 200 KB, beside 100 KB of rest-lane rows that read no code and a full payments lane, all
         /// filled up again before every proposal: by the lane's order they come after those rows and never fit what they leave
-        /// of the lane's part. The first place goes to the best paid reader, one larger than half the lane's part in blocks of
-        /// even height, so both are in within four proposals.
+        /// of the lane's part. The first place goes to the best paid reader, one larger than a quarter of the lane's part in
+        /// blocks of even height, so both are in within four proposals.
         /// </summary>
         [Theory]
         [InlineData(0)]
@@ -579,8 +579,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A vault creation of about 256 KB at 1.2 times the smallest fee comes in every block, beside a full payments lane and 40
-        /// token transfers that wait: one larger than half the rest lane's part takes the first place only in blocks of even
-        /// height, so the lane's others keep half their part in every block, and the transfers are in within two blocks.
+        /// token transfers that wait: one larger than a quarter of the rest lane's part takes the first place only in blocks
+        /// of even height, so the lane's others keep half their part in every block, and the transfers are in within two blocks.
         /// </summary>
         [Fact]
         public async Task ALargeReaderEveryBlock_LeavesTheRestLanesOthersTheirPart()

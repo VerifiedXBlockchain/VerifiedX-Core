@@ -1477,8 +1477,9 @@ namespace VerifiedXCore.Data
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
             // yet, right after a restart, its text's length) are at most a quarter of the producer's allowance, not marked, whose
             // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
-            // sender waiting, and, if it is larger than half the lane's part, only in blocks of even height: in a block of odd
-            // height the lane's others keep at least half their part. In a block of even height those larger than half come
+            // sender waiting, and, if it is larger than a quarter of the lane's part, only in blocks of even height: in a block
+            // of odd height the lane's others keep half their part, and the readers that pay more for their share than the one
+            // at the first place half of theirs. In a block of even height those larger than half the part come
             // before all others, by the fee among themselves: the readers' half never holds them, and a small one that pays
             // more has that half. So rows that read no code do not keep out one that does
             // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
@@ -1488,7 +1489,8 @@ namespace VerifiedXCore.Data
             List<Transaction>? firstReaders = null;
             var firstPlaceDone = false;
             Transaction? atFirstPlace = null; // the reader offered at the first place now: half the part does not hold it
-            bool LargerThanHalf(Transaction t) => cut.SizeOf(t) > MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2;
+            var restPart = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
+            bool LargerThanHalf(Transaction t) => cut.SizeOf(t) > restPart / 2;
             // Each sender's lowest nonce that waits now, in any lane.
             void LowestWaiting(Dictionary<string, long> nonces)
             {
@@ -1508,7 +1510,7 @@ namespace VerifiedXCore.Data
                         && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
                         && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
-                        && (proposedHeight % 2 == 0 || !LargerThanHalf(t)))
+                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= restPart / 4))
                     .OrderByDescending(LargerThanHalf).ThenByDescending(t => t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;

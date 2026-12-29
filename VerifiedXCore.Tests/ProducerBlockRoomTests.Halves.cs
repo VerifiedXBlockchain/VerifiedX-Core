@@ -411,6 +411,57 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Waiting: twenty small mints and a heavy one at twenty times the smallest fee, and a vault creation of about 200 KB that
+        /// pays more than any move does. In every block comes one Transfer() of a stored vault at the smallest fee, its Data padded
+        /// to half the part in blocks of odd height and to nearly all of it in blocks of even height, beside the crowd: it pays
+        /// more in all than each mint and less for its share. The mints are in at once, and the creation in the first block of
+        /// even height.
+        /// </summary>
+        [Fact]
+        public async Task OneLargeContractCallInEveryBlock_AtTheSmallestFee_DoesNotKeepBetterPaidOnesOut()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                Transaction Move(string vault, long bytes)
+                {
+                    var owner = Funded();
+                    SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = vault, OwnerAddress = owner.Address, MinterAddress = owner.Address, ContractData = VbtcTestContracts.VbtcV2ContractData });
+                    Transaction Padded(int pad) => Sign(new Transaction
+                    {
+                        FromAddress = owner.Address, ToAddress = AKey().Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.TKNZ_TX,
+                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = vault, Data = VbtcTestContracts.VbtcV2ContractData, Locators = "NA", MD5List = "NA", Pad = new string('p', pad) } }),
+                    }, owner, Now - 20);
+                    return Padded((int)(bytes - PooledBytes(Padded(0)) - 8));
+                }
+                var mints = Enumerable.Range(0, 20).Select(_ => AMintAt(20M)).Append(AHeavyMintAt(20M)).ToList();
+                var creation = AVaultCreation(440, 1.5M);
+                foreach (var t in mints.Append(creation)) Assert.True(await PeerTakes(t));
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+
+                var blocks = await Blocks(2, async i =>
+                {
+                    await PeersTopUp(others, 270, 1_100, "reserve");
+                    var even = (Tip + 1) % 2 == 0;
+                    var move = Move(TokenUid(4200 + i), even ? 255 * 1024 : RestPart / 2);
+                    Assert.InRange(PooledBytes(move), (even ? 255 * 1024 : RestPart / 2) - 64, even ? 255 * 1024 : RestPart / 2);
+                    Assert.True(move.Fee > mints.Max(m => m.Fee) && move.Fee < creation.Fee, $"{mints.Max(m => m.Fee)} {move.Fee} {creation.Fee}");
+                    Assert.True(await PeerTakes(move), "a padded move is taken");
+                });
+
+                var first = blocks[0].Select(t => t.Hash).ToHashSet();
+                Assert.All(mints, m => Assert.Contains(m.Hash, first));
+                Assert.Contains(blocks[1], t => t.Hash == creation.Hash);
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
         /// Eight senders' token transfer at the smallest fee, then a mint of each at fifty times it, beside others' earlier
         /// transfers of that token, more mints at five times the smallest fee than the part holds and a full payments lane. The
         /// lane is taken a contract at a time, so a mint can stand before its sender's transfer there: none goes in without it.
