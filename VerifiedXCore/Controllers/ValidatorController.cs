@@ -2077,7 +2077,7 @@ namespace VerifiedXCore.Controllers
                         ? $"Successfully recovered {recoveredCount} FROST key package(s) from peers"
                         : "No FROST key backup was recovered from any peer")
                         + (recovery.Unconfirmed.Count > 0
-                            ? $". {recovery.Unconfirmed.Count} could not be checked and were not restored: their vault is not on chain, or too few of the key's other holders answered. The peers keep them; run this again later."
+                            ? $". {recovery.Unconfirmed.Count} could not be checked or saved and were not restored: their vault is not on chain, too few of the key's other holders answered, or this node's key store did not take them (see the error log). The peers keep them; run this again later."
                             : "")
                 }));
             }
