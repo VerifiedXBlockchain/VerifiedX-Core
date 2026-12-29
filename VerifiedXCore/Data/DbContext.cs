@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
 using LiteDB;
+using LiteDB.Engine;
 using VerifiedXCore.Utilities;
 using System.Collections.Concurrent;
 
@@ -30,7 +31,7 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Mapper for the DBs that need ISO-8601 DateTime round-tripping; includes the legacy type-name binder.</summary>
-        private static BsonMapper CreateDbMapper()
+        internal static BsonMapper CreateDbMapper()
         {
             var mapper = new BsonMapper(null, LegacyTypeNameBinder.Instance);
             StringMapBson.Register(mapper);
@@ -236,6 +237,17 @@ namespace VerifiedXCore.Data
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
             new(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file })), mapper);
 
+        private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
+            OpenAttestation(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = file }), mapper);
+
+        internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
+        {
+            var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+            var db = new LiteDatabase(new StoreRoom(engine, writes), mapper);
+            VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+            return db;
+        }
+
         /// <summary>Whether the config database (which holds the signing record) was on disk when <see cref="Initialize"/> opened it.</summary>
         internal static bool ConfigExistedAtOpen { get; private set; }
 
@@ -277,7 +289,7 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
@@ -688,7 +700,7 @@ namespace VerifiedXCore.Data
             VerifiedXCore.Bitcoin.Models.BridgeLockRecord.EnsureIndexes(DB_vBTC);
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
-            DB_BtcAttest = Open(path + RSRV_DB_BTC_ATTEST, mapper);
+            DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);

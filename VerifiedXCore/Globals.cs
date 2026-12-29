@@ -1585,6 +1585,19 @@ namespace VerifiedXCore
         public static long SignedPaymentSettlesHeight = long.MaxValue;
         public const long SignedPaymentSettlesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a Bitcoin payment settles the bridge exit its key holders signed it for as well: a payment booking
+        /// (version 3) names the burn, whose exit is on the chain and not paid by it. Its fee is held to what the chain's own
+        /// raises could have reached from the exit's rate, or from the highest rate the burn's holder signed
+        /// (BtcWithdrawals.MostExitFeeRate). And an exit's part and a withdrawal of one vault that pay the same address the
+        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead). No
+        /// earlier than SignedPaymentSettlesHeight, ExitPartTakeoverHeight (a part whose coins a payment took waits, and its exit is
+        /// not failed at once) and BridgeExitFullReferenceHeight (an exit is signed under its whole burn id); on mainnet
+        /// TakeoverPayoutBoundHeight starts no earlier than this.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long SignedExitPaymentSettlesHeight = long.MaxValue;
+        public const long SignedExitPaymentSettlesTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.

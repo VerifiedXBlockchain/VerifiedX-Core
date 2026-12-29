@@ -140,7 +140,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
-        private static byte[] Scalar32(BigInteger value)
+        internal static byte[] Scalar32(BigInteger value)
         {
             var bytes = value.ToByteArray(isUnsigned: true, isBigEndian: true);
             var padded = new byte[32];

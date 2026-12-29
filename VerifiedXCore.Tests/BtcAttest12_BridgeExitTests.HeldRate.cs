@@ -163,6 +163,7 @@ namespace VerifiedXCore.Tests
                 foreach (var hash in await SignedRequestCarry.ResubmitDueAsync())
                 {
                     var tx = TransactionData.GetPool().FindOne(x => x.Hash == hash)!;
+                    if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC) continue;     // the exit is held and goes back too: these mine it themselves
                     rates.Add(BtcWithdrawals.ParseExitControl(tx.Data, Tip)!.FeeRate);
                     await _test.Mine(tx);
                 }
@@ -215,12 +216,12 @@ namespace VerifiedXCore.Tests
                 foreach (var tx in ratesFirst ? controls.Append(exit) : controls.Prepend(exit)) await Mine(tx);
                 signed = Part(burn, vault).Pins.Last();
             });
-            Assert.Equal(rates.Length, SignedRequestCarry.Held().Count);
+            Assert.Equal(rates.Length, HeldRates().Count);
             return (vault, burn, exit, signed!);
         }
 
-        private static SignedRequestCarry.Carried HeldAt(long rate) => SignedRequestCarry.Held().Single(h =>
-            BtcWithdrawals.ParseExitControl(Newtonsoft.Json.JsonConvert.DeserializeObject<VfxTx>(h.TxJson)!.Data, h.RemovedAtHeight)!.FeeRate == rate);
+        private static SignedRequestCarry.Carried HeldAt(long rate) => HeldRates().Single(h =>
+            BtcWithdrawals.ParseExitControl(HeldTransaction(h).Data, h.RemovedAtHeight)!.FeeRate == rate);
 
         /// <summary>
         /// The exit had transactions at 50 and 70 sat/vB, and could not bear 5,000. The highest it had one at goes in before the exit is
@@ -260,7 +261,7 @@ namespace VerifiedXCore.Tests
             await Mine(exit);
             Assert.Equal(new long[] { 90 }, await node.Pass());
             Assert.Empty(await node.Pass());
-            Assert.Empty(SignedRequestCarry.Held());
+            Assert.Empty(HeldRates());
             Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, 90 }, Part(burn, vault).Pins.Select(p => p.FeeRate));
             await SignAndConfirm(signed);
             Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
@@ -286,7 +287,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new long[] { 2_200 }, await node.Pass());
             Assert.Equal(new[] { BtcWithdrawals.ExitFeeRate, lower }, Part(burn, vault).Pins.Select(p => p.FeeRate));
             Assert.Empty(await node.Pass());
-            Assert.Empty(SignedRequestCarry.Held());
+            Assert.Empty(HeldRates());
             if (!ratesFirst) return;
             await SignAndConfirm(signed);
             Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
@@ -392,10 +393,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A holder's burn whose exit draws on two vaults with a coin each, 0.004 BTC on the first.</summary>
-        private async Task<(string Vault, (string Uid, string Address, NBitcoin.Script Script) Second, string Burn, VfxTx Exit)> AHoldersBurnOnTwoVaults(decimal onTheSecond)
+        private async Task<(string Vault, (string Uid, string Address, NBitcoin.Script Script) Second, string Burn, VfxTx Exit)> AHoldersBurnOnTwoVaults(decimal onTheSecond, IEnumerable<V>? keyHolders = null)
         {
-            var (vault, lockId, _) = await AHoldersBurn();
-            var second = await CreateVault(Tip + 1);
+            var (vault, lockId, _) = await AHoldersBurn(keyHolders: keyHolders);
+            var second = await CreateVault(Tip + 1, keyHolders: keyHolders);
             await Deposit(second.Script, 1_000_000);
             var secondLock = await Lock(second.Uid, onTheSecond);
             var burn = NewBurn();

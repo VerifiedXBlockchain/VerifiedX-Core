@@ -308,7 +308,8 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void APaymentsOutputForARow_IsTheSameWorkedOutOnceAsOutputByOutput()
         {
-            var prior = Globals.TakeoverPayoutBoundHeight;
+            var prior = (Globals.TakeoverPayoutBoundHeight, Globals.SignedExitPaymentSettlesHeight);
+            Globals.SignedExitPaymentSettlesHeight = 1;
             Globals.TakeoverPayoutBoundHeight = 1;
             var random = new Random(1006);
             string[] destinations = { "0014aa", "0014AA", "0014Aa", "0014bb", "5120cc" };
@@ -340,9 +341,22 @@ namespace VerifiedXCore.Tests
                     var again = BtcWithdrawals.PaidOutput(row, outputs, inputSats, height, null, own); // the figures kept with the outputs
                     if (byOutput != null) paid++;
                     if (!ReferenceEquals(byOutput, once) || !ReferenceEquals(once, again)) differ++;
+
+                    // A signed payment from an exit can replace its own pin only from the exit rule.
+                    if (!row.IsBridgeExit || BtcWithdrawals.ExitsSettleBySignedPayment(height))
+                    {
+                        BtcWithdrawals.PaymentIndexOffForTests = true;
+                        var signed = BtcWithdrawals.PaidOutput(row, outputs, inputSats, height, null, own, atLeastItsOwn: false);
+                        BtcWithdrawals.PaymentIndexOffForTests = false;
+                        Assert.Same(signed, BtcWithdrawals.PaidOutput(row, outputs, inputSats, height, null, own, atLeastItsOwn: false));
+                    }
                 }
             }
-            finally { Globals.TakeoverPayoutBoundHeight = prior; BtcWithdrawals.PaymentIndexOffForTests = false; }
+            finally
+            {
+                (Globals.TakeoverPayoutBoundHeight, Globals.SignedExitPaymentSettlesHeight) = prior;
+                BtcWithdrawals.PaymentIndexOffForTests = false;
+            }
             Assert.Equal(0, differ);
             Assert.True(paid > 1_000, $"{paid} cases paid");
         }

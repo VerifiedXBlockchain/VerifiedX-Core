@@ -40,12 +40,13 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Locally measured serialized size — never the wire Size field. The bytes are counted as they are written and
         /// never kept, and counting stops once the block is larger than any block may be: the figure is then just past
-        /// that limit, not the full size, so measuring costs no more than the largest valid block does.
+        /// that limit, not the full size, so measuring costs no more than the largest valid block does. A caller that
+        /// compares with another limit passes it as <paramref name="limit"/>.
         /// </summary>
-        public static long LocalSize(Block? block)
+        public static long LocalSize(Block? block, long? limit = null)
         {
             if (block == null) return 0;
-            var counter = new ByteCounter(Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760);
+            var counter = new ByteCounter(limit ?? (Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760));
             try
             {
                 using var json = new JsonTextWriter(counter) { CloseOutput = false };

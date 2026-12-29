@@ -390,10 +390,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (!string.IsNullOrWhiteSpace(failedExitBurn)
                 && VBTCBridgeBtcExitState.GetByBurnHash(failedExitBurn) is { IsFailedRecord: true, ExitVfxHeight: > 0 } failed)
             {
-                var earlier = VerifiedXCore.Data.BlockchainData.GetBlockByHeight(failed.ExitVfxHeight);
+                var earlier = VerifiedXCore.Data.BlockchainData.StoredBlockTimeAt(failed.ExitVfxHeight);
                 if (earlier == null)
                     return (null, $"The block of this burn's earlier exit ({failed.ExitVfxHeight}) could not be read.");
-                notBefore = LatestVoteInBlock(earlier.Timestamp) + 1;
+                notBefore = LatestVoteInBlock(earlier.Value) + 1;
             }
 
             var notAfter = long.MaxValue;

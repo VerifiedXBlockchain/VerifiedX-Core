@@ -1814,11 +1814,11 @@ namespace VerifiedXCore.Controllers
             return Ok(JsonConvert.SerializeObject(payload));
         }
 
-        /// <summary>A rung's member asks for this validator's signature on the rung its own chain gives. A read: the record is public, and the answer names the rule that refused.</summary>
+        /// <summary>The collector of a rung asks for this validator's signature on it. For a later rung it signs its request (<paramref name="asked"/>), and nobody else is given one; the answer names the rule that refused.</summary>
         [HttpGet]
         [Route("GetElectionSignature/{height}/{rung}")]
-        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null) =>
-            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced)));
+        public ActionResult<string> GetElectionSignature(long height, int rung, [FromQuery] string? replaced = null, [FromQuery] string? asked = null) =>
+            Ok(JsonConvert.SerializeObject(VreeService.AnswerSignature(height, rung, replaced, asked)));
 
         /// <summary>An elector that collects the end of the committee's term asks for this validator's signature. A read: what it signs is the same for every asker.</summary>
         [HttpGet]
@@ -2072,9 +2072,13 @@ namespace VerifiedXCore.Controllers
                     recoveredKeyPackages = recoveredCount,
                     peersAsked = recovery.PeersAsked,
                     peersUnanswered = recovery.PeersFailed,
-                    message = recoveredCount > 0
+                    unconfirmedKeyPackages = recovery.Unconfirmed.Count,
+                    message = (recoveredCount > 0
                         ? $"Successfully recovered {recoveredCount} FROST key package(s) from peers"
-                        : "No FROST key backups found on any peer"
+                        : "No FROST key backup was recovered from any peer")
+                        + (recovery.Unconfirmed.Count > 0
+                            ? $". {recovery.Unconfirmed.Count} could not be checked and were not restored: their vault is not on chain, or too few of the key's other holders answered. The peers keep them; run this again later."
+                            : "")
                 }));
             }
             catch (Exception ex)

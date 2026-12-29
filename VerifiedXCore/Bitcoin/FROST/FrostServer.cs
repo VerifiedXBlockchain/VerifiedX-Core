@@ -39,6 +39,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     // Signing records from here on are under exact spellings only (older ones may hide an overwritten one):
                     // stamped before the server takes a request.
                     VerifiedXCore.Bitcoin.Models.FrostSignedWithdrawalEvidence.EnsureExactSpellingSince();
+                    // And what was signed on a chain an earlier version left is marked: here, so that no signing has to wait for it; one that finds it undone does it.
+                    try { SignedRequestCarry.NoteSignedBeforeMarks(); }
+                    catch (Exception ex) { VerifiedXCore.Utilities.LogUtility.Log($"The signing records from before a rewind marked them are looked through later: {ex.Message}", "FrostServer.Start()"); }
                     // So are the starts used before known again, and the places kept for creations that paid taken again, before anybody else's start is.
                     RestoreKeyCeremonyStarts(VerifiedXCore.Utilities.TimeUtil.GetTime());
                     _ = builder.RunConsoleAsync();
@@ -114,7 +117,8 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// validators, so a rebuilt validator waits for its REGISTER) it checks locally and asks no one. Once active it
         /// asks its peers and restores every share it does not hold (a share it holds is left as it is), and asks again,
         /// at most once per <see cref="AutoRecoveryFirstRetry"/> doubling to <see cref="AutoRecoveryMaxRetry"/>, until a
-        /// round in which every peer answered restores nothing new, or <see cref="AutoRecoveryRoundsWithoutNews"/> rounds
+        /// round in which every peer answered restores nothing new and leaves no copy unconfirmed (its vault may come on
+        /// chain, and the key's other holders answer, later), or <see cref="AutoRecoveryRoundsWithoutNews"/> rounds
         /// in a row restore nothing new (a peer that never answers does not keep it asking for ever).
         /// </summary>
         internal static async Task AutoRecoverFrostKeysIfNeeded()
@@ -171,12 +175,14 @@ namespace VerifiedXCore.Bitcoin.FROST
                             Console.WriteLine($"[FROST Backup] Auto-recovery: Successfully recovered {result.Restored} FROST key package(s) from peers!");
                         roundsWithoutNews = result.Restored > 0 ? 0 : roundsWithoutNews + 1;
                         var everyPeerAnswered = result.PeersFailed == 0 && result.PeersIncomplete.Count == 0;
-                        if (result.Restored == 0 && (everyPeerAnswered || roundsWithoutNews >= AutoRecoveryRoundsWithoutNews))
+                        if (result.Restored == 0 && ((everyPeerAnswered && result.Unconfirmed.Count == 0) || roundsWithoutNews >= AutoRecoveryRoundsWithoutNews))
                         {
                             if (FrostValidatorKeyStore.GetAllKeyPackages().Count == 0)
                                 Console.WriteLine("[FROST Backup] Auto-recovery: No backups found on any peer. Keys may need to be regenerated via new DKG ceremonies.");
                             if (!everyPeerAnswered)
                                 Console.WriteLine($"[FROST Backup] Auto-recovery: {result.PeersFailed} peer(s) still not answering after {roundsWithoutNews} rounds; stopping. Manual recovery can be run at any time.");
+                            if (result.Unconfirmed.Count > 0)
+                                Console.WriteLine($"[FROST Backup] Auto-recovery: {result.Unconfirmed.Count} backup(s) could not be checked after {roundsWithoutNews} rounds and are not restored; the peers keep them. Manual recovery can be run at any time.");
                             return; // nothing it holds for this validator is missing here, or no peer that answers has more
                         }
                     }
