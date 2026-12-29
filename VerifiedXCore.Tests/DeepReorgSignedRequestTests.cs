@@ -83,8 +83,10 @@ namespace VerifiedXCore.Tests
             BlockchainData.GetBlocks().InsertSafe(AppliedBlocks.Last());
         }
 
-        [Fact]
-        public async Task ARequestThisValidatorSignedFor_IsPutBackOnTheChainARewindLeftItOff()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARequestThisValidatorSignedFor_IsPutBackOnTheChainARewindLeftItOff(bool full)
         {
             // A vault the chain does not watch, its owner holding vBTC on it, and a snapshot of the state before the request.
             var vault = await CreateVault(H1 - 50, keyHolders: Signers);
@@ -122,6 +124,18 @@ namespace VerifiedXCore.Tests
             Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
             Assert.Equal(1, Assert.Single(SignedRequestCarry.Held()).Attempts);
             Assert.Empty(_sent);
+            if (full)
+            {
+                var pool = TransactionData.GetPool();
+                Assert.Equal(150, pool.InsertBulk(Enumerable.Range(1, 150).Select(i => new VfxTx
+                {
+                    FromAddress = signedFor.FromAddress, ToAddress = signedFor.FromAddress, Nonce = i,
+                    Hash = Guid.NewGuid().ToString("N"), TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                    Fee = 0.000001M, TransactionRating = TransactionRating.B, Signature = "waiting",
+                })));
+                Assert.Contains("150", SenderWaitingLimit.Refusal(unsigned, pool));
+                Assert.Null(SenderWaitingLimit.Refusal(signedFor, pool));
+            }
             using var electrum = new FakeElectrum(("a", true, 1M));
             var put = await SignedRequestCarry.ResubmitDueAsync();
             Assert.True(put.Count == 1 && put[0] == signedFor.Hash, $"not put back: {SignedRequestCarry.Held().FirstOrDefault()?.LastRefusal}");

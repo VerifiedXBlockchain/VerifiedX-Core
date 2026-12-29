@@ -256,7 +256,7 @@ namespace VerifiedXCore.Tests
             ["Services/VreeService.cs|json-parse"] = 3,
             ["Services/VreeService.cs|peer-client"] = 2,
             ["Services/WalletEncryptionService.cs|base64"] = 4,
-            ["Services/WalletService.cs|mempool-add"] = 7,
+            ["Services/WalletService.cs|mempool-add"] = 3,
             ["Utilities/ArbiterUtility.cs|base64"] = 1,
             ["Utilities/BeaconUtility.cs|json-parse"] = 2,
             ["Utilities/BlockVersionUtility.cs|base58"] = 1,
