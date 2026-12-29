@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using LiteDB;
 using LiteDB.Engine;
+using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
@@ -40,15 +41,18 @@ namespace VerifiedXCore.Tests
                         || name.EndsWith("_bridgeexits", StringComparison.Ordinal)))
                     DeletionIndexCalls++;
                 if (method.Name != nameof(ILiteEngine.DeleteMany) || args![0] is not string table
-                    || !table.EndsWith("_scstate", StringComparison.Ordinal) || args[1] is not BsonExpression predicate)
-                    return Run();
+                    || args[1] is not BsonExpression predicate) return Run();
+                var expected = table.EndsWith("_scstate", StringComparison.Ordinal) ? "SmartContractUID"
+                    : table.EndsWith("_astate", StringComparison.Ordinal) ? "Key"
+                    : table.EndsWith("_bridgeexits", StringComparison.Ordinal) ? "_id" : null;
+                if (expected == null) return Run();
 
                 var query = new Query { Select = "{ i: _id }", ForUpdate = true, ExplainPlan = true };
                 query.Where.Add(predicate);
                 using (var plan = _store.Query(table, query))
                 {
                     Assert.True(plan.Read());
-                    Assert.Equal("SmartContractUID", plan.Current["index"]["name"].AsString);
+                    Assert.Equal(expected, plan.Current["index"]["name"].AsString);
                     Assert.StartsWith("INDEX SEEK(", plan.Current["index"]["mode"].AsString);
                     Assert.False(plan.Current.AsDocument.ContainsKey("filters"));
                 }
@@ -57,6 +61,47 @@ namespace VerifiedXCore.Tests
                 Rows += deleted;
                 return deleted;
             }
+        }
+
+        [Fact]
+        public async Task AnAccountAndAFailedExit_LeaveTheRollingSlotWithoutReplacementRows()
+        {
+            using var store = DeletionReads.Open(out var reads);
+            DbContext.DB_Snapshot = store;
+            try
+            {
+                await WithBlockStore(async () =>
+                {
+                    var burn = "0x" + new string('a', 64);
+                    WriteAt(35, () =>
+                    {
+                        Accounts().Insert(NewAccount("alice", 1m));
+                        Assert.True(VBTCBridgeBtcExitState.TryInsert(new VBTCBridgeBtcExitState
+                        {
+                            BaseBurnTxHash = burn, LockId = "lock", BtcTxHash = VBTCBridgeBtcExitState.FailedMarkerPrefix + "old"
+                        }));
+                    });
+                    foreach (var height in new long[] { 40, 50, 60 }) await AnchoredCycle(height);
+                    var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 40).SlotId;
+                    var accounts = store.GetCollection($"s{slot}_astate");
+                    var exits = store.GetCollection($"s{slot}_bridgeexits");
+                    Assert.Equal("alice", Assert.Single(accounts.FindAll())["Key"].AsString);
+                    Assert.NotNull(exits.FindById(burn));
+                    WriteAt(65, () =>
+                    {
+                        Assert.Equal(1, Accounts().DeleteMany(a => a.Key == "alice"));
+                        StateTombstone.Record(StateTombstone.COLL_ASTATE, "alice");
+                        Assert.True(VBTCBridgeBtcExitState.DeleteFailedRecord(burn));
+                    });
+                    await AnchoredCycle(70);
+                    Assert.Equal(slot, StateSnapshotService.GetSlots().Single(s => s.Height == 70).SlotId);
+                    Assert.Equal(2, reads.Seeks);
+                    Assert.Equal(2, reads.Rows);
+                    Assert.Empty(accounts.FindAll());
+                    Assert.Null(exits.FindById(burn));
+                });
+            }
+            finally { DbContext.DB_Snapshot = _snap; }
         }
 
         [Theory]
