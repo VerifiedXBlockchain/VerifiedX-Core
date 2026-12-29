@@ -1916,12 +1916,6 @@ namespace VerifiedXCore.Data
                                 }
                             }
 
-                            if (siblingTaken && !reject)
-                            {
-                                waitsBesideOthers.Add(tx.Hash);
-                                continue;
-                            }
-
                             if (tx.TransactionType == TransactionType.DSTR)
                             {
                                 var signature = tx.Signature;
@@ -2231,6 +2225,13 @@ namespace VerifiedXCore.Data
 
                                     if (txVerify.Item1 && !dblspndChk && !isCraftedIntoBlock)
                                     {
+                                        // Only a row still valid on its own waits for the sibling to leave the proposal.
+                                        if (siblingTaken)
+                                        {
+                                            waitsBesideOthers.Add(tx.Hash);
+                                            continue;
+                                        }
+
                                         // HAL-067 Fix: RBF + Nonce Ordering (only after TXHeightRule4 activation). Not for the
                                         // Bitcoin attestation's transactions: they have no sender and no nonce, and the
                                         // shared sender name's "next nonce" counts the mempool's own copy (1 against their 0),

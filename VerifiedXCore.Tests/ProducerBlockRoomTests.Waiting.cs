@@ -22,6 +22,8 @@ namespace VerifiedXCore.Tests
             foreach (var tx in payments.Take(SenderWaitingLimit.Places))
                 Pooled(tx);
             Assert.Equal(150, pool.Count(x => x.FromAddress == sender.Address));
+            Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(payments[150], pool, out var refusal));
+            Assert.Contains("150", refusal);
             Assert.False(await PeerTakes(payments[150]));
             Assert.False(InPool(payments[150]));
 
@@ -52,14 +54,17 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AfterAnUpdateTheSameOwnersMoveWaitsInThePool(bool burn)
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        public async Task AfterAnUpdateTheSameOwnersMoveWaitsInThePool(bool burn, bool budget)
         {
             try
             {
                 ClockStandsStill();
-                Globals.TypeDefinedFieldsHeight = Globals.OneMovePerContractHeight = Globals.ContractBlockReadBudgetHeight = 1;
+                Globals.TypeDefinedFieldsHeight = Globals.OneMovePerContractHeight = 1;
+                Globals.ContractBlockReadBudgetHeight = budget ? 1 : long.MaxValue;
                 await Start();
                 var owner = Funded();
                 var now = Now;
@@ -88,9 +93,10 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ASecondVoteOrTopicOfTheSenderWaitsInThePool(bool creating)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task ASecondVoteOrTopicOfTheSenderWaitsOnlyIfValidOnItsOwn(bool creating, bool closeSecondTopic)
         {
             var prior = (Globals.TopicAddDeterministicHeight, Globals.VoteTopicRulesHeight);
             try
@@ -100,9 +106,10 @@ namespace VerifiedXCore.Tests
                 await Start();
                 var sender = Funded(ValidatorService.ValidatorRequiredAmount() + 2 * Globals.TopicRequiredRBX + 1000M);
                 var now = Now;
+                var secondUid = Guid.NewGuid().ToString("N");
                 Transaction Row(int nonce)
                 {
-                    var uid = Guid.NewGuid().ToString("N");
+                    var uid = nonce == 1 ? secondUid : Guid.NewGuid().ToString("N");
                     var topic = new TopicTrei
                     {
                         TopicUID = uid, TopicName = "topic", TopicDescription = "description", BlockHeight = Tip,
@@ -120,7 +127,30 @@ namespace VerifiedXCore.Tests
                             : JsonConvert.SerializeObject(new { Function = "TopicVote()", Vote = new Vote { TopicUID = uid, Address = sender.Address, VoteType = VoteType.Yes } }),
                     }, sender, now - 20 + nonce);
                 }
-                await SecondWaitsForAnotherProposal(Row(0), Row(1));
+                var first = Row(0);
+                var second = Row(1);
+                if (!closeSecondTopic)
+                {
+                    await SecondWaitsForAnotherProposal(first, second);
+                    return;
+                }
+
+                Assert.True(await PeerTakes(first));
+                Assert.True(await PeerTakes(second));
+                // End voting after the quick checks. Its sibling cannot keep a closed vote waiting.
+                var topic = TopicTrei.GetSpecificTopic(secondUid)!;
+                var ended = false;
+                TransactionData.FullCheckingForTests = tx =>
+                {
+                    if (tx.Hash != second.Hash) return;
+                    topic.VotingEndDate = DateTime.UtcNow.AddDays(-1);
+                    ended = TopicTrei.UpdateTopic(topic);
+                };
+                var proposal = await TransactionData.ProcessTxPool();
+                Assert.Contains(proposal, x => x.Hash == first.Hash);
+                Assert.DoesNotContain(proposal, x => x.Hash == second.Hash);
+                Assert.True(ended);
+                Assert.False(InPool(second));
             }
             finally
             {
