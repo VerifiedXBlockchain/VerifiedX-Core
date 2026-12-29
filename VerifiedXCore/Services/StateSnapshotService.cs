@@ -734,7 +734,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
-        internal static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
+        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
@@ -743,6 +743,19 @@ namespace VerifiedXCore.Services
                 if (ids.Length == 0) return true;
                 col.DeleteMany(DbQuery.In("_id", ids));
             }
+        }
+
+        /// <summary>
+        /// Empties the wallet's vault records, or a slot's copy of them, one at a time, as one can be long. The first id alone is read, so
+        /// a record damaged on disk goes with the others, and never the next ones: a damaged pointer in the id index can lead back, and a
+        /// read through all of them would then not end. From the first the store cannot delete, what is left goes as in any other collection,
+        /// and again as long as rows go: with a damaged key in the index the store finds some only once others are gone.
+        /// </summary>
+        internal static void EmptyVaultRecords(ILiteCollection<BsonDocument> col)
+        {
+            try { while (col.Query().Select("{ _id }").Limit(1).ToList() is { Count: > 0 } first && col.Delete(first[0]["_id"])) { } }
+            catch { } // the next line says so if the store cannot go on
+            while (col.DeleteAll() > 0) { }
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
@@ -818,7 +831,7 @@ namespace VerifiedXCore.Services
             // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
             if (spec.Tag == VaultRecordsTag)
             {
-                EmptyInPages(dest, static () => false);
+                EmptyVaultRecords(dest);
                 FillInPages(source, dest, static () => false);
                 return;
             }
