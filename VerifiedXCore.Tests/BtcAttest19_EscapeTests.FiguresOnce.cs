@@ -188,6 +188,7 @@ namespace VerifiedXCore.Tests
                 return c;
             }).ToList();
             BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+            BtcAttestStore.RebuildKeyCoins();
             BtcAttestStore.NoteWritten();
             Assert.True(BtcAttestStore.FreeCoinsOf(vault.Uid).Count >= coinCount);
 
@@ -228,6 +229,7 @@ namespace VerifiedXCore.Tests
                     return c;
                 }).ToList();
                 BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(coins);
+                BtcAttestStore.RebuildKeyCoins();
                 BtcAttestStore.NoteWritten();
 
                 var requests = Enumerable.Range(0, 7).Select(_ => Request(vault.Uid, 0.0001M, feeRate: 10)).ToList();

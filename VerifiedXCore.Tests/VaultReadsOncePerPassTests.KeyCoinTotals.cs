@@ -124,7 +124,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task EquivalentVaultSpellings_RefreshTheFirstKeyAndTheNamedKey_WithoutMergingTheCoins()
+        public async Task TheCoinsOfEachKey_EquivalentVaultSpellings_RefreshTheFirstKeyAndTheNamedKey_WithoutMergingTheCoins()
         {
             await Start();
             using var write = StateWriteContext.WritingAt(Tip);

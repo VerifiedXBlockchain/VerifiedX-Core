@@ -33,6 +33,7 @@ namespace VerifiedXCore.Tests
                 return row;
             }).ToList();
             BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(rows);
+            BtcAttestStore.RebuildKeyCoins();
             BtcAttestStore.NoteWritten();
         }
 

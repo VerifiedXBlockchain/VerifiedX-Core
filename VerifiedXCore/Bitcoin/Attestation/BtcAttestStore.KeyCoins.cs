@@ -13,6 +13,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             [BsonId] public string Id { get; set; } = "";
             public string Vault { get; set; } = "";
+            public string KeyLookup { get; set; } = "";
             public string ScriptHex { get; set; } = "";
             public int Generation { get; set; }
             public bool Sibling { get; set; }
@@ -50,7 +51,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         private static string KeyCoinId(string vault, string? script) =>
-            KeyCoinPart(vault) + "|" + (string.IsNullOrEmpty(script) ? "0" : "1" + KeyCoinPart(script));
+            KeyCoinPart(vault) + "|" + (script == null ? "0" : "1" + KeyCoinPart(script));
+
+        // A key write covers every spelling the store considers equal. This secondary
+        // lookup never orders the coins or the keys of a vault.
+        private static string KeyLookup(LiteDatabase db, string vault, string? script) =>
+            HeightPrefix(db, vault) + (script == null ? "0" : "1" + KeyCoinPart(script));
 
         private static void CountKeyCoin(Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultCoinRow? coin, int sign)
         {
@@ -59,7 +65,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var free = coin.Status == VaultCoinStatus.Unspent && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BtcWithdrawals.SweepFeeRate);
             var held = coin.Status == VaultCoinStatus.Pinned && (Payment(coin.PinnedToRef) || coin.AlsoPinnedTo?.Any(Payment) == true);
             if (!free && !held) return;
-            var at = (coin.SmartContractUID, string.IsNullOrEmpty(coin.ScriptHex) ? null : coin.ScriptHex);
+            var at = (coin.SmartContractUID, coin.ScriptHex);
             if (!changes.TryGetValue(at, out var row)) changes[at] = row = new KeyCoinRow();
             if (free)
             {
@@ -81,7 +87,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = rows.FindById(id);
                 if (row == null)
                 {
-                    row = new KeyCoinRow { Id = id, Vault = vault };
+                    row = new KeyCoinRow { Id = id, Vault = vault, KeyLookup = KeyLookup(db, vault, script) };
                     var key = script == null ? FirstScriptRowForVault(vault, db) : ScriptRow(script, db);
                     if (key != null && (script == null || key.ScriptHex == script) && db.Collation.Compare(vault, key.SmartContractUID) == 0)
                         row.SetKey(key);
@@ -99,15 +105,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
             var vault = key.SmartContractUID;
             if (string.IsNullOrEmpty(vault)) return;
-            if (rows.FindById(KeyCoinId(vault, key.ScriptHex)) is { } named)
+            List<KeyCoinRow> Affected(string? script) =>
+                rows.Find(DbQuery.EQ(nameof(KeyCoinRow.KeyLookup), KeyLookup(db, vault, script)))
+                    .Where(r => db.Collation.Compare(r.Vault, vault) == 0 && r.Id == KeyCoinId(r.Vault, script)).ToList();
+            foreach (var named in Affected(key.ScriptHex))
             {
                 named.SetKey(key);
                 rows.Update(named);
             }
-            if (rows.FindById(KeyCoinId(vault, null)) is { } early && FirstScriptRowForVault(vault, db) is { } first)
+            var early = Affected(null);
+            if (early.Count == 0 || FirstScriptRowForVault(vault, db) is not { } first) return;
+            foreach (var row in early)
             {
-                early.SetKey(first);
-                rows.Update(early);
+                row.SetKey(first);
+                rows.Update(row);
             }
         }
 
@@ -132,7 +143,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (d == null) return;
             var sums = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
             foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1);
-            d.GetCollection<KeyCoinRow>(KeyCoins).DeleteAll();
+            var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
+            rows.DeleteAll();
+            rows.EnsureIndex(r => r.KeyLookup);
             ApplyKeyCoins(d, sums);
         }
 
