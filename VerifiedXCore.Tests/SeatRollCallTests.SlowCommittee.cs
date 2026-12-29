@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
@@ -216,6 +217,58 @@ namespace VerifiedXCore.Tests
                     Assert.Equal((string.Join(",", heights), signs ? "signed" : NoProof), (string.Join(",", heights), Answer()));
                     return Task.CompletedTask;
                 });
+        }
+
+        /// <summary>
+        /// Two peers of each kind claim to be far ahead, and the loops drop every other one for being behind those. The dropped ones gave their
+        /// heights: this elector does not take itself for behind, neither then nor while the two are all it has.
+        /// </summary>
+        [Fact]
+        public async Task PeersThatOnlyClaimToBeAhead_KeepNoElectorFromSigning()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Honest, seconds: _ => 290);
+            var tip = Globals.LastBlock.Height;
+            var adjudicator = Globals.AdjudicateAccount;
+            PeerConnectionBackoff.ResetForTests();
+            void Connect(System.Collections.Concurrent.ConcurrentDictionary<string, NodeInfo> pool, int from, int peers)
+            {
+                for (var i = 0; i < peers; i++) pool[$"198.51.100.{from + i}"] = new NodeInfo { NodeIP = $"198.51.100.{from + i}", NodeHeight = i < 2 ? tip + 26 : tip };
+            }
+            try
+            {
+                Globals.AdjudicateAccount = null;
+                for (var turn = 0; turn < 3; turn++)                                              // the dropped ones come back, and are dropped again
+                {
+                    Connect(Globals.Nodes, 1, 10);
+                    Connect(Globals.ValidatorNodes, 21, 20);
+                    Assert.Equal("signed", Answer());
+                    await DropsThoseBehind(Globals.Nodes, P2PClient.RemoveNode);
+                    await DropsThoseBehind(Globals.ValidatorNodes, P2PValidatorClient.RemoveNode);
+                    Assert.Equal((2, 2, "signed"), (Globals.Nodes.Count, Globals.ValidatorNodes.Count, Answer()));
+                }
+                PeerConnectionBackoff.ResetForTests();                                            // with no word of the dropped ones the two decide
+                Assert.Equal(NoProof, Answer());
+            }
+            finally
+            {
+                Globals.AdjudicateAccount = adjudicator;
+                Globals.Nodes.Clear();
+                Globals.ValidatorNodes.Clear();
+                PeerConnectionBackoff.ResetForTests();
+            }
+        }
+
+        /// <summary>What the height loops of Program and ValidatorService do with a pool (PeerHeightTrustTests looks at their text).</summary>
+        private static async Task DropsThoseBehind(System.Collections.Concurrent.ConcurrentDictionary<string, NodeInfo> pool, Func<NodeInfo, Task> remove)
+        {
+            var behindBelow = P2PClient.BehindBelow(pool.Values.Select(x => x.NodeHeight));
+            foreach (var node in pool.Values)
+            {
+                if (node.NodeHeight >= behindBelow) continue;
+                PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0, node.NodeHeight);
+                await remove(node);
+            }
         }
 
         /// <summary>

@@ -361,12 +361,14 @@ namespace VerifiedXCore.P2P
 
         /// <summary>
         /// Whether this node may be behind the network: most of the peers that gave a height are more than <paramref name="by"/> blocks above
-        /// <paramref name="tip"/>, or none gave one. Most of them, not the highest: a few must not be able to make this node look behind.
+        /// <paramref name="tip"/>, or none gave one. Most of them, not the highest: a few must not be able to make this node look behind. So those
+        /// that were dropped because a few claimed more count as well.
         /// </summary>
         internal static bool MayBeBehind(long tip, int by)
         {
             // A connection that has not answered yet stands at 0, one that did not answer at -1.
-            var given = Globals.Nodes.Values.Concat(Globals.ValidatorNodes.Values).Select(n => n.NodeHeight).Where(h => h > 0).ToList();
+            var peers = Globals.Nodes.Values.Concat(Globals.ValidatorNodes.Values).ToList();
+            var given = peers.Select(n => n.NodeHeight).Where(h => h > 0).Concat(Services.PeerConnectionBackoff.DroppedHeights(peers.Select(n => n.NodeIP))).ToList();
             return given.Count(h => h > tip + by) * 2 >= given.Count;
         }
 
