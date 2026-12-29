@@ -125,8 +125,9 @@ namespace VerifiedXCore.Tests
                 await Start();
                 var vault = await CreateVault(H1 + 1);
                 await Deposit(vault.Script, 5_000_000);
-                var locks = new List<string>();
-                for (var i = 0; i < exits; i++) locks.Add(await Lock(vault.Uid, 0.0003M));
+                var locks = Enumerable.Range(0, exits).Select(_ => Guid.NewGuid().ToString("N")).ToArray();
+                await Apply(Tip + 1, locks.Select(id => LockTx(vault.Uid, id, 0.0003M)).ToArray());
+                Assert.All(locks, id => Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(id)));
                 await Mine(Request(vault.Uid, 0.001M, feeRate: 100)); // holds the only free coin
                 while (IsLook(Tip + 1)) await Apply(Tip + 1);
 
