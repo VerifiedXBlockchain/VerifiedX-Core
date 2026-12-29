@@ -229,6 +229,7 @@ namespace VerifiedXCore.Tests
                 var tx = Pay(coins.Select(OutPointOf), (Destination, 10_000L), (vault.Script, coins.Sum(c => c.ValueSats) - 15_000));
                 using var counts = CountedAttestStore.Install();
                 KeptPaymentsCache.ForgetAll();
+                var reads = KeptPaymentsCache.StoreReadsForTests;
                 var observed = new List<int>();
                 BtcWithdrawals.ReportHoldsForTests = observed.Add;
                 var timer = System.Diagnostics.Stopwatch.StartNew();
@@ -237,10 +238,17 @@ namespace VerifiedXCore.Tests
                 Console.WriteLine($"Report {count} coins, {observed.Count} figures: {counts.Queries(BtcAttestStore.Payments)} payment queries, {counts.Documents(BtcAttestStore.Payments)} rows, {counts.OverlappingQueries} overlaps, {timer.ElapsedMilliseconds} ms");
                 Assert.Equal(0, counts.OverlappingQueries);
                 Assert.Equal(0, counts.KeyPaymentQueries);
-                Assert.Equal(3, counts.Queries(BtcAttestStore.Payments));
-                Assert.Equal(1, counts.Documents(BtcAttestStore.Payments));
+                // One lookup of the new transaction and one empty window. Adding it needs no second window read.
+                Assert.Equal(2, counts.Queries(BtcAttestStore.Payments));
+                Assert.Equal(0, counts.Documents(BtcAttestStore.Payments));
+                Assert.Equal(reads + 1, KeptPaymentsCache.StoreReadsForTests);
+                var kept = BtcAttestStore.Payment(tx.GetHash().ToString(), vault.Uid);
+                Assert.NotNull(kept);
+                Assert.Equal(count, kept!.Inputs.Count);
                 Assert.Equal(Enumerable.Range(1, count), observed.Distinct());
                 Assert.All(requests, t => Assert.Equal(VaultWithdrawalState.Held, Row(t, vault.Uid).State));
+                Assert.Empty(BtcWithdrawals.AwaitedPayments(vault.Uid, Tip + 1, null));
+                KeptPaymentsCache.ForgetAll();
                 Assert.Empty(BtcWithdrawals.AwaitedPayments(vault.Uid, Tip + 1, null));
             }
             finally
