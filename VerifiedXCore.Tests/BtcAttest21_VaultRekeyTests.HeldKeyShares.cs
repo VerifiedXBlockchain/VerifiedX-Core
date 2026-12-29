@@ -394,7 +394,7 @@ namespace VerifiedXCore.Tests
                 for (var pass = 0; pass < 2; pass++)
                 {
                     Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
-                    Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+                    Assert.True(Assert.Single(SignedRequestCarry.Held()).ReportedUnreadable);
                     Assert.Equal(0, await CleanUp());
                     Assert.Single(SharesLeft());
                 }
@@ -403,7 +403,7 @@ namespace VerifiedXCore.Tests
                 var made = RekeyTx(vault.Uid, Ceremony(vault.Uid, Signers.Take(3), 2, Signers[0].Address, dueOnOtherBranch: Tip).Proof);
                 made.Hash = "unreadable";
                 Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { made } } }));
-                Assert.False(Assert.Single(SignedRequestCarry.Held()).Reported);
+                Assert.False(Assert.Single(SignedRequestCarry.Held()).ReportedUnreadable);
                 Assert.Equal(1, await CleanUp());
                 Assert.Empty(SharesLeft());
             }
