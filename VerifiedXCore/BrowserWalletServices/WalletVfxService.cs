@@ -49,11 +49,15 @@ namespace VerifiedXCore.BrowserWalletServices
             return txs;
         }
 
-        public static object GetNFTs(string address)
+        public static object GetNFTs(string address) => GetNFTs(address, null, out _);
+
+        public static object GetNFTs(string address, long? after, out long? next)
         {
-            var scStates = SmartContractStateTrei.GetSmartContractsOwnedByAddress(address)?.ToList();
-            if (scStates == null || !scStates.Any())
-                return Array.Empty<object>();
+            next = null;
+            var scStates = after.HasValue
+                ? SmartContractStateTrei.GetSmartContractsOwnedByAddress(address, after.Value, out next)
+                : SmartContractStateTrei.GetSmartContractsOwnedByAddress(address) ?? Enumerable.Empty<SmartContractStateTrei>();
+            string Display(string text) => TokenAccount.Cut(text, Bitcoin.Models.TokenizedBitcoin.MaxRecordedNameChars);
 
             return scStates.Select(sc =>
             {
@@ -62,15 +66,15 @@ namespace VerifiedXCore.BrowserWalletServices
                 {
                     scUID = sc.SmartContractUID,
                     ownerAddress = sc.OwnerAddress,
-                    name = main?.Name ?? "Unknown",
-                    description = main?.Description ?? "",
-                    minterName = main?.MinterName ?? "",
-                    minterAddress = main?.MinterAddress ?? "",
+                    name = Display(main?.Name ?? "Unknown"),
+                    description = Display(main?.Description ?? ""),
+                    minterName = Display(main?.MinterName ?? ""),
+                    minterAddress = Bitcoin.Models.VBTCContractV2.RecordedText(main?.MinterAddress) ?? "",
                     isPublished = main?.IsPublished ?? false,
                     isToken = main?.IsToken ?? false,
                     nonce = sc.Nonce
                 };
-            }).ToList();
+            }).ToList(); // read while the request is counted (ContractRequestReads), not while its answer is written
         }
 
         public static async Task<(bool success, string message)> SendVFX(string from, string to, decimal amount)

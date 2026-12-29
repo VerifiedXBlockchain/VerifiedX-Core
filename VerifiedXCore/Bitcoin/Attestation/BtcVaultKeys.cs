@@ -37,7 +37,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             if (string.IsNullOrWhiteSpace(data)) { reason = "a re-key carries no data"; return false; }
             try { rekey = JsonConvert.DeserializeObject<BtcRekey>(data, Canonical); }
-            catch (Exception ex) { reason = $"the re-key does not parse: {ex.Message}"; return false; }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { reason = $"the re-key does not parse: {ex.Message}"; return false; } // that one is this node's own: the re-key is lost here alone
             if (rekey == null) { reason = "the re-key does not parse"; return false; }
             if (!string.Equals(rekey.ToCanonicalJson(), data, StringComparison.Ordinal))
             {
@@ -1293,7 +1293,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var row = headers.FindById(h);
                 if (row == null || !row.Active) break;
                 try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
-                catch { break; }
+                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); break; }
                 first = h;
             }
             return first;

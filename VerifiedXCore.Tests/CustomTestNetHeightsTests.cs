@@ -660,10 +660,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The rules answering the outside review's third report: unset on mainnet, on the live testnet from the release
-        /// set for 22 Dec 2026 (420,700) but the Base burn floor, which stays unset there, and on Marigold from their one
-        /// height, above the second check's rules.</summary>
+        /// set for 22 Dec 2026 (420,700) but the Base burn floor and the fields read by type, which stay unset there, and on
+        /// Marigold from their one height, above the second check's rules.</summary>
         [Fact]
-        public void ReportV3Rules_AreUnsetOnMainnet_SetOnTestnetButTheBaseBurnFloor_AndStartTogetherOnMarigold()
+        public void ReportV3Rules_AreUnsetOnMainnet_SetOnTestnetButTwo_AndStartTogetherOnMarigold()
         {
             var gates = new[] { nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight), nameof(Globals.TypeDefinedFieldsHeight), nameof(Globals.S3CVaultMoveHeight), nameof(Globals.CommitmentAccumulatorHeight), nameof(Globals.ExitHolderControlHeight) };
             Globals.IsTestNet = false;
@@ -671,7 +671,7 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             foreach (var gate in gates) Assert.Equal(long.MaxValue, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true });
-            foreach (var gate in gates) Assert.Equal(gate == nameof(Globals.BaseBurnFloorHeight) ? long.MaxValue : 420_700L, Gate(gate));
+            foreach (var gate in gates) Assert.Equal(gate is nameof(Globals.BaseBurnFloorHeight) or nameof(Globals.TypeDefinedFieldsHeight) ? long.MaxValue : 420_700L, Gate(gate));
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             foreach (var gate in gates) Assert.Equal(Globals.CustomTestNetReportV3RulesHeight, Gate(gate));
             Assert.True(Globals.CustomTestNetReportV3RulesHeight > Globals.CustomTestNetSecondCheckRulesHeight);

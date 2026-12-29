@@ -402,6 +402,24 @@ namespace VerifiedXCore.Tests
             Assert.NotEqual(one, await Order("another"));
         }
 
+        /// <summary>From the height a recipient's account row is read for a payment to it alone: another call to that address applies whatever this node holds there.</summary>
+        [Fact]
+        public async Task ARecipientsRow_IsReadForAPaymentAlone()
+        {
+            const string unreadable = "RunreadableA1111111111111111111111";
+            _seed = () => Holding(Reserve, Recovery, 0, 1, 0, 0);
+            _seed();
+            await MineTo(Rule - 1);
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Else, Balance = 10M, Nonce = 0, StateRoot = "" });
+            DbContext.DB_AccountStateTrei.GetCollection(DbContext.RSRV_ASTATE_TREI).Insert(new BsonDocument { ["Key"] = unreadable, ["Balance"] = "not a number" });
+            Assert.Throws<NodeStateFaultException>(() => Row(unreadable));
+
+            await Mine(Tx(TransactionType.NFT_TX, Else, unreadable, 0M, new[] { new { Function = "Transfer()", ContractUID = Uid((int)Contracts + 1), ToAddress = unreadable } }));
+            Assert.Equal(unreadable, SmartContractStateTrei.GetSmartContractState(Uid((int)Contracts + 1))!.OwnerAddress);
+            var height = _blocks.Count;
+            Assert.False(await StateData.UpdateTreis(new Block { Height = height, Hash = $"b{height}", PrevHash = $"b{height - 1}", StateRoot = "r", Timestamp = TimeOf(height), Transactions = new List<Transaction> { Tx(TransactionType.TX, Else, unreadable, 1M) } }));
+        }
+
         /// <summary>One that holds little is done as the next block starts, and the reserve is not frozen after it: it can be recovered again.</summary>
         [Fact]
         public async Task ASmallRecovery_IsDoneAsTheNextBlockStarts()

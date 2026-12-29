@@ -251,6 +251,10 @@ namespace VerifiedXCore.Services
                     output = JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not verified. Error: {result.Item2}" });
                 }
             }
+            catch (InvalidOperationException ex) when (TransactionData.IsMempoolRefusal(ex.Message))
+            {
+                return JsonConvert.SerializeObject(new { Result = "Fail", Message = ex.Message });
+            }
             catch (Exception ex)
             {
                 Console.WriteLine("Error: {0}", ex.ToString());
@@ -336,6 +340,10 @@ namespace VerifiedXCore.Services
                     output = JsonConvert.SerializeObject(new { Result = "Fail", Message = $"Transaction was not verified. Error: {result.Item2}" });
                 }
             }
+            catch (InvalidOperationException ex) when (TransactionData.IsMempoolRefusal(ex.Message))
+            {
+                return JsonConvert.SerializeObject(new { Result = "Fail", Message = ex.Message });
+            }
             catch(Exception ex)
             {
                 Console.WriteLine("Error: {0}", ex.ToString());
@@ -400,28 +408,24 @@ namespace VerifiedXCore.Services
 
             txRequest.TransactionStatus = TransactionStatus.Pending;
 
+            using var send = NodeShutdown.BeginSend();
+            if (!await TransactionData.AddToPool(txRequest)) return false;
             if (account.IsValidating == true && (account.Balance - (newTxn.Fee + newTxn.Amount) < ValidatorService.ValidatorRequiredAmount()))
             {
                 var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == newTxn.FromAddress.ToLower());
-                using var send = NodeShutdown.BeginSend();
                 ValidatorService.StopValidating(validator);
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(newTxn.FromAddress, (newTxn.Fee + newTxn.Amount));
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
             else if(account.IsValidating)
             {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(newTxn.FromAddress, (newTxn.Fee + newTxn.Amount));
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
             else
             {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(newTxn.FromAddress, (newTxn.Fee + newTxn.Amount));
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
@@ -433,68 +437,65 @@ namespace VerifiedXCore.Services
 
         }
 
+        private static InvalidOperationException PoolRefusal() =>
+            new InvalidOperationException(TransactionData.MempoolRefusedPrefix + ". It was not sent.");
+
+        private static async Task AdmitBeforeRecording(Transaction tx)
+        {
+            if (!await TransactionData.AddToPool(tx))
+                throw PoolRefusal();
+        }
+
         public static async Task SendTransaction(Transaction txRequest, Account account, decimal? specialAmount = null)
         {
+            using var send = NodeShutdown.BeginSend();
+            await AdmitBeforeRecording(txRequest);
             if (account.IsValidating == true && (account.Balance - (txRequest.Fee + txRequest.Amount) < ValidatorService.ValidatorRequiredAmount()))
             {
                 var validator = Validators.Validator.GetAll().FindOne(x => x.Address.ToLower() == txRequest.FromAddress.ToLower());
-                using var send = NodeShutdown.BeginSend();
                 ValidatorService.StopValidating(validator);
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
             else if (account.IsValidating)
             {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
             }
             else
             {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.AddToPool(txRequest);
                 await TransactionData.AddTxToWallet(txRequest, true);
                 await AccountData.UpdateLocalBalance(txRequest.FromAddress, specialAmount == null ? (txRequest.Fee + txRequest.Amount) : specialAmount.Value);
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
             }
         }
 
-        public static async Task SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false)
+        /// <param name="onlyIfPooled">Return false on refusal. Callers that do not check a result get an exception instead.</param>
+        public static async Task<bool> SendReserveTransaction(Transaction txRequest, ReserveAccount account, bool noLockUp = false, bool onlyIfPooled = false)
         {
-            if(!string.IsNullOrEmpty(Globals.ValidatorAddress))
+            using var send = NodeShutdown.BeginSend();
+            var taken = await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
             {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
-                {
-                    await TransactionData.AddToPool(txRequest);
-                    await TransactionData.AddTxToWallet(txRequest, true);
-                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                    else
-                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                    return true;
-                });
+                if (!await TransactionData.AddToPool(txRequest)) return false;
+                await TransactionData.AddTxToWallet(txRequest, true);
+                if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
+                    ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
+                else
+                    ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
+                return true;
+            });
+            if (!taken)
+            {
+                if (onlyIfPooled) return false;
+                throw PoolRefusal();
+            }
+            if (!string.IsNullOrEmpty(Globals.ValidatorAddress))
                 await P2PValidatorClient.SendTXMempool(txRequest);//send directly to adjs
-            }
             else
-            {
-                using var send = NodeShutdown.BeginSend();
-                await TransactionData.OwnReserveSend(txRequest.FromAddress, async () =>
-                {
-                    await TransactionData.AddToPool(txRequest);
-                    await TransactionData.AddTxToWallet(txRequest, true);
-                    if (txRequest.TransactionType == TransactionType.RESERVE || noLockUp)
-                        ReserveAccount.UpdateOnlyBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount));
-                    else
-                        ReserveAccount.UpdateLocalBalance(txRequest.FromAddress, (txRequest.Fee + txRequest.Amount), txRequest.Amount);
-                    return true;
-                });
                 await P2PClient.SendTXMempool(txRequest);//send out to mempool
-            }
+            return true;
         }
     }
 }

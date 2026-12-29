@@ -1811,7 +1811,7 @@ namespace VerifiedXCore.Services
                                                                 if (otherTxs.Count() > 0)
                                                                 {
                                                                     decimal xferBurnAmount = 0.0M;
-                                                                    var originaljobj = JObject.Parse(blkTransaction.Data);
+                                                                    var originaljobj = TextReads.ObjectParse(blkTransaction.Data);
                                                                     var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
                                                                     var amount = originaljobj["Amount"]?.ToObject<decimal?>();
 
@@ -2013,9 +2013,10 @@ namespace VerifiedXCore.Services
                             return result;//block rejected due to bad transaction(s)
                         }
 
-                        // No refusal, but a store had no room for a query, or failed at one, and a catch answered for it: a guard may
-                        // have passed what it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
-                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                        // No refusal, but a store had no room for a query, or failed at one, or this node was out of memory, and a catch
+                        // answered for it: a guard may have passed what it refuses on the other nodes. No verdict now; the block is judged
+                        // again when it is next offered.
+                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                         {
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-storeFull", nodeFaults.Seen?.Message ?? "");
                             return result;
@@ -2659,7 +2660,7 @@ namespace VerifiedXCore.Services
                 if (!ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return result;
 
-                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                     return result; // no verdict, as in ValidateBlock
 
                 result = true;

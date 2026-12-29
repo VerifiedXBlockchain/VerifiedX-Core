@@ -106,6 +106,7 @@ namespace VerifiedXCore.Data
         {
             System.Threading.Interlocked.Increment(ref _readsForTests);
             ReadingForTests?.Invoke(tx);
+            using var faults = NodeStateFaultException.Watching();
             using var once = TextReads.Holding(tx.Data); // each way the facts read the text, read once
             ReadAt = height;
             Clock = Safe(() => ClockRules.ReadClockFacts(tx, height), new ClockRules.ClockFacts(null, null, null, null, null, null, false));
@@ -221,13 +222,17 @@ namespace VerifiedXCore.Data
                     ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx)));
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
-                && VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null;
+                ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null, null) : null;
             if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType))
             {
                 BridgeData = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.ReadOf(tx, height), null); // plain values, not the document
                 BridgeUnreadable = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.UnreadableAllocationsRefusal(tx, height), null);
                 BridgeNamesLockNotDrawn = Safe(() => VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.NamesLockItDoesNotDrawRefusal(tx), null);
             }
+            // A reader that answers for whatever fails ("cannot be read") notes a lack of memory. That says nothing of the transaction, and
+            // these facts are kept for as long as it waits: none are made, and it is read again when next asked.
+            if (faults.LackedMemory)
+                throw new NodeStateFaultException($"What {tx.Hash} says could not be read on this node: it was out of memory", faults.Seen);
         }
 
         private static (string Id, string[] Vaults)? ReadWithdrawalKey(Transaction tx, long height)
@@ -248,7 +253,7 @@ namespace VerifiedXCore.Data
         private static T Safe<T>(Func<T> read, T otherwise)
         {
             try { return read(); }
-            catch (Exception) { return otherwise; }
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return otherwise; } // that one is this node's own, and the facts are kept
         }
 
         /// <summary>The contract a block at <paramref name="height"/> reads <paramref name="tx"/> as creating (LedgerIntegrityRules.CreatedContractUid).</summary>
@@ -429,7 +434,8 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Reads the facts of those of <paramref name="rows"/> it holds none of (rows the pool kept over a restart): finality votes,
         /// the Bitcoin attestation's transactions and exit controls first, then the oldest by arrival (MempoolSizeUtility.ArrivalKey),
-        /// until <paramref name="mostMs"/> of <paramref name="clock"/> are used (always one). Returns the hashes left unread.
+        /// until <paramref name="mostMs"/> of <paramref name="clock"/> are used (always one). Returns the hashes left unread, those
+        /// this node could not read just now among them.
         /// </summary>
         internal static HashSet<string> ReadMissing(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
         {
@@ -445,7 +451,7 @@ namespace VerifiedXCore.Data
                 .ThenBy(MempoolSizeUtility.ArrivalKey))
             {
                 if (read > 0 && clock() - started >= mostMs) { left.Add(tx.Hash); continue; }
-                Note(tx);
+                if (!Note(tx)) left.Add(tx.Hash);
                 read++;
             }
             return left;
@@ -462,6 +468,7 @@ namespace VerifiedXCore.Data
         /// <summary>Keeps facts read ahead (<see cref="ReadAhead"/>) for the row just taken; reads them now when there are none.</summary>
         public static void Keep(Transaction tx, CandidateFacts? read)
         {
+            SenderWaitingLimit.Remember(tx);
             // A row just taken into the pool: facts kept for its hash from another text give way to its own.
             if (!string.IsNullOrEmpty(tx?.Hash) && ByHash.TryGetValue(tx.Hash, out var held) && !held.ReadFrom(tx))
                 ByHash.TryRemove(new KeyValuePair<string, CandidateFacts>(tx.Hash, held));
@@ -470,22 +477,23 @@ namespace VerifiedXCore.Data
             ByHash.TryAdd(tx.Hash, read);
         }
 
-        /// <summary>Reads the facts of a transaction the mempool has just taken.</summary>
-        public static void Note(Transaction tx)
+        /// <summary>Reads the facts of a transaction the mempool has just taken. False when this node could not: they are read when they are next asked.</summary>
+        public static bool Note(Transaction tx)
         {
-            try { Of(tx); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx?.Hash} failed: {ex.Message}", "CandidateFacts.Note()"); }
+            try { Of(tx); return true; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx?.Hash} failed: {ex.Message}", "CandidateFacts.Note()"); return false; }
         }
 
         public static void Forget(string? hash)
         {
-            if (!string.IsNullOrEmpty(hash)) { ByHash.TryRemove(hash, out _); Ahead.TryRemove(hash, out _); }
+            if (!string.IsNullOrEmpty(hash)) { ByHash.TryRemove(hash, out _); Ahead.TryRemove(hash, out _); SenderWaitingLimit.Forget(hash); }
         }
 
         /// <summary>Drops the facts of every row the pool no longer holds.</summary>
         public static void KeepOnly(ICollection<string> live)
         {
             ReadRuleHeights();
+            SenderWaitingLimit.KeepOnly(live);
             foreach (var gone in Ahead.Keys.Where(h => !live.Contains(h)).ToList())
                 Ahead.TryRemove(gone, out _);
             foreach (var gone in ByHash.Keys.Where(h => !live.Contains(h)).ToList())

@@ -854,7 +854,11 @@ namespace VerifiedXCore.Utilities
 
             // Only chain records in these stores. Keep the local key shares, backups and bridge tracking.
             var beforeWithdrawals = failed.Count;
-            Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () =>
+            {
+                StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS));
+                CheckEmpty(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            });
             Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CANCELLATIONS);
             Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_VALIDATORS);
             Clear(DbContext.DB_VBTCWithdrawalRequests, DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);

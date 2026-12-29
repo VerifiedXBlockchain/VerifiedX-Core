@@ -2486,14 +2486,10 @@ namespace VerifiedXCore.Services
                                 // footprint so it stops rendering assets it no longer controls.
                                 try
                                 {
-                                    var seizedVbtc = VBTCContractV2.GetContractsByOwner(tx.FromAddress);
-                                    if (seizedVbtc != null)
+                                    foreach (var seizedContract in VBTCContractV2.GetContractsByOwner(tx.FromAddress))
                                     {
-                                        foreach (var seizedContract in seizedVbtc)
-                                        {
-                                            VBTCContractV2.DeleteContract(seizedContract.SmartContractUID);
-                                            SmartContractMain.SmartContractData.DeleteSmartContract(seizedContract.SmartContractUID);
-                                        }
+                                        VBTCContractV2.DeleteContract(seizedContract.SmartContractUID);
+                                        SmartContractMain.SmartContractData.DeleteSmartContract(seizedContract.SmartContractUID);
                                     }
 
                                     // Prune any remaining local SCs whose state-trei owner left this

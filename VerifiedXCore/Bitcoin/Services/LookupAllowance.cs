@@ -106,8 +106,8 @@ namespace VerifiedXCore.Bitcoin.Services
         internal volatile bool Over;
 
         /// <summary>
-        /// Puts a question to a server and counts it. An answer of no use counts as a request, however long it was: what one server sends
-        /// in place of an answer does not use up what the others are asked with.
+        /// Puts a question to a server, or several over one connection, and counts it. An answer of no use counts as a request, however long it was: what one
+        /// server sends in place of an answer does not use up what the others are asked with.
         /// </summary>
         internal static async Task<(bool Ok, T Value)> AskAsync<T>(LookupAllowance? allowance, ClientSettings server, Func<Client, Task<T>> question)
         {
@@ -115,7 +115,7 @@ namespace VerifiedXCore.Bitcoin.Services
             var answer = await ElectrumServerPool.AttemptAsync(server, async c =>
             {
                 var value = await question(c);
-                if (c.LastCallSucceeded) bytes = c.LastAnswerBytes;
+                bytes = c.UsefulBytes;
                 return value;
             }).ConfigureAwait(false);
             allowance?.Took(bytes, Environment.TickCount64 - from);

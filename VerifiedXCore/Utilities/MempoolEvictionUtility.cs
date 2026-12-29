@@ -253,7 +253,10 @@ namespace VerifiedXCore.Utilities
         /// Why <paramref name="tx"/> would take its sender past a per-sender limit on waiting transactions, or null. Asked
         /// under <see cref="AdmitLock"/> right before the insert, so submissions arriving together cannot all pass it.
         /// </summary>
-        internal static string? SenderLimitRefusal(Transaction tx)
+        internal static string? SenderLimitRefusal(Transaction tx, LiteDB.ILiteCollection<Transaction>? pool = null) =>
+            SenderWaitingLimit.Refusal(tx, pool ?? TransactionData.GetPool()) ?? KindLimitRefusal(tx);
+
+        internal static string? KindLimitRefusal(Transaction tx)
         {
             if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK
                 && TransactionData.BridgeLocksAhead(tx) >= VerifiedXCore.Services.TransactionValidatorService.MaxPendingBridgeLocksPerSender)
@@ -281,7 +284,7 @@ namespace VerifiedXCore.Utilities
                 return evidence;
             if (VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.CancellationRefusal(tx) is { } signedFor)
                 return signedFor;
-            return null;
+            return VerifiedXCore.Services.TransactionRatingService.SecondCallBackRefusal(tx);
         }
 
         /// <summary>
@@ -445,7 +448,7 @@ namespace VerifiedXCore.Utilities
                     return same;
                 }
 
-                if (SenderLimitRefusal(tx) is { } overLimit)
+                if (SenderLimitRefusal(tx, mempool) is { } overLimit)
                 {
                     reason = overLimit;
                     return false;
@@ -545,7 +548,7 @@ namespace VerifiedXCore.Utilities
                         return false;
                     }
                     var fee = ValidateMinimumFee(tx);
-                    if ((SenderLimitRefusal(tx) ?? (fee.isValid ? null : fee.reason) ?? WaitingRecoverRefusal(tx, mempool)) is { } refusal)
+                    if ((KindLimitRefusal(tx) ?? (fee.isValid ? null : fee.reason) ?? WaitingRecoverRefusal(tx, mempool)) is { } refusal)
                     {
                         reason = refusal;
                         return false;
@@ -553,6 +556,11 @@ namespace VerifiedXCore.Utilities
                     entering.Add(tx);
                 }
                 if (entering.Count == 0) return true;
+                if (SenderWaitingLimit.Refusal(entering[0], mempool, entering) is { } full)
+                {
+                    reason = full;
+                    return false;
+                }
 
                 var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList());
                 reason = plan.reason;

@@ -62,6 +62,10 @@ namespace VerifiedXCore.Services
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
         private const string CheckpointCommitmentTag = "fncommit";
+        private const string VaultRecordsTag = "vbtcv2c";
+
+        /// <summary>The open store whose vault records were all found in their small form since it was opened and last restored into. Every write keeps it.</summary>
+        private static LiteDatabase? _smallVaultRecords;
 
         /// <summary>
         /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
@@ -115,7 +119,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName, DiffTracked = true, KeyField = "_id", TombstoneTag = StateTombstone.COLL_BRIDGE_EXITS },
             new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName, DiffTracked = true },
-            new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
+            new SnapColl { Tag = VaultRecordsTag, SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by
             // stamp, not whole. Their rows are never deleted (a status changes instead), so no tombstones are needed.
@@ -689,7 +693,7 @@ namespace VerifiedXCore.Services
         /// <summary>Moved by every replacement of the state outside a block's apply (InvalidateAbove): a copy that overlapped one is discarded.</summary>
         private static int _stateGeneration;
 
-        /// <summary>The most rows, and about the most bytes, a background copy reads and writes at a time, each in its own short transaction.</summary>
+        /// <summary>The most rows, and about the most bytes, a copy in pages (<see cref="Page"/>) reads and writes at a time, each in its own short transaction.</summary>
         private const int RebuildPageRows = 500;
         private const int RebuildPageBytes = 4 * 1024 * 1024;
 
@@ -772,14 +776,19 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null) return true; // as FullCopy: a store that is not open has nothing to copy
             var source = sourceDb.GetCollection(spec.SourceColl);
-            if (!EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag)), rebuild)) return false;
-            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), rebuild)) return false;
-
+            bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
+            if (!EmptyInPages(dest, Stopped)) return false;
+            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+            return FillInPages(source, dest, Stopped);
+        }
+
+        private static bool FillInPages(ILiteCollection<BsonDocument> source, ILiteCollection<BsonDocument> dest, Func<bool> stopped)
+        {
             BsonValue? after = null;
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 dest.Insert(page);
@@ -787,15 +796,29 @@ namespace VerifiedXCore.Services
             }
         }
 
-        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, SlotRebuild rebuild)
+        /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
+        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
-                if (RebuildIsStale(rebuild)) return false;
+                if (stopped()) return false;
                 var ids = Page(col.Query()).Select(x => x["_id"]).ToArray();
                 if (ids.Length == 0) return true;
                 col.DeleteMany(DbQuery.In("_id", ids));
             }
+        }
+
+        /// <summary>
+        /// Empties the wallet's vault records, or a slot's copy of them, one at a time, as one can be long. The first id alone is read, so
+        /// a record damaged on disk goes with the others, and never the next ones: a damaged pointer in the id index can lead back, and a
+        /// read through all of them would then not end. From the first the store cannot delete, what is left goes as in any other collection,
+        /// and again as long as rows go: with a damaged key in the index the store finds some only once others are gone.
+        /// </summary>
+        internal static void EmptyVaultRecords(ILiteCollection<BsonDocument> col)
+        {
+            try { while (col.Query().Select("{ _id }").Limit(1).ToList() is { Count: > 0 } first && col.Delete(first[0]["_id"])) { } }
+            catch { } // the next line says so if the store cannot go on
+            while (col.DeleteAll() > 0) { }
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
@@ -857,8 +880,24 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
 
+            // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
+            if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
+            {
+                _smallVaultRecords = null; // the next one looks again when there was anything to do
+                try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
+            }
+
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
+
+            // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
+            if (spec.Tag == VaultRecordsTag)
+            {
+                EmptyVaultRecords(dest);
+                FillInPages(source, dest, static () => false);
+                return;
+            }
 
             dest.DeleteAll();
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
@@ -996,16 +1035,12 @@ namespace VerifiedXCore.Services
 
                 var snap = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
                 var live = sourceDb.GetCollection(spec.SourceColl);
-                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
-                // The wallet's own records of vaults can be written by its background work after the wipe: one made meanwhile gives way,
-                // whether it has the number of one that is put back or is for the same vault.
-                var putBack = spec.SourceColl == DbContext.RSRV_VBTC_V2_CONTRACTS ? new HashSet<BsonValue>() : null;
-                void Write(List<BsonDocument> rows)
+                if (spec.Tag == VaultRecordsTag)
                 {
-                    if (putBack == null) { live.Insert(rows); return; }
-                    live.Upsert(rows);
-                    putBack.UnionWith(rows.Select(r => r["_id"]));
+                    PutVaultRecordsBack(snap, live);
+                    continue;
                 }
+                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
 
                 var batch = new List<BsonDocument>(2000);
                 foreach (var doc in snap.FindAll())
@@ -1015,15 +1050,33 @@ namespace VerifiedXCore.Services
                     batch.Add(doc);
                     if (batch.Count >= 2000)
                     {
-                        Write(batch);
+                        live.Insert(batch);
                         batch.Clear();
                     }
                 }
                 if (batch.Count > 0)
-                    Write(batch);
-                if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
+                    live.Insert(batch);
             }
             return true;
+        }
+
+        /// <summary>
+        /// The wallet's own records of vaults, one at a time: a slot an earlier build filled holds them whole. Each is brought to the form a
+        /// record keeps, as at the start, and one under an id too long for any contract on the chain is not put back. The wallet's background
+        /// work can write records after the wipe: one made meanwhile gives way, whether it has the number of one that is put back or is for the
+        /// same vault.
+        /// </summary>
+        private static void PutVaultRecordsBack(ILiteCollection<BsonDocument> snap, ILiteCollection<BsonDocument> live)
+        {
+            _smallVaultRecords = null;
+            var putBack = new HashSet<BsonValue>();
+            foreach (var id in WalletRecordPage.AllIds(snap))
+            {
+                if (snap.FindById(id) is not { } record || !VBTCContractV2.CutStored(record)) continue;
+                live.Upsert(record);
+                putBack.Add(id);
+            }
+            VBTCContractV2.DropMadeBeside(putBack);
         }
 
         /// <summary>A slot's reserve rows' statuses changed since each was copied in, by row id.</summary>

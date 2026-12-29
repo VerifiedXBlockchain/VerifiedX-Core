@@ -239,6 +239,20 @@ namespace VerifiedXCore.Tests
             Assert.False(liar.IsLagging);
         }
 
+        /// <summary>A server that failed counts as one in step only once it has answered again: until then one that is behind is offered too, for questions that take two servers.</summary>
+        [Fact]
+        public void Pool_AFailedServer_IsNotInStepUntilItHasAnswered()
+        {
+            var (good, dead, behind) = (Server("good"), Server("dead"), Server("behind"));
+            behind.IsLagging = true;
+            Globals.ClientSettings = new List<ClientSettings> { good, dead, behind };
+            ElectrumServerPool.ReportFailure(dead, "dead");
+            Assert.Equal(new[] { good, behind }, ElectrumServerPool.GetCandidates());
+            Assert.Equal(new[] { good, dead, behind }, ElectrumServerPool.GetCandidates(DateTime.UtcNow.AddSeconds(20))); // its cooldown is over
+            ElectrumServerPool.ReportAnswered(dead);
+            Assert.Equal(new[] { good, dead }, ElectrumServerPool.GetCandidates());
+        }
+
         // ---------------------------------------------------------------- deposit lookup
 
         [Fact]

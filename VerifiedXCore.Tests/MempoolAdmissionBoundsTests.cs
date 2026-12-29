@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
     /// caps), and the node rates a submitted transaction itself.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class MempoolAdmissionBoundsTests : IDisposable
+    public partial class MempoolAdmissionBoundsTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
