@@ -123,7 +123,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task Recovery_marks_a_share_this_node_did_not_hold_and_keeps_the_mark_of_one_it_did()
         {
-            var store = new FrostValidatorKeyStore { KeyPackage = "{}", PubkeyPackage = "{}", GroupPublicKey = "02" + new string('c', 64), ParticipantOrderJson = "[]" };
+            var store = TestVaultKey.ShareOnChain(new(), "sc-recovered", _address);
             var (blob, hash) = FrostKeyBackupService.EncryptKeyPackage(_address, "sc-recovered", store);
             FrostKeyBackupService.FetchFromPeerForTests = _ => Task.FromResult<List<FrostKeyBackupService.BackupRecoveryItem>?>(new()
             {

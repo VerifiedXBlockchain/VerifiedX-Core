@@ -582,7 +582,7 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var removedTimes = blocksToRemove.Select(b => b.Timestamp).ToList();
-                var targetTime = BlockchainData.GetBlockByHeight(targetHeight)?.Timestamp;
+                var targetTime = BlockchainData.StoredBlockTimeAt(targetHeight);
                 if (removedTimes.Count > 0)
                 {
                     var latest = removedTimes.Max();

@@ -373,7 +373,7 @@ namespace VerifiedXCore.Services
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
                 // Counted from the start of the stall: another block at the tip's height, made just now, begins no hold anew.
-                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.BlockAt),
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.TimeAt),
                 RatifiedHold = VreeElection.WithinRatifiedHold(held, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,

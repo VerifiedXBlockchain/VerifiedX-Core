@@ -46,13 +46,13 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
+        private readonly Dictionary<string, TestVaultKey> _keys = new();
+        private FrostValidatorKeyStore Share(string contract) => TestVaultKey.ShareOnChain(_keys, contract, _me);
+
         /// <summary>A backup of this validator's share of <paramref name="contract"/>, as a peer would return it.</summary>
         private FrostKeyBackupService.BackupRecoveryItem BackupOf(string contract)
         {
-            var share = new FrostValidatorKeyStore
-            {
-                SmartContractUID = contract, ValidatorAddress = _me, KeyPackage = "kp-" + contract, PubkeyPackage = "pkp-" + contract, GroupPublicKey = "g-" + contract,
-            };
+            var share = Share(contract);
             var (blob, hash) = FrostKeyBackupService.EncryptKeyPackage(_me, contract, share);
             Assert.NotNull(blob);
             return new FrostKeyBackupService.BackupRecoveryItem { SmartContractUID = contract, EncryptedBlob = blob!, PlaintextHash = hash! };
@@ -80,8 +80,8 @@ namespace VerifiedXCore.Tests
             var result = await FrostKeyBackupService.RecoverKeysFromPeersWithRetry(_me, new List<VBTCValidator> { Peer("xPeerA"), Peer("xPeerB"), Peer("xPeerDown"), Peer(_me) });
 
             Assert.Equal(2, result.Restored);
-            Assert.Equal("kp-vault-1:1", FrostValidatorKeyStore.GetKeyPackage("vault-1:1", _me)!.KeyPackage);
-            Assert.Equal("kp-vault-2:2", FrostValidatorKeyStore.GetKeyPackage("vault-2:2", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-1:1").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-1:1", _me)!.KeyPackage);
+            Assert.Equal(Share("vault-2:2").KeyPackage, FrostValidatorKeyStore.GetKeyPackage("vault-2:2", _me)!.KeyPackage);
             Assert.Equal(3, result.PeersAsked);
             Assert.Equal(1, result.PeersFailed);
             Assert.Equal(1, result.FromPeer["xPeerA"]);

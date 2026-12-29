@@ -325,6 +325,9 @@ namespace VerifiedXCore.Services
         /// <summary>A stored block's hash alone, where nothing else of the block is used. Test seam.</summary>
         internal static Func<long, string?> HashAt = BlockchainData.StoredBlockHashAt;
 
+        /// <summary>A stored block's time alone, where nothing else of the block is used. Test seam.</summary>
+        internal static Func<long, long?> TimeAt = BlockchainData.StoredBlockTimeAt;
+
         /// <summary>
         /// Whether an address is no elector of an epoch whose bond height is <paramref name="bondHeight"/> because it was
         /// slashed at or below that height (its bond row's slash height, which every node reads alike on any tip above it).
@@ -1046,7 +1049,7 @@ namespace VerifiedXCore.Services
         /// before its effective height (the tip, when the chain stopped first). Of the holds issued at a stalled tip only
         /// the first counts, and each is capped at <see cref="MaxHoldSeconds"/>, so a live committee cannot chain them past that.
         /// </summary>
-        public static bool HoldActive(IEnumerable<CasterMembershipRecord> records, long tipHeight, long tipTimestamp, long nowUnix, Func<long, Block?> blockAt)
+        public static bool HoldActive(IEnumerable<CasterMembershipRecord> records, long tipHeight, long tipTimestamp, long nowUnix, Func<long, long?> timeAt)
         {
             var holds = records.Where(IsHoldRecord).OrderBy(r => r.RecordSeq).ToList();
             var firstAtTip = holds.FirstOrDefault(h => h.EffectiveFromHeight - 1 >= tipHeight);
@@ -1055,7 +1058,7 @@ namespace VerifiedXCore.Services
                 var anchor = hold.EffectiveFromHeight - 1;
                 if (anchor >= tipHeight && !ReferenceEquals(hold, firstAtTip))
                     continue;
-                var anchorTime = anchor >= tipHeight ? tipTimestamp : blockAt(anchor)?.Timestamp;
+                var anchorTime = anchor >= tipHeight ? tipTimestamp : timeAt(anchor);
                 if (anchorTime != null && nowUnix - anchorTime < Math.Min(hold.HoldSeconds, MaxHoldSeconds))
                     return true;
             }
@@ -1409,11 +1412,11 @@ namespace VerifiedXCore.Services
             var tip = Globals.LastBlock;
             var effective = r.EffectiveFromHeight;
             if (tip == null || tip.Height < 0 || !Active(effective)) return null;
-            var refusal = StandRefusal(r, tip, out openRung, out var carrier, out var fromBlockTimesAlone);
+            var refusal = StandRefusal(r, tip, out openRung, out var fromBlockTimesAlone);
             // Measured first, so the rungs a stall opened are known for the records that open their epoch whatever it reads.
             if (refusal == null || (r.ChangeType == ScheduledRotationChangeType && r.Rung == 0)) return null;
             if (CasterMembershipStore.GetBySeq(r.RecordSeq) is { } held && string.Equals(held.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
-            if (carrier?.MembershipRecord != null && string.Equals(carrier.MembershipRecord.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
+            if (effective <= tip.Height && BlockchainData.StoredElectionHashAt(effective) is { } carried && string.Equals(carried, r.RecordHash, StringComparison.OrdinalIgnoreCase)) return null;
             if (fromBlockTimesAlone) { undecided = true; return null; }
             return refusal;
         }
@@ -1421,14 +1424,12 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The stall reading of <see cref="NeverOpenedRefusal(CasterMembershipRecord?, out int)"/>: why the tip did not stand long
         /// enough at the block before <paramref name="r"/>'s effective height for its rung, or null; <paramref name="openRung"/> is
-        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="carrier"/>
-        /// this node's block at the effective height, when it holds one at or below the tip; <paramref name="fromBlockTimesAlone"/>
+        /// the highest rung signed there by rule 6 when the stand opened an election (-1 otherwise); <paramref name="fromBlockTimesAlone"/>
         /// when the refusal reads a stall of blocks this node holds from their times only, with no arrival time of its own.
         /// </summary>
-        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out Block? carrier, out bool fromBlockTimesAlone)
+        private static string? StandRefusal(CasterMembershipRecord r, Block tip, out int openRung, out bool fromBlockTimesAlone)
         {
             openRung = -1;
-            carrier = null;
             fromBlockTimesAlone = false;
             var effective = r.EffectiveFromHeight;
             var rotation = r.ChangeType == ScheduledRotationChangeType;
@@ -1444,26 +1445,26 @@ namespace VerifiedXCore.Services
                 openRung = openNow + 1;
                 return r.Rung > openNow + 1 ? $"rung {r.Rung} is not open at {tip.Height}: the tip's age opens rung {openNow}" : null;
             }
-            carrier = BlockAt(effective);
-            var stalled = BlockAt(effective - 1);
+            var carrierTime = TimeAt(effective);
+            var stalledTime = TimeAt(effective - 1);
             // Whether this node took E - 1 on time: within the most a producer may stamp ahead of the clock of E - 1's own time.
-            var tookStallOnTime = stalled != null && ArrivalAt(effective - 1) is { } tookE1 && tookE1 - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds;
-            long? arrived = carrier == null ? null
-                : effective < tip.Height ? (BlockAt(effective + 1)?.Timestamp is { } next
-                    ? Math.Max(next, effective + 1 < tip.Height ? BlockAt(effective + 2)?.Timestamp ?? next : next) : null)
+            var tookStallOnTime = stalledTime != null && ArrivalAt(effective - 1) is { } tookE1 && tookE1 - stalledTime <= BlockValidatorService.FutureBlockAllowanceSeconds;
+            long? arrived = carrierTime == null ? null
+                : effective < tip.Height ? (TimeAt(effective + 1) is { } next
+                    ? Math.Max(next, effective + 1 < tip.Height ? TimeAt(effective + 2) ?? next : next) : null)
                 // For E at the tip, when this node took it stands in for the blocks after it, only if it took E - 1 on time: one
                 // that took E - 1 late (catching up, or after a restart) would read its own lag as the stall.
-                : tookStallOnTime && ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrier.Timestamp, tookTip) : carrier.Timestamp;
+                : tookStallOnTime && ArrivalAt(tip.Height) is { } tookTip ? Math.Max(carrierTime.Value, tookTip) : carrierTime;
             // What this node saw itself, whatever the blocks are stamped: how long it held E - 1 as its tip before E came. Only
             // when it took E - 1 on time, within the most a producer may stamp ahead of the clock of E - 1's own time: one that
             // took it later was catching up (whatever it counted itself as), and its times say nothing of the stall. Then the
             // reading is the blocks' alone, so undecided. Stamping E - 1 early only makes it look taken late; E's own arrival is
             // not gated, so a stall the producers after it stamp short is still read from when this node took E.
             long? seen = ArrivalAt(effective - 1) is { } tookStall && ArrivalAt(effective) is { } tookNext
-                && (stalled == null || tookStall - stalled.Timestamp <= BlockValidatorService.FutureBlockAllowanceSeconds)
+                && (stalledTime == null || tookStall - stalledTime <= BlockValidatorService.FutureBlockAllowanceSeconds)
                 ? Math.Min(tookNext - tookStall, SlashingEvidence.WindowBlocks * Globals.BlockTime / 1_000) : null;   // a clock jump is believed no further than the window
-            if ((stalled == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
-            stood = Math.Max(stalled != null && arrived != null ? arrived.Value - stalled.Timestamp : 0, seen ?? 0);
+            if ((stalledTime == null || arrived == null) && seen == null) return $"this node does not hold the blocks at {effective - 1} to {effective + 1}";
+            stood = Math.Max(stalledTime != null && arrived != null ? arrived.Value - stalledTime.Value : 0, seen ?? 0);
             fromBlockTimesAlone = seen == null;
             if (stood < ElectSeconds) return $"the chain did not stall at {effective - 1}: it stood {stood}s there, and an election opens at {ElectSeconds}s";
             var open = ClockRungAt(stood, rotation);
