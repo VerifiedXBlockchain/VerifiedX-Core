@@ -526,7 +526,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long StartShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
 
         /// <summary>Tests only: what the block's start counted of the work for rows of earlier blocks (<see cref="StartShare"/>).</summary>
-        internal static long StartWorkUsedForTests => _pinBudget?.StartWork ?? 0;
+        internal static long StartWorkUsedForTests => (_pinBudget ?? _blockPins)?.StartWork ?? 0;
 
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight a vault stops starting matches once it has used this share.
@@ -578,7 +578,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Tests only: what closes counted in this block (<see cref="CloseAllowance"/>).</summary>
-        internal static long ClosesUsedForTests => _pinBudget?.Closes.Used ?? 0;
+        internal static long ClosesUsedForTests => (_pinBudget ?? _blockPins)?.Closes.Used ?? 0;
 
         /// <summary>A vault's read of its kept payments (<see cref="SizeOf"/>), in full for a close too: a large vault is read at its turn only.</summary>
         private static void ChargePaymentsRead(string scUID, string key, long units, bool inPass)
@@ -643,7 +643,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Tests only: what matching on the vault counted in this block (<see cref="ChargeMatch"/>).</summary>
-        internal static long VaultMatchUsedForTests(string scUID) => _pinBudget?.MatchByVault?.GetValueOrDefault(scUID) ?? 0;
+        internal static long VaultMatchUsedForTests(string scUID) => (_pinBudget ?? _blockPins)?.MatchByVault?.GetValueOrDefault(scUID) ?? 0;
 
         /// <summary>Whether matching on this vault has counted its whole share of the block's budget (<see cref="ChargeMatch"/>).</summary>
         private static bool VaultMatchSpent(string? scUID, long vfxHeight, LiteDatabase? db) =>
@@ -679,7 +679,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return any;
         }
 
-        private static PinBudget? _pinBudget;
+        // Block application has one writer. Keep its budget between steps, including
+        // across awaits. Only a synchronous apply step binds it to its current thread.
+        // An independent check, even one started by the step, gets no such binding.
+        private static PinBudget? _blockPins;
+        [ThreadStatic] private static PinBudget? _pinBudget;
+
+        internal readonly struct ApplyingPins : IDisposable
+        {
+            private readonly PinBudget? _before;
+
+            public ApplyingPins(long height, LiteDatabase? db)
+            {
+                _before = _pinBudget;
+                var block = _before ?? _blockPins;
+                _pinBudget = block != null && block.Height == height && ReferenceEquals(block.Db, db) ? block : null;
+            }
+
+            public void Dispose() => _pinBudget = _before;
+        }
+
+        internal static (int Awaited, int Windows, int Held, int Matches, long Used, long Start, long Closes) PinTablesForTests =>
+            _blockPins is { } block ? (block.Awaited.Count, block.PaymentWindows?.Count ?? 0, block.HeldVaults?.Count ?? 0,
+                block.MatchByVault?.Count ?? 0, block.Used, block.StartWork, block.Closes.Used) : default;
+
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the vaults (and the height their kept payments are read from) whose kept payments the
         /// open pass has counted (ClaimRememberedPayment). Counted once a pass, whether the pass still holds them or reads them again:
@@ -694,7 +717,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>At a block's start: the block's budget, from Globals.VaultPinBudgetHeight; none below it.</summary>
         private static void OpenPinBudget(long vfxHeight, LiteDatabase? db) =>
-            _pinBudget = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight, Used = PinBudgetStartsUsedForTests ?? 0, Closes = new CloseBudget { Used = ClosesStartUsedForTests ?? 0 } } : null;
+            _blockPins = vfxHeight >= Globals.VaultPinBudgetHeight ? new PinBudget { Db = db, Height = vfxHeight, Used = PinBudgetStartsUsedForTests ?? 0, Closes = new CloseBudget { Used = ClosesStartUsedForTests ?? 0 } } : null;
 
         /// <summary>Tests only: what the closes' allowance has counted when a block opens (closes before the try a test looks at).</summary>
         internal static int? ClosesStartUsedForTests;
@@ -1113,9 +1136,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
         /// <summary>Tests only: what this block's budget has counted (-1 with none open).</summary>
-        internal static long PinBudgetUsedForTests => _pinBudget?.Used ?? -1;
+        internal static long PinBudgetUsedForTests => (_pinBudget ?? _blockPins)?.Used ?? -1;
         /// <summary>Tests only: the rows this block has counted for <see cref="HeldRowsBudget"/> (-1 with none open).</summary>
-        internal static long HeldRowsUsedForTests => _pinBudget?.HeldRows ?? -1;
+        internal static long HeldRowsUsedForTests => (_pinBudget ?? _blockPins)?.HeldRows ?? -1;
 
         /// <summary>What <see cref="TakeableCoins"/> needs at every fee rate (<see cref="ReadTakeableFacts"/>), read once per pass.</summary>
         private static List<TakeableFact> TakeableCoinsRead(string scUID, long vfxHeight, LiteDatabase? db, Func<List<TakeableFact>> read)

@@ -353,6 +353,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void OnBlockTransactionsApplied(long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             if (!BtcAttestRules.Recording(vfxHeight)) return;
             Exception? failed = null;
             // Each vault's figures, coins and the coins a rate may take are read once for the block's requests
@@ -383,6 +384,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void OnCoinsChanged(IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             if (effects == null || effects.Count == 0) return;
             try
             {
@@ -804,6 +806,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             ForgetLargeVaultReads();
             OpenPinBudget(vfxHeight, db); // first: every try of this block counts against it
+            using var applying = new ApplyingPins(vfxHeight, db);
             try
             {
                 NoteHeldVaults(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight, before any try of this block
@@ -969,6 +972,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static bool ApplyCancel(Transaction tx, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             if (!IsWatched(tx)) return false;
             try
             {

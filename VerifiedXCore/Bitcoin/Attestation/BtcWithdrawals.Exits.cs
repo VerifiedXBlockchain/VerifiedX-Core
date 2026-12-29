@@ -268,6 +268,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void OnExitApplied(VBTCBridgeBtcExitState exit, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             try
             {
                 if (!IsWatchedExit(exit)) return;

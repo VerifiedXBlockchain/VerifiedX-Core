@@ -172,6 +172,7 @@ namespace VerifiedXCore.Tests
                 {
                     using var counts = CountedAttestStore.Install();
                     BtcWithdrawals.OnBlockStart(height);
+                    using var applying = new BtcWithdrawals.ApplyingPins(height, null);
                     counts.Reset();
                     if (warm) Assert.Equal(2, BtcWithdrawals.AwaitedPayments(uid, height, null).Count);
                     Assert.False(BtcWithdrawals.HeldForVaultTurn(waiting, height, null));

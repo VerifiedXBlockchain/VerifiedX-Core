@@ -188,7 +188,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             long allowance = long.MaxValue, long units = long.MaxValue, long work = long.MaxValue)
         {
             var pass = RetryReadsOf(vault, db);
-            var block = _pinBudget?.Height == height ? _pinBudget : null;
+            var block = _pinBudget?.Height == height && ReferenceEquals(_pinBudget.Db, db) ? _pinBudget : null;
             var kept = block?.Awaited.GetValueOrDefault(vault) ?? pass?.Awaited ?? _decisionReads?.GetValueOrDefault(vault);
             // A short allowance stops at the very same entry on a warm node as on a cold one.
             if (kept != null && kept.Current(height, db) && kept.Charge <= allowance && kept.Units <= units && kept.Work <= work)

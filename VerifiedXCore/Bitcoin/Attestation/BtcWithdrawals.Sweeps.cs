@@ -629,6 +629,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void PlanSweeps(string? scUID, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             if (string.IsNullOrEmpty(scUID)) return;
             var (keysVersion, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the keys: a key written or committed after them is read again
             var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);

@@ -472,6 +472,7 @@ namespace VerifiedXCore.Tests
                 foreach (var cold in new[] { true, false })
                 {
                     BtcWithdrawals.OnBlockStart(height);
+                    using var applying = new BtcWithdrawals.ApplyingPins(height, null);
                     Assert.False(BtcWithdrawals.HeldForVaultTurn(waiting, height, null));
                     Assert.Equal(14, BtcWithdrawals.VaultMatchUsedForTests(uid));
                     if (cold)

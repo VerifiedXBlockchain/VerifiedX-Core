@@ -217,6 +217,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void ApplyFeeBump(Transaction tx, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             try
             {
                 var refusal = FeeBumpRefusal(tx, vfxHeight, out var row, out var replacement, out var feeRate, out var isRelease, db);

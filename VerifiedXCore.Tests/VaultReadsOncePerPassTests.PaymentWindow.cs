@@ -69,18 +69,22 @@ namespace VerifiedXCore.Tests
                 var height = Tip + BtcAttestRules.RememberedPaymentBlocks;
                 var counts = CountedAttestStore.Install();
                 BtcWithdrawals.OnBlockStart(height);
-                counts.Reset();
-                Assert.False(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
-                KeptAtHeight("other", 1, Tip, "51", 500);
-                counts.Reset();
-                Assert.False(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
-                Assert.Equal(0, counts.Queries(BtcAttestStore.PaymentHeights));
-                KeptAtHeight("VAULT:1", 2, Tip, "51", 501);
-                counts.Reset();
-                Assert.True(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
-                Assert.True(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
-                Assert.Equal(1, counts.Queries(BtcAttestStore.PaymentHeights));
+                using (new BtcWithdrawals.ApplyingPins(height, null))
+                {
+                    counts.Reset();
+                    Assert.False(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
+                    KeptAtHeight("other", 1, Tip, "51", 500);
+                    counts.Reset();
+                    Assert.False(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
+                    Assert.Equal(0, counts.Queries(BtcAttestStore.PaymentHeights));
+                    KeptAtHeight("VAULT:1", 2, Tip, "51", 501);
+                    counts.Reset();
+                    Assert.True(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
+                    Assert.True(BtcWithdrawals.HasPaymentInWindow(vault, height, null));
+                    Assert.Equal(1, counts.Queries(BtcAttestStore.PaymentHeights));
+                }
                 BtcWithdrawals.OnBlockStart(height + 1);
+                using var next = new BtcWithdrawals.ApplyingPins(height + 1, null);
                 Assert.False(BtcWithdrawals.HasPaymentInWindow(vault, height + 1, null));
             }
             finally { RestoreBudgetHeights(prior); }
@@ -157,6 +161,7 @@ namespace VerifiedXCore.Tests
                 var height = Next(retry: false);
                 var counts = CountedAttestStore.Install();
                 BtcWithdrawals.OnBlockStart(height);
+                using var applying = new BtcWithdrawals.ApplyingPins(height, null);
                 var row = new VaultWithdrawalRow
                 {
                     Ref = $"{Guid.NewGuid():N}|{vault.Uid}", SmartContractUID = vault.Uid,

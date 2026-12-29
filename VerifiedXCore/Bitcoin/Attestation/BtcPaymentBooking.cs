@@ -356,6 +356,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return null;
         }
 
+        internal static Action? BeforeApplyCheckForTests;
+
         /// <summary>
         /// Books it: the request is recorded and its requester debited as when a request is mined, and settled at once by the
         /// payment. Judged again against the state it lands on first: a payment an earlier transaction of the block took (a
@@ -363,11 +365,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void Apply(Transaction tx, long vfxHeight)
         {
+            using var applying = new BtcWithdrawals.ApplyingPins(vfxHeight, null);
             if (!TryParse(tx.Data, out var booking, out var reason) || booking == null)
             {
                 SCLogUtility.Log($"Payment booking {tx.Hash} not applied: {reason}", "BtcPaymentBooking.Apply()");
                 return;
             }
+            BeforeApplyCheckForTests?.Invoke();
             var refusal = Refusal(booking, vfxHeight, out var plan);
             if (refusal != null || plan == null)
             {

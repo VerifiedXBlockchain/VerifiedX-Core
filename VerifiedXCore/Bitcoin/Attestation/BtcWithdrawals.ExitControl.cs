@@ -228,6 +228,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Applies a control the block's validation took. A control applied anyway that does not hold changes nothing.</summary>
         public static void ApplyExitControl(Transaction tx, long height, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(height, db);
             try
             {
                 var c = ParseExitControl(tx.Data, height);
