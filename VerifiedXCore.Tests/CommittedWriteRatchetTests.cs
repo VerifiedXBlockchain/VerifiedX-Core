@@ -38,7 +38,6 @@ namespace VerifiedXCore.Tests
         /// </summary>
         private static readonly HashSet<(string File, string Call)> InMemory = new()
         {
-            ("Bitcoin/Attestation/KeptPaymentsCache.cs", "next.Insert(at, added)"),
             ("Bitcoin/FROST/Models/FrostSessions.cs", "counts.Insert(0, counts[0] + paid)"),
             ("Bitcoin/Services/BitcoinTransactionService.cs", "rest.Insert(0, smallestCovering)"),
             ("Services/RecoveryTokens.cs", "held.Insert(0, Entry(token, height))"),
@@ -143,9 +142,6 @@ namespace VerifiedXCore.Tests
             static int Of(string file, string calls) => Writes(file, CSharpSyntaxTree.ParseText($"class C {{ void A() {{ {calls} }} }}").GetRoot());
 
             Assert.Equal(5, Of("Any.cs", "rows.Insert(row); rows.Insert(row.Id, row); rows.Insert(1, row); rows.InsertSafe(row); rows.Upsert(row); rows.Add(row);")); // all but Add
-            Assert.Equal(0, Of("Bitcoin/Attestation/KeptPaymentsCache.cs", "next.Insert(at, added);"));
-            Assert.Equal(1, Of("Bitcoin/Attestation/KeptPaymentsCache.cs", "next.Insert(at, row);"));
-            Assert.Equal(1, Of("Any.cs", "next.Insert(at, added);"));
             Assert.Equal(0, Of("Services/RecoveryTokens.cs", "held.Insert(0, Entry(token, height));"));
             Assert.Equal(1, Of("Services/RecoveryTokens.cs", "held.Insert(0, row);"));
             Assert.Equal(1, Of("Any.cs", "held.Insert(0, Entry(token, height));"));

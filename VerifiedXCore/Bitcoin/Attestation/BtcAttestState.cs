@@ -1881,7 +1881,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try
             {
                 added = payments.Upsert(row);
-                if (added) KeepPaymentKeys(row, store);
+                if (added) KeepPaymentKeys(row.Txid, row.Outputs, store);
                 if (built) NotePaymentSize(store, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row)));
                 if (began) store.Commit();
             }
@@ -1997,6 +1997,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // Up to a 40-byte witness program, with its version and length. Two hex characters per byte.
         internal const int AddressScriptChars = 2 * (2 + 40);
+
+        // Only a transaction kept for this vault counts against its rekey turn.
+        internal static IEnumerable<VaultPaymentRow> PaymentsPayingKeyScript(string vault, string script, LiteDatabase? db = null)
+        {
+            var store = db ?? Db;
+            foreach (var txid in TransactionsPayingKeyScript(script, store))
+                if (Payment(txid, vault, store) is { } payment) yield return payment;
+        }
+
+        // Rebuild beside the payment totals, closing the reader before writing
+        // the links. A store opened after an interrupted build starts over.
+        private static IEnumerable<VaultPaymentRow> PaymentsForRebuild(LiteDatabase db)
+        {
+            var payments = db.GetCollection<VaultPaymentRow>(Payments);
+            const int pageSize = 16;
+            BsonValue after = BsonValue.MinValue;
+            while (true)
+            {
+                var rows = payments.Find(DbQuery.GT("_id", after), 0, pageSize).ToList();
+                foreach (var row in rows)
+                {
+                    KeepPaymentKeys(row.Txid, row.Outputs, db);
+                    yield return row;
+                }
+                if (rows.Count < pageSize) yield break;
+                after = rows[^1].Id;
+            }
+        }
 
         /// <summary>Every kept payment's vault, when it was seen and how many outputs and coins it holds: what the vaults' sums are built from.</summary>
         private static IEnumerable<(string Vault, long SeenAt, long Items)> EachPaymentSize(LiteDatabase d) =>

@@ -796,21 +796,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             var payments = kept?.Payments ?? block!.Set.Payments;
             var added = Pack(row, store, share: kept != null);
-            var next = new List<PackedPayment>(payments.Count + 1);
-            next.AddRange(payments);
             // The height range visits equal heights in insertion order and the long UID bucket last.
             var inSeenOrder = kept?.InSeenOrder ?? block!.InSeenOrder;
-            var at = next.Count;
+            var at = payments.Count;
             if (!inSeenOrder)
             {
-                while (at > 0 && string.CompareOrdinal(next[at - 1].Id, added.Id) > 0) at--;
+                while (at > 0 && string.CompareOrdinal(payments[at - 1].Id, added.Id) > 0) at--;
             }
             else if (row.SmartContractUID.Length <= 200)
             {
-                while (at > 0 && (next[at - 1].SmartContractUID.Length > 200
-                    || next[at - 1].SeenAtVfxHeight > added.SeenAtVfxHeight)) at--;
+                while (at > 0 && (payments[at - 1].SmartContractUID.Length > 200
+                    || payments[at - 1].SeenAtVfxHeight > added.SeenAtVfxHeight)) at--;
             }
-            next.Insert(at, added);
+            // Copy every entry just once, leaving room at the new payment's position.
+            var next = new List<PackedPayment>(payments.Count + 1);
+            for (var i = 0; i < at; i++) next.Add(payments[i]);
+            next.Add(added);
+            for (var i = at; i < payments.Count; i++) next.Add(payments[i]);
             var set = KeptSet.Of(next);
             var bytes = BytesOf(added);
             if (kept != null)
