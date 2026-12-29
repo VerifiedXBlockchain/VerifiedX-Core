@@ -163,6 +163,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return OneVaultRequest(request, booking.ContractUID) is { } one ? (request.FromAddress, one.Amount) : null;
         }
 
+        // Keep just the request's fields. Whether an on-chain request was refunded can change while the booking waits.
+        internal sealed record BookingDebit(string Uid, string Holder, decimal Amount, string? RefundRef)
+        {
+            internal bool Applies() => RefundRef == null || BtcAttestStore.Withdrawal(RefundRef) is { } row && WasRefunded(row);
+        }
+
+        internal static BookingDebit? ReadDebit(string? text)
+        {
+            if (!TryParse(text, out var booking, out _) || booking == null || RequestOf(booking) is not { } request
+                || string.IsNullOrEmpty(request.FromAddress) || OneVaultRequest(request, booking.ContractUID) is not { } one) return null;
+            return new(booking.ContractUID, request.FromAddress, one.Amount,
+                booking.V == OnChainVersion ? BtcWithdrawals.RefOf(request.Hash, booking.ContractUID) : null);
+        }
+
         /// <summary>Whether a request on this chain was closed unpaid, its whole amount given back to its requester.</summary>
         private static bool WasRefunded(VaultWithdrawalRow row) =>
             row.State is VaultWithdrawalState.Void or VaultWithdrawalState.Expired or VaultWithdrawalState.Cancelled;
@@ -445,7 +459,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 };
                 return new OneVault { Amount = amount.Value, BtcAddress = btcAddress, FeeRate = feeRate.Value, UniqueId = uniqueId, AsSingle = asSingle };
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex); // noted: the booking would be passed over here alone
+                return null;
+            }
         }
 
         /// <summary>

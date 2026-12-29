@@ -905,7 +905,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (local != null && local.Balance != attested)
                 {
                     local.Balance = attested;
-                    VBTCContractV2.UpdateContract(local);
+                    VBTCContractV2.SaveScannedBalance(local);
                 }
                 return (attested, false);
             }
@@ -918,7 +918,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (local != null && local.Balance != answer.ConfirmedBtc)
             {
                 local.Balance = answer.ConfirmedBtc;
-                VBTCContractV2.UpdateContract(local);
+                VBTCContractV2.SaveScannedBalance(local);
             }
             return (answer.ConfirmedBtc, false);
         }
@@ -1021,7 +1021,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and update the local Balance field. Called on startup and periodically.
         /// Mirrors the v1 pattern where the owner scans their own deposit address.
         /// </summary>
-        public static async Task ScanVBTCV2Balances()
+        public static Task ScanVBTCV2Balances() => ScanVBTCV2Balances(ScanSingleContractBalance);
+
+        internal static async Task ScanVBTCV2Balances(Func<VBTCContractV2, Task<decimal>> scan)
         {
             try
             {
@@ -1038,16 +1040,9 @@ namespace VerifiedXCore.Bitcoin.Services
 
                 if (!allAddresses.Any()) return;
 
-                foreach (var address in allAddresses)
-                {
-                    var contracts = VBTCContractV2.GetContractsByOwner(address);
-                    if (contracts == null || !contracts.Any()) continue;
-
-                    foreach (var contract in contracts)
-                    {
-                        await ScanSingleContractBalance(contract);
-                    }
-                }
+                var owners = allAddresses.ToHashSet(StringComparer.Ordinal);
+                foreach (var record in VBTCContractV2.GetContractsOf(owners))
+                    await scan(record);
             }
             catch (Exception ex)
             {
@@ -1073,7 +1068,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (contract.Balance != attested)
                     {
                         contract.Balance = attested;
-                        VBTCContractV2.UpdateContract(contract);
+                        VBTCContractV2.SaveScannedBalance(contract);
                     }
                     return attested;
                 }
@@ -1105,7 +1100,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (contract.Balance != btcBalance)
                 {
                     contract.Balance = btcBalance;
-                    VBTCContractV2.UpdateContract(contract);
+                    VBTCContractV2.SaveScannedBalance(contract);
                     SCLogUtility.Log($"Updated vBTC V2 balance for {contract.SmartContractUID}: {btcBalance} BTC", 
                         "VBTCService.ScanSingleContractBalance()");
                 }
@@ -1556,7 +1551,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (tx.TransactionType != TransactionType.VBTC_V2_TRANSFER || string.IsNullOrEmpty(tx.Data))
                     return outflows;
 
-                var jobj = strict ? ConsensusData.Read(tx.Data) as JObject ?? throw new JsonReaderException("Data is not a JSON object.") : JObject.Parse(tx.Data);
+                var jobj = strict ? ConsensusData.Read(tx.Data) as JObject ?? throw new JsonReaderException("Data is not a JSON object.") : TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 
@@ -1578,7 +1573,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
@@ -2130,7 +2125,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     return outflows;
 
                 var jobj = asWritten ? ConsensusData.ParseObjectNoDates(tx.Data)
-                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : JObject.Parse(tx.Data);
+                    : judged >= Globals.SameBlockReadsHeight ? ConsensusData.ParseObjectNoDates(tx.Data, judged) : TextReads.ObjectParse(tx.Data);
                 var function = jobj["Function"]?.ToObject<string>();
                 var scUID = jobj["ContractUID"]?.ToObject<string>();
 
@@ -2152,7 +2147,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!string.IsNullOrEmpty(scUID) && amount.HasValue && amount.Value > 0)
                     outflows.Add((scUID, amount.Value));
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own, and the answer is kept
             return outflows;
         }
 
@@ -4910,7 +4905,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             {
                                 asItWas = false;
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
-                                if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
+                                if (VBTCContractV2.KeepBounded(unbounded.Id))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again

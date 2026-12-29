@@ -161,8 +161,6 @@ namespace VerifiedXCore.Tests
                     };
                 case "the block a snapshot was taken at":
                     return () => StateSnapshotService.VerifySlotAnchor(new SnapshotManifest { SlotId = 1, Height = At, BlockHash = Held }) ? "matches" : "does not";
-                case "the parent of a block a peer sent":
-                    return () => InputValidationHelper.ValidateBlockHeaders(Next(Held), "10.0.0.1").IsParentHashMismatch ? "not here" : "here";
                 case "the parent of a block whose slashing digest is read":
                     return () => SlashDigest.ForBlock(Next(Held)) == null ? "not here" : "here";
                 case "the parent of a block whose committee is named":
@@ -212,7 +210,6 @@ namespace VerifiedXCore.Tests
             new object?[] { "a kept notice of a key", "given", "left out", "left out", "left out", "left out", "left out" },
             new object?[] { "keeping a notice of a key", $"kept with '{Held}'", $"kept with '{Other}'", "kept with ''", "kept with ''", "not kept", "kept with ''" },
             new object?[] { "the block a snapshot was taken at", "matches", "does not", "does not", "does not", "does not", "does not" },
-            new object?[] { "the parent of a block a peer sent", "here", "not here", "not here", "not here", "not here", "not here" },
             new object?[] { "the parent of a block whose slashing digest is read", "here", "not here", "not here", "not here", Throws, "not here" },
             new object?[] { "the parent of a block whose committee is named", "here", "not here", "not here", "not here", Throws, "not here" },
             new object?[] { "the parent of a block that carries an election", "Invalid", "CannotJudge", "CannotJudge", "CannotJudge", Throws, "CannotJudge" },

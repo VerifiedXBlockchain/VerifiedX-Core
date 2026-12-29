@@ -195,7 +195,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     data["FrostPublicKey"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["FrostPublicKey"] : null,
                     data["IPAddress"]?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)data["IPAddress"] : null);
             }
-            catch { return (false, null, null); }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { return (false, null, null); } // that one is this node's own, and the answer is kept
         }
 
         /// <summary>

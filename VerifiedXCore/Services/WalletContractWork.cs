@@ -116,7 +116,9 @@ namespace VerifiedXCore.Services
             void Name(string uid, bool burned) => contracts[uid] = burned || contracts.GetValueOrDefault(uid);
             foreach (var (uid, burned) in piece.Contracts ?? new Dictionary<string, bool>()) Name(uid, burned);
             if (piece.Tx?.Data == null) return;
-            foreach (var uid in LedgerIntegrityRules.ReferencedContractUids(piece.Tx)) Name(uid, piece.Tx.TransactionType == TransactionType.NFT_BURN);
+            // Thrown on, this node's own failure to read it would end the work of every piece after this one.
+            try { foreach (var uid in LedgerIntegrityRules.ReferencedContractUids(piece.Tx)) Name(uid, piece.Tx.TransactionType == TransactionType.NFT_BURN); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The contracts transaction {piece.Tx.Hash} names could not be read: {ex.Message}", "WalletContractWork.LeaveOut()"); }
         }
 
         /// <summary>Without the caller's flow: a piece is read within its own limits and by this node's clock, not the block's.</summary>

@@ -8,6 +8,7 @@ using VerifiedXCore.Data;
 using VerifiedXCore.EllipticCurve;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -63,6 +64,53 @@ namespace VerifiedXCore.Tests
                 below = hash;
             }
         }
+
+        [Fact]
+        public void OneProposalReadsTheValidatorWindowOnceUntilTheTipChanges()
+        {
+            var prior = (Globals.LastBlock, Globals.CsReportV3RulesHeight);
+            var a = NewKey();
+            var b = NewKey();
+            var first = Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, a, 111);
+            var second = Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, b, 111);
+            try
+            {
+                Globals.CsReportV3RulesHeight = 111;
+                Chain(0, 110, "first", h => h == 110 ? Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, a, h) : null);
+                var (db, counted) = CountedStore.InPlaceOf(DbContext.DB, DbContext.RSRV_DB_NAME);
+                DbContext.DB = db;
+                int BlockQueries() => counted.Plans.Count(plan => plan.StartsWith(DbContext.RSRV_BLOCKS + ":", StringComparison.Ordinal));
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(110)!;
+                var proposal = new ProposalReceipts(100);
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(first, 110, proposal));
+                var expected = TransactionValidatorService.ValidatorTxRateRefusal(first, 111);
+                Assert.NotNull(expected);
+                // The ordinary check has warmed the window. A proposal asks for the tip hash
+                // once, reading the block itself only when the stored hash has changed.
+                counted.Clear();
+                var before = VBTCValidatorRegistry.BlocksReadOnThisThread;
+                Assert.Equal(expected, TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, proposal));
+                Assert.Equal(expected, TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.Equal(1, BlockQueries());
+                Assert.Equal(0, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+
+                BlockchainData.GetBlocks().DeleteManySafe(x => x.Height == 110);
+                Chain(110, 110, "replacement", h => Validator(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, b, h));
+                Globals.LastBlock = BlockchainData.GetBlockByHeight(110)!;
+                counted.Clear();
+                Assert.Null(TransactionValidatorService.ValidatorTxRateRefusal(first, 111, proposal));
+                Assert.NotNull(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, proposal));
+                Assert.Equal(2, BlockQueries());
+                Assert.Equal(1, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+                counted.Clear();
+                Assert.NotNull(TransactionValidatorService.ValidatorTxRateRefusal(second, 111, new ProposalReceipts(100)));
+                Assert.Equal(1, BlockQueries());
+                Assert.Equal(1, VBTCValidatorRegistry.BlocksReadOnThisThread - before);
+            }
+            finally { (Globals.LastBlock, Globals.CsReportV3RulesHeight) = prior; }
+        }
+
 
         [Fact]
         public void ANewHeight_ReadsItsNewBlockOnly_AndARewrittenTailIsReadAgain()
@@ -151,6 +199,112 @@ namespace VerifiedXCore.Tests
                 (Globals.LastBlock, Globals.IsChainSynced) = (last, synced);
                 VBTCValidatorRegistry.InvalidateCache();
             }
+        }
+
+        /// <summary>
+        /// Blocks taken away while a scan goes through them, and the same ones put back: what the scan found without them is not kept for the
+        /// block whose hash was the same before and after.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AScanDuringWhichBlocksWereAway_LeavesNoSetKept_OnceTheSameOnesAreBack(bool atAHeight)
+        {
+            var (last, synced) = (Globals.LastBlock, Globals.IsChainSynced);
+            try
+            {
+                var (at5, at8) = (NewKey(), NewKey());
+                Chain(0, 10, "a", h => h is 5 or 8 ? Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, h == 5 ? at5 : at8, h) : null);
+                (Globals.IsChainSynced, Globals.LastBlock) = (true, BlockchainData.GetBlockByHeight(10)!);
+                VBTCValidatorRegistry.InvalidateCache();
+                VBTCValidatorRegistry.ResetWindowForTests();
+                List<string> Active() => (atAHeight ? VBTCValidatorRegistry.GetActiveValidatorsAt(10) : VBTCValidatorRegistry.GetActiveValidators()).Select(v => v.ValidatorAddress).ToList();
+
+                var away = BlockchainData.GetBlocks().Query().Where(b => b.Height >= 8).ToList();
+                VBTCValidatorRegistry.BlockReadForTests = h =>
+                {
+                    if (h == 10) BlockchainData.GetBlocks().DeleteMany(b => b.Height >= 8);
+                    if (h == 7) foreach (var block in away) BlockchainData.GetBlocks().InsertSafe(block);
+                };
+                Assert.Equal(new[] { at5.Address }, Active());                        // what was there while it looked
+                VBTCValidatorRegistry.BlockReadForTests = null;
+                Assert.Equal(new[] { at5.Address, at8.Address }, Active());
+
+                // The set of a whole chain is kept, as before.
+                var read = VBTCValidatorRegistry.BlocksReadOnThisThread;
+                Assert.Equal(new[] { at5.Address, at8.Address }, Active());
+                Assert.Equal(read, VBTCValidatorRegistry.BlocksReadOnThisThread);
+            }
+            finally
+            {
+                VBTCValidatorRegistry.BlockReadForTests = null;
+                (Globals.LastBlock, Globals.IsChainSynced) = (last, synced);
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>A node that misses a block has the set kept all the same: else each question read every block below the gap whole again.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ANodeThatMissesABlock_ReadsTheWindowOnceForItsTip(bool atAHeight)
+        {
+            var (last, synced) = (Globals.LastBlock, Globals.IsChainSynced);
+            try
+            {
+                var at5 = NewKey();
+                Chain(0, 10, "a", h => h == 5 ? Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, at5, h) : null);
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 7);
+                (Globals.IsChainSynced, Globals.LastBlock) = (true, BlockchainData.GetBlockByHeight(10)!);
+                VBTCValidatorRegistry.InvalidateCache();
+                VBTCValidatorRegistry.ResetWindowForTests();
+                List<string> Active() => (atAHeight ? VBTCValidatorRegistry.GetActiveValidatorsAt(10) : VBTCValidatorRegistry.GetActiveValidators()).Select(v => v.ValidatorAddress).ToList();
+
+                Assert.Equal(new[] { at5.Address }, Active());
+                var read = VBTCValidatorRegistry.BlocksReadOnThisThread;
+                Assert.Equal(new[] { at5.Address }, Active());
+                Assert.Equal(read, VBTCValidatorRegistry.BlocksReadOnThisThread);
+            }
+            finally
+            {
+                (Globals.LastBlock, Globals.IsChainSynced) = (last, synced);
+                VBTCValidatorRegistry.InvalidateCache();
+            }
+        }
+
+        /// <summary>
+        /// A validator's transaction read while this node was out of memory is read again. What was made of it then was kept for as long as its
+        /// block is in the window, so this node had other active validators than the rest.
+        /// </summary>
+        [Theory]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_REGISTER)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT)]
+        [InlineData(TransactionType.VBTC_V2_VALIDATOR_EXIT)]
+        public void AValidatorTransactionReadWithoutMemory_IsReadAgain(TransactionType type)
+        {
+            var (settings, failed) = (JsonConvert.DefaultSettings, 0);
+            try
+            {
+                var (first, second) = (NewKey(), NewKey());
+                Chain(0, 10, "a", h => h switch
+                {
+                    5 => Validator(TransactionType.VBTC_V2_VALIDATOR_REGISTER, first, h),
+                    8 => Validator(type, type == TransactionType.VBTC_V2_VALIDATOR_EXIT ? first : second, h),
+                    _ => null,
+                });
+                var reader = type == TransactionType.VBTC_V2_VALIDATOR_EXIT ? "ReadExit" : type == TransactionType.VBTC_V2_VALIDATOR_REGISTER ? "ProcessRegister" : "ProcessHeartbeat";
+                JsonConvert.DefaultSettings = () => failed == 0 && new System.Diagnostics.StackTrace().ToString().Contains("." + reader + "(")
+                    ? throw new OutOfMemoryException($"this node's own {++failed}") : settings?.Invoke() ?? new JsonSerializerSettings();
+                try { VBTCValidatorRegistry.GetActiveValidatorsAt(10); }
+                catch (OutOfMemoryException) { }                                      // the block being judged then is judged again
+                Assert.Equal(1, failed);
+
+                Chain(11, 11, "a", _ => null);
+                foreach (var height in new[] { 10, 11 })
+                    Assert.Equal(type == TransactionType.VBTC_V2_VALIDATOR_EXIT ? Array.Empty<string>() : new[] { first.Address, second.Address },
+                        VBTCValidatorRegistry.GetActiveValidatorsAt(height).Select(v => v.ValidatorAddress));
+            }
+            finally { JsonConvert.DefaultSettings = settings; }
         }
 
         /// <summary>

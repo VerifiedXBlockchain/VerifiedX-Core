@@ -495,41 +495,33 @@ namespace VerifiedXCore.Bitcoin
 
         public static async Task GenerateBTCTokenAddress()
         {
-            var publishedTokens = await TokenizedBitcoin.GetTokenPublishedNoAddressList();
-
-            if(!publishedTokens.Any())
+            var choices = new Dictionary<string, long>();
+            foreach (var page in TokenizedBitcoin.PublishedWithoutAddress().Chunk(VerifiedXCore.Data.WalletRecordPage.Size))
+            {
+                var table = new Table();
+                table.Title("[green]Please select a token to generate a deposit address.[/]").Centered();
+                table.AddColumn(new TableColumn(new Panel("#")));
+                table.AddColumn(new TableColumn(new Panel("Token Name")));
+                table.AddColumn(new TableColumn(new Panel("Token Desc."))).Centered();
+                table.AddColumn(new TableColumn(new Panel("VFX Address")));
+                table.AddColumn(new TableColumn(new Panel("SmartContractUID")));
+                foreach (var record in page)
+                {
+                    var number = (choices.Count + 1).ToString();
+                    choices.Add(number, record.Id);
+                    var description = VerifiedXCore.Models.TokenAccount.Cut(record.TokenDescription, 20);
+                    table.AddRow($"[yellow]{number}[/]", $"[green]{Markup.Escape(record.TokenName ?? "")}[/]",
+                        $"[green]{Markup.Escape(description ?? "")}[/]", $"[blue]{Markup.Escape(record.RBXAddress ?? "")}[/]",
+                        $"[purple]{Markup.Escape(record.SmartContractUID)}[/]");
+                }
+                table.Border(TableBorder.Rounded);
+                AnsiConsole.Write(table);
+            }
+            if (choices.Count == 0)
             {
                 await ReturnToMenu("No Tokens Found ready for generation.");
                 return;
-            } 
-            var btcAccountNumberList = new Dictionary<string, TokenizedBitcoin>();
-            int count = 1;
-            var table = new Table();
-
-            table.Title("[green]Please select a token to generate a deposit address.[/]").Centered();
-            table.AddColumn(new TableColumn(new Panel("#")));
-            table.AddColumn(new TableColumn(new Panel("Token Name")));
-            table.AddColumn(new TableColumn(new Panel("Token Desc."))).Centered();
-            table.AddColumn(new TableColumn(new Panel("VFX Address")));
-            table.AddColumn(new TableColumn(new Panel("SmartContractUID")));
-
-
-
-
-             publishedTokens.ToList().ForEach(x => {
-                btcAccountNumberList.Add(count.ToString(), x);
-                 var tokDesc = x.TokenDescription.Length > 21 ? x.TokenDescription.Substring(0, 20) : x.TokenDescription.Substring(0, x.TokenDescription.Length - 1);
-                table.AddRow($"[yellow]{count}[/]", 
-                    $"[green]{x.TokenName}[/]", 
-                    $"[green]{tokDesc}[/]", 
-                    $"[blue]{x.RBXAddress}[/]", 
-                    $"[purple]{x.SmartContractUID}[/]");
-                count++;
-            });
-
-            table.Border(TableBorder.Rounded);
-
-            AnsiConsole.Write(table);
+            }
 
             string? walletChoice = "";
             walletChoice = await ReadLineUtility.ReadLine();
@@ -538,7 +530,12 @@ namespace VerifiedXCore.Bitcoin
                 Console.WriteLine("Entry not recognized. Please try it again. Sorry for trouble!");
                 walletChoice = await ReadLineUtility.ReadLine();
             }
-            var wallet = btcAccountNumberList[walletChoice];
+            if (!choices.TryGetValue(walletChoice, out var id) ||
+                TokenizedBitcoin.GetDb().FindById(id) is not { IsPublished: true, DepositAddress: null } wallet)
+            {
+                await ReturnToMenu("The selected token is not available.");
+                return;
+            }
             Console.WriteLine("********************************************************************");
             Console.WriteLine("From Address address:");
             string fromAddress = wallet.RBXAddress;

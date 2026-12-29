@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/BaseSendFanOut.cs"] = 1,
             ["Bitcoin/Services/BurnExitConsensusService.cs"] = 2,
             ["Bitcoin/Services/FrostKeyBackupService.cs"] = 2,
+            ["Bitcoin/Services/ProposalReceipts.cs"] = 2, // Run and observe one receipt read. Provider and memory cache only, no node store.
             ["Bitcoin/Services/S3CAutoBridgeService.cs"] = 1,
             ["Bitcoin/Services/SecurityFigures.cs"] = 1,
             ["Bitcoin/Services/TokenizationService.cs"] = 1,
@@ -40,7 +41,6 @@ namespace VerifiedXCore.Tests
             ["DST/DSTClient.cs"] = 8,
             ["DST/DSTMultiClient.cs"] = 5,
             ["DST/DSTServer.cs"] = 1,
-            ["DST/MessageService.cs"] = 1,
             ["Data/AccountData.cs"] = 2,
             ["Models/ConnectionHistory.cs"] = 1,
             ["Models/NodeInfo.cs"] = 1,

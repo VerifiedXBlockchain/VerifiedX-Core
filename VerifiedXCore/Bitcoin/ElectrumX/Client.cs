@@ -3,6 +3,7 @@ using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.ElectrumX.Request;
 using VerifiedXCore.Bitcoin.ElectrumX.Response;
 using VerifiedXCore.Bitcoin.ElectrumX.Results;
+using System.Diagnostics;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -55,6 +56,21 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
         /// <summary>The bytes the server sent for the last command, those of an answer that was given up included.</summary>
         public int LastAnswerBytes { get; private set; }
+
+        /// <summary>The bytes of all answers that were of use, for who asks several things.</summary>
+        public int UsefulBytes { get; private set; }
+
+        /// <summary>
+        /// Set, before the first command, by who asks several things that have to come from one machine: a server's name can stand for several, and each new
+        /// connection can reach another. All commands then go over one connection. Once that is closed (one got no answer, or the client was disposed) the
+        /// rest get none either.
+        /// </summary>
+        public bool OneConnection { get; set; }
+        /// <summary>With <see cref="OneConnection"/>: how long it took to connect and get the first answer, which is what a command by itself takes.</summary>
+        public long? FirstAnswerMs { get; private set; }
+        private Stopwatch? _begun;
+        /// <summary>What came after the end of the last answer.</summary>
+        private byte[] _ahead = Array.Empty<byte>();
 
         /// <summary>Why the last command did not succeed, for logs.</summary>
         public string? LastFailure { get; private set; }
@@ -138,14 +154,21 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         private static string? Fingerprint(X509Certificate? certificate) =>
             certificate == null ? null : Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
 
-        /// <summary>One request, one answer, then the connection is closed. Empty string on any failure (LastFailure says why).</summary>
+        /// <summary>One request, one answer, then the connection is closed (but see <see cref="OneConnection"/>). Empty string on any failure (LastFailure says why).</summary>
         private async Task<string> Exchange(byte[] requestData)
         {
+            var keep = false;
             try
             {
+                if (OneConnection && _begun != null && !IsConnected)
+                    throw new IOException("the connection is closed");
+                _begun ??= Stopwatch.StartNew();
                 await Connect();
                 using var cts = new CancellationTokenSource(RequestTimeout);
-                return await Observe(ReadAnswer(requestData, cts.Token)).WaitAsync(RequestTimeout);
+                var answer = await Observe(ReadAnswer(requestData, cts.Token)).WaitAsync(RequestTimeout);
+                if (OneConnection) FirstAnswerMs ??= _begun.ElapsedMilliseconds;
+                keep = OneConnection;
+                return answer;
             }
             catch (Exception ex)
             {
@@ -154,13 +177,14 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
             finally
             {
-                Disconnect();
+                if (!keep) Disconnect();
             }
         }
 
         /// <summary>
         /// An answer is one line: the protocol ends each with a line feed and has none inside. So each piece is looked at once
         /// for the end, and the text is made once, when it is whole: the work grows with the answer's length and no faster.
+        /// On a connection that is kept, a server that was asked for its last block also tells of later ones: those lines name a method and are passed over.
         /// </summary>
         private async Task<string> ReadAnswer(byte[] requestData, CancellationToken token)
         {
@@ -172,18 +196,30 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
 
             while (true)
             {
-                int read = await stream.ReadAsync(buffer, 0, buffer.Length, token);
+                var (piece, read) = (_ahead, _ahead.Length);
+                _ahead = Array.Empty<byte>();
                 if (read == 0)
-                    throw new IOException("connection closed before a complete answer");
+                {
+                    (piece, read) = (buffer, await stream.ReadAsync(buffer, 0, buffer.Length, token));
+                    if (read == 0)
+                        throw new IOException("connection closed before a complete answer");
 
-                LastAnswerBytes += read;
-                if (LastAnswerBytes > MaxResponseSize)
-                    throw new IOException("answer exceeded the size limit");
+                    LastAnswerBytes += read;
+                    if (LastAnswerBytes > MaxResponseSize)
+                        throw new IOException("answer exceeded the size limit");
+                }
 
-                var end = Array.IndexOf(buffer, (byte)'\n', 0, read);
-                answer.Write(buffer, 0, end < 0 ? read : end);
-                if (end >= 0)
-                    return Encoding.UTF8.GetString(answer.GetBuffer(), 0, (int)answer.Length);
+                var end = Array.IndexOf(piece, (byte)'\n', 0, read);
+                answer.Write(piece, 0, end < 0 ? read : end);
+                if (end < 0)
+                    continue;
+                var line = Encoding.UTF8.GetString(answer.GetBuffer(), 0, (int)answer.Length);
+                if (!OneConnection)
+                    return line;
+                _ahead = piece[(end + 1)..read];
+                if (!line.Contains("\"method\"", StringComparison.Ordinal)) // (inside a text those quotes would be escaped)
+                    return line;
+                answer.SetLength(0);
             }
         }
 
@@ -241,6 +277,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             }
 
             LastCallSucceeded = true;
+            UsefulBytes += LastAnswerBytes;
             return response;
         }
 
@@ -250,6 +287,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
             if (result == null && LastCallSucceeded)
             {
                 LastCallSucceeded = false;
+                UsefulBytes -= LastAnswerBytes;
                 LastFailure = "answer carried no result";
             }
             return result;
