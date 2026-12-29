@@ -51,9 +51,24 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, long> LifeSeen = new(StringComparer.Ordinal);
         /// <summary>
         /// The tip at which a validator's registration or heartbeat was last in this node's mempool: it came from the validator through
-        /// other nodes, not in a block. Noted as it comes in, as most are mined before the next look at what waits.
+        /// other nodes, not in a block. Noted as it comes in, as most are mined before the next look at what waits. Kept over a restart
+        /// (<see cref="ArrivedLife"/>): the next one comes <see cref="VBTCValidatorHeartbeatService.HEARTBEAT_TX_INTERVAL"/> blocks later. The votes
+        /// heard are not, as a node names nobody before it heard those for enough checkpoints itself (<see cref="TryJudge"/>).
         /// </summary>
         private static readonly ConcurrentDictionary<string, long> LifeArrived = new(StringComparer.Ordinal);
+        /// <summary>The validators whose <see cref="LifeArrived"/> changed since it was last written.</summary>
+        private static readonly ConcurrentDictionary<string, bool> LifeToWrite = new(StringComparer.Ordinal);
+        private static bool _lifeRead;
+
+        /// <summary>What <see cref="LifeArrived"/> has of a validator, on disk: the tip here when its last registration or heartbeat came in.</summary>
+        public sealed class ArrivedLife
+        {
+            /// <summary>The validator's address.</summary>
+            [LiteDB.BsonId] public string Id { get; set; } = "";
+            public long At { get; set; }
+        }
+        public const string LifeCollection = "rsrv_life_arrived";
+        private static LiteDB.ILiteCollection<ArrivedLife>? LifeRows() => DbContext.DB_Config?.GetCollection<ArrivedLife>(LifeCollection);
         /// <summary>The seats any transaction of which waited in this node's mempool, and at which tip: life for the keys they hold only.</summary>
         private static readonly ConcurrentDictionary<string, long> SentSeen = new(StringComparer.Ordinal);
         /// <summary>The checkpoints voted for while this node was behind.</summary>
@@ -129,7 +144,44 @@ namespace VerifiedXCore.Services
             if (tx.TransactionType is not (TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER) || string.IsNullOrEmpty(tx.FromAddress)) return;
             var tip = Globals.LastBlock?.Height ?? 0;
             if (tip + SeatRollCall.LongestWindowBlocks < Globals.SeatRollCallHeight) return;
-            LifeArrived[tx.FromAddress] = tip;
+            Arrived(tx.FromAddress, tip);
+        }
+
+        private static void Arrived(string address, long tip)
+        {
+            LifeArrived[address] = tip;
+            LifeToWrite[address] = true;
+        }
+
+        /// <summary>What <see cref="LifeArrived"/> has from below this height counts for nothing any more.</summary>
+        private static long ForgottenBelow(long tip) => tip - Math.Max(SilentForKeysBlocks, HeartbeatOverdueBlocks);
+
+        /// <summary>
+        /// Reads once what came in before this node started, and writes what came in since the last look: in the loop, so that no transaction
+        /// waits for the disk. A row above the tip is of blocks this node no longer has. What fails is tried again at the next look.
+        /// </summary>
+        private static void KeepLife(long tip)
+        {
+            if (tip <= 0) return;                                                                 // the tip is not read yet
+            var writing = new List<string>();
+            try
+            {
+                if (LifeRows() is not { } rows) return;
+                if (!_lifeRead)
+                {
+                    foreach (var row in rows.FindAll().ToList())
+                        if (row.At > tip || row.At < ForgottenBelow(tip)) rows.Delete(row.Id);
+                        else LifeArrived.AddOrUpdate(row.Id, row.At, (_, at) => Math.Max(at, row.At));
+                    _lifeRead = true;
+                }
+                writing.AddRange(LifeToWrite.Keys.Where(address => LifeToWrite.TryRemove(address, out _)));
+                if (writing.Count > 0) rows.Upsert(writing.Where(LifeArrived.ContainsKey).Select(address => new ArrivedLife { Id = address, At = LifeArrived[address] }).ToList());
+            }
+            catch (Exception ex)
+            {
+                foreach (var address in writing) LifeToWrite[address] = true;
+                ErrorLogUtility.LogError($"[RollCall] when heartbeats came in is not kept: {ex.Message}", "SeatRollCallService.KeepLife");
+            }
         }
 
         /// <summary>
@@ -157,12 +209,17 @@ namespace VerifiedXCore.Services
             if (tip != _mempoolReadAt && ChangePointListenedFor(tip + 1) is long changePoint)
             {
                 _mempoolReadAt = tip;
-                foreach (var address in WaitingLife()) if (!string.IsNullOrEmpty(address)) LifeSeen[address] = LifeArrived[address] = tip;
+                foreach (var address in WaitingLife().Where(a => !string.IsNullOrEmpty(a)))
+                {
+                    LifeSeen[address] = tip;
+                    Arrived(address, tip);
+                }
                 // A validator sends no heartbeat while another transaction of its own waits: blocks that leave that one out keep the heartbeat back.
                 // Also of a seat heard voting now: its vote may be too old by the time this node speaks, and the transaction gone.
                 if (changePoint >= Globals.KeyHoldersBySeatHeight && ValidatorSeats.SetInForceAt(changePoint) is { } set)
                     foreach (var seat in set.Members) if (HasOneWaiting(seat)) SentSeen[seat] = tip;
             }
+            KeepLife(tip);
             var epoch = FinalityVote.EpochOf(tip);
             if (epoch == _prunedAtEpoch) return;
             _prunedAtEpoch = epoch;
@@ -172,7 +229,7 @@ namespace VerifiedXCore.Services
             foreach (var key in Offered.Keys.Where(k => k.Target < epoch - Finality.RegularVoteTargets - 3).ToList()) Offered.TryRemove(key, out _);
             foreach (var seen in new[] { VoteSeen, LifeSeen, SentSeen })
                 foreach (var old in seen.Where(l => l.Value < tip - SilentForKeysBlocks).ToList()) seen.TryRemove(old);
-            foreach (var old in LifeArrived.Where(l => l.Value < tip - Math.Max(SilentForKeysBlocks, HeartbeatOverdueBlocks)).ToList()) LifeArrived.TryRemove(old);
+            foreach (var old in LifeArrived.Where(l => l.Value < ForgottenBelow(tip)).ToList()) LifeArrived.TryRemove(old);
         }
 
         /// <summary>Whether <paramref name="seen"/> has something of <paramref name="seat"/> from the block at <paramref name="height"/> or a later one.</summary>
@@ -588,6 +645,8 @@ namespace VerifiedXCore.Services
             VoteSeen.Clear();
             LifeSeen.Clear();
             LifeArrived.Clear();
+            LifeToWrite.Clear();
+            _lifeRead = false;
             SentSeen.Clear();
             Missed.Clear();
             PassedOn.Clear();

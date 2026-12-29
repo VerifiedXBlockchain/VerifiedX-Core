@@ -157,6 +157,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The node restarts after the last heartbeat of a seat without a vote came in, and hears the votes again since. The seat still counts as heard, so the node names the four that are
+        /// gone. After a restart on blocks from before the heartbeat it does not.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AHeartbeatThatCameIn_CountsAfterARestart(bool onThoseBlocks)
+        {
+            await Network(10, Start);
+            Globals.FinalityLeastVotesHeight = 1_800;
+            BackWithoutAVote(_seats[5]);
+            var voting = _seats.Take(5).ToList();
+            await RunTerm(voting, new List<Seat> { _seats[5] }, Voting.Stopped, 61, 1_110);
+            var rows = DbContext.DB_Config!.GetCollection<SeatRollCallService.ArrivedLife>(SeatRollCallService.LifeCollection);
+            Assert.InRange(rows.FindById(_seats[5].Address).At, 1_040, 1_060);
+            if (!onThoseBlocks) rows.Upsert(new SeatRollCallService.ArrivedLife { Id = _seats[5].Address, At = 5_000 });
+            SeatRollCallService.ResetForTests();
+            await RunTerm(voting, new List<Seat>(), Voting.Stopped, 61, 1_201);
+            Globals.SeatSuspendBlocks = 1_000;
+            await RunTerm(voting, new List<Seat>(), Voting.Stopped, 61, 1_640);
+            Globals.ValidatorAddress = _seats[0].Address;
+            var row = SeatRows.FindById(_seats[0].Address);                                        // as if it had said nothing yet
+            (row.RollCallFor, row.RollCallSilent, row.RollCallNotVoting) = (null, null, null);
+            SeatRows.Update(row);
+            var gone = onThoseBlocks ? _seats.Skip(6).Select(s => s.Address).ToHashSet() : new HashSet<string>();
+            Assert.Equal(gone, Said(SeatRollCallService.StatementFor(1_640)?.Silent));
+        }
+
+        /// <summary>
         /// Seats leave after others were suspended. Eleven seats: three dishonest, two honest voters, one that has no vote yet, five gone. An honest
         /// voter's request to leave is served at the change point that suspends the five. Three votes would be two thirds of the four voters
         /// left; the dishonest three decide nothing alone, and with the fourth finality goes on.
