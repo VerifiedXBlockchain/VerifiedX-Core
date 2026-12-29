@@ -62,6 +62,10 @@ namespace VerifiedXCore.Services
         internal static IEnumerable<string> SourceCollectionNames => Specs.Select(s => s.SourceColl);
 
         private const string CheckpointCommitmentTag = "fncommit";
+        private const string VaultRecordsTag = "vbtcv2c";
+
+        /// <summary>The open store whose vault records were all found in their small form since it was opened and last restored into. Every write keeps it.</summary>
+        private static LiteDatabase? _smallVaultRecords;
 
         /// <summary>
         /// The collections a finality checkpoint's state commitment covers (CheckpointCommitment): only those whose every
@@ -115,7 +119,7 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "bridgeexits", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeBtcExitState.CollectionName, DiffTracked = true, KeyField = "_id", TombstoneTag = StateTombstone.COLL_BRIDGE_EXITS },
             new SnapColl { Tag = "bridgeburns", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeConsumedBurn.CollectionName, DiffTracked = true },
             new SnapColl { Tag = "bridgerefunds", SourceDb = () => DbContext.DB_VBTCWithdrawalRequests, SourceColl = VBTCBridgeRefundState.CollectionName, DiffTracked = true },
-            new SnapColl { Tag = "vbtcv2c", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
+            new SnapColl { Tag = VaultRecordsTag, SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CONTRACTS },
             new SnapColl { Tag = "vbtcv2x", SourceDb = () => DbContext.DB_vBTC, SourceColl = DbContext.RSRV_VBTC_V2_CANCELLATIONS },
             // Bitcoin facts in consensus. These grow with the number of vaults and deposits, so they are copied by
             // stamp, not whole. Their rows are never deleted (a status changes instead), so no tombstones are needed.
@@ -794,6 +798,14 @@ namespace VerifiedXCore.Services
             var sourceDb = spec.SourceDb();
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
 
+            // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
+            if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
+            {
+                _smallVaultRecords = null; // the next one looks again when there was anything to do
+                try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
+            }
+
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
 
@@ -933,16 +945,12 @@ namespace VerifiedXCore.Services
 
                 var snap = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
                 var live = sourceDb.GetCollection(spec.SourceColl);
-                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
-                // The wallet's own records of vaults can be written by its background work after the wipe: one made meanwhile gives way,
-                // whether it has the number of one that is put back or is for the same vault.
-                var putBack = spec.SourceColl == DbContext.RSRV_VBTC_V2_CONTRACTS ? new HashSet<BsonValue>() : null;
-                void Write(List<BsonDocument> rows)
+                if (spec.Tag == VaultRecordsTag)
                 {
-                    if (putBack == null) { live.Insert(rows); return; }
-                    live.Upsert(rows);
-                    putBack.UnionWith(rows.Select(r => r["_id"]));
+                    PutVaultRecordsBack(snap, live);
+                    continue;
                 }
+                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
 
                 var batch = new List<BsonDocument>(2000);
                 foreach (var doc in snap.FindAll())
@@ -952,15 +960,33 @@ namespace VerifiedXCore.Services
                     batch.Add(doc);
                     if (batch.Count >= 2000)
                     {
-                        Write(batch);
+                        live.Insert(batch);
                         batch.Clear();
                     }
                 }
                 if (batch.Count > 0)
-                    Write(batch);
-                if (putBack != null) VBTCContractV2.DropMadeBeside(putBack);
+                    live.Insert(batch);
             }
             return true;
+        }
+
+        /// <summary>
+        /// The wallet's own records of vaults, one at a time: a slot an earlier build filled holds them whole. Each is brought to the form a
+        /// record keeps, as at the start, and one under an id too long for any contract on the chain is not put back. The wallet's background
+        /// work can write records after the wipe: one made meanwhile gives way, whether it has the number of one that is put back or is for the
+        /// same vault.
+        /// </summary>
+        private static void PutVaultRecordsBack(ILiteCollection<BsonDocument> snap, ILiteCollection<BsonDocument> live)
+        {
+            _smallVaultRecords = null;
+            var putBack = new HashSet<BsonValue>();
+            foreach (var record in snap.FindAll())
+            {
+                if (!VBTCContractV2.CutStored(record)) continue;
+                live.Upsert(record);
+                putBack.Add(record["_id"]);
+            }
+            VBTCContractV2.DropMadeBeside(putBack);
         }
 
         /// <summary>A slot's reserve rows' statuses changed since each was copied in, by row id.</summary>

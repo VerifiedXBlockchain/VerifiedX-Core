@@ -1892,6 +1892,10 @@ namespace VerifiedXCore.Services
             {
                 if (VBTCContractV2.GetDb()?.Count() > 0)
                 {
+                    // Taken before the accounts and the pending sends below: a record made after they are read is not judged by them.
+                    var vaultRecords = VBTCContractV2.RecordIds();
+                    // Pending recipients can keep a record which the owner and ledger backfill will never visit.
+                    VBTCContractV2.KeepAllBounded();
                     var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
                     var rAccounts = ReserveAccount.GetReserveAccounts();
                     if (rAccounts != null)
@@ -1930,10 +1934,10 @@ namespace VerifiedXCore.Services
                     }
                     catch { }
 
-                    foreach (var vaultUid in VBTCContractV2.ContractUids())
+                    foreach (var (recordId, vaultUid, _) in vaultRecords)
                     {
-                        var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(vaultUid);
-                        if (scStateTreiRec == null) continue;
+                        var scStateTreiRec = vaultUid == null ? null : SmartContractStateTrei.GetSmartContractState(vaultUid);
+                        if (scStateTreiRec == null) continue; // it can be a vault made here whose creation is not mined yet
 
                         var ownerLocal = scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress);
                         var nextOwnerLocal = scStateTreiRec.NextOwner != null && localAddrs.Contains(scStateTreiRec.NextOwner);
@@ -1948,16 +1952,11 @@ namespace VerifiedXCore.Services
                         if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(vaultUid))
                         {
                             SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
-                            VBTCContractV2.DeleteContract(vaultUid);
+                            VBTCContractV2.DeleteRecord(recordId, vaultUid);
                             continue;
                         }
                         // One an address here owns: a record an earlier build left with the owner before a sale or a recovery.
-                        if (ownerLocal) VBTCContractV2.FollowChainOwner(vaultUid);
-                        if (VBTCContractV2.GetContract(vaultUid) is { } record && !VBTCContractV2.IsBounded(record))
-                        {
-                            // Pending recipients can keep a record which the owner and ledger backfill will never visit.
-                            VBTCContractV2.KeepBounded(record, scStateTreiRec.OwnerAddress);
-                        }
+                        if (ownerLocal) VBTCContractV2.FollowChainOwner(vaultUid, recordId);
                         // Balance holders and pending recipients keep their rows.
                         // (No owner re-sync for a vault owned elsewhere: consumers OR the state trei for ownership.)
                     }

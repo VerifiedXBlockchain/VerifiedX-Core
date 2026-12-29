@@ -1025,13 +1025,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!allAddresses.Any()) return;
 
                 var owners = allAddresses.ToHashSet(StringComparer.Ordinal);
-                var records = VBTCContractV2.GetDb();
-                foreach (var id in VerifiedXCore.Data.WalletRecordPage.ScanIds(records))
-                {
-                    var record = records.FindById(id);
-                    if (record != null && owners.Contains(record.OwnerAddress))
-                        await scan(record);
-                }
+                foreach (var record in VBTCContractV2.GetContractsOf(owners))
+                    await scan(record);
             }
             catch (Exception ex)
             {
@@ -4891,7 +4886,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             {
                                 asItWas = false;
                                 BeforeRecordWriteForTests?.Invoke(scState.SmartContractUID);
-                                if (VBTCContractV2.KeepBounded(unbounded, scState.OwnerAddress))
+                                if (VBTCContractV2.KeepBounded(unbounded.Id))
                                     SCLogUtility.Log($"VBTC-TRACE [6-Backfill]: BOUNDED (proof dropped, each name once) — SCUID: {scState.SmartContractUID}", "VBTCService.BackfillLocalVBTCContracts()");
                             }
                             // A record filled from another contract (a wallet copy whose code gave this vault's id) is filled again

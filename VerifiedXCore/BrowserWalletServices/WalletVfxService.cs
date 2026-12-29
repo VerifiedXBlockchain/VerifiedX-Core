@@ -74,7 +74,7 @@ namespace VerifiedXCore.BrowserWalletServices
                     isToken = main?.IsToken ?? false,
                     nonce = sc.Nonce
                 };
-            });
+            }).ToList(); // read while the request is counted (ContractRequestReads), not while its answer is written
         }
 
         public static async Task<(bool success, string message)> SendVFX(string from, string to, decimal amount)
