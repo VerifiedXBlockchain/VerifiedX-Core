@@ -1014,6 +1014,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The row that had room at entry finishes its match even if its own keys spend the last unit.
             if (triedInFull) ChargeVaultKeys(row.SmartContractUID, vfxHeight, db);
             if (ClaimRememberedPayment(row, vfxHeight, db, ref figure, evenIfSpent: triedInFull)) return true; // paid already, by a transaction the chain had not seen a request for
+            // Both the block's start and a later report can settle a payment already made.
+            // Leave an expired held request to close without fixing new coins. The periodic
+            // retry still gives every waiting row its last try.
+            if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0
+                && PastItsWindow(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
+                return false;
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
             if (CannotSignRead(row.SmartContractUID, db) is { } cannotSign) // once per pass

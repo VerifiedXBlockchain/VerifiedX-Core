@@ -42,8 +42,10 @@ namespace VerifiedXCore.Tests
             finally { RestoreBudgetHeights(prior); }
         }
 
-        [Fact]
-        public async Task AnExpiredHeldRequestWaitsForTheNextClose_WhenTheClosingAllowanceIsSpent()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnExpiredHeldRequestWaitsForTheNextClose_WhenTheClosingAllowanceIsSpent(bool withReport)
         {
             var prior = BudgetHeights();
             var used = (BtcWithdrawals.PinBudgetStartsUsedForTests, BtcWithdrawals.ClosesStartUsedForTests);
@@ -59,10 +61,12 @@ namespace VerifiedXCore.Tests
                 var row = Row(mine, vault.Uid);
                 Assert.NotNull(BtcWithdrawals.HeldSince(row));
                 var height = row.RequestVfxHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS + 1;
-                while (height % BtcAttestRules.TakeRetryBlocks == 0) height++;
-                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                while (height % BtcAttestRules.TakeRetryBlocks < 2) height++;
                 BtcWithdrawals.ClosesStartUsedForTests = BtcWithdrawals.CloseAllowance;
-                await Apply(height);
+                if (withReport) await Apply(height - 1);
+                BtcWithdrawals.PinBudgetStartsUsedForTests = null;
+                if (withReport) await MineAndReport(Pay(vault.Script, 12_000));
+                else await Apply(height);
                 Assert.Equal(VaultWithdrawalState.Waiting, Row(mine, vault.Uid).State);
                 Assert.Empty(Row(mine, vault.Uid).Pins);
                 BtcWithdrawals.ClosesStartUsedForTests = null;

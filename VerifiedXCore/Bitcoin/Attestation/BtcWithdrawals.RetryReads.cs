@@ -945,8 +945,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (done.Contains(held.Ref)) continue;
                     EnterIfUnmarked(held, vfxHeight, db);
-                    // An expiry left for a later close must not be fixed on coins in the meantime.
-                    if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight && !held.IsBridgeExit && PastItsWindow(held, vfxHeight)) continue;
                     if (start != null && start.StartWork >= StartShareNow) continue;
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
