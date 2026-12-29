@@ -544,6 +544,33 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AFailedSnapshotMarkStopsTheFastRollback()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, Tip + 1)));
+            StateSnapshotService.InvalidateAbove(-1);
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(Tip));
+            var attempts = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (name == DbContext.RSRV_SNAPSHOT_MANIFEST && method == "Upsert")
+                {
+                    attempts++;
+                    throw new System.IO.IOException("The slot could not be marked.");
+                }
+            });
+
+            var ok = await BlockRollbackUtility.RollbackBlocksFast(1);
+            Assert.True(attempts > 0);
+            Assert.False(ok);
+            Assert.True(StateTreiStatusService.GetStatus()!.IncompleteApply);
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+        }
+
+        [Fact]
         public async Task APaymentRollbackPreservesTheProbationTimestamp()
         {
             await StartTheChain();

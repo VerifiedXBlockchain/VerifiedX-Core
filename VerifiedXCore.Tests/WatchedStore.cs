@@ -17,11 +17,12 @@ namespace VerifiedXCore.Tests
 
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called)
         {
+            var mapper = open.Mapper;
             using (VerifiedXCore.Data.DbBackgroundWork.BeginClose()) open.Dispose();
             var engine = Create<ILiteEngine, WatchedStore>();
             ((WatchedStore)(object)engine)._inner = new LiteEngine(GetPathUtility.GetDatabasePath() + file);
             ((WatchedStore)(object)engine)._called = called;
-            return new LiteDatabase(engine);
+            return new LiteDatabase(engine, mapper);
         }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)

@@ -31,25 +31,27 @@ namespace VerifiedXCore.Models
             return DbContext.DB_Snapshot?.GetCollection<StateTombstone>(DbContext.RSRV_STATE_TOMBSTONES);
         }
 
-        /// <summary>Writes a tombstone at the current stamp height. Failure is logged, not thrown —
-        /// a missed tombstone degrades the snapshot (caught by restore validation), it must not
-        /// break block processing.</summary>
+        /// <summary>Restore validation cannot tell that a deletion was missed. If its record
+        /// cannot be saved, every slot needs a full copy. Block processing can continue.</summary>
         public static void Record(string sourceColl, string key)
         {
             try
             {
                 var col = GetTombstones();
                 if (col == null) return;
-                col.InsertSafe(new StateTombstone
+                var id = col.InsertSafe(new StateTombstone
                 {
                     SourceColl = sourceColl,
                     Key = key,
                     Height = StateWriteContext.WriteHeight
                 });
+                if (id == null || id.IsNull) throw new System.IO.IOException("The deletion record was not saved.");
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError($"Failed to record tombstone {sourceColl}/{key}: {ex.Message}", "StateTombstone.Record");
+                try { Services.StateSnapshotService.InvalidateAbove(-1); }
+                catch (Exception invalidateEx) { ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "StateTombstone.Record"); }
             }
         }
     }

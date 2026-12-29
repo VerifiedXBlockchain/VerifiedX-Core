@@ -77,6 +77,29 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorBondHeight = 46;
         }
 
+        [Fact]
+        public async Task ADeletionThatCannotBeRecordedLeavesNoUsableSlot()
+        {
+            for (long h = 1; h <= 60; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(60);
+            foreach (var height in new[] { 40, 50, 60 })
+                await StateSnapshotService.UpdateCycleAsync(height, $"hash-{height}");
+            Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Valid, slot.Status));
+            var writes = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (name == DbContext.RSRV_STATE_TOMBSTONES && method == "Insert" && ++writes == 1)
+                    throw new IOException("The deletion could not be saved.");
+            });
+
+            using (StateWriteContext.WritingAt(61))
+                StateTombstone.Record(StateTombstone.COLL_SCSTATE, "removed");
+            Assert.Equal(1, writes);
+            Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Invalid, slot.Status));
+            Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(61));
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
         [Theory]
         [InlineData(false, true, false)]
         [InlineData(false, false, true)]
