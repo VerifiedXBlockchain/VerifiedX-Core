@@ -387,13 +387,19 @@ namespace VerifiedXCore.Utilities
                 foreach (var q in active) if (taken.Add(q[turn])) result.Add(q[turn]);
                 active = active.Where(q => q.Count > turn + 1).ToList();
             }
+            return WithMovesInOrder(result, height);
+        }
+
+        /// <summary>The rows, an owner's moves of one vault among them by their dates while nonces are not checked.</summary>
+        internal static List<Transaction> WithMovesInOrder(List<Transaction> rows, long height)
+        {
             // Before nonce ordering, a rewind can return an older move after its
             // replacement arrived. The last signed set must still be the last mined
             // (SignedRequestCarry.ResubmitMoveAsync). Only exchange that owner's
             // moves for the same vault, leaving all other turns where they were.
-            if (result.Count > 1 && height - 1 <= Globals.TXHeightRule4)
+            if (rows.Count > 1 && height - 1 <= Globals.TXHeightRule4)
             {
-                var moves = result.Select((tx, slot) => (tx, slot))
+                var moves = rows.Select((tx, slot) => (tx, slot))
                     .Where(row => row.tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)
                     .GroupBy(row => (row.tx.FromAddress, Data.CandidateFacts.Of(row.tx).Dispatched.ContractUID));
                 foreach (var group in moves)
@@ -401,10 +407,10 @@ namespace VerifiedXCore.Utilities
                     if (group.Count() < 2) continue;
                     var ordered = group.OrderBy(row => row.tx.Timestamp).ThenBy(row => row.tx.Nonce).Select(row => row.tx).ToArray();
                     var i = 0;
-                    foreach (var row in group) result[row.slot] = ordered[i++];
+                    foreach (var row in group) rows[row.slot] = ordered[i++];
                 }
             }
-            return result;
+            return rows;
         }
 
         /// <summary>The size preview assumes every candidate passes its checks.</summary>

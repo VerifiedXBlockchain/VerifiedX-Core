@@ -411,6 +411,48 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Eight senders' token transfer at the smallest fee, then a mint of each at fifty times it, beside others' earlier
+        /// transfers of that token, more mints at five times the smallest fee than the part holds and a full payments lane. The
+        /// lane is taken a contract at a time, so a mint can stand before its sender's transfer there: none goes in without it.
+        /// </summary>
+        [Fact]
+        public async Task ASendersMint_DoesNotGoInBeforeItsEarlierTransfer_OfAnotherContract()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var token = TokenUid(77);
+                Token(token);
+                await PeersTopUp(new HashSet<string>(), 5, 1_100, "reserve");
+                for (var i = 0; i < 20; i++) Assert.True(await PeerTakes(Transfer(Holder(token), token, AKey().Address, Now - 100 + i)));
+                for (long bytes = 0; bytes < 300 * 1024;)
+                {
+                    var t = AMintAt(5M, Now - 60);
+                    Assert.True(await PeerTakes(t));
+                    bytes += PooledBytes(t);
+                }
+                var pairs = new List<(Transaction Transfer, Transaction Mint)>();
+                for (var i = 0; i < 8; i++)
+                {
+                    var (sender, uid) = (Holder(token), NewContractUid());
+                    var transfer = Transfer(sender, token, AKey().Address, Now - 30);
+                    var mint = SignAtFee(new Transaction { FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Nonce = 1, TransactionType = TransactionType.NFT_MINT,
+                        Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, sender.Address, null, name: "Plain"), MD5List = "NA" } }) }, sender, 50M, Now - 29);
+                    Assert.True(await PeerTakes(transfer));
+                    Assert.True(await PeerTakes(mint));
+                    pairs.Add((transfer, mint));
+                }
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(pairs, p => Assert.True(chosen.Contains(p.Transfer.Hash) || !chosen.Contains(p.Mint.Hash)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// A block crafted with the crowd, a full payments lane and twenty mints waiting holds the mints, keeps within its room,
         /// and a peer takes and applies it.
         /// </summary>

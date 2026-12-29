@@ -1019,9 +1019,10 @@ namespace VerifiedXCore.Data
         internal static string? SenderOf(Transaction t) =>
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
 
-        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's order
-        /// from the cut, even across kinds of work. Ordinary calls alone give no additional places
-        /// to readers before the end of the lane.</summary>
+        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's rows in
+        /// the order of their nonces, even across kinds of work: the cut takes a contract at a time,
+        /// and can have a sender's later row before its earlier one. Ordinary calls alone give no
+        /// additional places to readers before the end of the lane.</summary>
         internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
         {
             var withdrawals = new List<Transaction>();
@@ -1040,6 +1041,9 @@ namespace VerifiedXCore.Data
                 else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
                 else others.Add((tx, tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || facts.MayReadVaultLedger));
             }
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            foreach (var (sender, rows) in senders.Where(s => s.Value.Count > 1).ToList())
+                senders[sender] = new Queue<Transaction>(MempoolSizeUtility.WithMovesInOrder(rows.OrderBy(t => t.Nonce).ToList(), height));
             var priced = BestPaidReadsFirst(readers);
             var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
             var waiting = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
