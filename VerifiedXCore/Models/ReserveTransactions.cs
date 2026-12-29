@@ -260,10 +260,14 @@ namespace VerifiedXCore.Models
         /// repeatedly during the unlock window. Rows are written at block-apply on every node,
         /// so this is deterministic. excludeHash skips the TX being validated (replay safety).
         /// </summary>
-        public static decimal GetPendingVBTCTransferTotal(string fromAddress, string scUID, string? excludeHash = null)
+        public static decimal GetPendingVBTCTransferTotal(string fromAddress, string scUID, string? excludeHash = null) =>
+            TotalOf(PendingVBTCTransfers(fromAddress), scUID, excludeHash);
+
+        /// <summary>What the transfers of one contract among <paramref name="transfers"/> (<see cref="PendingVBTCTransfers"/>) add up to.</summary>
+        internal static decimal TotalOf(IEnumerable<(string Hash, string? Uid, decimal Amount)> transfers, string scUID, string? excludeHash = null)
         {
             decimal total = 0M;
-            foreach (var (hash, uid, amount) in PendingVBTCTransfers(fromAddress))
+            foreach (var (hash, uid, amount) in transfers)
             {
                 if (excludeHash != null && hash == excludeHash) continue;
                 if (uid != scUID) continue;

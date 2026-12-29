@@ -302,7 +302,7 @@ namespace VerifiedXCore.Data
             }
             if (_height < Globals.VaultMinimumPositionHeight || !Watched(uid)) return null;
             if (!owner && holder.StartsWith("xRBX"))
-                balance -= TransfersOnTheirWay(holder).Where(x => x.Uid == uid).Sum(x => x.Amount);
+                balance -= ReserveTransactions.TotalOf(TransfersOnTheirWay(holder), uid);
             return BtcVaultLedger.WatchedPositionRefusal(uid, vault.Owner, holder, balance, amount, transfer);
         }
 
