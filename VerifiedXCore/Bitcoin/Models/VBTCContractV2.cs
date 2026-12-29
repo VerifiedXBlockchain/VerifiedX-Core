@@ -466,11 +466,14 @@ namespace VerifiedXCore.Bitcoin.Models
         /// alone, and only while the store still has it so: what a transfer or the backfill wrote since the read stays. An owner longer than
         /// any address is replaced by the contract's on the chain. Whether anything was written.
         /// </summary>
-        internal static bool KeepBounded(long id)
+        internal static bool KeepBounded(long id) => Bound(id) == true;
+
+        /// <summary><see cref="KeepBounded"/>: null when the record is in its form already, false when it could not be brought to it.</summary>
+        private static bool? Bound(long id)
         {
             try
             {
-                if (GetDb().FindById(id) is not { } record || IsBounded(record)) return false;
+                if (GetDb().FindById(id) is not { } record || IsBounded(record)) return null;
                 BeforeBoundingForTests?.Invoke(record.SmartContractUID);
                 const int most = MaxRecordedText;
                 var uid = record.SmartContractUID; // a restore of the wallet's records can give the store id to another vault's
@@ -504,15 +507,18 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// Brings every record to the form a record keeps (<see cref="KeepBounded"/>), one read at a time, also one the chain has no contract for: an
         /// earlier build saved a record under the id the contract's code gave at that moment, not always the chain's, and it can be a vault made
-        /// here whose creation is not mined yet. Only one under an id too long for any contract on the chain is removed.
+        /// here whose creation is not mined yet. Only one under an id too long for any contract on the chain is removed. Whether all were found in
+        /// their form, with nothing left to do.
         /// </summary>
-        internal static void KeepAllBounded()
+        internal static bool KeepAllBounded()
         {
             var removed = 0;
+            var all = true;
             foreach (var (id, _, tooLong) in RecordIds())
             {
-                if (!tooLong) KeepBounded(id);
-                else if (GetDb().FindById(id)?.SmartContractUID is { } uid && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid))
+                if (!tooLong) { all &= Bound(id) == null; continue; }
+                all = false;
+                if (GetDb().FindById(id)?.SmartContractUID is { } uid && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid))
                 {
                     DeleteRecord(id, uid);
                     removed++;
@@ -520,6 +526,7 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             if (removed > 0)
                 SCLogUtility.Log($"Removed {removed} vault records kept under ids no contract on the chain can have.", "VBTCContractV2.KeepAllBounded()");
+            return all;
         }
 
         /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
@@ -674,11 +681,56 @@ namespace VerifiedXCore.Bitcoin.Models
             return false;
         }
 
-        /// <summary>Writes a record as a whole. One that was read before it was brought to its form (<see cref="KeepBounded"/>) is brought to it again.</summary>
+        /// <summary>Writes a record as a whole, in its form: it can have been read before it was brought to it (<see cref="KeepBounded"/>).</summary>
         private static void WriteBack(ILiteCollection<VBTCContractV2> records, VBTCContractV2 record)
         {
+            Cut(record);
             records.UpdateSafe(record);
-            if (!IsBounded(record)) KeepBounded(record.Id);
+        }
+
+        /// <summary>Brings a record in memory to the form a record keeps (<see cref="IsBounded"/>). Whether it was not in it.</summary>
+        private static bool Cut(VBTCContractV2 record)
+        {
+            if (IsBounded(record)) return false;
+            record.DKGProof = null;
+            if (RecordedText(record.OwnerAddress) != record.OwnerAddress)
+                record.OwnerAddress = RecordedText(SmartContractStateTrei.GetSmartContractState(record.SmartContractUID)?.OwnerAddress);
+            record.DepositAddress = RecordedText(record.DepositAddress);
+            record.FrostGroupPublicKey = RecordedText(record.FrostGroupPublicKey);
+            record.LinkedContractUID = RecordedLinkedId(record.LinkedContractUID);
+            var names = RecordedValidators(record.ValidatorAddressesSnapshot);
+            if (!names.SequenceEqual(record.ValidatorAddressesSnapshot ?? new List<string>(), StringComparer.Ordinal))
+                (record.ValidatorAddressesSnapshot, record.TotalRegisteredValidators) = (names, names.Count);
+            return true;
+        }
+
+        private static readonly string[] CutFields =
+        {
+            nameof(DKGProof), nameof(OwnerAddress), nameof(DepositAddress), nameof(FrostGroupPublicKey), nameof(LinkedContractUID),
+            nameof(ValidatorAddressesSnapshot), nameof(TotalRegisteredValidators),
+        };
+
+        /// <summary>
+        /// A record as a snapshot holds it, brought to the form a record keeps: only the fields that have a bound change. False for one under an id
+        /// no contract on the chain can have, which is not kept. One that cannot be read as a record is left as it is: it never fails a restore.
+        /// </summary>
+        internal static bool CutStored(BsonDocument stored)
+        {
+            if (stored[nameof(SmartContractUID)] is { IsString: true } uid && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid.AsString)) return false;
+            try
+            {
+                var record = BsonMapper.Global.ToObject<VBTCContractV2>(stored);
+                if (!Cut(record)) return true;
+                var cut = BsonMapper.Global.ToDocument(record);
+                foreach (var field in CutFields)
+                    if (cut.TryGetValue(field, out var value)) stored[field] = value;
+                    else stored.Remove(field);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.CutStored()");
+            }
+            return true;
         }
 
         public static void UpdateContract(VBTCContractV2 contract)

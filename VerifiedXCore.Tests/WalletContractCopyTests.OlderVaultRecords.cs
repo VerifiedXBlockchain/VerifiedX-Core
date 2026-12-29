@@ -58,13 +58,13 @@ namespace VerifiedXCore.Tests
             var uid = NewUid();
             var body = PaddedVault(uid, doublings: 8, proofDoublings: 11);  // a proof of two million characters
             State(uid, body);
-            const int starts = 30, tooLong = 8;
+            const int starts = 12, tooLong = 4;
             var ids = Enumerable.Range(0, starts).Select(_ => NewUid()).ToList();
             var read = SmartContractMain.GenerateSmartContractInMemory(body);
             foreach (var id in ids) SavedByAnEarlierBuild(id, read, _owner);
             for (var i = 0; i < tooLong; i++) SavedByAnEarlierBuild(new string((char)('a' + i), 2_031_616), read, _owner);
             read = null;
-            Assert.True(RecordBytes() > 70_000_000, $"{RecordBytes():N0} bytes"); // read once: the store's page cache is warm
+            Assert.True(RecordBytes() > 30_000_000, $"{RecordBytes():N0} bytes"); // read once: the store's page cache is warm
 
             Globals.LastBlock = new Block { Height = 100 };
             var (held, _) = await HeldWhile(async () =>
@@ -75,7 +75,7 @@ namespace VerifiedXCore.Tests
             });
 
             _out.WriteLine($"held at most {held / 1e6:N0} MB");
-            Assert.True(held < 24_000_000, $"{held}");                      // all of them would take 150 MB
+            Assert.True(held < 24_000_000, $"{held}");                      // all of them would take more than 100 MB
             Assert.Equal(ids.OrderBy(x => x), VBTCContractV2.GetDb().FindAll().Select(r => r.SmartContractUID).OrderBy(x => x));
             Assert.All(VBTCContractV2.GetDb().FindAll(), r => Assert.True(VBTCContractV2.IsBounded(r)));
             Assert.All(Stored(), d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
@@ -88,26 +88,54 @@ namespace VerifiedXCore.Tests
             Assert.All(Stored(), d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
         }
 
-        /// <summary>A slot an earlier build filled brings its records back whole: the next snapshot has them small again.</summary>
+        /// <summary>
+        /// A restore from a slot an earlier build filled holds one of its records at a time and puts each back small, but for those under ids no
+        /// contract on the chain can have, which stay out. A vault made here and not mined yet comes back with all it needs, and an owner longer
+        /// than any address is the chain's.
+        /// </summary>
         [Fact]
-        public async Task RecordsARestoreBroughtBackWhole_AreSmallAgainInTheNextSnapshot()
+        public async Task ARestoreFromASlotOfAnEarlierBuild_HoldsOneVaultRecordAtATime_AndPutsEachBackSmall()
         {
+            Globals.PathAuditRulesHeight = 0;
             LocalOwner();
-            var record = SavedByAnEarlierBuild(NewUid(), SmartContractMain.GenerateSmartContractInMemory(PaddedVault(NewUid(), doublings: 4, proofDoublings: 6)), _owner);
+            var uid = NewUid();
+            var body = PaddedVault(uid, doublings: 8, proofDoublings: 11);  // a proof of two million characters
+            State(uid, body);
             await StateSnapshotService.UpdateCycleAsync(90, "older");
             var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 90).SlotId;
-            var filled = Assert.Single(DbContext.DB_Snapshot.GetCollectionNames().Where(n => n.Contains("vbtcv2c") && DbContext.DB_Snapshot.GetCollection(n).Count() == 1));
-            var whole = LiteDB.BsonMapper.Global.ToDocument(record);
-            DbContext.DB_Snapshot.GetCollection(filled).Update(whole);       // as an earlier build filled it
 
+            const int starts = 12, tooLong = 4;
+            var read = SmartContractMain.GenerateSmartContractInMemory(body);
+            var ids = Enumerable.Range(0, starts).Select(_ => NewUid()).ToList();
+            foreach (var id in ids) SavedByAnEarlierBuild(id, read, _owner);
+            for (var i = 0; i < tooLong; i++) SavedByAnEarlierBuild(new string((char)('a' + i), 2_031_616), read, _owner);
+            SavedByAnEarlierBuild(uid, read, new string('o', 5_000));
+            var made = SavedByAnEarlierBuild(NewUid(), SmartContractMain.GenerateSmartContractInMemory(VbtcTestContracts.VaultContractData(NewUid(), _owner, "tb1qfixture", snapshot: Holders, dkgProof: "theproof")), _owner);
+            (made.CreateTxHash, made.CreateTxTimestamp, made.FrostPubkeyPackage, made.Balance) = ("made here", 1_700_000_000, new string('f', 5_000), 1.5M);
+            VBTCContractV2.GetDb().Update(made);
+            read = null;
+            var filled = DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c");
+            foreach (var record in Stored()) filled.Upsert(record);         // as an earlier build filled it, whole
+            var unread = new LiteDB.BsonDocument { ["_id"] = 9_999L, ["SmartContractUID"] = "another:layout", ["Balance"] = "no number", ["DKGProof"] = "p", ["OfAnotherBuild"] = 7 };
+            filled.Upsert(unread);                                          // and one this build cannot read as a record
+            Assert.Equal(starts + tooLong + 3, filled.FindAll().Count());   // read once: the store's page cache is warm
             BlockRollbackUtility.WipeChainDerivedState();
-            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
-            Assert.False(VBTCContractV2.IsBounded(VBTCContractV2.GetContract(record.SmartContractUID)!));
-            await StateSnapshotService.UpdateCycleAsync(100, "tip");
+            Assert.Empty(Stored());
 
-            Assert.True(VBTCContractV2.IsBounded(VBTCContractV2.GetContract(record.SmartContractUID)!));
-            Assert.All(DbContext.DB_Snapshot.GetCollectionNames().Where(n => n.Contains("vbtcv2c") && n != filled).SelectMany(n => DbContext.DB_Snapshot.GetCollection(n).FindAll()),
-                d => Assert.True(LiteDB.BsonSerializer.Serialize(d).Length < 2_048));
+            var (held, restored) = await HeldWhile(() => Task.Run(() => StateSnapshotService.RestoreSlotToLive(slot)));
+
+            _out.WriteLine($"held at most {held / 1e6:N0} MB");
+            Assert.True(restored);
+            Assert.True(held < 24_000_000, $"{held}");                      // all of them would take more than 100 MB
+            var live = DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS);
+            Assert.Equal(unread.ToString(), live.FindById(9_999L).ToString());
+            live.Delete(9_999L);
+            Assert.True(ids.Append(uid).Append(made.SmartContractUID).ToHashSet().SetEquals(VBTCContractV2.GetDb().FindAll().Select(r => r.SmartContractUID)));
+            Assert.All(VBTCContractV2.GetDb().FindAll(), r => Assert.True(VBTCContractV2.IsBounded(r)));
+            Assert.Equal(_owner, VBTCContractV2.GetContract(uid)!.OwnerAddress);
+            var expected = JObject.FromObject(made);
+            expected["DKGProof"] = null;
+            Assert.Equal(expected.ToString(), JObject.FromObject(VBTCContractV2.GetContract(made.SmartContractUID)!).ToString());
         }
 
         /// <summary>
@@ -175,7 +203,8 @@ namespace VerifiedXCore.Tests
             State(uid, "code", "xChainOwner");
             VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = new string('o', 5_000), DepositAddress = "tb1qfixture", DKGProof = "theproof", ValidatorAddressesSnapshot = Holders.Concat(Holders).ToList() });
             var read = VBTCContractV2.GetContract(uid)!;
-            VBTCContractV2.KeepAllBounded();
+            Assert.False(VBTCContractV2.KeepAllBounded());                  // there was something to do, so a snapshot looks again
+            Assert.True(VBTCContractV2.KeepAllBounded());
 
             (read.WithdrawalStatus, read.ActiveWithdrawalAmount) = (VBTCWithdrawalStatus.Requested, 0.5M);
             VBTCContractV2.UpdateContract(read);

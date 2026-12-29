@@ -64,7 +64,7 @@ namespace VerifiedXCore.Services
         private const string CheckpointCommitmentTag = "fncommit";
         private const string VaultRecordsTag = "vbtcv2c";
 
-        /// <summary>The open store whose vault records were all brought to their small form since it was opened and last restored into. Every write keeps it.</summary>
+        /// <summary>The open store whose vault records were all found in their small form since it was opened and last restored into. Every write keeps it.</summary>
         private static LiteDatabase? _smallVaultRecords;
 
         /// <summary>
@@ -799,10 +799,7 @@ namespace VerifiedXCore.Services
 
             // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
             if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
-            {
-                VBTCContractV2.KeepAllBounded();
-                _smallVaultRecords = sourceDb;
-            }
+                _smallVaultRecords = VBTCContractV2.KeepAllBounded() ? sourceDb : null; // the next one looks again when there was anything to do
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
@@ -943,16 +940,12 @@ namespace VerifiedXCore.Services
 
                 var snap = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
                 var live = sourceDb.GetCollection(spec.SourceColl);
-                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
-                // The wallet's own records of vaults can be written by its background work after the wipe: one made meanwhile gives way,
-                // whether it has the number of one that is put back or is for the same vault.
-                var putBack = spec.SourceColl == DbContext.RSRV_VBTC_V2_CONTRACTS ? new HashSet<BsonValue>() : null;
-                void Write(List<BsonDocument> rows)
+                if (spec.Tag == VaultRecordsTag)
                 {
-                    if (putBack == null) { live.Insert(rows); return; }
-                    live.Upsert(rows);
-                    putBack.UnionWith(rows.Select(r => r["_id"]));
+                    PutVaultRecordsBack(snap, live);
+                    continue;
                 }
+                var statuses = spec.Tag == ReserveRowsTag ? ReserveStatusesOf(slotId) : null;
 
                 var batch = new List<BsonDocument>(2000);
                 foreach (var doc in snap.FindAll())
@@ -962,17 +955,33 @@ namespace VerifiedXCore.Services
                     batch.Add(doc);
                     if (batch.Count >= 2000)
                     {
-                        Write(batch);
+                        live.Insert(batch);
                         batch.Clear();
                     }
                 }
                 if (batch.Count > 0)
-                    Write(batch);
-                if (putBack == null) continue;
-                _smallVaultRecords = null;
-                VBTCContractV2.DropMadeBeside(putBack);
+                    live.Insert(batch);
             }
             return true;
+        }
+
+        /// <summary>
+        /// The wallet's own records of vaults, one at a time: a slot an earlier build filled holds them whole. Each is brought to the form a
+        /// record keeps, as at the start, and one under an id too long for any contract on the chain is not put back. The wallet's background
+        /// work can write records after the wipe: one made meanwhile gives way, whether it has the number of one that is put back or is for the
+        /// same vault.
+        /// </summary>
+        private static void PutVaultRecordsBack(ILiteCollection<BsonDocument> snap, ILiteCollection<BsonDocument> live)
+        {
+            _smallVaultRecords = null;
+            var putBack = new HashSet<BsonValue>();
+            foreach (var record in snap.FindAll())
+            {
+                if (!VBTCContractV2.CutStored(record)) continue;
+                live.Upsert(record);
+                putBack.Add(record["_id"]);
+            }
+            VBTCContractV2.DropMadeBeside(putBack);
         }
 
         /// <summary>A slot's reserve rows' statuses changed since each was copied in, by row id.</summary>
