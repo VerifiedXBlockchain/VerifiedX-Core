@@ -48,6 +48,38 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>One of the wallet's vault records is damaged on the disk. A rebuild of the state empties them all the same, that one too, and is not stopped by it.</summary>
+        [Fact]
+        public async Task ADamagedVaultRecord_DoesNotStopARebuildOfTheState()
+        {
+            var records = VBTCContractV2.GetDb();
+            for (var i = 0; i < 20; i++) records.Insert(new VBTCContractV2 { SmartContractUID = NewUid(), OwnerAddress = _owner });
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_VBTC, DbContext.RSRV_VBTC_V2_CONTRACTS, 11L);
+
+            Assert.True(await BlockRollbackUtility.ResetTreis());
+
+            Assert.Equal(0, VBTCContractV2.GetDb().Count());
+            Assert.False(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>The same in a snapshot's copy of them: the next time that slot's turn comes it is filled again, and it can be restored.</summary>
+        [Fact]
+        public async Task ADamagedVaultRecordInASnapshot_IsReplacedWithTheNextOne()
+        {
+            var uid = NewUid();
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            for (var i = 0; i < 4; i++) await StateSnapshotService.UpdateCycleAsync(100 + 10 * i, "tip" + i);
+            var slot = StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).OrderBy(s => s.Height).First().SlotId;
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_SNAPSHOT, $"s{slot}_vbtcv2c", DbContext.DB_Snapshot.GetCollection($"s{slot}_vbtcv2c").FindAll().Single()["_id"]);
+
+            for (var i = 0; i < 8; i++) await StateSnapshotService.UpdateCycleAsync(200 + 10 * i, "later" + i);
+
+            Assert.All(StateSnapshotService.GetSlots(), s => Assert.True(s.Status == SnapshotSlotStatus.Valid && s.Height >= 200, $"slot {s.SlotId}: {s.Status} at {s.Height}"));
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot));
+            Assert.Equal(uid, VBTCContractV2.GetDb().FindAll().Single().SmartContractUID);
+        }
+
         /// <summary>The memory pages a store has had to make since it was opened: as many as it held at once, in steps of up to 1,000.</summary>
         private static int PagesMade(LiteDatabase store) => store.GetCollection("$database").FindAll().Single()["cache"]["extendPages"].AsInt32;
 

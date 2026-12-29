@@ -715,7 +715,7 @@ namespace VerifiedXCore.Services
             var source = sourceDb.GetCollection(spec.SourceColl);
             bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
-            if (!EmptyInPages(dest, Stopped)) return false;
+            if (!(spec.Tag == VaultRecordsTag ? EmptyVaultRecords(dest, Stopped) : EmptyInPages(dest, Stopped))) return false;
             if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
             return FillInPages(source, dest, Stopped);
         }
@@ -734,7 +734,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Empties a collection a page at a time, so no transaction holds all of its rows. False when it was stopped before the end.</summary>
-        internal static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
+        private static bool EmptyInPages(ILiteCollection<BsonDocument> col, Func<bool> stopped)
         {
             while (true)
             {
@@ -743,6 +743,21 @@ namespace VerifiedXCore.Services
                 if (ids.Length == 0) return true;
                 col.DeleteMany(DbQuery.In("_id", ids));
             }
+        }
+
+        /// <summary>
+        /// Empties the wallet's vault records, or a slot's copy of them, a few at a time, as one can be long. Their ids alone are read, so
+        /// a record damaged on disk goes with the others. False when it was stopped before the end.
+        /// </summary>
+        internal static bool EmptyVaultRecords(ILiteCollection<BsonDocument> col, Func<bool> stopped)
+        {
+            while (!stopped())
+            {
+                var ids = col.Query().Select("{ _id }").Limit(8).ToList().Select(x => x["_id"]).ToArray();
+                if (ids.Length == 0) return true;
+                col.DeleteMany(DbQuery.In("_id", ids));
+            }
+            return false;
         }
 
         /// <summary>The next rows in the order of their ids, up to a page's rows or bytes (at least one row); the read ends with it.</summary>
@@ -818,7 +833,7 @@ namespace VerifiedXCore.Services
             // A vault's record keeps the texts of its past withdrawals, so a batch by number alone could be of any size.
             if (spec.Tag == VaultRecordsTag)
             {
-                EmptyInPages(dest, static () => false);
+                EmptyVaultRecords(dest, static () => false);
                 FillInPages(source, dest, static () => false);
                 return;
             }

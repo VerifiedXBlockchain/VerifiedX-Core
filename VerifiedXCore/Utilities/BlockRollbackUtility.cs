@@ -768,7 +768,7 @@ namespace VerifiedXCore.Utilities
             {
                 if (DbContext.DB_vBTC != null)
                 {
-                    StateSnapshotService.EmptyInPages(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), static () => false); // they can be long
+                    StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS), static () => false); // they can be long
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll();
                     DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll();
                 }
