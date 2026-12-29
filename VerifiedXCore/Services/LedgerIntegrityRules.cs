@@ -138,7 +138,7 @@ namespace VerifiedXCore.Services
                 uid = (string?)first["ContractUID"];
                 read = true;
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             try
             {
                 if (!read)
@@ -148,7 +148,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             return (function, uid);
         }
 
@@ -189,7 +189,7 @@ namespace VerifiedXCore.Services
                     function = obj["Function"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { }
             return (function, uid);
         }
 
