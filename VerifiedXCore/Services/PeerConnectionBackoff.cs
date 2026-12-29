@@ -63,8 +63,10 @@ namespace VerifiedXCore.Services
         public static void MarkLagEvicted(string ip, bool probeFailed, long height = -1)
         {
             Block(ip, probeFailed ? ProbeFailureCooldownMs : LagEvictionCooldownMs);
-            if (height > 0 && Normalize(ip) is { Length: > 0 } key)
-                _droppedAt[key] = (height, NowMs() + 2 * LagEvictionCooldownMs);
+            if (height <= 0 || Normalize(ip) is not { Length: > 0 } key) return;
+            var now = NowMs();
+            foreach (var gone in _droppedAt.Where(d => d.Value.UntilMs <= now)) _droppedAt.TryRemove(gone);
+            _droppedAt[key] = (height, now + 2 * LagEvictionCooldownMs);
         }
 
         /// <summary>
@@ -74,9 +76,8 @@ namespace VerifiedXCore.Services
         internal static List<long> DroppedHeights(IEnumerable<string> connected)
         {
             var now = NowMs();
-            foreach (var gone in _droppedAt.Where(d => d.Value.UntilMs <= now)) _droppedAt.TryRemove(gone);
             var back = connected.Select(Normalize).ToHashSet();
-            return _droppedAt.Where(d => !back.Contains(d.Key)).Select(d => d.Value.Height).ToList();
+            return _droppedAt.Where(d => d.Value.UntilMs > now && !back.Contains(d.Key)).Select(d => d.Value.Height).ToList();
         }
 
         /// <summary>Exponential backoff for a failed outbound dial: 30s, 60s, 120s ... capped at 10 minutes.</summary>
