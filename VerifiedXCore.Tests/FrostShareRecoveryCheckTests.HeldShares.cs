@@ -175,5 +175,65 @@ namespace VerifiedXCore.Tests
             Assert.Equal(new[] { key.Uid }, result.Unconfirmed);
             Assert.Equal(nameless.KeyPackage, Assert.Single(FrostValidatorKeyStore.GetAllKeyPackages()).KeyPackage);
         }
+
+        /// <summary>Has the database fail the next write that gives a record this field of <paramref name="of"/>'s, as a disk that is full does, until the index is dropped.</summary>
+        private static LiteDB.ILiteCollection<FrostValidatorKeyStore> FailWritesOf(string field, FrostValidatorKeyStore of)
+        {
+            of.ValidatorAddress = Others[0];
+            Lies(of);
+            var records = DbContext.DB_vBTC.GetCollection<FrostValidatorKeyStore>("rsrv_frost_validator_keys");
+            records.EnsureIndex("only_one", "$." + field, unique: true);
+            return records;
+        }
+
+        /// <summary>
+        /// The same when the store takes the share and the database fails to write it, new or in the place of a wrong one: the share
+        /// is not said to be restored, and the next recovery gets it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task A_checked_share_whose_write_fails_counts_as_not_restored(bool holdsAWrongOne)
+        {
+            var key = NewKey().OnChain();
+            var wrong = key.ForgedFor(_me);
+            if (holdsAWrongOne) Lies(wrong);
+            var records = FailWritesOf(nameof(FrostValidatorKeyStore.KeyPackage), key.Share(_me, filedUnder: "elsewhere"));
+            var good = CopyOf(key.Share(_me));
+            PeersReturn(good, good, good, good);
+
+            var result = await FrostKeyBackupService.RecoverKeysFromPeers(_me, Peers);
+
+            Assert.Empty(result.RestoredContracts);
+            Assert.Equal(new[] { key.Uid }, result.Unconfirmed);
+            Assert.Equal(holdsAWrongOne ? wrong.KeyPackage : null, FrostValidatorKeyStore.GetKeyPackage(key.Uid, _me)?.KeyPackage);
+            Assert.Empty(await SharesSentToPeers(key.Uid));
+
+            records.DropIndex("only_one");
+            Assert.Equal(new[] { key.Uid }, (await FrostKeyBackupService.RecoverKeysFromPeers(_me, Peers)).RestoredContracts);
+            Assert.Equal(key.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage(key.Uid, _me)!.KeyPackage);
+        }
+
+        /// <summary>A share whose new id the database fails to write is not said to be bound to its vault, nor sent as the vault's; it is bound the next time.</summary>
+        [Fact]
+        public Task A_share_whose_binding_is_not_written_counts_as_not_bound() => AsAValidatorsNode(async () =>
+        {
+            var key = NewKey().OnChain(TestVaultKey.ProofOf.CompletionHash);
+            var ceremony = Guid.NewGuid().ToString();
+            Lies(key.Share(_me, filedUnder: ceremony));
+            var records = FailWritesOf(nameof(FrostValidatorKeyStore.SmartContractUID), key.Share(_me));
+
+            Assert.Empty(await SentToPeersBy(key.Uid, () =>
+            {
+                var result = FrostKeyShareBinding.BindSessionShares();
+                Assert.Equal((0, 1), (result.Bound, result.Failed));
+                return Task.CompletedTask;
+            }));
+            Assert.Equal(key.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage(ceremony, _me)!.KeyPackage);
+
+            records.DropIndex("only_one");
+            Assert.Equal(1, FrostKeyShareBinding.BindSessionShares().Bound);
+            Assert.Equal(key.Share(_me).KeyPackage, FrostValidatorKeyStore.GetKeyPackage(key.Uid, _me)!.KeyPackage);
+        });
     }
 }

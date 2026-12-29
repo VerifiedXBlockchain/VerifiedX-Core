@@ -184,7 +184,7 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// that would discard the real vault key and lock the collateral forever. Nor is a share by
         /// ANOTHER share of the same key, unless it was checked to be this validator's
         /// (<paramref name="isTheHoldersShare"/>): the group key alone does not say whose share it is, or
-        /// that it is one. Returns false when the save was refused.
+        /// that it is one. Returns false when the save was refused or not written.
         /// </summary>
         /// <summary>
         /// Taken around the look-up and the write: two ceremonies finishing at once for one contract could otherwise both
@@ -205,10 +205,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                 var db = GetDb();
                 var existing = Opened(FiledUnder(keyStore.SmartContractUID).Where(x => x.ValidatorAddress == keyStore.ValidatorAddress).FirstOrDefault());
 
+                bool written; // a write that fails is logged and not thrown
                 if (existing == null)
                 {
                     var row = ForDisk(keyStore);
-                    db.InsertSafe(row);
+                    written = db.InsertSafe(row) is not null;
                     keyStore.Id = row.Id;
                 }
                 else
@@ -222,7 +223,13 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                         return false;
                     }
                     keyStore.Id = existing.Id;
-                    db.UpdateSafe(ForDisk(keyStore));
+                    written = db.UpdateSafe(ForDisk(keyStore));
+                }
+                if (!written)
+                {
+                    ErrorLogUtility.LogError($"[FROST KeyStore] The key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress} was NOT saved: the database did not write it.",
+                        "FrostValidatorKeyStore.SaveKeyPackage");
+                    return false;
                 }
 
                 LogUtility.Log($"[FROST KeyStore] Saved key package for contract {keyStore.SmartContractUID}, validator {keyStore.ValidatorAddress}", 
@@ -398,7 +405,11 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
                     var oldUID = record.SmartContractUID;
                     record.SmartContractUID = newSmartContractUID;
                     opened.SmartContractUID = newSmartContractUID;
-                    db.UpdateSafe(record);
+                    if (!db.UpdateSafe(record))
+                    {
+                        ErrorLogUtility.LogError($"[FROST KeyStore] Record {recordId} was NOT relabelled onto {newSmartContractUID}: the database did not write it. It stays under {oldUID}.", "FrostValidatorKeyStore.UpdateSmartContractUID");
+                        return false;
+                    }
                     LogUtility.Log($"[FROST KeyStore] Updated SCUID from {oldUID} → {newSmartContractUID} for validator {record.ValidatorAddress}",
                         "FrostValidatorKeyStore.UpdateSmartContractUID");
 
