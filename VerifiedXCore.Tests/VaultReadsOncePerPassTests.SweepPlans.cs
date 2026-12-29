@@ -37,6 +37,9 @@ namespace VerifiedXCore.Tests
                 if (i == 40 || i == 41 || i == 80) Coin(i, key.ScriptHex, 70_000 + i);
                 else if (i % 2 == 0) Coin(i, key.ScriptHex, i == 22 ? 576 : 575);
             }
+            // Insert two larger inputs in reverse order to check both the value and outpoint order.
+            Coin(103, OutputKey(40), 90_000);
+            Coin(102, OutputKey(40), 90_000);
             var keys = BtcAttestStore.ScriptRowsForVault(vault);
             var rate = BtcWithdrawals.SweepRateAt(height);
             var expected = new Dictionary<string, (string Script, BtcCanonicalTx Tx)>();
@@ -71,6 +74,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(script, row.SweepFromScriptHex);
                 Assert.Equal(tx.Txid, pin.Txid);
                 Assert.Equal(tx.Inputs, pin.Inputs);
+                if (script == OutputKey(40))
+                    Assert.Equal(new[] { $"{102:x64}:0", $"{103:x64}:0", $"{40:x64}:0" }, pin.Inputs);
             }
         }
     }
