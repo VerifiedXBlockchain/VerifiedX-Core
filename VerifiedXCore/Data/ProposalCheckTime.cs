@@ -75,6 +75,7 @@ namespace VerifiedXCore.Data
             internal int Waiting;
             internal List<(Turn Row, bool SameSender)>? Next;
             internal bool Taken;
+            internal bool Skipped;
 
             internal Turn(Transaction tx, bool byPrice, int position)
             {
@@ -109,6 +110,7 @@ namespace VerifiedXCore.Data
             var started = TransactionData.ProposalMilliseconds();
             var waiting = new PriorityQueue<Turn, (int Place, int Position)>();
             var marked = new PriorityQueue<Turn, Arrival>();
+            var releases = new Stack<Turn>();
             var recent = new PriorityQueue<Turn, Arrival>(Comparer<Arrival>.Create((a, b) => b.CompareTo(a)));
             var senders = new Dictionary<string, Turn>(StringComparer.Ordinal);
             Turn? reader = null, registration = null;
@@ -174,14 +176,23 @@ namespace VerifiedXCore.Data
                 if (stop()) yield break;
                 yield return (row.Tx, row.ByPrice);
                 started = TransactionData.ProposalMilliseconds();
-                var skipped = open(row.Tx);
-                if (backlog && !skipped) _recentNext = !_recentNext;
-                // A skipped sender's successors still wait. Fill decides whether a reader
-                // waiting for shared room holds up cheaper readers. One too big even for
-                // shared room cannot keep another sender's smaller row from being offered.
-                if (row.Next != null)
-                    foreach (var (next, sameSender) in row.Next)
-                        if (!(skipped && sameSender) && --next.Waiting == 0) Ready(next);
+                row.Skipped = open(row.Tx);
+                if (backlog && !row.Skipped) _recentNext = !_recentNext;
+                // Later rows of a skipped sender cannot run. Pass over them when their
+                // other predecessors finish, so unrelated readers and registrations can run.
+                releases.Push(row);
+                while (releases.TryPop(out var prior))
+                {
+                    if (prior.Next == null) continue;
+                    if (stop()) yield break;
+                    foreach (var (next, sameSender) in prior.Next)
+                    {
+                        if (sameSender && prior.Skipped) next.Skipped = true;
+                        if (--next.Waiting != 0) continue;
+                        if (next.Skipped) releases.Push(next);
+                        else Ready(next);
+                    }
+                }
             }
             selection(TransactionData.ProposalMilliseconds() - started);
         }

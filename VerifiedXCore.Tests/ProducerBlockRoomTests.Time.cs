@@ -15,6 +15,38 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public async Task SkippingOneSenderStillOffersTheNextSenderInOrder(bool registrations)
+        {
+            try
+            {
+                await Start();
+                var first = Funded().Address;
+                var second = Funded().Address;
+                var third = Funded().Address;
+                Transaction Row(string sender, int i) => new()
+                {
+                    FromAddress = sender, TransactionType = registrations ? TransactionType.ADNR : TransactionType.NFT_TX,
+                    Nonce = i, Hash = $"row{i}", Timestamp = Now - 10
+                };
+                var rows = new[] { Row(first, 0), Row(first, 1), Row(first, 2), Row(second, 3), Row(third, 4) };
+                var time = new ProposalCheckTime(MempoolSizeUtility.Lane.Rest);
+                time.Took(rows[0], CandidateFacts.Of(rows[0]), MempoolSizeUtility.ProposalTimeMs);
+                var open = rows.ToHashSet();
+                var offers = new List<Transaction>();
+                foreach (var turn in time.Order(rows.Select(t => (t, !registrations)), open.Contains, () => false, _ => { }))
+                {
+                    offers.Add(turn.Tx);
+                    if (turn.Tx != rows[0]) open.Remove(turn.Tx);
+                }
+                Assert.Equal(new[] { rows[0], rows[3], rows[4] }, offers);
+                Assert.True(open.SetEquals(rows.Take(3)));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public async Task OneLongCheck_LeavesTheOtherKindsAndTheRemainingPaymentsTheirTurns(bool atDeadline)
         {
             var prior = MempoolSizeUtility.BlockTimeForProposals;
