@@ -889,12 +889,32 @@ namespace VerifiedXCore.Bitcoin.Models
             return true;
         }
 
+        /// <summary>What happens on the node between a block's reading of a record and its writing of it, for tests.</summary>
+        internal static Action<string>? BeforeNoteWrittenForTests;
+
+        /// <summary>
+        /// Writes what a block noted of a vault's withdrawals (the status, the active request, the history), those fields only: the owner, the
+        /// balance or another field can have been written since <paramref name="contract"/> was read. One not in its form yet is written whole.
+        /// </summary>
         public static void UpdateContract(VBTCContractV2 contract)
         {
             try
             {
-                var contracts = GetDb();
-                WriteBack(contracts, contract);
+                BeforeNoteWrittenForTests?.Invoke(contract.SmartContractUID);
+                if (!IsBounded(contract)) { WriteBack(GetDb(), contract); return; }
+                var (id, uid, status, history) = (contract.Id, contract.SmartContractUID, contract.WithdrawalStatus, contract.WithdrawalHistory);
+                var (hash, amount, destination) = (contract.ActiveWithdrawalRequestHash, contract.ActiveWithdrawalAmount, contract.ActiveWithdrawalBTCDestination);
+                var (rate, time) = (contract.ActiveWithdrawalFeeRate, contract.ActiveWithdrawalRequestTime);
+                UpdateFields(x => new VBTCContractV2
+                {
+                    WithdrawalStatus = status,
+                    ActiveWithdrawalRequestHash = hash,
+                    ActiveWithdrawalAmount = amount,
+                    ActiveWithdrawalBTCDestination = destination,
+                    ActiveWithdrawalFeeRate = rate,
+                    ActiveWithdrawalRequestTime = time,
+                    WithdrawalHistory = history,
+                }, x => x.Id == id && x.SmartContractUID == uid);
             }
             catch (Exception ex)
             {

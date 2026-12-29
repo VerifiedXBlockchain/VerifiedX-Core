@@ -2432,7 +2432,12 @@ namespace VerifiedXCore.Bitcoin.Controllers
 
                 // The vault's record as it is before the request has its row: a block that applies the request from then on writes the mined
                 // request to the record, and step 9 must not write over it.
-                var record = VBTCContractV2.GetContract(payload.SmartContractUID);
+                VBTCContractV2? record = null;
+                try { record = VBTCContractV2.GetContract(payload.SmartContractUID); }
+                catch (Exception ex) // it only shows the request: one that can't be read holds up none
+                {
+                    ErrorLogUtility.LogError($"The wallet's record of vault {payload.SmartContractUID} could not be read, and is left as it is: {ex.Message}", "VBTCController.RequestWithdrawalRaw()");
+                }
 
                 // 8. Save to database
                 var saved = VBTCWithdrawalRequest.Save(withdrawalRequest);

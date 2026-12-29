@@ -50,7 +50,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Damages the key of one row in a collection's id index on the disk, not the row, and opens the store again: the store's look-ups lose
-        /// their way at it, and find some of the rows after it no more.
+        /// their way at it, and find some of the rows after it no more. Which rows' keys do that is up to the levels the store drew for them, so
+        /// it is the first from <paramref name="id"/> on that does.
         /// </summary>
         private static void DamageKeyOnDisk(string store, string file, string collection, long id)
         {
@@ -59,8 +60,7 @@ namespace VerifiedXCore.Tests
             db.Dispose(); // written through to the file
             var path = GetPathUtility.GetDatabasePath() + file;
             var bytes = System.IO.File.ReadAllBytes(path);
-            var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
-            bool Damaged(int at)
+            bool Damaged(int at, long id)
             {
                 bytes[at + 6] ^= 0x40;
                 try
@@ -73,7 +73,12 @@ namespace VerifiedXCore.Tests
                 bytes[at + 6] ^= 0x40; // not that collection's key
                 return false;
             }
-            Assert.Contains(Enumerable.Range(0, bytes.Length - key.Length), at => bytes.AsSpan(at, key.Length).SequenceEqual(key) && Damaged(at));
+            bool AnyDamaged(long id)
+            {
+                var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
+                return Enumerable.Range(0, bytes.Length - key.Length).Any(at => bytes.AsSpan(at, key.Length).SequenceEqual(key) && Damaged(at, id));
+            }
+            Assert.Contains(Enumerable.Range(0, 20), n => AnyDamaged(id + n));
             System.IO.File.WriteAllBytes(path, bytes);
             held.SetValue(null, new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper));
         }
