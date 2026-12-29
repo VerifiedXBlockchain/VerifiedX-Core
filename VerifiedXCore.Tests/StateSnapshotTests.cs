@@ -266,6 +266,13 @@ namespace VerifiedXCore.Tests
                 s => Assert.Equal(0, SlotCount(s.SlotId, "scstate", "sc:burn")));
         }
 
+        private void AssertContractLookup(int slot)
+        {
+            var contracts = _snap.GetCollection($"s{slot}_scstate");
+            var plan = contracts.Query().Where(DbQuery.EQ("$.SmartContractUID", "sc:gone")).GetPlan();
+            Assert.Equal("SmartContractUID", plan["index"]["name"].AsString);
+        }
+
         [Fact]
         public async Task ContractDeletions_UseTheContractIndexInEachSlot_AndKeepTheNewCopy()
         {
@@ -280,19 +287,13 @@ namespace VerifiedXCore.Tests
                     await StateSnapshotService.UpdateCycleAsync(height, hash);
                 }
                 ILiteCollection<BsonDocument> Contracts(int slot) => _snap.GetCollection($"s{slot}_scstate");
-                void Indexed(int slot)
-                {
-                    var plan = Contracts(slot).Query().Where(DbQuery.EQ("$.SmartContractUID", "sc:gone")).GetPlan();
-                    Assert.Equal("SmartContractUID", plan["index"]["name"].AsString);
-                }
-
                 using (StateWriteContext.WritingAt(35))
                     foreach (var id in new[] { "sc:gone", "sc:again", "sc:keep" })
                         SmartContractStateTrei.SaveSmartContract(NewContract(id));
                 foreach (var height in new long[] { 40, 50, 60 }) await Copy(height);
                 var slots = StateSnapshotService.GetSlots();
                 Assert.Equal(SnapshotManifest.SlotCount, slots.Count);
-                foreach (var slot in slots) Indexed(slot.SlotId);
+                foreach (var slot in slots) AssertContractLookup(slot.SlotId);
 
                 // A slot from an earlier version can still have just the primary index.
                 var oldest = slots.Single(slot => slot.Height == 40).SlotId;
@@ -314,7 +315,7 @@ namespace VerifiedXCore.Tests
                     await Copy(height);
                     var slot = StateSnapshotService.GetSlots().Single(s => s.Height == height);
                     Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
-                    Indexed(slot.SlotId);
+                    AssertContractLookup(slot.SlotId);
                     Assert.Equal(0, SlotCount(slot.SlotId, "scstate", "sc:gone"));
                     Assert.Equal(1, SlotCount(slot.SlotId, "scstate", "sc:keep"));
                     var again = Assert.Single(Contracts(slot.SlotId).Find(DbQuery.EQ("$.SmartContractUID", "sc:again")));
@@ -1079,6 +1080,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal("Pending", SlotReserveStatus(1, "row-7"));
                 }
                 Assert.True(await copy);
+                AssertContractLookup(1);
                 Assert.False(StateSnapshotService.HasValidSlot()); // copied, not yet brought to a block
 
                 var live = LiveReserveRows();

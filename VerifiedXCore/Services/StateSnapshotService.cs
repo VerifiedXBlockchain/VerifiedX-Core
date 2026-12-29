@@ -713,6 +713,7 @@ namespace VerifiedXCore.Services
             if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), rebuild)) return false;
 
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
+            EnsureContractLookup(spec, dest);
             BsonValue? after = null;
             while (true)
             {
@@ -798,6 +799,7 @@ namespace VerifiedXCore.Services
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
 
             dest.DeleteAll();
+            EnsureContractLookup(spec, dest);
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
             var batch = new List<BsonDocument>(2000);
             foreach (var doc in source.FindAll())
@@ -817,6 +819,14 @@ namespace VerifiedXCore.Services
                 DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag)).DeleteAll();
         }
 
+        // A slot has the same non-unique lookup as the live contract table. Deletion records
+        // carry a contract UID, while the primary key is the row number.
+        private static void EnsureContractLookup(SnapColl spec, ILiteCollection<BsonDocument> dest)
+        {
+            if (spec.TombstoneTag == StateTombstone.COLL_SCSTATE)
+                dest.EnsureIndex(nameof(SmartContractStateTrei.SmartContractUID), "$." + spec.KeyField);
+        }
+
         private static void DiffCopy(SnapColl spec, int slotId, long sinceHeight)
         {
             var sourceDb = spec.SourceDb();
@@ -825,6 +835,7 @@ namespace VerifiedXCore.Services
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
 
+            EnsureContractLookup(spec, dest); // also upgrade slots copied by an earlier build
             // Deletions first: a key deleted and re-created inside the window has a fresh record
             // in the diff below; applying tombstones after the upsert would wrongly remove it.
             var tombstones = StateTombstone.GetTombstones();
