@@ -968,11 +968,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _writesVersion;
 
         /// <summary>
-        /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
-        /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's young sats
-        /// (BtcDepositMaturity.YoungSats) are kept under it: kept under every write, a block's pins read them again for each
-        /// withdrawal the block fixed, every coin of the vault's recent ones each time. Every other write moves it.
-        /// Node-local; never stored.
+        /// A pin or withdrawal does not move this version. A pinned coin is still held.
+        /// Ledger entries, completed totals and shallow budget use do not change which coins
+        /// are held or their maturity either.
         /// </summary>
         public static long HeldCoinsVersion => Interlocked.Read(ref _heldCoinsVersion);
         private static long _heldCoinsVersion;
@@ -984,11 +982,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long WritesOnThisThread => _writesOnThisThread;
         [ThreadStatic] private static long _writesOnThisThread;
 
+        // Both counters only increase. A pin changes the coins available to a sweep.
+        // An open bridge lock changes the fee ceiling, even without a coin or key write.
+        private static long _sweepWrites;
+        internal static long SweepFiguresVersion =>
+            unchecked(Interlocked.Read(ref _sweepWrites) + VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.Changes);
+
         internal static void NoteWritten() => NoteWritten(keepsHeldCoins: false);
 
         private static void NoteWritten(bool keepsHeldCoins)
         {
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
+            Interlocked.Increment(ref _sweepWrites);
+            NoteAccountingWrite();
+        }
+
+        // Ledger and accounting writes still invalidate figures that depend on balances.
+        internal static void NoteAccountingWrite()
+        {
             _writesOnThisThread++;
             Interlocked.Increment(ref _writesVersion);
         }
