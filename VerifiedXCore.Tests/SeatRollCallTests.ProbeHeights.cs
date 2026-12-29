@@ -78,5 +78,75 @@ namespace VerifiedXCore.Tests
                 MembershipChain.ResetForTests();
             }
         }
+
+        /// <summary>Ordinary records over the committee's first, all of one term, each in effect a block after the one before; stored by this node.</summary>
+        private static void OwnRecordsUpTo(int count)
+        {
+            var genesis = CasterMembershipStore.GetCurrent()!;
+            var signatures = genesis.Casters.Select(c => new RecordSignature { SignerAddress = c.Address, Signature = new string('s', 180) }).ToList();
+            var stored = DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership");
+            DbContext.DB_Config.BeginTrans();
+            for (long seq = 1; seq < count; seq++)
+                stored.Insert(seq, new CasterMembershipRecord
+                {
+                    RecordSeq = seq, EffectiveFromHeight = genesis.EffectiveFromHeight + seq, ChangeType = "Promotion", RecordHash = Hex(seq), PrevRecordHash = Hex(seq - 1), Casters = genesis.Casters, Signatures = signatures,
+                });
+            DbContext.DB_Config.Commit();
+            CasterMembershipStore.InvalidateCache();
+        }
+
+        /// <summary>
+        /// Probes that nobody signed each name another height that the membership chain does not judge: it has not started, or it started above
+        /// them. Who may attest there is in the records this node holds itself, and they are all of one term. The first probe has them read
+        /// once; no other reads any of them, until there is a new one.
+        /// </summary>
+        [Theory]
+        [InlineData(100, false)]
+        [InlineData(100, true)]
+        [InlineData(1000, false)]
+        public async Task ProbesOfMadeUpHeights_ReadNoRecordOfThisNodeAgain(int records, bool chainStarted)
+        {
+            await StalledSince62(Heard.NoVotes);
+            OwnRecordsUpTo(records);
+            var tip = Globals.LastBlock.Height;
+            var prior = (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash);
+            try
+            {
+                if (chainStarted)
+                {
+                    var (anchor, first) = (CasterMembershipStore.GetCurrent()!, BlockchainData.GetBlockByHeight(tip - 10)!);
+                    (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = (first.Height, anchor.RecordHash);
+                    DbContext.DB.GetCollection<MembershipChain.ChainRow>(MembershipRows).Upsert(new MembershipChain.ChainRow { Id = first.Height, BlockHash = first.Hash, IsRun = true, Records = new List<CasterMembershipRecord> { anchor } });
+                    MembershipChain.ResetForTests();
+                    Assert.True(MembershipChain.ActiveAt(first.Height + 1));
+                    Assert.False(MembershipChain.ActiveAt(first.Height));
+                }
+                var reads = BridgeStoreReads.OpenOwnCommitteeRecords();
+                async Task<List<BridgeStoreReads.Read>> Probed(string what, IEnumerable<VreeProbe> probes)
+                {
+                    var read = await reads.DuringAsync(async () => { foreach (var probe in probes) Assert.Equal(probe.Validator != "nobody", Answered<VreeProbeAnswer>(await Api().ProbeTip(probe)).Ack); });
+                    _output.WriteLine($"{records} own records, {(chainStarted ? "the chain started above them" : "no chain")}, {what}: {read.Count} queries, {read.Sum(r => r.Records)} records");
+                    return read;
+                }
+                var newest = CasterMembershipStore.GetCurrent()!.EffectiveFromHeight;
+                var madeUp = Enumerable.Range(0, 60).Select(i => Start + i).Concat(new[] { newest - 2, newest - 1, newest, newest + 1, tip - 10, tip + 1, 5_000_000, long.MaxValue }).ToList();
+
+                var once = await Probed("the first height", new[] { Unsigned(newest - 3) });
+                Assert.InRange(once.Count, 1, 3);
+                Assert.InRange(once.Sum(r => r.Records), records, records + 2);
+                Assert.Empty(await Probed($"{madeUp.Count} other heights", madeUp.Select(Unsigned)));
+
+                PutInOffice(Office, records, newest + 1, "Promotion");
+                var next = await Probed("once there is another record", new[] { Unsigned(newest - 3) });
+                Assert.InRange(next.Sum(r => r.Records), records + 1, records + 3);
+                Assert.Empty(await Probed("other heights then", madeUp.Select(Unsigned)));
+                Assert.Empty(await Probed("the tip's own probe", new[] { ProbeOf(Office, Globals.LastBlock) }));
+            }
+            finally
+            {
+                (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = prior;
+                MembershipChain.ResetForTests();
+            }
+        }
     }
 }

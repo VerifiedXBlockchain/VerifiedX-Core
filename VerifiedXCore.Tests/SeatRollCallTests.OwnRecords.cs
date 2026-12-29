@@ -24,21 +24,32 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class SeatRollCallTests
     {
-        /// <summary>What one elector's node holds: its records, its last survey, and what it has seen ratified.</summary>
+        /// <summary>What one elector's node holds: its records, its last survey, what it has seen ratified, and when it took the seeds' reset and signed rung 0.</summary>
         private sealed class OwnNode
         {
             public List<CasterMembershipRecord> Records = new();
             public object? Survey;
+            public object? Reset;
+            public object? Signed;
+            public List<CasterMembershipStore.ElectionSignMark>? Marks;
             public Dictionary<string, List<DictionaryEntry>> Seen = new();
         }
 
         private readonly Dictionary<int, OwnNode> _own = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<(int Seat, string Json)> _announced = new();
         private long _stood;
+        /// <summary>How long the chain had stood when the node of a seat started again: its own clock counts from there.</summary>
+        private readonly Dictionary<int, long> _startedAgain = new();
         private int _sent;
         private readonly HashSet<int> _off = new();
         private Func<int, bool> _casts = _ => true;
 
+        private static readonly FieldInfo ResetHere = typeof(VreeElection).GetField("_resetTaken", BindingFlags.NonPublic | BindingFlags.Static)!;
+        private static readonly FieldInfo ReachedHere = typeof(VreeElection).GetField("_reached", BindingFlags.NonPublic | BindingFlags.Static)!;
+        private static readonly FieldInfo SignedHere = typeof(VreeElection).GetField("_firstRungSigned", BindingFlags.NonPublic | BindingFlags.Static)!;
+        /// <summary>Whether each node also has its own marks of what it signed. Else they share them, as they sign the same.</summary>
+        private bool _ownMarks;
+        private static LiteDB.ILiteCollection<CasterMembershipStore.ElectionSignMark> MarksHere() => DbContext.DB_Config!.GetCollection<CasterMembershipStore.ElectionSignMark>("rsrv_vree_signed");
         private static IDictionary SeenHere(string name) => (IDictionary)typeof(VreeElection).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
 
         /// <summary>This node saw the election at this time.</summary>
@@ -49,14 +60,20 @@ namespace VerifiedXCore.Tests
             rung.GetType().GetProperty("At")!.SetValue(rung, at);
         }
 
-        private static OwnNode Here() => new()
+        private OwnNode Here() => new()
         {
-            Records = CasterMembershipStore.GetSince(-1), Survey = VreeField("_survey").GetValue(null),
+            Records = CasterMembershipStore.GetSince(-1), Survey = VreeField("_survey").GetValue(null), Reset = ResetHere.GetValue(null), Signed = SignedHere.GetValue(null),
+            Marks = _ownMarks ? MarksHere().FindAll().ToList() : null,
             Seen = new[] { "_ratifiedSeen", "_ratifiedNoted", "_toPassOn" }.ToDictionary(n => n, n => SeenHere(n).Keys.Cast<object>().Select(k => new DictionaryEntry(k, SeenHere(n)[k])).ToList()),
         };
 
         private static void Become(OwnNode node)
         {
+            if (node.Marks != null)
+            {
+                MarksHere().DeleteAll();
+                foreach (var mark in node.Marks) MarksHere().Insert(mark.Id, mark);
+            }
             if (!CasterMembershipStore.GetSince(-1).Select(r => r.RecordHash).SequenceEqual(node.Records.Select(r => r.RecordHash)))
             {
                 var rows = DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership");
@@ -67,6 +84,8 @@ namespace VerifiedXCore.Tests
                 CasterMembershipStore.InvalidateCache();
             }
             VreeField("_survey").SetValue(null, node.Survey);
+            ResetHere.SetValue(null, node.Reset);
+            SignedHere.SetValue(null, node.Signed);
             foreach (var asked in new[] { "_electorViews", "_collected" }) ((IDictionary)VreeField(asked).GetValue(null)!).Clear();      // what another node was told
             foreach (var (name, entries) in node.Seen)
             {
@@ -82,6 +101,12 @@ namespace VerifiedXCore.Tests
             var s = _seats[seat];
             Become(_own[seat]);
             (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
+            var (added, reached) = (Globals.LastBlockAddedTimestamp, ReachedHere.GetValue(null));
+            if (_startedAgain.TryGetValue(seat, out var since))
+            {
+                ReachedHere.SetValue(null, null);
+                Globals.LastBlockAddedTimestamp = Globals.LastBlock.Timestamp + since;
+            }
             try
             {
                 await act();
@@ -91,6 +116,11 @@ namespace VerifiedXCore.Tests
             {
                 Become(other);
                 (VreeService.LocalKey, Globals.ValidatorAddress) = (key, address);
+                if (_startedAgain.ContainsKey(seat))
+                {
+                    ReachedHere.SetValue(null, reached);
+                    Globals.LastBlockAddedTimestamp = added;
+                }
             }
         }
 
@@ -155,6 +185,9 @@ namespace VerifiedXCore.Tests
                 seen["_ratifiedSeen"] = seen["_ratifiedSeen"].Select(e => new DictionaryEntry(e.Key, (long)e.Value! - later)).ToList();
                 foreach (var rung in seen["_ratifiedNoted"].Select(e => e.Value!)) rung.GetType().GetProperty("At")!.SetValue(rung, (long)rung.GetType().GetProperty("At")!.GetValue(rung)! - later);
             }
+            foreach (var taken in _own.Values.Select(n => n.Reset).Where(t => t != null).Distinct())
+                foreach (var at in new[] { "First", "Last" }.Select(name => taken!.GetType().GetProperty(name)!)) at.SetValue(taken, (long)at.GetValue(taken)! - later);
+            foreach (var signed in _own.Values.Select(n => n.Signed).Where(s => s != null).Distinct()) signed!.GetType().GetProperty("At")!.SetValue(signed, (long)signed.GetType().GetProperty("At")!.GetValue(signed)! - later);
             Globals.LastBlock.Timestamp = TimeUtil.GetTime() - seconds;
             Stands(seconds);
             _stood = seconds;
@@ -162,20 +195,17 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Every elector surveys and takes its turn of the loop, every twenty seconds of the stall from <paramref name="from"/> to <paramref name="to"/>, until
-        /// one of them has another rung ratified. It tells those <paramref name="told"/> lets it tell; what a node passes on in a survey gets to
+        /// one of them has another rung ratified, whether it has a place in it or not. It tells those <paramref name="told"/> lets it tell; what a node passes on in a survey gets to
         /// everyone. Those of <paramref name="silent"/> do nothing, and those of <see cref="_off"/> do not answer either. The record and when it was, null without one.
         /// </summary>
         private async Task<(CasterMembershipRecord Record, long At)?> NextElected(long from, long to, Func<int, bool>? told = null, params int[] silent)
         {
             var known = _own.Values.SelectMany(n => n.Records.Select(r => r.RecordHash).Concat(n.Seen["_ratifiedNoted"].Select(e => (string)e.Key))).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
-            using var nodes = new OwnNodes(this, host.CreateHandler(), silent.ToHashSet());
-            var (handler, factory, get) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet);
-            (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
-            try
+            (CasterMembershipRecord, long)? next = null;
+            await OverHttp(silent, async host =>
             {
                 TurnOf(9, second: 200);                                                              // all stand on one block: no turns
-                for (var stood = from; stood <= to; stood += 20)
+                for (var stood = from; stood <= to && next == null; stood += 20)
                 {
                     StoodFor(stood);
                     CasterMembershipRecord? elected = null;
@@ -186,13 +216,24 @@ namespace VerifiedXCore.Tests
                         await At(i, async () =>
                         {
                             await VreeService.TickAsync();
-                            elected = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => VreeElection.IsElectionRecord(r) && !known.Contains(r.RecordHash));
+                            elected = CasterMembershipStore.GetSince(-1).Concat(_announced.Select(a => JsonConvert.DeserializeObject<CasterMembershipRecord>(a.Json)!))
+                                .FirstOrDefault(r => VreeElection.IsElectionRecord(r) && !known.Contains(r.RecordHash));
                         });
                     await Deliver(host, told ?? (_ => true));
-                    if (elected != null) return (elected, stood);
+                    if (elected != null) next = (elected, stood);
                 }
-                return null;
-            }
+            });
+            return next;
+        }
+
+        /// <summary>Runs <paramref name="act"/> while the seats' nodes talk to each other over HTTP, all but those of <paramref name="silent"/>.</summary>
+        private async Task OverHttp(int[] silent, Func<Microsoft.AspNetCore.TestHost.TestServer, Task> act)
+        {
+            using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
+            using var nodes = new OwnNodes(this, host.CreateHandler(), silent.ToHashSet());
+            var (handler, factory, get) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet);
+            (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
+            try { await act(host); }
             finally { (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (handler, factory, get); }
         }
 
@@ -344,9 +385,11 @@ namespace VerifiedXCore.Tests
             if (later)
             {
                 Assert.Null(await NextElected(630, 630));
-                (record, at) = (await NextElected(1_230, 1_230, told: five.Contains))!.Value;
+                (record, at) = (await NextElected(1_290, 1_290, told: five.Contains))!.Value;
             }
-            var collector = _own.Single(n => !five.Contains(n.Key) && n.Value.Records.Any(r => r.RecordHash == record.RecordHash)).Key;
+            var collector = record.Rung > 0 ? Place(ranked, ranked.IndexOf(VreeElection.CollectorOf(ranked, record.Rung)!))
+                : _own.Single(n => !five.Contains(n.Key) && n.Value.Records.Any(r => r.RecordHash == record.RecordHash)).Key;
+            Assert.DoesNotContain(collector, five);
             Assert.Null(await NextElected(at + 20, at + 60, silent: collector));
             var others = Enumerable.Range(5, 15).Where(i => i != collector).ToList();
             var members = MembersOf(record).Select(s => _seats.IndexOf(s)).Where(i => i != collector).ToList();

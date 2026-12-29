@@ -482,7 +482,7 @@ namespace VerifiedXCore.Tests
             CasterMembershipStore.InvalidateCache();
             CasterMembershipStore.GetCurrent();
             Assert.Null(Asked(Tip + 1, out var first));
-            Assert.InRange(first, 39, 60);
+            Assert.InRange(first, 1, 5); // all forty at once
             Assert.Null(Asked(Tip + 1, out var second));
             Assert.InRange(second, 0, 5);
 

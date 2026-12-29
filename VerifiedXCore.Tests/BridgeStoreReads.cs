@@ -14,7 +14,7 @@ namespace VerifiedXCore.Tests
     /// read is seen however the code asks for it. Opened after DbContext.Initialize; closed with the other databases.
     /// <see cref="OpenAttestation"/> does the same for every collection of the database the seats and finality are kept in,
     /// <see cref="OpenBlocks"/> for the blocks, <see cref="OpenSigningRecords"/> for what this validator signed,
-    /// <see cref="OpenOwnLocks"/> for the bridge locks this node made itself.
+    /// <see cref="OpenOwnLocks"/> for the bridge locks this node made itself, <see cref="OpenOwnCommitteeRecords"/> for its committee records.
     /// </summary>
     internal sealed class BridgeStoreReads
     {
@@ -68,6 +68,14 @@ namespace VerifiedXCore.Tests
         {
             var reads = new BridgeStoreReads { _counted = new[] { "rsrv_bridge_locks" } }; // BridgeLockRecord.COLLECTION_NAME
             DbContext.DB_vBTC = reads.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC);
+            return reads;
+        }
+
+        /// <summary>The committee records this node holds itself.</summary>
+        public static BridgeStoreReads OpenOwnCommitteeRecords()
+        {
+            var reads = new BridgeStoreReads { _counted = new[] { "rsrv_caster_membership" } }; // CasterMembershipStore.COLLECTION_NAME
+            DbContext.DB_Config = reads.InPlaceOf(DbContext.DB_Config, DbContext.RSRV_DB_CONFIG);
             return reads;
         }
 
