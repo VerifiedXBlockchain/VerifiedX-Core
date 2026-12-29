@@ -530,6 +530,7 @@ namespace VerifiedXCore.Data
                 MempoolEvictionUtility.OnceItWaits(transaction,
                     () => MempoolEvictionUtility.NoteArrival(transaction),
                     () => CandidateFacts.Keep(transaction, facts),
+                    () => MempoolEvictionUtility.KeepInStep(new[] { transaction }, Array.Empty<Transaction>(), counted: false),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(transaction),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction),

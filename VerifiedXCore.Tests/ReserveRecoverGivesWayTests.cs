@@ -157,6 +157,44 @@ namespace VerifiedXCore.Tests
             Assert.Contains(await TransactionData.ProcessTxPool(), tx => tx.Hash == recover.Hash);
         }
 
+        /// <summary>Other reserves' callbacks, eight of each, have every place of the pool: they end at a deadline too, and make room for an owner's Recover().</summary>
+        [Fact]
+        public async Task ARecover_IsTakenByAPoolFullOfOtherReservesCallbacks_AndStays()
+        {
+            var pool = TransactionData.GetPool();
+            static Transaction CallBackOf(string reserve, int i) => new()
+            {
+                Hash = $"callback-{i}", FromAddress = reserve, ToAddress = "Reserve_Base", Amount = 0M, Fee = 1M, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"payment-{i}" }), TransactionRating = TransactionRating.A, Signature = "x",
+            };
+            pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries).Select(i => CallBackOf($"xRBX{i / 8}", i)));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var recover = Recover(0);
+            Assert.True(await PeerTakes(recover));
+
+            for (var i = 0; i < 1_200; i++)
+                MempoolEvictionUtility.TryAdmitAndInsert(CallBackOf($"xRBXlater{i}", Globals.MaxMempoolEntries + i), pool);
+            Assert.NotNull(pool.FindOne(x => x.Hash == recover.Hash));
+        }
+
+        /// <summary>
+        /// A CallBack() that names no payment, valid in a block though it calls nothing back, is not taken: one of each of many
+        /// addresses would fill the part of the pool that recoveries and withdrawals wait in.
+        /// </summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData(null)]
+        public async Task ACallBackThatNamesNoPayment_IsTakenByNoRouteIntoThePool(string? payment)
+        {
+            var callBack = CallBack(payment!);
+            Assert.True((await TransactionValidatorService.VerifyTX(callBack)).Item1);
+            Assert.False(await PeerTakes(callBack));
+            Assert.False(await TransactionData.AddToPool(callBack));
+            var body = JsonConvert.SerializeObject(callBack).Replace(JsonConvert.ToString(callBack.Data), callBack.Data);
+            Assert.Contains("names the payment it calls back", await new VerifiedXCore.Controllers.TXV1Controller().SendRawTransaction(body));
+            Assert.Empty(Pooled());
+        }
+
         [Fact]
         public async Task AValidRecover_IsTakenBesideItsReservesWaitingSends_AndTakesTheirPlace()
         {
@@ -381,10 +419,10 @@ namespace VerifiedXCore.Tests
             var waiting = Recover(0, signedAt: TimeUtil.GetTime() - waitingSignedSecondsAgo, timestamp: 100);
             waiting.TransactionRating = TransactionRating.A;
             pool.InsertBulk(new[] { waiting });
-            // The rest of the pool: other reserves' CallBack()s, each within its own protected places, so none may be displaced.
+            // The rest of the pool: other reserves' CallBack()s, each its reserve's only one, so none may be displaced.
             pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - 1).Select(i => new Transaction
             {
-                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i / MempoolEvictionUtility.ProtectedPerSender}", ToAddress = "Reserve_Base",
+                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i}", ToAddress = "Reserve_Base",
                 Amount = 0M, Fee = 1M, Timestamp = 200 + i, TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
                 Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"p{i}" }),
             }));
@@ -404,7 +442,7 @@ namespace VerifiedXCore.Tests
         public void InAFullPool_AReservesRecover_IsKeptAheadOfItsOwnEarlierCallBacks()
         {
             var pool = TransactionData.GetPool();
-            var callBacks = Enumerable.Range(0, MempoolEvictionUtility.ProtectedPerSender).Select(i =>
+            var callBacks = Enumerable.Range(0, 8).Select(i =>
             {
                 var c = CallBack(i.ToString("x64"));
                 c.Timestamp = 1 + i;
@@ -414,11 +452,11 @@ namespace VerifiedXCore.Tests
             var recover = Recover(9, timestamp: 100);
             recover.TransactionRating = TransactionRating.A;
             pool.InsertBulk(callBacks.Append(recover));
-            // The rest of the pool: other reserves' CallBack()s, each within its own protected places.
+            // The rest of the pool: other reserves' CallBack()s, no reserve with more than this one.
             var filler = Globals.MaxMempoolEntries - callBacks.Count - 1;
             pool.InsertBulk(Enumerable.Range(0, filler).Select(i => new Transaction
             {
-                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i / MempoolEvictionUtility.ProtectedPerSender}", ToAddress = "Reserve_Base",
+                Hash = $"fill{i}", FromAddress = $"xRBXfiller{i / 8}", ToAddress = "Reserve_Base",
                 Amount = 0M, Fee = 1M, Timestamp = 200 + i, TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
                 Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"p{i}" }),
             }));
@@ -432,9 +470,9 @@ namespace VerifiedXCore.Tests
             };
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(another, pool, out var why), why);
 
+            Assert.Equal(Globals.MaxMempoolEntries, pool.Count());
             Assert.NotNull(pool.FindOne(x => x.Hash == recover.Hash));
-            var latestCallBack = callBacks.Last().Hash;
-            Assert.Null(pool.FindOne(x => x.Hash == latestCallBack)); // the reserve's latest CallBack() went in its place
+            Assert.All(callBacks.Take(7), c => Assert.NotNull(pool.FindOne(x => x.Hash == c.Hash))); // one of those that have eight lost its latest
         }
 
         [Fact]

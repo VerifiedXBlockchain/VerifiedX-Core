@@ -198,7 +198,7 @@ namespace VerifiedXCore.Tests
                 var before = MempoolSizeUtility.ReserveCalls.ReadsForTests;
                 for (var i = 1; i <= 3; i++)
                 {
-                    var callBack = Tx(1_000 + i, TransactionType.RESERVE, $"{{{New()},\"Function\":\"CallBack()\"}}");
+                    var callBack = Tx(1_000 + i, TransactionType.RESERVE, $"{{{New()},\"Function\":\"CallBack()\",\"Hash\":\"{i:x64}\"}}");
                     callBack.Fee = 1M;
                     Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(callBack, pool, out var reason));
                     Assert.Contains("maximum size", reason);

@@ -320,12 +320,14 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Why <paramref name="tx"/>, a CallBack() of a payment that another waiting one calls back, is not taken, or null. What
-        /// <see cref="ReserveRating"/> rates it by, asked again as it is put in the pool: ones that arrive together are each rated without the others.
+        /// Why <paramref name="tx"/>, a CallBack() that names no payment, or one that another waiting one calls back, is not taken, or null.
+        /// The second is what <see cref="ReserveRating"/> rates it by, asked again as it is put in the pool: ones that arrive together are each
+        /// rated without the others. The first calls nothing back, though a block may carry it.
         /// </summary>
         internal static string? SecondCallBackRefusal(Transaction tx) =>
-            MempoolSizeUtility.ReserveCallOf(tx) == "CallBack()" && AnotherWaits(tx, SameBlockDebitGuard.CallBackOf(ConsensusData.TextOf(tx.Data, "Hash")))
-                ? "A CallBack() of this payment is already waiting to be mined." : null;
+            MempoolSizeUtility.ReserveCallOf(tx) != "CallBack()" ? null
+            : ConsensusData.TextOf(tx.Data, "Hash") is not { Length: > 0 } payment ? "A CallBack() names the payment it calls back."
+            : AnotherWaits(tx, SameBlockDebitGuard.CallBackOf(payment)) ? "A CallBack() of this payment is already waiting to be mined." : null;
 
         /// <summary>Whether another waiting transaction of the reserve makes this <paramref name="callBack"/>.</summary>
         private static bool AnotherWaits(Transaction tx, string callBack)
