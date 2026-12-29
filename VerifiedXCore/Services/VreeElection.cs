@@ -1048,6 +1048,7 @@ namespace VerifiedXCore.Services
         /// Whether a hold keeps this node from signing. It runs on this node's clock against the timestamp of the block
         /// before its effective height (the tip, when the chain stopped first). Of the holds issued at a stalled tip only
         /// the first counts, and each is capped at <see cref="MaxHoldSeconds"/>, so a live committee cannot chain them past that.
+        /// That block counts as no newer than <paramref name="tipTimestamp"/>: made anew since the chain stopped, it begins no hold again.
         /// </summary>
         public static bool HoldActive(IEnumerable<CasterMembershipRecord> records, long tipHeight, long tipTimestamp, long nowUnix, Func<long, long?> timeAt)
         {
@@ -1058,7 +1059,7 @@ namespace VerifiedXCore.Services
                 var anchor = hold.EffectiveFromHeight - 1;
                 if (anchor >= tipHeight && !ReferenceEquals(hold, firstAtTip))
                     continue;
-                var anchorTime = anchor >= tipHeight ? tipTimestamp : timeAt(anchor);
+                var anchorTime = anchor >= tipHeight ? tipTimestamp : timeAt(anchor) is long at ? Math.Min(at, tipTimestamp) : (long?)null;
                 if (anchorTime != null && nowUnix - anchorTime < Math.Min(hold.HoldSeconds, MaxHoldSeconds))
                     return true;
             }
