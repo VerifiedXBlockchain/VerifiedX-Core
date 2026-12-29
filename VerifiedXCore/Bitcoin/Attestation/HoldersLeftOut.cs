@@ -12,6 +12,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// most a day. When it has been asked again for a day and did not, it is forgotten. Kept for one transaction only, as it
     /// was, the names were gone by the time a leader with many open withdrawals came back to each.</para>
     ///
+    /// <para><b>Where it says that it cannot give its share just now</b> (HTTP 503: its disk did not take the record of it, say),
+    /// that once is not held against it, and the next run asks it again. A holder that says so again within a day of it, or that
+    /// has failed a session otherwise lately, is left out as one that gave no share.</para>
+    ///
     /// <para><b>For being slow</b> in a run that then failed, it is left out of that key's signing for an hour. It says nothing
     /// about the holder: its answer may have been slow to arrive.</para>
     ///
@@ -34,6 +38,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>By key and holder: how many times it was slow, each within <see cref="SlowFor"/> of the last, and when last.</summary>
         private static readonly Dictionary<(string KeyUid, string Holder), (int Times, DateTime Last)> Slow = new();
 
+        /// <summary>By holder: when it said that it cannot give a share just now, and that was not held against it.</summary>
+        private static readonly Dictionary<string, DateTime> Excused = new(StringComparer.Ordinal);
+
         /// <summary>Replaceable for tests.</summary>
         internal static Func<DateTime> Clock = () => DateTime.UtcNow;
 
@@ -55,8 +62,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return reachable.Count - named.Count < Math.Max(1, minSigners) ? new HashSet<string>() : named;
         }
 
-        /// <summary>Holders that kept one signing session from ending.</summary>
-        internal static void Note(IEnumerable<string> holders, IReadOnlyCollection<VBTCValidator> reachable, int minSigners, string me)
+        /// <summary>Holders that kept one signing session from ending; <paramref name="unavailable"/>: those of them that said they cannot give a share just now.</summary>
+        internal static void Note(IEnumerable<string> holders, IReadOnlyCollection<VBTCValidator> reachable, int minSigners, string me, IReadOnlyCollection<string>? unavailable = null)
         {
             var named = ToNote(holders, reachable, minSigners, me);
             if (named.Count == 0) return;
@@ -66,6 +73,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Forget(now);
                 foreach (var holder in named)
                 {
+                    if (unavailable?.Contains(holder) == true && !Named.ContainsKey(holder) && Excused.TryAdd(holder, now))
+                    {
+                        LogUtility.Log($"Key holder {holder} could not give a share just now: this session goes on without it, and the next run asks it again.", "HoldersLeftOut.Note");
+                        continue;
+                    }
                     var times = (Named.TryGetValue(holder, out var known) ? known.Times : 0) + 1;
                     Named[holder] = (times, now);
                     LogUtility.Log($"Key holder {holder} kept a signing session from ending ({times} time(s) lately): not asked to sign for {LeftOutFor(times).TotalHours:0} hour(s) while others can.", "HoldersLeftOut.Note()");
@@ -122,9 +134,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (now - n.Last >= LeftOutFor(n.Times) + ForgottenAfter) Named.Remove(holder);
             foreach (var (key, s) in Slow.ToList())
                 if (now - s.Last >= SlowFor) Slow.Remove(key);
+            foreach (var (holder, at) in Excused.ToList())
+                if (now - at >= ForgottenAfter) Excused.Remove(holder);
         }
 
         /// <summary>Tests only.</summary>
-        internal static void Clear() { lock (Gate) { Named.Clear(); Slow.Clear(); } }
+        internal static void Clear() { lock (Gate) { Named.Clear(); Slow.Clear(); Excused.Clear(); } }
     }
 }
