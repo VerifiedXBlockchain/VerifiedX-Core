@@ -661,6 +661,29 @@ namespace VerifiedXCore.Tests
             Assert.Equal("v:1", BtcAttestStore.ScriptRow("5120aa")!.SmartContractUID);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Bootstrap_ChecksTheSlotsAndReadsTheTipAfterTheBlockFinishes(bool slotMade)
+        {
+            SeedAccount("alice", 100m, stamp: 35);
+            Globals.LastBlock = new Block { Height = 40, Hash = "before" };
+            var gate = BlockValidatorService.ValidateBlockSemaphore;
+            Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(10)));
+            Task copying;
+            try
+            {
+                copying = StateSnapshotService.BootstrapAsync();
+                Assert.False(copying.IsCompleted);
+                Globals.LastBlock = new Block { Height = 41, Hash = "after" };
+                if (slotMade) await StateSnapshotService.UpdateCycleAsync(41, "after");
+            }
+            finally { gate.Release(); }
+            await copying.WaitAsync(TimeSpan.FromSeconds(10));
+            var slot = Assert.Single(StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid));
+            Assert.Equal((41L, "after"), (slot.Height, slot.BlockHash));
+        }
+
         [Fact]
         public async Task Bootstrap_NoOpsOnceAValidSlotExists()
         {

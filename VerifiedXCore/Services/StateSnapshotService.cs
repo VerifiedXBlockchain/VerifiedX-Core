@@ -307,7 +307,7 @@ namespace VerifiedXCore.Services
 
         // ── Snapshot creation ───────────────────────────────────────────────────────────────
 
-        /// <summary>A rebuild runs, or one began, while this slot was copied (a copy outside the block lock, at start).</summary>
+        /// <summary>A rebuild runs, or one began, while this slot was copied.</summary>
         private static bool RebuildOverlapped(long height, long rebuildsBefore) =>
             WithdrawalStoreBeingRebuilt(height) || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted != rebuildsBefore;
 
@@ -646,13 +646,20 @@ namespace VerifiedXCore.Services
         /// right after a successful ResetTreis so the genesis-replay work is never repeated).
         /// Gated on StateTreiStatus being synced. No-op when a usable slot already exists.
         /// </summary>
-        public static Task BootstrapAsync()
+        public static async Task BootstrapAsync()
         {
-            if (HasValidSlot()) return Task.CompletedTask;
-            var height = Globals.LastBlock.Height;
-            if (height < MinSnapshotHeight) return Task.CompletedTask;
-            LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {height}...", "StateSnapshotService");
-            return UpdateCycleAsync(height, Globals.LastBlock.Hash);
+            // Startup can be taking blocks already. The slot and its anchor must describe the same tip.
+            var gate = BlockValidatorService.ValidateBlockSemaphore;
+            await gate.WaitAsync();
+            try
+            {
+                if (HasValidSlot()) return;
+                var tip = Globals.LastBlock;
+                if (tip.Height < MinSnapshotHeight) return;
+                LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {tip.Height}...", "StateSnapshotService");
+                await UpdateCycleAsync(tip.Height, tip.Hash);
+            }
+            finally { gate.Release(); }
         }
 
         // ── Rebuilds off the block path ──────────────────────────────────────────────────────
