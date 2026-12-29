@@ -103,17 +103,17 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>
         /// The ids for startup and cleanup, a page at a time: each read is closed before a caller can delete a record or await work. A record an
         /// earlier build saved under an id no contract on the chain can have comes without that id (<c>Uid</c> is null and <c>TooLong</c> is set).
-        /// The records there at the call, and none made after it.
+        /// The records there at the call, and none made after it: their store ids are taken then, for a restore puts records back under lower ones too.
         /// </summary>
         internal static IEnumerable<(long Id, string? Uid, bool TooLong)> RecordIds()
         {
             if (DbContext.DB_vBTC?.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS) is not { } records) return Array.Empty<(long, string?, bool)>();
-            return RecordIds(records, records.Query().OrderBy("_id", LiteDB.Query.Descending).Select("{ _id }").FirstOrDefault()?["_id"].AsInt64 ?? 0);
+            return RecordIds(records, records.Query().Select("{ _id }").ToEnumerable().Select(r => r["_id"].AsInt64).ToHashSet());
         }
 
-        private static IEnumerable<(long Id, string? Uid, bool TooLong)> RecordIds(ILiteCollection<BsonDocument> records, long last)
+        private static IEnumerable<(long Id, string? Uid, bool TooLong)> RecordIds(ILiteCollection<BsonDocument> records, HashSet<long> there)
         {
-            long after = 0;
+            long after = 0, last = there.Count == 0 ? 0 : there.Max();
             while (after < last)
             {
                 var page = records.Query().Where(DbQuery.GT("_id", after)).OrderBy("_id").Select(IdsOnly).Limit(WalletRecordPage.Size).ToList();
@@ -123,7 +123,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     var ids = IdsOf(row);
                     after = ids.Id;
                     if (after > last) yield break;
-                    yield return ids;
+                    if (there.Contains(after)) yield return ids;
                 }
             }
         }
@@ -139,14 +139,17 @@ namespace VerifiedXCore.Bitcoin.Models
                 x => x.Id == id && x.SmartContractUID == uid && x.DepositAddress == deposit);
         }
 
-        internal static IEnumerable<VBTCContractV2> GetContractsByOwner(string ownerAddress)
+        internal static IEnumerable<VBTCContractV2> GetContractsByOwner(string ownerAddress) => GetContractsOf(new HashSet<string>(StringComparer.Ordinal) { ownerAddress });
+
+        /// <summary>The records of these owners, one at a time. Whose it is is read first, so another's record that this build cannot read is passed over.</summary>
+        internal static IEnumerable<VBTCContractV2> GetContractsOf(IReadOnlySet<string> owners)
         {
             var contracts = GetDb();
             if (contracts == null) yield break;
             foreach (var id in WalletRecordPage.ScanIds(contracts))
             {
-                var record = contracts.FindById(id);
-                if (record != null && record.OwnerAddress == ownerAddress) yield return record;
+                var owner = contracts.Query().Where(x => x.Id == id).Select("{ OwnerAddress }").FirstOrDefault()?["OwnerAddress"];
+                if (owner?.IsString == true && owners.Contains(owner.AsString) && contracts.FindById(id) is { } record) yield return record;
             }
         }
 

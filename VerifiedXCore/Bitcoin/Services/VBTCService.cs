@@ -1025,13 +1025,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (!allAddresses.Any()) return;
 
                 var owners = allAddresses.ToHashSet(StringComparer.Ordinal);
-                var records = VBTCContractV2.GetDb();
-                foreach (var id in VerifiedXCore.Data.WalletRecordPage.ScanIds(records))
-                {
-                    var record = records.FindById(id);
-                    if (record != null && owners.Contains(record.OwnerAddress))
-                        await scan(record);
-                }
+                foreach (var record in VBTCContractV2.GetContractsOf(owners))
+                    await scan(record);
             }
             catch (Exception ex)
             {

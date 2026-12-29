@@ -140,25 +140,44 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A record made while the pass runs, for a balance on its way to an address here (credited once it unlocks, which makes no record): the
-        /// pass, which read the pending sends before, leaves it and its copy. A record there before the pass that nothing here has a claim on goes.
+        /// pass, which read the pending sends before, leaves it and its copy, also where a restore puts it back under a lower store id than the
+        /// others have. A record there before the pass that nothing here has a claim on goes.
         /// </summary>
-        [Fact]
-        public async Task ARecordMadeDuringThePass_IsNotJudgedByWhatThePassReadBefore()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecordMadeDuringThePass_IsNotJudgedByWhatThePassReadBefore(bool restored)
         {
             LocalOwner();
             var (gone, made) = (NewUid(), NewUid());
             foreach (var uid in new[] { gone, made }) State(uid, Plain(uid), "xSomeoneElse");
-            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = gone, OwnerAddress = "xSomeoneElse", DKGProof = "theproof" });
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = 20, SmartContractUID = gone, OwnerAddress = "xSomeoneElse", DKGProof = "theproof" });
             VBTCContractV2.BeforeBoundingForTests = _ =>
             {
                 SmartContractMain.SmartContractData.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(Plain(made)), null);
-                VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = made, OwnerAddress = "xSomeoneElse" });
+                VBTCContractV2.GetDb().Insert(new VBTCContractV2 { Id = restored ? 10 : 0, SmartContractUID = made, OwnerAddress = "xSomeoneElse" });
             };
             try { await StartupService.UpdateSCOwnership(); }
             finally { VBTCContractV2.BeforeBoundingForTests = null; }
 
             Assert.Equal(made, Assert.Single(VBTCContractV2.GetDb().FindAll()).SmartContractUID);
             Assert.Equal(made, Assert.Single(Copies()).SmartContractUID);
+        }
+
+        /// <summary>A record of another address that this build cannot read does not keep an owner's own vaults from being found.</summary>
+        [Fact]
+        public async Task AnOwnersVaults_AreFoundPastAnothersRecordThatCannotBeRead()
+        {
+            LocalOwner();
+            var uid = NewUid();
+            DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).Insert(
+                new LiteDB.BsonDocument { ["_id"] = 1L, ["SmartContractUID"] = "another:layout", ["OwnerAddress"] = "xSomeoneElse", ["Balance"] = "no number" });
+            VBTCContractV2.GetDb().Insert(new VBTCContractV2 { SmartContractUID = uid, OwnerAddress = _owner });
+            Assert.ThrowsAny<Exception>(() => VBTCContractV2.GetDb().FindById(1L));
+            Assert.Equal(uid, Assert.Single(VBTCContractV2.GetContractsByOwner(_owner)).SmartContractUID);
+            var scanned = new List<string>();
+            await VerifiedXCore.Bitcoin.Services.VBTCService.ScanVBTCV2Balances(record => { scanned.Add(record.SmartContractUID); return Task.FromResult(0M); });
+            Assert.Equal(uid, Assert.Single(scanned));
         }
 
         /// <summary>A restore gives the store ids out again: what was decided about the record that had one before is not done to another vault's.</summary>
