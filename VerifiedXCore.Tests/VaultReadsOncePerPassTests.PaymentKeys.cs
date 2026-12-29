@@ -31,6 +31,10 @@ namespace VerifiedXCore.Tests
             var db = BtcAttestStore.Db;
             var links = db.GetCollection(KeyLinks);
             Assert.Equal(outputs, links.Count());
+            var prefix = OutputKey(1) + "|";
+            var plan = links.Query().Where(DbQuery.Between("_id", prefix, prefix + "\uffff")).GetPlan();
+            Assert.Equal("_id", plan["index"]["name"].AsString);
+            Assert.StartsWith("INDEX RANGE", plan["index"]["mode"].AsString);
             Assert.DoesNotContain(db.GetCollection("$indexes").FindAll(), index =>
                 index["collection"].AsString == BtcAttestStore.Payments && index["expression"].AsString.Contains("Outputs"));
             var payment = BtcAttestStore.Payment(1.ToString("x64"), "vault0")!;
