@@ -86,7 +86,7 @@ namespace VerifiedXCore.Models
             if (!Globals.CasterLogEnabled)
                 return;
 
-            Console.SetCursorPosition(0, 0);
+            ConsoleWriterService.ToTop();
 
 
             // Print the basic info of the current audit
