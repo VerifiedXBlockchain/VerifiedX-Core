@@ -15,7 +15,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// </summary>
     public static partial class BtcWithdrawals
     {
-        private static bool ExitsSettleBySignedPayment(long vfxHeight) => vfxHeight >= Globals.SignedExitPaymentSettlesHeight;
+        internal static bool ExitsSettleBySignedPayment(long vfxHeight) => vfxHeight >= Globals.SignedExitPaymentSettlesHeight;
 
         /// <summary>
         /// The highest fee rate the chain's own raises can have reached for an exit: from <paramref name="signedRate"/>, the highest its

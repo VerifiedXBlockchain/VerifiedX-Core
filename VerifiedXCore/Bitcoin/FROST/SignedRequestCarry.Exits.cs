@@ -83,10 +83,12 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Whether a payment this validator signed settled another withdrawal or exit part of the vault than the one it was signed for, as the two are
-        /// equal: it pays this one no more. What was signed for the other one may, and whoever signed that says so (<see cref="OwedAnothersPayment"/>).
+        /// equal: it pays this one no more. What was signed for the other one may, and whoever signed that says so (<see cref="OwedAnothersPayment"/>). Every
+        /// signer does from <see cref="Globals.SignedExitPaymentSettlesHeight"/> on, which none passes on an earlier version; below it this says no.
         /// </summary>
         internal static bool IsSpentOnAnother(string scUID, string txid, string signedFor) =>
-            BtcWithdrawals.SettledBy(BtcVaultKeys.VaultOf(scUID) ?? scUID, txid) is { } settled && BtcWithdrawals.SignedUnder(settled) is { } name
+            BtcWithdrawals.ExitsSettleBySignedPayment(Globals.LastBlock?.Height ?? 0)
+                && BtcWithdrawals.SettledBy(BtcVaultKeys.VaultOf(scUID) ?? scUID, txid) is { } settled && BtcWithdrawals.SignedUnder(settled) is { } name
                 && !FrostSignedWithdrawalEvidence.SamePayment(name, signedFor);
 
         /// <summary>
@@ -97,6 +99,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         private static string? SignedForAnEqualOne(VaultWithdrawalRow owed, IEnumerable<string>? with = null)
         {
+            NoteSignedBeforeMarks();
             var (vault, coins) = (owed.SmartContractUID, (with ?? Enumerable.Empty<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase));
             var signed = FrostSignedWithdrawalEvidence.LeftBehindOf(vault).Concat(BtcAttestStore.SettledByUnfixedTo(vault, owed.DestinationScriptHex).Where(row => BtcWithdrawals.PaidAlike(owed, row))
                 .Select(BtcWithdrawals.SignedUnder).SelectMany(name => name == null ? new List<FrostSignedWithdrawalEvidence>() : FrostSignedWithdrawalEvidence.SignedFor(name, vault)));
@@ -113,15 +116,38 @@ namespace VerifiedXCore.Bitcoin.FROST
         {
             // A store without the first block that goes may have others above it; where none goes (a restore at the tip), nothing is as new as the last that stays.
             var removedFrom = BlockchainData.StoredBlockTimeAt(height + 1) ?? BlockchainData.StoredBlockTimeAt(height) ?? 0;
-            FrostSignedWithdrawalEvidence.NoteLeftBehind(removedFrom - 3_600, (vault, txid) => // an hour between a validator's clock and a producer's
+            FrostSignedWithdrawalEvidence.NoteLeftBehind(removedFrom - 3_600, record => // an hour between a validator's clock and a producer's
+                !ChainHas(record, () => BtcAttestStore.WithdrawalsPinnedBy(record.VaultUID!, record.BtcTxId).Any(row => row.Pins.Any(p => p.Txid == record.BtcTxId && p.PinnedAtVfxHeight <= height))));
+        }
+
+        /// <summary>What <paramref name="has"/> says of the transaction of a signing record; that the chain does not have it when that cannot be read.</summary>
+        private static bool ChainHas(FrostSignedWithdrawalEvidence record, Func<bool> has)
+        {
+            try { return has(); }
+            catch (Exception ex)
             {
-                try { return !BtcAttestStore.WithdrawalsPinnedBy(vault, txid).Any(row => row.Pins.Any(p => p.Txid == txid && p.PinnedAtVfxHeight <= height)); }
-                catch (Exception ex)
-                {
-                    LogUtility.Log($"Whether the chain keeps Bitcoin transaction {txid} could not be read: {ex.Message}", "SignedRequestCarry.NoteSignedAbove()");
-                    return true;
-                }
-            });
+                LogUtility.Log($"Whether the chain has Bitcoin transaction {record.BtcTxId} could not be read: {ex.Message}", "SignedRequestCarry.ChainHas()");
+                return false;
+            }
+        }
+
+        private static readonly object BeforeMarks = new();
+
+        /// <summary>
+        /// Once, before this validator goes by the marks (<see cref="NoteSignedAbove"/>): marks its records of the transactions that the chain has not fixed for what
+        /// they were signed for. A rewind done by an earlier version left them without. Throws when the records cannot be read or written, or while the state is being written anew.
+        /// </summary>
+        internal static void NoteSignedBeforeMarks()
+        {
+            if (FrostSignedWithdrawalEvidence.EarlierWereLookedThrough()) return;
+            lock (BeforeMarks)
+            {
+                if (FrostSignedWithdrawalEvidence.EarlierWereLookedThrough()) return;
+                if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning) throw new InvalidOperationException("the state is being written anew");
+                FrostSignedWithdrawalEvidence.NoteLeftBehind(0, record => !BtcWithdrawals.IsSweepReference(record.WithdrawalRequestHash)
+                    && !ChainHas(record, () => BtcWithdrawals.RowsSignedFor(record.WithdrawalRequestHash, record.VaultUID!).Any(row => row.Pins.Any(p => p.Txid == record.BtcTxId))));
+                FrostSignedWithdrawalEvidence.NoteEarlierLookedThrough();
+            }
         }
 
         /// <summary>

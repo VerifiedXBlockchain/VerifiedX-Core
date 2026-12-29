@@ -185,10 +185,10 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Before a rewind, marks the records written since <paramref name="since"/> of which <paramref name="isLeft"/> says, for a vault and a transaction, that the
-        /// chain the node goes back to has not fixed it. Throws when the store cannot be read or written; a record of it that does not read is told and passed over.
+        /// Marks the records written since <paramref name="since"/> of a transaction that <paramref name="isLeft"/> says the chain has not fixed: before a rewind the
+        /// chain the node goes back to. Throws when the store cannot be read or written; a record of it that does not read is told and passed over.
         /// </summary>
-        internal static void NoteLeftBehind(long since, Func<string, string, bool> isLeft)
+        internal static void NoteLeftBehind(long since, Func<FrostSignedWithdrawalEvidence, bool> isLeft)
         {
             var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
             var db = DbContext.DB_vBTC;
@@ -209,11 +209,31 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             foreach (var record in db.GetCollection(CollectionName).FindAll().Select(Read).OfType<FrostSignedWithdrawalEvidence>().ToList())
             {
-                if (!isLeft(record.VaultUID!, record.BtcTxId)) continue;
+                if (!isLeft(record)) continue;
                 record.LeftBehind = true;
                 c.Update(record);
             }
         }
+
+        /// <summary>
+        /// That this validator's records from before a rewind marked them (<see cref="LeftBehind"/>) were looked through, once, for those of a chain it had left by then:
+        /// an earlier version went back without marking any.
+        /// </summary>
+        public class EarlierLookedThrough
+        {
+            public int Id { get; set; } = 1;
+            public long At { get; set; }
+        }
+
+        public const string EarlierLookedThroughCollectionName = "rsrv_frost_signed_evidence_marks";
+
+        private static ILiteCollection<EarlierLookedThrough> LookedThroughColl() =>
+            DbContext.DB_vBTC?.GetCollection<EarlierLookedThrough>(EarlierLookedThroughCollectionName) ?? throw new System.IO.IOException("the signing evidence store is not open");
+
+        /// <summary>Whether they were. Throws when that cannot be read.</summary>
+        internal static bool EarlierWereLookedThrough() => LookedThroughColl().FindById(1) != null;
+
+        internal static void NoteEarlierLookedThrough() => LookedThroughColl().Upsert(new EarlierLookedThrough { At = TimeUtil.GetTime() });
 
         private bool IsOfVault(string scUID) =>
             string.Equals(VaultUID, scUID, StringComparison.Ordinal) || string.Equals(FROST.FrostSigningAuthorization.VaultOf(ScUID), scUID, StringComparison.Ordinal);
@@ -243,6 +263,9 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
         internal static bool WriteFailsForTests;
 
+        /// <summary>What happens on the node just before a record is written, for tests.</summary>
+        internal static Action? BeforeRecordForTests;
+
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
@@ -253,6 +276,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return false;
             if (WriteFailsForTests) return false;
+            BeforeRecordForTests?.Invoke();
             try
             {
                 var c = Coll();

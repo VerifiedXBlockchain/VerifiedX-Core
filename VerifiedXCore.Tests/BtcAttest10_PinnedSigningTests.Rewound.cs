@@ -115,6 +115,70 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A restore that begins after Round 2 has made its checks marks the records of what it takes away, and this signing's may be written after it read them: a record that
+        /// nothing says was signed on a chain that was left. No share leaves then, whether the restore still runs or has ended; with none, it does. Through the route, with a real key.
+        /// </summary>
+        [Theory]
+        [InlineData("no restore")]
+        [InlineData("one runs")]
+        [InlineData("one ended")]
+        public async Task RoundTwo_WhileARestoreBegins_GivesNoShare(string restore)
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Report(_btc.Mine(Pay(vault.Script, 150_000)));
+            var request = await Request(vault.Uid, 0.001M);
+            var pin = Assert.Single(BtcAttestStore.Withdrawal(BtcWithdrawals.RefOf(request.Hash, vault.Uid))!.Pins);
+            await Apply(pin.PinnedAtVfxHeight + BtcWithdrawalSigner.SettleBlocks);
+            var (leader, sighash) = (Signers[2], new string('a', 64));
+            var (keys, _) = FrostAggregateParticipantOrderTests.RealDkg();
+            var holders = FrostAggregateParticipantOrderTests.DkgParticipants;
+            var commitments = holders.Take(3).ToDictionary(h => h, h => FrostNative.SignRound1Nonces(keys[h]));
+            var session = new SigningSession
+            {
+                SessionId = System.Guid.NewGuid().ToString(), LeaderAddress = leader.Address, StartTimestamp = TimeUtil.GetTime(), LeaderStartTimestamp = TimeUtil.GetTime(),
+                SmartContractUID = vault.Uid, WithdrawalRequestHash = request.Hash, BtcTxId = pin.Txid, TxInputOutpoints = pin.Inputs, MessageHash = sighash, MyKeyPackage = keys[holders[0]],
+                NonceSecret = commitments[holders[0]].Item2, SignerAddresses = holders.Take(3).ToList(), StoredParticipantOrder = holders.ToList(), RequiredThreshold = 51,
+            };
+            session.Round1Nonces.TryAdd(holders[0], commitments[holders[0]].Item1);
+            VerifiedXCore.Bitcoin.Services.FrostWithdrawalSigningTracker.RecordSigningStarted(vault.Uid, request.Hash, session.SessionId, 0, sighash, transactionScope: FrostSigningAuthorization.SigningScope(vault.Uid, pin.Txid));
+            var prior = (Globals.ValidatorAddress, Globals.FrostFFIAvailable, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, Globals.LastBlock.Timestamp);
+            (Globals.ValidatorAddress, Globals.FrostFFIAvailable, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, Globals.LastBlock.Timestamp) = (holders[0], true, true, false, false, TimeUtil.GetTime());
+            FrostSessionStorage.SigningSessions.TryAdd(session.SessionId, session);
+            FrostSignedWithdrawalEvidence.BeforeRecordForTests = () =>
+            {
+                if (restore == "one runs") SnapshotRestoreUtility.SetRestoreRunningForTests(true);
+                if (restore == "one ended") RewindAway(request.Hash, vault.Uid);
+            };
+            try
+            {
+                using var server = new TestServer(new WebHostBuilder().UseStartup<FrostStartup>());
+                var nonces = JsonConvert.SerializeObject(commitments.ToDictionary(c => c.Key, c => c.Value.Item1));
+                var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, $"/frost/sign/round2/{session.SessionId}")
+                { Content = new System.Net.Http.StringContent(nonces, System.Text.Encoding.UTF8, "application/json") };
+                req.Headers.TryAddWithoutValidation("X-Frost-Leader", leader.Address);
+                req.Headers.TryAddWithoutValidation("X-Frost-Timestamp", session.LeaderStartTimestamp.ToString());
+                req.Headers.TryAddWithoutValidation("X-Frost-Signature", VerifiedXCore.Services.SignatureService.CreateSignature($"{session.SessionId}.{leader.Address}.{session.LeaderStartTimestamp}", leader.Key, leader.Pub));
+                req.Headers.TryAddWithoutValidation(FrostDkgLeaderAuth.SigningContentHeader,
+                    VerifiedXCore.Services.SignatureService.CreateSignature(FrostDkgLeaderAuth.SigningRound2Message(session.SessionId, nonces), leader.Key, leader.Pub));
+                var answer = await server.CreateClient().SendAsync(req);
+                var body = await answer.Content.ReadAsStringAsync();
+
+                Assert.True(answer.StatusCode == (restore == "no restore" ? System.Net.HttpStatusCode.OK : System.Net.HttpStatusCode.Conflict), body);
+                Assert.Equal(pin.Txid, Assert.Single(FrostSignedWithdrawalEvidence.AllFor(request.Hash)).BtcTxId);
+                Assert.Equal(restore == "no restore", body.Contains("SignatureShare"));
+                Assert.Equal(restore == "no restore", session.Round2Shares.Count == 1);              // nor may it be fetched later
+            }
+            finally
+            {
+                FrostSignedWithdrawalEvidence.BeforeRecordForTests = null;
+                SnapshotRestoreUtility.SetRestoreRunningForTests(false);
+                FrostSessionStorage.SigningSessions.TryRemove(session.SessionId, out _);
+                (Globals.ValidatorAddress, Globals.FrostFFIAvailable, Globals.IsChainSynced, Globals.IsResyncing, Globals.StopAllTimers, Globals.LastBlock.Timestamp) = prior;
+            }
+        }
+
         /// <summary>A watched vault's signer that is not at the network's height gives no share either.</summary>
         [Fact]
         public async Task AWatchedVaultsSigner_NotAtTheNetworksHeight_GivesNoShare()
