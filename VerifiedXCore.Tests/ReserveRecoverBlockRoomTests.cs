@@ -1797,6 +1797,9 @@ namespace VerifiedXCore.Tests
                 var rows = new List<Transaction> { latest, between, returned };
                 var order = MempoolSizeUtility.TakeInTurns(rows, tip + 1, "a tip");
                 Assert.Equal(nonces ? new[] { latest, between, returned } : new[] { returned, between, latest }, order);
+                // The proposal's turns put a sender's rows in the order of their nonces, and leave these as they are.
+                Assert.Equal(nonces ? new[] { latest, returned } : new[] { returned, latest },
+                    TransactionData.RestTurns(order).Select(t => t.Tx).Where(t => t.FromAddress == owner.Address));
 
                 // The owner alone can pass both full checks. The closing passes have
                 // to choose just one move before the block is put in validation order.

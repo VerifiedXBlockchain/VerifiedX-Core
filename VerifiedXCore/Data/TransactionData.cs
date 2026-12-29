@@ -982,8 +982,9 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// The pool's transactions in the order a producer verifies them for a block's contract read allowance, or below
         /// Globals.ContractBlockReadBudgetHeight, where no allowance is in force, for the proposal's time: those that read
-        /// no contract code first, in the order given; then those that do, by what each pays for the work a block reads for it
-        /// (its fee for the units admission counted), the best paid first. In the order of their timestamps, which their
+        /// no contract code first, in the order given; then those that do, by what each pays for its share of a block (its fee
+        /// for the larger of two shares: of the reads, by the units admission counted, and of the readers' half of the rest
+        /// lane's room, by its bytes), the best paid first. In the order of their timestamps, which their
         /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
         /// has not counted (it restarted) comes after those, and one of a sender whose refused transactions have used a quarter
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
@@ -994,6 +995,8 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs)
         {
+            // Units a byte of the readers' half counts for: one that reads little pays for the room it takes.
+            var unitsPerByte = Globals.MaxBlockContractReadWork / 10 * 9 / (MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2d);
             var senders = new Dictionary<string, double>(StringComparer.Ordinal);
             return txs.Select(tx =>
             {
@@ -1003,7 +1006,8 @@ namespace VerifiedXCore.Data
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
                     // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.
-                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown)
+                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units
+                        ? Math.Min(Math.Max(units, CandidateFacts.Of(tx).Bytes * unitsPerByte) / (double)Math.Max(tx.Fee, 0.000001M), unknown)
                         : unknown + Math.Min(CandidateFacts.Of(tx).DataChars / (double)Math.Max(tx.Fee, 0.000001M), unknown);
                     if (VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) >= VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4) price += last;
                 }
@@ -1016,9 +1020,10 @@ namespace VerifiedXCore.Data
         internal static string? SenderOf(Transaction t) =>
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
 
-        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's order
-        /// from the cut, even across kinds of work. Ordinary calls alone give no additional places
-        /// to readers before the end of the lane.</summary>
+        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's rows in
+        /// the order of their nonces, even across kinds of work: the cut takes a contract at a time,
+        /// and can have a sender's later row before its earlier one. Ordinary calls alone give no
+        /// additional places to readers before the end of the lane.</summary>
         internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
         {
             var withdrawals = new List<Transaction>();
@@ -1037,6 +1042,9 @@ namespace VerifiedXCore.Data
                 else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
                 else others.Add((tx, tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || facts.MayReadVaultLedger));
             }
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            foreach (var (sender, rows) in senders.Where(s => s.Value.Count > 1).ToList())
+                senders[sender] = new Queue<Transaction>(MempoolSizeUtility.WithMovesInOrder(rows.OrderBy(t => t.Nonce).ToList(), height));
             var priced = BestPaidReadsFirst(readers);
             var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
             var waiting = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
@@ -1302,7 +1310,7 @@ namespace VerifiedXCore.Data
             var readAsCreated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // by approved rows of types that create nothing
             void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
             bool Approved(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
-            void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf);
+            void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf, cut.HalfOf);
 
             string lastDeadReason = "";
             var waitsForItsOwnReason = false; // set by Precheck with a Waits verdict: it cannot go in for a reason of its own
@@ -1470,30 +1478,41 @@ namespace VerifiedXCore.Data
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
             // yet, right after a restart, its text's length) are at most a quarter of the producer's allowance, not marked, whose
             // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
-            // sender waiting, and, if it is larger than half the lane's part, only in blocks of even height: in a block of odd
-            // height the lane's others keep at least half their part. So rows that read no code do not keep out one that does
+            // sender waiting, and, if it is larger than a quarter of the lane's part, only in blocks of even height: in a block
+            // of odd height the lane's others keep half their part, and the readers that pay more for their share than the one
+            // at the first place half of theirs. In a block of even height those larger than half the part come
+            // before all others, by the fee among themselves: the readers' half never holds them, and a small one that pays
+            // more has that half. So rows that read no code do not keep out one that does
             // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
             // goes to the next, until one is taken or a quarter of the lane's time is used; one the closing passes leave out
             // after it took the place is marked too.
             var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // lowest nonce waiting when the rest lane starts
             List<Transaction>? firstReaders = null;
             var firstPlaceDone = false;
+            Transaction? atFirstPlace = null; // the reader offered at the first place now: half the part does not hold it
+            var restPart = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
+            bool LargerThanHalf(Transaction t) => cut.SizeOf(t) > restPart / 2;
+            // Each sender's lowest nonce that waits now, in any lane.
+            void LowestWaiting(Dictionary<string, long> nonces)
+            {
+                var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
+                // Include earlier rows still waiting outside the cut, even if their facts are not ready yet.
+                foreach (var tx in memPoolTxList)
+                    if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!nonces.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
+                        nonces[sender] = tx.Nonce;
+            }
             List<Transaction> FirstReaders()
             {
                 var started = ProposalMilliseconds();
                 FirstReadersSearchForTests?.Invoke();
-                var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
-                // Include earlier rows still waiting outside the cut, even if their facts are not ready yet.
-                foreach (var tx in memPoolTxList)
-                    if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!lowest.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
-                        lowest[sender] = tx.Nonce;
+                LowestWaiting(lowest);
                 var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { ProposalReadsCode: true, WaitedAt: null } facts
                         && SenderOf(t) is { } sender
                         && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
                         && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
-                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2))
-                    .OrderByDescending(t => t.Fee).ToList();
+                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= restPart / 4))
+                    .OrderByDescending(LargerThanHalf).ThenByDescending(t => t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
@@ -1509,7 +1528,9 @@ namespace VerifiedXCore.Data
                         if (budget.Ms(lane) - restPreparation >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
                         if (!cut.IsOpen(tx)) continue;
                         var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
+                        atFirstPlace = tx;
                         yield return (tx, false);
+                        atFirstPlace = null;
                         if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
                         if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
@@ -1564,12 +1585,24 @@ namespace VerifiedXCore.Data
             }
 
             // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
-            // what all lanes left) and each fits the room. Each is offered once.
-            IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart)
+            // what all lanes left) and each fits the room. Each is offered once. With halves (the rest lane's own part), what fits
+            // no more in half the part's room, full checks and time beside its own kind waits for the pass after it: the readers
+            // are one kind, the others the other. Withdrawals are held to neither half and use neither up: they keep their turns
+            // in the whole part. A row waits for that pass too while an earlier one of its sender waits, in whichever lane: a
+            // kind's half may have room for a sender's second transaction when the first has found none.
+            IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart, bool halves = false)
             {
                 // Starting the iterator can sort a whole lane before it yields the first row.
                 if (budget.PastTheChecksDeadline?.Invoke() == true) yield break;
                 var holdReaders = false;
+                long? beforeReaders = null;
+                Dictionary<string, long>? waitingFrom = null; // with halves: each sender's lowest nonce not taken yet
+                if (halves)
+                {
+                    var search = ProposalMilliseconds();
+                    LowestWaiting(waitingFrom = new Dictionary<string, long>(StringComparer.Ordinal));
+                    budget.Took(lane, ProposalMilliseconds() - search);
+                }
                 var time = lane == MempoolSizeUtility.Lane.Payments ? paymentTime : lane == MempoolSizeUtility.Lane.Rest ? restTime : null;
                 foreach (var (tx, byPrice) in OrderOf(lane, ownPart, time))
                 {
@@ -1592,15 +1625,22 @@ namespace VerifiedXCore.Data
                     var sender = SenderOf(tx);
                     if (sender != null && leftOut.GetValueOrDefault(sender) >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
                         continue; // its later candidates wait for the next block, unchecked
+                    if (sender != null && waitingFrom != null && tx.Nonce > waitingFrom.GetValueOrDefault(sender, tx.Nonce))
+                        continue; // after its sender's earlier ones
                     // Give a better-paid reader first use of shared room. The other two kinds can
                     // still use the rest of their own part while the cheaper readers wait with it.
                     var size = cut.SizeOf(tx);
-                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, ahead))
+                    var halfOf = halves && !ReferenceEquals(tx, atFirstPlace) ? cut.HalfOf(tx) : null;
+                    if (budget.HalfSpent(halfOf)) continue;
+                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, ahead, halfOf))
                     {
                         // Only the sender's first waiting reader can reserve that room. Give it one block
-                        // to use the reservation, even when this node proposes more than once at that tip.
+                        // to use the reservation, even when this node proposes more than once at that tip. And only
+                        // where the room is there for it after all that has its turn before the readers: if they fill the
+                        // block, the cheaper readers would lose their own part and the larger one gain nothing.
                         if (byPrice && ownPart && sender != null && tx.Nonce <= lowest.GetValueOrDefault(sender, tx.Nonce)
-                            && budget.HasRoom(lane, size, ownPart: false))
+                            && budget.HasRoom(lane, size, ownPart: false)
+                            && budget.HasRoom(lane, size + (beforeReaders ??= cut.OpenBytesBeforeReaders()), ownPart: false))
                         {
                             var tip = CandidateFacts.TipNow();
                             holdReaders = (CandidateFacts.Of(tx).HeldReadersAt ??= tip) == tip;
@@ -1647,6 +1687,7 @@ namespace VerifiedXCore.Data
                     {
                         var elapsed = ProposalMilliseconds() - started;
                         budget.TookWithoutACheck(lane, elapsed);
+                        budget.TookOfHalf(cut.HalfOf(tx), elapsed, checkedInFull: false);
                         if (ahead) budget.TookAhead(elapsed, checkedInFull: false);
                         time?.Took(tx, facts, elapsed);
                         continue;
@@ -1655,6 +1696,8 @@ namespace VerifiedXCore.Data
                     yield return tx;
                     if (Approved(tx))
                     {
+                        if (sender != null && waitingFrom?.GetValueOrDefault(sender, -1) == tx.Nonce)
+                            waitingFrom[sender] = tx.Nonce + 1; // its next one follows in the same block
                         // Only a type that creates a contract counts as its creation here, once approved; one of another type that a
                         // block reads as a creation (below Globals.TypeDefinedFieldsHeight) holds only others of its kind back.
                         if (facts.CreatedAt(tx, proposedHeight) is { } uid)
@@ -1683,6 +1726,7 @@ namespace VerifiedXCore.Data
                     Recount();
                     var checkedMs = ProposalMilliseconds() - started;
                     budget.TookCandidate(lane, checkedMs);
+                    budget.TookOfHalf(cut.HalfOf(tx), checkedMs, checkedInFull: true);
                     if (ahead) budget.TookAhead(checkedMs, checkedInFull: true);
                     time?.Took(tx, facts, checkedMs);
                 }
@@ -1694,8 +1738,15 @@ namespace VerifiedXCore.Data
                 {
                     foreach (var ownPart in new[] { true, false })
                         foreach (var lane in MempoolSizeUtility.Lanes)
+                        {
+                            // While readers and others both wait in the rest lane, each kind has half its part before either takes
+                            // what the other leaves: the others come first in its order, and enough of them left no room for a reader.
+                            if (ownPart && lane == MempoolSizeUtility.Lane.Rest && cut.BothKindsOpen())
+                                foreach (var tx in Fill(lane, ownPart, halves: true))
+                                    yield return tx;
                             foreach (var tx in Fill(lane, ownPart))
                                 yield return tx;
+                        }
                     if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock || budget.PastTheChecksDeadline?.Invoke() == true)
                         yield break; // (the closing passes of a refill take time too: none once the checks' time is gone)
                     bool freed;
