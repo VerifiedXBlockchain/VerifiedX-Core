@@ -187,7 +187,24 @@ namespace VerifiedXCore.Services
 
         private static LiteDB.ILiteCollection<KeptOrder>? Rows() => DbContext.DB_Config?.GetCollection<KeptOrder>(Collection);
 
-        private static List<KeptOrder> KeptUnsafe() => _kept ??= Rows()?.FindAll().ToList() ?? new List<KeptOrder>();
+        private static List<KeptOrder> KeptUnsafe() => _kept ??= Rows() is { } rows ? Readable(rows) : new List<KeptOrder>();
+
+        /// <summary>
+        /// The kept orders, but for one that cannot be read: it would hold up every block, as the orders are asked for at each. The peers
+        /// that keep it bring it again, and it is then written in the place of this row. A store that cannot be read now is asked again.
+        /// </summary>
+        private static List<KeptOrder> Readable(LiteDB.ILiteCollection<KeptOrder> rows) => NodeStateFaultException.OnRead("the orders that end a committee's term", () =>
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            var kept = new List<KeptOrder>();
+            foreach (var id in DbContext.DB_Config!.GetCollection(Collection).Query().Select("$._id").ToEnumerable().Select(k => k["_id"]).ToList())
+                try { if (rows.FindById(id) is { } row) kept.Add(row); }
+                catch (Exception ex) when (StateData.IsRowUnreadable(ex))
+                {
+                    ErrorLogUtility.LogError($"The kept order {id} that ends a committee's term cannot be read and is left out: {ex.Message}", "TermEnd.Readable()");
+                }
+            return kept;
+        });
 
         /// <summary>The orders this node keeps, the newest first.</summary>
         internal static List<KeptOrder> Kept()

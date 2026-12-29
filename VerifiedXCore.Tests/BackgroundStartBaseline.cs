@@ -40,7 +40,6 @@ namespace VerifiedXCore.Tests
             ["DST/Chat.cs"] = 1,
             ["DST/DSTClient.cs"] = 8,
             ["DST/DSTMultiClient.cs"] = 5,
-            ["DST/MessageService.cs"] = 1,
             ["Data/AccountData.cs"] = 2,
             ["Models/ConnectionHistory.cs"] = 1,
             ["Models/NodeInfo.cs"] = 1,
