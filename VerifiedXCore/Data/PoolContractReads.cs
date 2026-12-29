@@ -267,7 +267,9 @@ namespace VerifiedXCore.Data
                 if (!_refused || spent == 0) return;
                 _pass._refused.Add(_tx.FromAddress ?? "");
                 // Refused by code that can change, it was accepted into the pool at no cost: a few of those use the allowance up.
-                ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", _canChange ? Math.Max(spent, ContractAdmissionReads.MostUnitsPerSender / 4) : spent, _canChange ? _tx.Hash : null);
+                // Not where the owner replaced the code since: its sender could not know, and pays for the read alone.
+                var atNoCost = _canChange && !_replaced;
+                ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", atNoCost ? Math.Max(spent, ContractAdmissionReads.MostUnitsPerSender / 4) : spent, atNoCost ? _tx.Hash : null);
             }
         }
 

@@ -67,6 +67,9 @@ namespace VerifiedXCore.Tests
             return NEW29_ContractCodeTests.Body(source + "\n" + string.Concat(Enumerable.Range(0, functions).Select(i => $"function Unused{new string((char)('a' + i % 26), 1 + i / 26)}() : int {{\n return 1\n}}\n")));
         }
 
+        /// <summary><paramref name="code"/> with a function that draws a number: what it answers can differ from one block to the next.</summary>
+        private static string Drawing(string code) => NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(code).Replace("\r\n", "\n") + "\nfunction Roll() : int {\n return rand(5)\n}\n");
+
         private static void Store(string uid, string code, Key minter, Key owner) => SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
         {
             SmartContractUID = uid, ContractData = code, MinterAddress = minter.Address, OwnerAddress = owner.Address,
@@ -186,7 +189,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Evolutions of contracts whose owners have since stored code without the Evolving feature, each by a sender of its own and at a
         /// better fee than the others: every one of the others is in the next proposal, however many wait, and the evolutions leave the
-        /// pool. So it is for those that come after the node has restarted, which knows nothing of the evolutions any more.
+        /// pool. So it is for those that come after the node has restarted, which knows nothing of the evolutions any more. Their senders
+        /// pay for what was read and no more, also where the code before could have answered otherwise at another time (<paramref name="drew"/>).
         /// </summary>
         [Theory]
         [InlineData("Evolve()", 15, false)]
@@ -196,7 +200,9 @@ namespace VerifiedXCore.Tests
         [InlineData("Devolve()", 60, false)]
         [InlineData("ChangeEvolveStateSpecific()", 15, false)]
         [InlineData("ChangeEvolveStateSpecific()", 60, false)]
-        public async Task EvolutionsOfContractsThatNoLongerEvolve_TakeNoOthersPlace(string function, int waiting, bool restarted)
+        [InlineData("Evolve()", 15, false, true)]
+        [InlineData("Evolve()", 60, false, true)]
+        public async Task EvolutionsOfContractsThatNoLongerEvolve_TakeNoOthersPlace(string function, int waiting, bool restarted, bool drew = false)
         {
             try
             {
@@ -208,9 +214,11 @@ namespace VerifiedXCore.Tests
                 {
                     var (minter, owner) = (Funded(), Funded());
                     var uid = NewContractUid();
-                    Store(uid, CodeOf(uid, minter, evolving: true), minter, owner);
+                    var stored = CodeOf(uid, minter, evolving: true);
+                    Store(uid, drew ? Drawing(stored) : stored, minter, owner);
                     var call = Dearer(ContractCall(function, uid, CodeOf(uid, minter, evolving: true, "evolved"), minter, owner, Now - 60), minter, 30M);
                     Assert.True(await PeerTakes(call), function);
+                    Assert.Equal(drew, ContractAdmissionReads.CodeCanChange(call.Hash));
                     evolutions.Add(call);
                     flat.Add((uid, CodeOf(uid, minter, evolving: false)));
                 }
@@ -553,7 +561,6 @@ namespace VerifiedXCore.Tests
             try
             {
                 await StartWithCodeRules();
-                string Clock(string code) => NEW29_ContractCodeTests.Body(NEW29_ContractCodeTests.Source(code).Replace("\r\n", "\n") + "\nfunction Roll() : int {\n return rand(5)\n}\n");
                 var (refused, taken) = (0, 0);
                 foreach (var function in EvolutionCalls.Concat(new[] { "Update()", "Transfer()", "" }))
                     foreach (var sort in new[] { "same", "evolving", "plain", "longer", "longer evolving", "never alike", "does not compile", "none" })
@@ -576,7 +583,7 @@ namespace VerifiedXCore.Tests
                             "plain" => CodeOf(uid, minter, evolving: false),
                             "longer" => Longer(CodeOf(uid, minter, evolving: false), 400),
                             "longer evolving" => Longer(CodeOf(uid, minter, evolving: true, "other"), 400),
-                            "never alike" => Clock(CodeOf(uid, minter, evolving: false)),
+                            "never alike" => Drawing(CodeOf(uid, minter, evolving: false)),
                             "does not compile" => NEW29_ContractCodeTests.Body("var x = = 1\n"),
                             _ => "",
                         };
