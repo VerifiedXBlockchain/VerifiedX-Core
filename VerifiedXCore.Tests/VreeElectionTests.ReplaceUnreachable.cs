@@ -224,6 +224,24 @@ namespace VerifiedXCore.Tests
             Assert.Empty(VreeElection.AgreedReplacements(Twenty.Take(3).ToList(), 5, eight, 8));
         }
 
+        /// <summary>
+        /// Three of the first five are down, and eight honest electors reported them. Two dishonest ones report the member the rung begins with, which is one of them and answers just enough of the
+        /// others. The list begun with it replaces nobody else. The collector takes the one that leaves in none of those it found down itself; one that found nobody down goes by the rung's own.
+        /// </summary>
+        [Fact]
+        public void Scheme2_TheListLeavesInTheFewestThatTheCollectorFoundDown()
+        {
+            var down = new HashSet<string> { "a00", "a01", "a02" };
+            var views = Enumerable.Range(0, 10).Select(i => i < 2 ? new HashSet<string>(down) : new HashSet<string>(down) { "a03" }).Concat(Enumerable.Repeat(new HashSet<string> { "a03" }, 2)).ToList();
+
+            Assert.Equal(new[] { "a03" }, VreeElection.AgreedReplacements(Twenty, 4, views, 10));
+            foreach (var rung in new[] { 1, 2, 3, 4, 5, 1_000, int.MaxValue })
+                Assert.Equal(down, VreeElection.BestReplacements(Twenty, rung, views, 10, down));
+            foreach (var own in new[] { null, new HashSet<string>() }) Assert.Equal(new[] { "a03" }, VreeElection.BestReplacements(Twenty, 4, views, 10, own));
+            Assert.Empty(VreeElection.BestReplacements(Twenty, 0, views, 10, down));
+            Assert.Empty(VreeElection.BestReplacements(Twenty, 1, views, 13, down));
+        }
+
         /// <summary>The signature by which a rung's collector asks for this.</summary>
         private string AskOf(VreeElection.ElectionView view, int rung, string of, string? by = null) =>
             Of(by ?? view.CollectorOf(rung)!) is var m ? SignatureService.CreateSignature(VreeService.AskMessage(view.TipHeight, of), m.Key, m.Pub) : "";
@@ -359,8 +377,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// An elector gives its mark and its report to the rung's collector only, for its own request: not for a rung that opens much later, not without a survey of the moment, nor in a hold or while
-        /// a ratified five has its time to begin. It does while it can't sign yet as it hears from the committee. The report says whom it finds down now.
+        /// An elector gives its mark and its report to the rung's collector only, for its own request: not for a rung that opens much later, not without a survey of the moment, nor in a hold. It
+        /// does while it can't sign yet as it hears from the committee. While a ratified five has its time to begin it gives its report and no mark. The report says whom it finds down now.
         /// </summary>
         [Fact]
         public void Scheme2_AnElectorReportsToTheRungsCollector_ButNotInAHold()
@@ -407,7 +425,45 @@ namespace VerifiedXCore.Tests
             Assert.True(Gives(1));
             Store(Ratified(0));
             Assert.StartsWith("rule 7", VreeService.AnswerSignature(H, 1, ranked[1], AskOf(view, 1, view.Build(1, new[] { ranked[1] }).RecordHash)).Refusal);
-            Assert.False(Gives(1));
+            Assert.Null(VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector)).Mark);
+            Assert.Equal(ranked[1], Assert.Single(VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector), round).Report!.Down));
+        }
+
+        /// <summary>
+        /// An elector's node was started again after the chain stopped, or took the last block late: no election is open by its own clock yet, so it signs none. The collector of a rung that is
+        /// open by the last block's age gets its mark and its report all the same, and nobody else gets anything.
+        /// </summary>
+        [Fact]
+        public void Scheme2_AnElectorThatStartedAgain_ReportsBeforeAnElectionIsOpenByItsOwnClock()
+        {
+            Globals.VreeRungReplaceHeight = 1;
+            StallAt(H, VreeElection.ElectSeconds + 2 * VreeElection.RungSeconds + 5);
+            var view = View();
+            var (ranked, round) = (view.Epoch.Ranked, VreeService.RoundOf(new[] { "a mark" }));
+            var elector = ranked[9];
+            Is(elector, ranked[1]);
+            Globals.LastBlockAddedTimestamp = TimeUtil.GetTime() - VreeElection.ElectSeconds + 60;
+            Assert.Null(VreeService.CurrentView());
+
+            var (mark, report) = (VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector)), VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector), round));
+            Assert.Equal((elector, 32, ""), (mark.SignerAddress, mark.Mark?.Length, mark.Signature));
+            Assert.Equal((elector, ranked[1], ""), (report.SignerAddress, Assert.Single(report.Report!.Down), report.Signature));
+
+            foreach (var answer in new[]
+            {
+                VreeService.AnswerSignature(H, 0), VreeService.AnswerSignature(H, 1), VreeService.AnswerSignature(H + 1, 1, null, AskFor(view, 1, elector)),
+                VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector, by: ranked[8])), VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, ranked[10])),
+                VreeService.AnswerSignature(H, 1, ranked[1], AskOf(view, 1, view.Build(1, new[] { ranked[1] }).RecordHash)),
+            })
+                Assert.Equal((true, true, "", 0), (answer.Mark == null, answer.Report == null, answer.Signature, answer.Down.Count));
+
+            VreeService.ResetForTests();                                                                            // nobody was probed yet: the collector's request begins it
+            Assert.Null(VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector)).Mark);
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => VreeService.FoundDown() != null, 20_000), "no survey was made");
+            Assert.NotNull(VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector)).Mark);
+
+            Globals.LastBlock.Timestamp = TimeUtil.GetTime() - VreeElection.ElectSeconds + 60;                      // the chain has not stopped for five minutes
+            Assert.Null(VreeService.AnswerSignature(H, 1, null, AskFor(view, 1, elector)).Mark);
         }
 
         /// <summary>
