@@ -19,16 +19,33 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Which of the texts <paramref name="r"/> signs is longer than <see cref="MaxTextChars"/>, or null. Asked before a record
-        /// is signed and before one is taken from a peer. It refuses no block: the chain's own records are kept as they are.
+        /// is signed and when one is announced as it is made. It refuses no block: the chain's own records are kept as they are.
         /// </summary>
-        public static string? LongText(CasterMembershipRecord r)
+        public static string? LongText(CasterMembershipRecord r) =>
+            TextThat(r, text => text.Length > MaxTextChars) is { } name ? $"its {name} holds a text of more than {MaxTextChars} characters" : null;
+
+        /// <summary>
+        /// Which of the texts <paramref name="r"/> signs is longer than a peer's records may hold one
+        /// (<see cref="CasterDiscoveryService.MembershipReplyShape"/>), or null. Asked of a record this node's peers hold already: refused for
+        /// <see cref="MaxTextChars"/>, it kept this node from every record after it. Counted as the reader counts it, in bytes as this node
+        /// writes them, so what is taken can be passed on: an answer with a longer one is refused whole.
+        /// </summary>
+        public static string? UnreadableText(CasterMembershipRecord r)
         {
-            static bool Long(string? text) => text?.Length > MaxTextChars;
-            var name = Long(r.PrevRecordHash) ? "previous record's hash" : Long(r.RecordHash) ? "hash" : Long(r.ChangeType) ? "change type"
+            var most = CasterDiscoveryService.MembershipReplyShape.MaxStringBytes;
+            // A character is written in six bytes at most, so an ordinary text is not written out to be counted.
+            bool Unreadable(string text) => text.Length > most || (text.Length > most / 6 && Encoding.UTF8.GetByteCount(JsonConvert.ToString(text)) - 2 > most);
+            return TextThat(r, Unreadable) is { } name ? $"its {name} holds a text of more than {most} bytes" : null;
+        }
+
+        /// <summary>The name of the first signed text of <paramref name="r"/> that is <paramref name="tooLong"/>, or null.</summary>
+        private static string? TextThat(CasterMembershipRecord r, Func<string, bool> tooLong)
+        {
+            bool Long(string? text) => text != null && tooLong(text);
+            return Long(r.PrevRecordHash) ? "previous record's hash" : Long(r.RecordHash) ? "hash" : Long(r.ChangeType) ? "change type"
                 : Long(r.ChangedAddress) ? "changed address" : r.SignsEpochHash() && Long(r.EpochHash) ? "epoch hash"
                 : r.Casters?.Any(c => Long(c?.Address) || Long(c?.PeerIP) || Long(c?.PublicKey)) == true ? "list of casters"
                 : r.SignsReplaced() && r.Replaced?.Any(Long) == true ? "list of replaced members" : null;
-            return name == null ? null : $"its {name} holds a text of more than {MaxTextChars} characters";
         }
 
         /// <summary>
@@ -108,14 +125,14 @@ namespace VerifiedXCore.Services
             return null;
         }
 
-        /// <summary>The records from the first on that a message of <paramref name="maxBytes"/> can carry: without any with a long text, up to the one that no longer fits.</summary>
+        /// <summary>The records from the first on that a message of <paramref name="maxBytes"/> can carry: without any whose text a peer would not read (<see cref="UnreadableText"/>), up to the one that no longer fits.</summary>
         public static List<CasterMembershipRecord> Fitting(IEnumerable<CasterMembershipRecord> records, int maxBytes)
         {
             var fitting = new List<CasterMembershipRecord>();
             long bytes = 0;
             foreach (var r in records)
             {
-                if (LongText(r) != null) continue;
+                if (UnreadableText(r) != null) continue;
                 if ((bytes += Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(r))) > maxBytes) break;
                 fitting.Add(r);
             }

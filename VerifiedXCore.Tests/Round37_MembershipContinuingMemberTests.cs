@@ -335,6 +335,7 @@ namespace VerifiedXCore.Tests
         /// <summary>A hold's texts are the proposer's: this node signs one as every proposer writes it, and none with a text longer than any of them.</summary>
         [Theory]
         [InlineData(0, true)]
+        [InlineData(MembershipRecordForm.MaxTextChars, true)]
         [InlineData(MembershipRecordForm.MaxTextChars + 1, false)]
         public async Task AHold_IsSigned_AndNotWithATextNoProposerWrites(int chars, bool signed)
         {

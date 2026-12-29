@@ -96,8 +96,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(honest.RecordHash, kept!.RecordHash);
             Assert.Equal(honest.RecordHash, CasterMembershipStore.ComputeRecordHash(kept));
             Assert.Equal(honest.Signatures.Select(s => (s.SignerAddress, s.Signature)), kept.Signatures.Select(s => (s.SignerAddress, s.Signature)));
-            Assert.True(string.IsNullOrEmpty(kept.EpochHash) && kept.Replaced is not { Count: > 0 });
-            Assert.True(Bytes(kept) < HonestBytes);
+            Assert.Equal(honest.EpochHash ?? "", kept.EpochHash ?? "");
+            Assert.True(kept.Replaced is not { Count: > 0 });
+            Assert.True(Bytes(kept) < HonestBytes + (honest.EpochHash?.Length ?? 0));
         }
 
         private static CasterMembershipRecord? InTheStore(long seq) => DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").FindById(seq);
@@ -185,39 +186,161 @@ namespace VerifiedXCore.Tests
             IsAsSigned(honest, CasterMembershipStore.GetCurrent());
         }
 
-        /// <summary>The longest text an honest record signs is a key of 130 characters. One past the limit is not taken, whoever signed it, and is not passed on.</summary>
+        private CasterMembershipRecord HoldWith(string epochHash, CasterMembershipRecord prev, long effective)
+        {
+            var hold = HoldOver(prev, effective);
+            hold.EpochHash = epochHash; // a hold signs it, and nothing reads it
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            return Signed(hold, Casters.Take(3));
+        }
+
+        private static string AnswerText(long since) => string.Concat(CasterMembershipStore.AnswerSince(since).Select(part => Encoding.UTF8.GetString(part.Span)));
+        private static MembershipRecordResponse? Read(string answer) => CasterDiscoveryService.ParseMembershipReply(answer);
+
+        private static void Forget(params CasterMembershipRecord[] records)
+        {
+            foreach (var r in records) DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(r.RecordSeq);
+            CasterMembershipStore.InvalidateCache();
+        }
+
+        /// <summary>A membership pull from two peers that answer with <paramref name="answer"/>, each read as a peer's answer is.</summary>
+        private static async Task Pull(string answer)
+        {
+            var prior = CasterDiscoveryService.FetchMembershipResponse;
+            CasterDiscoveryService.FetchMembershipResponse = (_, _) => Task.FromResult(Read(answer));
+            try { await CasterDiscoveryService.FetchAndAdoptMembershipAsync(new List<string> { "10.0.0.7", "10.0.0.8" }, reconcileWhenUnchanged: false); }
+            finally { CasterDiscoveryService.FetchMembershipResponse = prior; }
+        }
+
+        /// <summary>
+        /// The peers hold two records this node lacks, and the first or the second has a text longer than any proposer writes. The node
+        /// takes both with one pull, passes them on, and takes the next block, which the committee of the later one certified.
+        /// </summary>
+        [Theory]
+        [InlineData(300, true)]
+        [InlineData(4_000, true)]
+        [InlineData(4_096, true)]
+        [InlineData(300, false)]
+        [InlineData(4_000, false)]
+        public async Task ARecordWithALongText_ThatThePeersHold_ComesWithAPull_AndTheNodeGoesOn(int chars, bool first)
+        {
+            await HoldsTheFour();
+            var priorCert = Globals.CertEnforceHeight;
+            try
+            {
+                Globals.CertEnforceHeight = Tip + 1;
+                var text = new string('e', chars);
+                var fourth = first ? HoldWith(text, _anchor, Tip) : Next(_anchor, Four.Take(3), "Demotion", Casters[3].Address, Tip);
+                var fifth = first ? Next(fourth, Four.Take(3), "Demotion", Casters[3].Address, Tip + 1) : HoldWith(text, fourth, Tip + 1);
+                Hold(fourth);
+                Hold(fifth);
+                var answer = AnswerText(_anchor.RecordSeq - 1);
+                Assert.Equal(new[] { _anchor.RecordSeq, fourth.RecordSeq, fifth.RecordSeq }, Read(answer)!.Records.Select(r => r.RecordSeq));
+                Forget(fourth, fifth);
+                Assert.Equal(_anchor.RecordSeq, HeldSeq());
+
+                await Pull(answer);
+
+                Assert.Equal(fifth.RecordSeq, HeldSeq());
+                foreach (var r in new[] { fourth, fifth }) IsAsSigned(r, InTheStore(r.RecordSeq));
+                foreach (var r in Read(AnswerText(_anchor.RecordSeq))!.Records) IsAsSigned(r.RecordSeq == fourth.RecordSeq ? fourth : fifth, r);
+                Assert.Equal(2, MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(_anchor.RecordSeq), VreeService.MaxProbeRecordBytes).Count);
+                Assert.True(await Take(NextBlock(Four.Take(2), null)));                                          // two of three; of the four it would be too few
+            }
+            finally { Globals.CertEnforceHeight = priorCert; }
+        }
+
+        /// <summary>
+        /// A text longer than a peer reads, counted in bytes as they are written: the answer leaves its record out, one with it in is not
+        /// read at all, and a record that comes another way (a probe's) is not taken. One that just fits is, and can be passed on.
+        /// </summary>
+        [Theory]
+        [InlineData("e", 4_096, true)]
+        [InlineData("e", 4_097, false)]
+        [InlineData("\u00e9", 2_048, true)]
+        [InlineData("\u00e9", 2_049, false)]
+        [InlineData("\"", 2_048, true)]
+        [InlineData("\"", 2_049, false)]
+        [InlineData("\u0001", 682, true)]
+        [InlineData("\u0001", 683, false)]
+        public async Task ATextLongerThanAPeerReads_IsNotTaken_AndNotPassedOn(string character, int count, bool read)
+        {
+            await HoldsTheFour();
+            var hold = HoldWith(string.Concat(Enumerable.Repeat(character, count)), _anchor, Tip + 1);
+            var next = HoldWith("", hold, Tip + 2);
+            var whole = JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = next.RecordSeq, Records = new List<CasterMembershipRecord> { _anchor, hold, next } });
+            Assert.Equal(read, Read(whole) != null);
+
+            Hold(hold);
+            Hold(next);
+            var answer = AnswerText(_anchor.RecordSeq - 1);
+            Assert.Equal(new[] { _anchor, hold, next }.Where(r => read || r != hold).Select(r => r.RecordSeq), Read(answer)!.Records.Select(r => r.RecordSeq));
+            Assert.Equal(next.RecordSeq, Read(answer)!.HeadSeq);
+            Assert.Equal(read ? 2 : 1, MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(_anchor.RecordSeq), VreeService.MaxProbeRecordBytes).Count);
+
+            Forget(hold, next);
+            await Pull(answer);
+            Assert.Equal(read ? next.RecordSeq : _anchor.RecordSeq, HeldSeq());
+
+            Forget(hold, next);
+            var applied = CasterMembershipStore.TryAppendChain(new List<CasterMembershipRecord> { Passed(hold), Passed(next) }, out var refusal);
+            Assert.Equal(read ? 2 : 0, applied);
+            if (read) Assert.Null(refusal);
+            else Assert.Contains("holds a text of more than", refusal);
+
+            // A peer that has it from an earlier build, and not the one after it, still takes the later one.
+            Forget(next);
+            Hold(hold);
+            await Pull(answer);
+            Assert.Equal(next.RecordSeq, HeldSeq());
+        }
+
+        /// <summary>
+        /// The longest text an honest record signs is a key of 130 characters. One past the limit is not taken as it is announced, whoever
+        /// signed it. If the peers took it all the same, it comes from the one that announced it with the next pull.
+        /// </summary>
         [Theory]
         [InlineData(MembershipRecordForm.MaxTextChars, true)]
         [InlineData(MembershipRecordForm.MaxTextChars + 1, false)]
-        public async Task ARecordWithALongSignedText_IsNotTaken(int chars, bool taken)
+        [InlineData(4_000, false)]
+        public async Task AnAnnouncedRecordWithALongText_IsNotTakenLive_ButWithTheNextPull(int chars, bool taken)
         {
             await HoldsTheFour();
-            var hold = HoldOver(_anchor, Tip + 1);
-            hold.EpochHash = new string('e', chars);                                                             // a hold signs it, and nothing reads it
-            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
-            Signed(hold, Casters.Take(3));
-            var refusal = Announce(hold);
-            if (taken) Assert.Null(refusal);
-            else Assert.Contains("holds a text of more than", refusal);
+            var hold = HoldWith(new string('e', chars), _anchor, Tip + 1);
+            Hold(hold);
+            var answer = AnswerText(_anchor.RecordSeq - 1);
+            Forget(hold);
+
+            for (var i = 0; i < 3; i++)
+            {
+                var refusal = Announce(hold);
+                if (taken) Assert.Equal(i == 0, refusal == null);
+                else Assert.Contains("holds a text of more than", refusal);
+            }
             Assert.Equal(taken ? hold.RecordSeq : _anchor.RecordSeq, HeldSeq());
 
-            Hold(hold);                                                                                          // an earlier build took it, and one after it
-            var next = Signed(HoldOver(hold, Tip + 2), Casters.Take(3));
-            Hold(next);
-            Assert.Equal(taken ? 2 : 1, MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(_anchor.RecordSeq), VreeService.MaxProbeRecordBytes).Count);
-            MembershipRecordResponse Answer(long since) => JsonConvert.DeserializeObject<MembershipRecordResponse>(
-                string.Concat(CasterMembershipStore.AnswerSince(since).Select(part => Encoding.UTF8.GetString(part.Span))))!;
-            var all = Answer(-1);
-            Assert.Equal(new[] { _anchor, hold, next }.Where(r => taken || r != hold).Select(r => r.RecordSeq), all.Records.Select(r => r.RecordSeq));
-            Assert.Equal(next.RecordSeq, all.HeadSeq);
-
-            // A peer that holds it, and not the one after it, asks for both and takes the later one.
-            var (records, head) = (Answer(hold.RecordSeq - 1).Records, next.RecordSeq);
-            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(next.RecordSeq);
-            CasterMembershipStore.InvalidateCache();
+            await Pull(answer);
             Assert.Equal(hold.RecordSeq, HeldSeq());
-            CasterDiscoveryService.AdoptResponses(hold.RecordSeq, new List<(string, long, List<CasterMembershipRecord>)> { ("10.0.0.7", head, records) });
-            Assert.Equal(next.RecordSeq, HeldSeq());
+            IsAsSigned(hold, InTheStore(hold.RecordSeq));
+        }
+
+        /// <summary>
+        /// A producer that took such a record puts it on its block below the height, as before. From it no block may carry one, so the
+        /// producer leaves it out and its block is taken.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AProducerThatHoldsARecordWithALongText_StillMakesABlockThatIsTaken(bool fromTheHeight)
+        {
+            await StartTheChain();
+            var hold = HoldWith(new string('e', 300), _anchor, Tip + 1);
+            Assert.Equal(1, CasterMembershipStore.TryAppendChain(new List<CasterMembershipRecord> { Passed(hold) }));
+            Globals.MembershipRunFormHeight = fromTheHeight ? Tip + 1 : long.MaxValue;
+            var block = NextBlock(Casters.Take(3), null);
+            MembershipChain.AttachPending(block);
+            Assert.Equal(fromTheHeight ? null : hold.RecordHash, block.MembershipRun?.Single().RecordHash);
+            Assert.True(await Take(NextBlock(Casters.Take(3), block.MembershipRun)));
         }
 
         // ── Records a block carries ──────────────────────────────────────────────────────────────

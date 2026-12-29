@@ -79,14 +79,16 @@ namespace VerifiedXCore.Tests
 
         /// <summary>A probe holds to what the validator's port reads whatever the records are: those that do not fit are left for the validator to pull.</summary>
         [Fact]
-        public void TheRecordsOfAProbe_EndWhereTheyNoLongerFit_AndHoldNoLongText()
+        public void TheRecordsOfAProbe_EndWhereTheyNoLongerFit_AndHoldNoTextAPeerWouldNotRead()
         {
             var records = new List<CasterMembershipRecord> { HoldOver(_head, H + 1) };
             for (var i = 2; i <= 6; i++) records.Add(HoldOver(records[^1], H + i));
             var one = Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(records[0]));
             Assert.Equal(records, MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
             Assert.Equal(records.Take(3), MembershipRecordForm.Fitting(records, 3 * one + one / 2));
-            records[2] = HoldOver(records[1], H + 3, new string('e', 1_000));
+            records[2] = HoldOver(records[1], H + 3, new string('e', 4_096));
+            Assert.Equal(records, MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
+            records[2] = HoldOver(records[1], H + 3, new string('e', 4_097));
             Assert.Equal(records.Where((_, i) => i != 2), MembershipRecordForm.Fitting(records, VreeService.MaxProbeRecordBytes));
         }
 

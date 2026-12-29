@@ -669,10 +669,10 @@ namespace VerifiedXCore.Services
                     if (!Current(history = _history))
                     {
                         var change = Interlocked.Read(ref _changes); // counted before the read: a change made meanwhile has it read again
-                        // One whose long text a peer would refuse stays out: with it in, the whole answer is refused. A peer that holds it
+                        // One with a text longer than a peer reads stays out: with it in, the whole answer is refused. A peer that holds it
                         // from an earlier build takes those after it.
                         var stored = GetSince(long.MinValue);
-                        var records = stored.Where(r => MembershipRecordForm.LongText(r) == null).ToList();
+                        var records = stored.Where(r => MembershipRecordForm.UnreadableText(r) == null).ToList();
                         var opening = stored.Count == 0 ? none : JsonConvert.SerializeObject(new MembershipRecordResponse { HeadSeq = stored[^1].RecordSeq });
                         using var text = new MemoryStream();
                         text.Write(Encoding.UTF8.GetBytes(opening[..^end.Length]));
@@ -1125,9 +1125,9 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Appends a validated successor of the local head. Returns false (with reason) otherwise. A live append
-        /// (announce, the proposer's own) refuses a rotation whose effective height has passed; a record fetched by
-        /// membership sync (<paramref name="fromSync"/>) is applied as the peers that hold it applied it, so a lagging
-        /// node catches up.
+        /// (announce, the proposer's own) refuses a rotation whose effective height has passed, and a text longer than any proposer
+        /// writes (MembershipRecordForm.LongText); a record fetched by membership sync (<paramref name="fromSync"/>) is applied as
+        /// the peers that hold it applied it, so a lagging node catches up. One refused live comes with the next pull if the peers took it.
         /// </summary>
         /// <param name="genesisHolders">For a genesis: how many peers hold a valid copy of it (membership sync counts them;
         /// a single announce or this node's own genesis is one). Read only against an older reset marker.</param>
@@ -1135,7 +1135,7 @@ namespace VerifiedXCore.Services
         /// term, validated as the candidate's successor (see <see cref="ValidateSuccessor"/>).</param>
         public static bool TryAppend(CasterMembershipRecord candidate, out string reason, bool fromSync = false, int genesisHolders = 1, bool termEnded = false)
         {
-            if (MembershipRecordForm.LongText(candidate) is { } tooLong) { reason = tooLong; return false; }
+            if ((fromSync ? MembershipRecordForm.UnreadableText(candidate) : MembershipRecordForm.LongText(candidate)) is { } tooLong) { reason = tooLong; return false; }
             candidate = MembershipRecordForm.Cut(candidate);
             TidyUp();
             lock (Mut) try

@@ -248,7 +248,7 @@ namespace VerifiedXCore.Services
             CasterMembershipRecord? BySeq(long seq) => seq >= 0 && seq < run.Count ? run[(int)seq] : null;
             foreach (var r in history)
             {
-                var refusal = MembershipRecordForm.LongText(r);
+                var refusal = MembershipRecordForm.UnreadableText(r);
                 if (refusal != null || !CasterMembershipStore.ValidateSuccessor(run.Count == 0 ? null : run[^1], r, out refusal, termEnded: true, bySeq: BySeq))
                 {
                     if (run.Count > 0 && r.EffectiveFromHeight > tip + 1) break;
