@@ -386,15 +386,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// With <paramref name="figures"/> (the transaction's, <see cref="PaymentOutputs"/>), of all the fixed rows at a destination
             /// only those that accept an amount the transaction pays there (<see cref="FixedByAmount"/>): the others are not paid by it.
             /// </remarks>
-            public List<VaultWithdrawalRow> ThoseItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null) =>
-                Collect(outputs, waiting: true, waitingAmong: only, fixedAmong: only, figures);
+            public List<VaultWithdrawalRow> ThoseItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null, Func<bool>? replaces = null) =>
+                Collect(outputs, waiting: true, waitingAmong: only, fixedAmong: only, figures, replaces);
 
             /// <summary>
             /// The fixed rows these outputs could pay, oldest first; with <paramref name="only"/>, those of them only. Walks the
             /// fixed rows at each destination, never the waiting ones.
             /// </summary>
-            public List<VaultWithdrawalRow> FixedItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null) =>
-                Collect(outputs, waiting: false, waitingAmong: null, fixedAmong: only, figures);
+            public List<VaultWithdrawalRow> FixedItCouldPay(IReadOnlyList<BtcTxOutput> outputs, HashSet<string>? only = null, PaymentOutputs? figures = null, Func<bool>? replaces = null) =>
+                Collect(outputs, waiting: false, waitingAmong: null, fixedAmong: only, figures, replaces);
 
             /// <summary>
             /// Every waiting row these outputs could pay, and of the fixed ones those in <paramref name="fixedAmong"/> only: the rows
@@ -404,7 +404,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Collect(outputs, waiting: true, waitingAmong: null, fixedAmong: fixedAmong);
 
             private List<VaultWithdrawalRow> Collect(IReadOnlyList<BtcTxOutput> outputs, bool waiting, HashSet<string>? waitingAmong, HashSet<string>? fixedAmong,
-                PaymentOutputs? figures = null)
+                PaymentOutputs? figures = null, Func<bool>? replaces = null)
             {
                 EnsureRead();
                 var paid = new HashSet<string>(StringComparer.Ordinal);
@@ -431,7 +431,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         string? oldest = null;
                         long oldestHeight = 0;
                         foreach (var (amount, index) in figures.AmountsTo(destination))
-                            if (byAmount.OldestAccepting(amount, outputs[index].Sats) is { } reference && _open![reference].Row is var candidate
+                            if (byAmount.OldestAccepting(amount, outputs[index].Sats, replaces) is { } reference && _open![reference].Row is var candidate
                                 && (oldest == null || candidate.RequestVfxHeight < oldestHeight || candidate.RequestVfxHeight == oldestHeight && string.CompareOrdinal(reference, oldest) < 0))
                                 (oldest, oldestHeight) = (reference, candidate.RequestVfxHeight);
                         if (oldest != null) paid.Add(oldest);
@@ -467,7 +467,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 public string Ref = "";
                 public long Height;
-                public long Lowest, Highest, Floor; // (output + fee) from Lowest to Highest, and the output at least Floor
+                public long Lowest, Highest, Floor, ReplacementFloor; // (output + fee) from Lowest to Highest, and the output at least Floor
                 public bool Live = true;
                 public int At = -1; // its place in the tree, -1 while it waits for the next build
                 public int Rank; // its age among the points of the last build
@@ -479,6 +479,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private Point[] _tree = Array.Empty<Point>();
             private long[] _minLowest = Array.Empty<long>(), _maxLowest = Array.Empty<long>(), _minHighest = Array.Empty<long>(),
                 _maxHighest = Array.Empty<long>(), _minFloor = Array.Empty<long>(), _maxFloor = Array.Empty<long>();
+            private long[] _minReplacement = Array.Empty<long>(), _maxReplacement = Array.Empty<long>();
             private int[] _oldest = Array.Empty<int>(); // of each span, the place of its oldest live point, -1 for none
 
             public FixedByAmount(long vfxHeight) => _vfxHeight = vfxHeight;
@@ -492,6 +493,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Ref = row.Ref, Height = row.RequestVfxHeight,
                     Lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, Highest = OwedSats(row), Floor = PayoutFloor(row, _vfxHeight),
                 };
+                // A replacement can also pay below the fixed payout. An exit still needs its least share.
+                point.ReplacementFloor = row.IsBridgeExit && !ExitsSettleBySignedPayment(_vfxHeight)
+                    ? point.Floor : Math.Min(point.Floor, row.MinPayoutShareSats);
                 _byRef[row.Ref] = point;
                 _since.Add(point); // built into the tree at the next query (OldestAccepting), all the rows read first at once
             }
@@ -522,6 +526,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _tree = points.ToArray();
                 var n = _tree.Length;
                 (_minLowest, _maxLowest, _minHighest, _maxHighest, _minFloor, _maxFloor) = (new long[n], new long[n], new long[n], new long[n], new long[n], new long[n]);
+                _minReplacement = new long[n];
+                _maxReplacement = new long[n];
                 _oldest = new int[n];
                 _since.Clear();
                 Split(0, n, 0);
@@ -547,6 +553,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var p = _tree[middle];
                 (_minLowest[middle], _maxLowest[middle], _minHighest[middle], _maxHighest[middle], _minFloor[middle], _maxFloor[middle]) =
                     (p.Lowest, p.Lowest, p.Highest, p.Highest, p.Floor, p.Floor);
+                _minReplacement[middle] = _maxReplacement[middle] = p.ReplacementFloor;
                 var oldest = p.Live ? middle : -1;
                 foreach (var (lo, hi) in new[] { (from, middle), (middle + 1, to) })
                 {
@@ -555,6 +562,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _minLowest[middle] = Math.Min(_minLowest[middle], _minLowest[c]); _maxLowest[middle] = Math.Max(_maxLowest[middle], _maxLowest[c]);
                     _minHighest[middle] = Math.Min(_minHighest[middle], _minHighest[c]); _maxHighest[middle] = Math.Max(_maxHighest[middle], _maxHighest[c]);
                     _minFloor[middle] = Math.Min(_minFloor[middle], _minFloor[c]); _maxFloor[middle] = Math.Max(_maxFloor[middle], _maxFloor[c]);
+                    _minReplacement[middle] = Math.Min(_minReplacement[middle], _minReplacement[c]);
+                    _maxReplacement[middle] = Math.Max(_maxReplacement[middle], _maxReplacement[c]);
                     if (_oldest[c] >= 0 && (oldest < 0 || _tree[_oldest[c]].Rank < _tree[oldest].Rank)) oldest = _oldest[c];
                 }
                 _oldest[middle] = oldest;
@@ -570,7 +579,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>
-            public string? OldestAccepting(long amount, long output)
+            public string? OldestAccepting(long amount, long output, Func<bool>? replaces = null)
+            {
+                // Only ask about a replacement if the oldest possible row needs it. Otherwise the ordinary
+                // answer is the same, including when the amount cannot pay any row here.
+                if (replaces != null)
+                {
+                    var candidate = OldestAccepting(amount, output, replacement: true);
+                    if (candidate == null || candidate.Floor <= output || replaces()) return candidate?.Ref;
+                }
+                return OldestAccepting(amount, output, replacement: false)?.Ref;
+            }
+
+            private Point? OldestAccepting(long amount, long output, bool replacement)
             {
                 // Built once at the first query, with every row the report read; again only when rows added since are so many that
                 // looking at them one by one would cost more (each a settlement or a fix of the report, counted).
@@ -579,29 +600,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var p in _since)
                 {
                     RowsWalkedForTests++;
-                    if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (best == null || Older(p, best))) best = p;
+                    if (p.Live && p.Lowest <= amount && amount <= p.Highest && (replacement ? p.ReplacementFloor : p.Floor) <= output && (best == null || Older(p, best))) best = p;
                 }
                 var found = -1;
-                Find(0, _tree.Length, amount, output, ref found);
+                Find(0, _tree.Length, amount, output, replacement, ref found);
                 if (found >= 0 && (best == null || Older(_tree[found], best))) best = _tree[found];
-                return best?.Ref;
+                return best;
             }
 
-            private void Find(int from, int to, long amount, long output, ref int found)
+            private void Find(int from, int to, long amount, long output, bool replacement, ref int found)
             {
                 if (from >= to) return;
                 var m = (from + to) / 2;
                 RowsWalkedForTests++;
                 if (_oldest[m] < 0 || found >= 0 && _tree[_oldest[m]].Rank >= _tree[found].Rank) return; // nothing older left in it
-                if (_minLowest[m] > amount || _maxHighest[m] < amount || _minFloor[m] > output) return; // nothing in it accepts
-                if (_maxLowest[m] <= amount && _minHighest[m] >= amount && _maxFloor[m] <= output) { found = _oldest[m]; return; } // all of it accepts
+                if (_minLowest[m] > amount || _maxHighest[m] < amount || (replacement ? _minReplacement : _minFloor)[m] > output) return; // nothing in it accepts
+                if (_maxLowest[m] <= amount && _minHighest[m] >= amount && (replacement ? _maxReplacement : _maxFloor)[m] <= output) { found = _oldest[m]; return; } // all of it accepts
                 var p = _tree[m];
-                if (p.Live && p.Lowest <= amount && amount <= p.Highest && p.Floor <= output && (found < 0 || p.Rank < _tree[found].Rank)) found = m;
+                if (p.Live && p.Lowest <= amount && amount <= p.Highest && (replacement ? p.ReplacementFloor : p.Floor) <= output && (found < 0 || p.Rank < _tree[found].Rank)) found = m;
                 // The half with the older oldest first: the other is often passed over then.
                 int lc = m > from ? (from + m) / 2 : -1, rc = m + 1 < to ? (m + 1 + to) / 2 : -1;
                 var leftFirst = rc < 0 || _oldest[rc] < 0 || lc >= 0 && _oldest[lc] >= 0 && _tree[_oldest[lc]].Rank <= _tree[_oldest[rc]].Rank;
-                if (leftFirst) { Find(from, m, amount, output, ref found); Find(m + 1, to, amount, output, ref found); }
-                else { Find(m + 1, to, amount, output, ref found); Find(from, m, amount, output, ref found); }
+                if (leftFirst) { Find(from, m, amount, output, replacement, ref found); Find(m + 1, to, amount, output, replacement, ref found); }
+                else { Find(m + 1, to, amount, output, replacement, ref found); Find(from, m, amount, output, replacement, ref found); }
             }
         }
 
@@ -861,23 +882,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // them). A fixed row keeps the share it was fixed with, so its answer does not move with the figures: when they have
                     // moved, every waiting row is matched again but of the fixed ones only those saved since. Once the budget is spent it
                     // stays spent for the report, and only fixed rows are matched: the figures are not read for them.
-                    // A payment made in place of another can settle below the original pin's
-                    // payout floor. Match those by destination without the fixed-amount shortcut.
-                    if (vfxHeight >= Globals.SignedPaymentSettlesHeight)
-                        inPlaceOfAnother = SettledInstead(vault, spend.Txid, vfxHeight, db) != null;
+                    bool Replaces() => inPlaceOfAnother ??= ReplacesPayment(vault, spend.Txid, vfxHeight, db);
+                    Func<bool>? replaces = vfxHeight >= Globals.SignedPaymentSettlesHeight ? Replaces : null;
                     ReportMatch? sameRows = null;
-                    if (inPlaceOfAnother != true && !PaymentAmountsOffForTests && !PaymentIndexOffForTests && _reportMatches != null && _reportMatches.TryGetValue(key, out var earlier) && rowsOfVault.Read
-                        && earlier.Generation == rowsOfVault.Generation)
+                    if (!PaymentAmountsOffForTests && !PaymentIndexOffForTests && _reportMatches != null && _reportMatches.TryGetValue(key, out var earlier) && rowsOfVault.Read
+                        && earlier.Generation == rowsOfVault.Generation && replaces?.Invoke() != true)
                         sameRows = earlier;
                     if (sameRows == null)
                     {
-                        var byValue = inPlaceOfAnother == true ? null : figures;
-                        open = fixedOnly ? rowsOfVault.FixedItCouldPay(spend.Outputs, null, byValue) : rowsOfVault.ThoseItCouldPay(spend.Outputs, null, byValue);
-                        if (CheckFixedByAmountForTests && byValue != null)
+                        open = fixedOnly ? rowsOfVault.FixedItCouldPay(spend.Outputs, null, figures, replaces)
+                            : rowsOfVault.ThoseItCouldPay(spend.Outputs, null, figures, replaces);
+                        if (CheckFixedByAmountForTests && figures != null)
                         {
                             // The first fixed row paid, found by amount and by trying every fixed row at the address: the same, or noted.
                             string? FirstPaid(IEnumerable<VaultWithdrawalRow> rows) =>
-                                rows.Where(r => r.State == VaultWithdrawalState.Pinned).FirstOrDefault(r => PaidOutput(r, spend.Outputs, inputSats, vfxHeight, db, ownScripts) != null)?.Ref;
+                                rows.Where(r => r.State == VaultWithdrawalState.Pinned).FirstOrDefault(r =>
+                                    PaidOutput(r, spend.Outputs, inputSats, vfxHeight, db, ownScripts) != null
+                                    || PaidInPlaceOfAnother(r, spend.Txid, spend.Outputs, inputSats, vfxHeight, db, ownScripts, ref inPlaceOfAnother) != null)?.Ref;
                             var byAmount = FirstPaid(open);
                             var walkedBefore = RowsWalkedForTests;
                             var oneByOne = FirstPaid(rowsOfVault.FixedItCouldPay(spend.Outputs));
@@ -1552,6 +1573,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return instead;
         }
 
+        // The first link of SettledInstead is enough to match a payment. PaidAlready read these pins.
+        private static bool ReplacesPayment(string vault, string txid, long vfxHeight, LiteDatabase? db) =>
+            RowsPinnedBy(vault, txid, db).Any(r => r.Fixed && r.SettledByAnother && (!r.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)));
+
         /// <summary>
         /// The output that pays a withdrawal its destination and amount by a transaction fixed for an equal one that was settled by another
         /// payment (<see cref="SettledInstead"/>), whatever its fee: the two are paid by each other's, which their requesters
@@ -1562,7 +1587,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight < Globals.SignedPaymentSettlesHeight || row.IsBridgeExit && !ExitsSettleBySignedPayment(vfxHeight) || inPlaceOfAnother == false
                 || PaidOutput(row, outputs, inputSats, vfxHeight, db, ownScripts, atLeastItsOwn: false) is not { } paid) return null;
-            return (inPlaceOfAnother ??= SettledInstead(row.SmartContractUID, txid, vfxHeight, db) != null) ? paid : null;
+            return (inPlaceOfAnother ??= ReplacesPayment(row.SmartContractUID, txid, vfxHeight, db)) ? paid : null;
         }
 
         /// <summary>
