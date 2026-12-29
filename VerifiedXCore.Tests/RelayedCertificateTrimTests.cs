@@ -26,18 +26,24 @@ namespace VerifiedXCore.Tests
         private static readonly System.Reflection.FieldInfo AcceptedHeight =
             typeof(BlockcasterNode).GetField("_acceptedHeight", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
 
-        public RelayedCertificateTrimTests() => AcceptedHeight.SetValue(null, -1L);
+        public RelayedCertificateTrimTests()
+        {
+            AcceptedHeight.SetValue(null, -1L);
+            ConsensusMessageFormatter.UseGenesisForTests(new string('9', 64));
+        }
 
         public override void Dispose()
         {
+            ConsensusMessageFormatter.ForgetGenesisForTests();
             AcceptedHeight.SetValue(null, -1L);
             base.Dispose();
         }
 
-        private async Task StartTheChain()
+        private async Task StartTheChain(List<V>? members = null)
         {
             await Start();
-            var anchor = Record(3, 50, "prev", Committee, "Promotion", Committee.Last().Address);
+            members ??= Committee;
+            var anchor = Record(3, 50, "prev", members, "Promotion", members.Last().Address);
             Hold(anchor);
             Globals.MembershipChainHeight = Tip + 1;
             Globals.MembershipAnchorRecordHash = anchor.RecordHash;
@@ -133,6 +139,123 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(sent, Named(kept));
                 Assert.True(ConsensusCertificateVerifier.HasValidCertificate(kept));
             }
+        }
+
+        /// <summary>A vote for <paramref name="block"/> in the form of its height, by a member or anyone else; from the V2 height it may name a block given up.</summary>
+        private static CasterAttestation Vote(V signer, Block block, bool namesAGivenUpBlock = false)
+        {
+            if (!ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+                return new CasterAttestation { CasterAddress = signer.Address, Signature = SignatureService.CreateSignature(
+                    ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash), signer.Key, signer.Pub) };
+            Assert.True(MembershipChain.TryCommitteeField(block, out var committee));
+            var gaveUp = new List<GaveUpEntry>();
+            if (namesAGivenUpBlock) gaveUp.Add(new GaveUpEntry(new string('3', 64), block.Timestamp - 1));
+            var text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator,
+                block.PrevHash, block.Timestamp, committee, gaveUp, AttestationV2.None));
+            return new CasterAttestation { CasterAddress = signer.Address, Signature = SignatureService.CreateSignature(text, signer.Key, signer.Pub), Text = text };
+        }
+
+        /// <summary>The next block of a chain of five casters, with these votes on it.</summary>
+        private Block Voted(System.Func<Block, IEnumerable<CasterAttestation>> votes)
+        {
+            var block = NextBlock(System.Array.Empty<V>(), null);
+            block.ConsensusCertificate!.Attestations = votes(block).ToList();
+            return block;
+        }
+
+        /// <summary>
+        /// Three of five casters voted, and whoever passed the block on added two entries more, so there are no more than the committee has
+        /// members: names nobody knows, or the other two members with signatures that aren't theirs, with as many witnesses as an entry
+        /// keeps. The three votes are stored, and nothing beside them.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, false, false)]
+        [InlineData(true, true, false)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        public async Task EntriesAddedBesideAQuorum_AreNotStored(bool ofTheNewerForm, bool inAMembersName, bool first)
+        {
+            var prior = Globals.SlashableMessageV2Height;
+            try
+            {
+                Globals.SlashableMessageV2Height = long.MaxValue;
+                await StartTheChain(Casters);
+                if (ofTheNewerForm) Globals.SlashableMessageV2Height = Tip + 1;
+                var block = Voted(b => Casters.Take(3).Select(m => Vote(m, b)));
+                var honest = JsonConvert.SerializeObject(block.ConsensusCertificate);
+                var added = Enumerable.Range(0, 2).Select(i =>
+                {
+                    var entry = Vote(NewKey(), block, namesAGivenUpBlock: true);
+                    entry.CasterAddress = inAMembersName ? Casters[3 + i].Address : new string((char)('a' + i), BlockStaging.MaxAttestationAddressChars);
+                    entry.Proof = Enumerable.Range(0, AttestationV2.MaxProofWitnesses).Select(_ => new AttestationWitness
+                    {
+                        CasterAddress = new string('w', BlockStaging.MaxAttestationAddressChars), Text = new string('t', AttestationV2.MaxTextBytes),
+                        Signature = new string('s', BlockStaging.MaxAttestationSignatureChars),
+                    }).ToList();
+                    return entry;
+                }).ToList();
+                var received = Relayed(block);
+                received.ConsensusCertificate!.Attestations.InsertRange(first ? 0 : 3, added);
+                Assert.Equal(5, received.ConsensusCertificate.Attestations.Count);
+
+                Assert.True(await BlockValidatorService.ValidateBlock(received, false));
+
+                foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(block.Height)! })
+                {
+                    Assert.Equal(block.Hash, kept.Hash);
+                    Assert.Equal(honest, JsonConvert.SerializeObject(kept.ConsensusCertificate));
+                    Assert.True(ConsensusCertificateVerifier.HasValidCertificate(kept));
+                }
+            }
+            finally { Globals.SlashableMessageV2Height = prior; }
+        }
+
+        /// <summary>More of the committee voted than the block needs: all of their votes are stored, for one check of each beside what validation makes.</summary>
+        [Theory]
+        [InlineData(false, 3)]
+        [InlineData(false, 4)]
+        [InlineData(false, 5)]
+        [InlineData(true, 3)]
+        [InlineData(true, 4)]
+        [InlineData(true, 5)]
+        public async Task EveryVoteOfAnHonestCertificate_IsStored_ForOneCheckOfEachMember(bool ofTheNewerForm, int voted)
+        {
+            var prior = Globals.SlashableMessageV2Height;
+            try
+            {
+                Globals.SlashableMessageV2Height = long.MaxValue;
+                await StartTheChain(Casters);
+                if (ofTheNewerForm) Globals.SlashableMessageV2Height = Tip + 1;
+                var block = Voted(b => Casters.Take(voted).Select(m => Vote(m, b)));
+                var honest = JsonConvert.SerializeObject(block.ConsensusCertificate);
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.Equal(honest, JsonConvert.SerializeObject(Globals.LastBlock.ConsensusCertificate));
+                var stored = BlockchainData.GetBlockByHeight(block.Height)!;
+                Assert.Equal(honest, JsonConvert.SerializeObject(stored.ConsensusCertificate));
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(stored));
+
+                var checks = new List<string>();
+                SignatureService.BeforeVerifyOfForTests = address => { lock (checks) checks.Add(address); };
+                using (MembershipChain.Judging(block)) BlockStaging.TrimStoredCertificate(block);
+                Assert.Equal(voted == 3 ? new List<string>() : Casters.Take(voted).Select(m => m.Address), checks);
+            }
+            finally { SignatureService.BeforeVerifyOfForTests = null; Globals.SlashableMessageV2Height = prior; }
+        }
+
+        /// <summary>
+        /// Votes this node can't count to a quorum, no more of them than the committee has members: they are stored as they came, since a
+        /// certificate cut to fewer than the block needs would hold for nobody this node serves it to.
+        /// </summary>
+        [Fact]
+        public async Task ACertificateThatDoesNotCountHere_IsLeftAsItIs()
+        {
+            await StartTheChain(Casters);
+            var block = Voted(b => Casters.Take(2).Concat(new[] { NewKey(), NewKey() }).Select(m => Vote(m, b)));
+            var sent = Named(block);
+            using (MembershipChain.Judging(block)) BlockStaging.TrimStoredCertificate(block);
+            Assert.Equal(sent, Named(block));
         }
 
         /// <summary>

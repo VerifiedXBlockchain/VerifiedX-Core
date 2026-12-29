@@ -215,19 +215,22 @@ namespace VerifiedXCore.Services
         public const int MaxAttestationSignatureChars = 512;
 
         /// <summary>Direct validation judges the received list first. If trimming changes it, or it still
-        /// holds more entries than its committee can have signed (<see cref="MostSigners"/>),
+        /// holds more entries than are taken unread (<see cref="Signers"/>),
         /// keep the entries that counted, even when an older rule counted a later entry
-        /// for the same address or the committee's entries followed the storage limit.</summary>
+        /// for the same address or the committee's entries followed the storage limit.
+        /// Entries no more than the committee has members are cut only when the ones left still certify the block.</summary>
         internal static void TrimStoredCertificate(Block block)
         {
             var certificate = block.ConsensusCertificate;
             if (certificate?.Attestations is not { Count: > 0 } original) return;
             TrimCertificate(block);
             if (!ConsensusCertificateVerifier.Required(block)) return;
-            if (ReferenceEquals(original, certificate.Attestations) && original.Count <= MostSigners(block)) return;
+            var whole = ReferenceEquals(original, certificate.Attestations);
+            var (needed, most) = Signers(block);
+            if (whole && original.Count <= needed) return;
 
             var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries);
-            if (counted.Count == 0) return;
+            if (counted.Count == 0 || whole && original.Count <= most && counted.Count < needed) return;
             // A vote already verified at an earlier height may need the node's shorter
             // spelling to fit on disk. Keep all other signatures exactly as received.
             if (!SignatureSpelling.StrictAt(block.Height))
@@ -249,12 +252,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The most members the committee of this block can have. Where the membership chain gives it, it is the same on every node.
-        /// Elsewhere this node's own records do, and a node still catching up can hold older ones than the block's signers: an honest
+        /// How many entries this block's certificate needs, and the most its committee can have signed. Where the membership chain gives
+        /// the committee, it is the same on every node, and an entry beside the needed ones is read before it is stored: it need not be a
+        /// member's, and one naming a given-up block can carry some 30,000 characters of witnesses.
+        /// Elsewhere this node's own records give it, and a node still catching up can hold older ones than the block's signers: an honest
         /// certificate of a larger committee than it knows is stored as it came, so only what no committee reaches is too many.
         /// </summary>
-        private static int MostSigners(Block block) =>
-            MembershipChain.ActiveAt(block.Height) ? ConsensusCertificateVerifier.AttestorSetFor(block).Count : VreeService.MaxProbeAttestations;
+        private static (int Needed, int Most) Signers(Block block) => MembershipChain.ActiveAt(block.Height)
+            ? (ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusCertificateVerifier.AttestorSetFor(block).Count)
+            : (VreeService.MaxProbeAttestations, VreeService.MaxProbeAttestations);
 
         /// <summary>
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
