@@ -316,6 +316,18 @@ namespace VerifiedXCore.Tests
                 return dropped;
             }
 
+            /// <summary>
+            /// What the producer proposes, with its time limits taken from a 12 s block: these tests run the ceremony's waits at
+            /// block times of a few milliseconds, in which a proposal is given no time (MempoolSizeUtility.MostProposalMs).
+            /// </summary>
+            private static async Task<List<Transaction>> Proposed()
+            {
+                var prior = MempoolSizeUtility.BlockTimeForProposals;
+                MempoolSizeUtility.BlockTimeForProposals = () => 12_000;
+                try { return await TransactionData.ProcessTxPool(); }
+                finally { MempoolSizeUtility.BlockTimeForProposals = prior; }
+            }
+
             // Hold the same turn as Mine until the store and in-memory tip both point to
             // the fee block's parent. Otherwise Until can insert an empty block during the checkpoint.
             public async Task<List<Transaction>> RollBackFeeBlock()
@@ -345,7 +357,7 @@ namespace VerifiedXCore.Tests
                 for (var end = DateTime.UtcNow.AddSeconds(60); !work.IsCompleted;)
                 {
                     Assert.True(DateTime.UtcNow < end, "not done within a minute");
-                    var taken = Waiting().Count == 0 ? new List<Transaction>() : (await TransactionData.ProcessTxPool()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
+                    var taken = Waiting().Count == 0 ? new List<Transaction>() : (await Proposed()).Where(t => t.FromAddress == _payer && Mined.All(m => m.Hash != t.Hash)).ToList();
                     if (taken.Count > 0 && LeftOutOf == 0) await Mine(true, taken.ToArray());
                     else if (taken.Count > 0 || Steadily)
                     {

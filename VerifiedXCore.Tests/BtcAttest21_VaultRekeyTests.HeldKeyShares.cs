@@ -396,7 +396,7 @@ namespace VerifiedXCore.Tests
                 for (var pass = 0; pass < 2; pass++)
                 {
                     Assert.Empty(await SignedRequestCarry.ResubmitDueAsync());
-                    Assert.True(Assert.Single(SignedRequestCarry.Held()).Reported);
+                    Assert.True(Assert.Single(SignedRequestCarry.Held()).ReportedUnreadable);
                     Assert.Equal(0, await CleanUp());
                     Assert.Single(SharesLeft());
                 }
@@ -405,7 +405,7 @@ namespace VerifiedXCore.Tests
                 var made = RekeyTx(vault.Uid, Ceremony(vault.Uid, Signers.Take(3), 2, Signers[0].Address, dueOnOtherBranch: Tip).Proof);
                 made.Hash = "unreadable";
                 Assert.Equal(1, SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { made } } }));
-                Assert.False(Assert.Single(SignedRequestCarry.Held()).Reported);
+                Assert.False(Assert.Single(SignedRequestCarry.Held()).ReportedUnreadable);
                 Assert.Equal(1, await CleanUp());
                 Assert.Empty(SharesLeft());
             }
@@ -432,7 +432,7 @@ namespace VerifiedXCore.Tests
         {
             TransactionType.VBTC_V2_WITHDRAWAL_REQUEST, TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.VBTC_V2_VAULT_REKEY, TransactionType.VBTC_V2_CONTRACT_CREATE,
             TransactionType.VBTC_V2_COIN_PIN, TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL, TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_BURN_REFUND,
-            TransactionType.VBTC_V2_BURN_ATTESTATION, TransactionType.VBTC_V2_S3C_VAULT_MOVE,
+            TransactionType.VBTC_V2_BURN_ATTESTATION, TransactionType.VBTC_V2_S3C_VAULT_MOVE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC,
         };
 
         /// <summary>The types that go with their block today. Being here does not say that nothing is lost with one, only that it is not held.</summary>
@@ -447,7 +447,7 @@ namespace VerifiedXCore.Tests
             TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD, TransactionType.VFX_PRIVATE_TRANSFER,
             TransactionType.VBTC_V2_SHIELD, TransactionType.VBTC_V2_UNSHIELD, TransactionType.VBTC_V2_PRIVATE_TRANSFER,
             TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
-            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
             TransactionType.VBTC_V2_BTC_REPORT, TransactionType.VBTC_V2_BTC_REORG,
             TransactionType.FINALITY_VOTES, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_BTC_STALLED_REPORT,
         };
@@ -469,6 +469,14 @@ namespace VerifiedXCore.Tests
                 var uid = FrostDkgAttestation.NewContractUid();
                 OldShareOf(uid, RandomKey());
                 var request = new VfxTx { Hash = "request", FromAddress = Minter.Address, ToAddress = Minter.Address, Signature = "s.s", TransactionType = TransactionType.VBTC_V2_WITHDRAWAL_REQUEST };
+                // An exit is held for what the chain has fixed of it, which validators may have signed.
+                var (exit, burn) = ($"of-{TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC}", "0x" + new string('c', 64));
+                VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.GetCollection().Insert(new VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState { BaseBurnTxHash = burn, SmartContractUID = "vault", ExitTxHash = exit, ExitVfxHeight = Tip });
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = BtcWithdrawals.ExitRefOf(exit, Tip, "vault"), SmartContractUID = "vault", RequestHash = exit, RequestVfxHeight = Tip, IsBridgeExit = true, ExitBurnHash = burn, AmountSats = 400_000, State = VaultWithdrawalState.Pinned,
+                    Pins = new List<VaultPin> { new() { Txid = new string('d', 64), Inputs = new List<string> { new string('e', 64) + ":0" }, PinnedAtVfxHeight = Tip } },
+                });
                 foreach (var type in Enum.GetValues<TransactionType>())
                 {
                     var data = type switch
@@ -481,6 +489,7 @@ namespace VerifiedXCore.Tests
                         TransactionType.VBTC_V2_BRIDGE_BURN_REFUND => JsonConvert.SerializeObject(new { Function = BridgeBurnRefundRules.Function, BaseBurnTxHash = "0x" + new string('b', 64), BaseBurner = "0x" + new string('a', 40), AmountSats = 5_000L, Reason = "test", CasterConsensusVotes = new List<VerifiedXCore.Bitcoin.Models.CasterConsensusVote>() }),
                         TransactionType.VBTC_V2_BURN_ATTESTATION => BurnAttestations.ToData(new BurnAttestations.Claim { BurnHash = "0x" + new string('b', 64), BurnType = BurnAttestations.BtcExit, AmountSats = 5_000 }, 1, new List<BurnAttestations.SeatSignature>()),
                         TransactionType.VBTC_V2_S3C_VAULT_MOVE => BtcVaultKeys.MoveData("vault", _pool.Select(p => p.Address)),
+                        TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC => JsonConvert.SerializeObject(new { Function = "VBTCBridgeExitToBTC()", BaseBurnTxHash = burn }),
                         _ => "{}",
                     };
                     var held = SignedRequestCarry.Hold(new[] { new VfxBlock { Height = Tip, Transactions = new List<VfxTx> { new() { Hash = $"of-{type}", TransactionType = type, Data = data } } } });

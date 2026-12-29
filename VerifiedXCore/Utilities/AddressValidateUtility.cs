@@ -87,6 +87,36 @@ namespace VerifiedXCore.Utilities
 			return true;
 		}
 
+		/// <summary><see cref="ValidateRBXAddress"/> for each of a long list of names: little is done for one that is no address, and nothing thrown.</summary>
+		internal static bool IsAddressAmongNames(string name) => CanBeAddress(name) && ValidateRBXAddress(name);
+
+		/// <summary>Whether a name decodes to an address's bytes and their checksum is right, both of which <see cref="ValidateRBXAddress"/> asks for too.</summary>
+		private static bool CanBeAddress(string name)
+		{
+			if (name.Length < 26 || name.Length > 35) return false;
+			Span<uint> number = stackalloc uint[7]; // the lowest 32 bits first, for the 200 bits of an address
+			number.Clear();
+			foreach (var character in name)
+			{
+				var digit = Alphabet.IndexOf(character);
+				if (digit < 0) return false;
+				var carry = (ulong)digit;
+				for (var i = 0; i < number.Length; i++)
+				{
+					carry += number[i] * 58UL;
+					number[i] = (uint)carry;
+					carry >>= 32;
+				}
+				if (carry != 0 || number[6] > 0xFF) return false; // too long
+			}
+			Span<byte> bytes = stackalloc byte[Size];
+			for (var i = 0; i < Size; i++) bytes[Size - 1 - i] = (byte)(number[i / 4] >> (8 * (i % 4)));
+			Span<byte> hash = stackalloc byte[32], again = stackalloc byte[32];
+			SHA256.HashData(bytes[..21], hash);
+			SHA256.HashData(hash, again);
+			return again[..4].SequenceEqual(bytes[21..]);
+		}
+
 		private static byte[] DecodeBase58(string input)
 		{
 			var output = new byte[Size];

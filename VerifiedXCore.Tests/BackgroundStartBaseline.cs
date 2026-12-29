@@ -16,7 +16,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/ElectrumX/Subscriber.cs"] = 1,
             ["Bitcoin/FROST/FrostConnectionLimits.cs"] = 1,
             ["Bitcoin/FROST/FrostHolderEndpoints.cs"] = 2,
-            ["Bitcoin/FROST/FrostServer.cs"] = 6,
+            ["Bitcoin/FROST/FrostServer.cs"] = 7,
             ["Bitcoin/FROST/FrostStartup.cs"] = 1,
             ["Bitcoin/FROST/Models/FrostValidatorKeyStore.cs"] = 2,
             ["Bitcoin/Models/TokenizedBitcoin.cs"] = 1,
@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Services/BaseSendFanOut.cs"] = 1,
             ["Bitcoin/Services/BurnExitConsensusService.cs"] = 2,
             ["Bitcoin/Services/FrostKeyBackupService.cs"] = 2,
+            ["Bitcoin/Services/ProposalReceipts.cs"] = 2, // Run and observe one receipt read. Provider and memory cache only, no node store.
             ["Bitcoin/Services/S3CAutoBridgeService.cs"] = 1,
             ["Bitcoin/Services/SecurityFigures.cs"] = 1,
             ["Bitcoin/Services/TokenizationService.cs"] = 1,

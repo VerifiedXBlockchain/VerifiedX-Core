@@ -612,9 +612,9 @@ namespace VerifiedXCore.Tests
         {
             private readonly List<Seat> _seats;
             private readonly SemaphoreSlim _one = new(1);
-            private readonly Func<int, int, string, string?> _instead;
+            private readonly Func<int, int, string, string, string?> _instead;
             public readonly Dictionary<int, object?> Surveys = new();
-            public OwnSurveys(List<Seat> seats, HttpMessageHandler host, Func<int, int, string, string?> instead) : base(host) => (_seats, _instead) = (seats, instead);
+            public OwnSurveys(List<Seat> seats, HttpMessageHandler host, Func<int, int, string, string, string?> instead) : base(host) => (_seats, _instead) = (seats, instead);
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
@@ -623,7 +623,7 @@ namespace VerifiedXCore.Tests
                 var (key, address, survey) = (VreeService.LocalKey, Globals.ValidatorAddress, VreeField("_survey").GetValue(null));
                 try
                 {
-                    if (_instead(_seats.FindIndex(s => s.Address == address), seat, request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", "")) is { } answer)
+                    if (_instead(_seats.FindIndex(s => s.Address == address), seat, request.RequestUri!.AbsolutePath.Replace("/valapi/validator/", ""), request.RequestUri.Query) is { } answer)
                         return answer.Length == 0 ? throw new HttpRequestException("no answer") : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer) };
                     var s = _seats[seat];
                     (VreeService.LocalKey, Globals.ValidatorAddress) = (() => (s.Address, s.Key, s.Pub), s.Address);
@@ -648,9 +648,9 @@ namespace VerifiedXCore.Tests
         {
             var before = CasterMembershipStore.GetCurrent()!.RecordHash;
             using var host = new Microsoft.AspNetCore.TestHost.TestServer(new WebHostBuilder().UseStartup<StartupP2PCaster>());
-            using var nodes = new OwnSurveys(_seats, host.CreateHandler(), (asker, seat, path) =>
+            using var nodes = new OwnSurveys(_seats, host.CreateHandler(), (asker, seat, path, query) =>
                 path == "Health" ? (up(asker, seat) ? JsonConvert.SerializeObject(new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 }) : "")
-                : path.StartsWith("GetElectionSignature/") ? (!silent.Contains(seat) ? null : sayDown == null ? "" : JsonConvert.SerializeObject(new VreeSignatureAnswer { SignerAddress = _seats[seat].Address, Refusal = "no", Down = new() { sayDown } })) : "0");
+                : path.StartsWith("GetElectionSignature/") ? (!silent.Contains(seat) ? null : sayDown == null ? "" : ReportsDown(_seats[seat], path, query, sayDown)) : "0");
             var (handler, factory, get, key, address) = (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet, VreeService.LocalKey, Globals.ValidatorAddress);
             (NodeHttp.PeerHandlerForTests, Globals.HttpClientFactory, VreeService.HttpGet) = (nodes, new ClientsOf(nodes), _priorVree.Item2);
             try
@@ -659,6 +659,7 @@ namespace VerifiedXCore.Tests
                 {
                     Globals.LastBlock.Timestamp = TimeUtil.GetTime() - age;
                     Stands(age);
+                    if (age > from) AskedEarlier(10);
                     foreach (var pass in new[] { "survey", "tick" })
                         foreach (var i in Enumerable.Range(5, _seats.Count - 5).Where(i => !silent.Contains(i)))
                         {
@@ -671,7 +672,6 @@ namespace VerifiedXCore.Tests
                                 nodes.Surveys[i] = VreeField("_survey").GetValue(null);
                                 continue;
                             }
-                            ((System.Collections.IDictionary)VreeField("_electorViews").GetValue(null)!).Clear();
                             await VreeService.TickAsync();
                             if (CasterMembershipStore.GetCurrent()!.RecordHash != before) return age;
                         }
@@ -702,14 +702,14 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Twelve electors, three of them against the election, one of those in the first five of the ranking. Whomever that one answers, a committee is
-        /// ratified within a minute: a later rung when enough find it down, rung 0 when they do not agree.
+        /// ratified within a minute: a later rung when enough find it down, rung 0 when they do not agree. Either one, whoever is first, when enough find it down only by the word of the three.
         /// </summary>
         [Theory]
         [InlineData("everyone", true)]
         [InlineData("nobody", false)]
         [InlineData("all but the members of rung 0", true)]
-        [InlineData("four honest electors, and all three say it is down", true)]
-        public async Task WhomeverAMemberOfTheFirstRungAnswers_ACommitteeThatStops_IsReplaced(string answers, bool rung0)
+        [InlineData("four honest electors, and all three say it is down", null)]
+        public async Task WhomeverAMemberOfTheFirstRungAnswers_ACommitteeThatStops_IsReplaced(string answers, bool? rung0)
         {
             await NetworkThatEndsTerms(seats: 17);
             Globals.VreeRungReplaceHeight = Start;
@@ -726,7 +726,7 @@ namespace VerifiedXCore.Tests
                 sayDown: answers.StartsWith("four") ? ranked[2] : null);
             _output.WriteLine($"answers {answers}: ratified at {at}, rung {CasterMembershipStore.GetCurrent()!.Rung}");
             Assert.InRange(at ?? -1, 610, 660);
-            Assert.Equal((VreeElection.EmergencyElectionChangeType, rung0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung == 0));
+            Assert.Equal((VreeElection.EmergencyElectionChangeType, rung0 ?? CasterMembershipStore.GetCurrent()!.Rung == 0), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.Rung == 0));
         }
     }
 }

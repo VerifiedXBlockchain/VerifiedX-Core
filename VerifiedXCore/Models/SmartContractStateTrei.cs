@@ -107,6 +107,20 @@ namespace VerifiedXCore.Models
         /// <summary>Called with the UID each time a header is read (tests count reads).</summary>
         internal static Action<string>? HeaderReadForTests;
 
+        internal sealed record ProposalFields(string Uid, string Owner, string Minter, string? NextOwner, bool Locked,
+            bool IsToken, bool KeyRevealed, bool Moved, int? Holders, string? SaleKey);
+
+        /// <summary>The same oldest row as verification uses, without contract code, ledger or lists.</summary>
+        internal static ProposalFields? ProposalReference(string uid)
+        {
+            HeaderReadForTests?.Invoke(uid);
+            var f = GetSCST().Query().Where(x => x.SmartContractUID == uid).OrderBy(x => x.Id)
+                .Select(x => new { x.SmartContractUID, x.OwnerAddress, x.MinterAddress, x.NextOwner, x.IsLocked,
+                    x.IsToken, x.KeyRevealed, x.LedgerMoved, x.LedgerHolders, x.SaleKey }).FirstOrDefault();
+            return f == null ? null : new(f.SmartContractUID, f.OwnerAddress, f.MinterAddress, f.NextOwner, f.IsLocked,
+                f.IsToken == true, f.KeyRevealed, f.LedgerMoved == true, f.LedgerHolders, f.SaleKey);
+        }
+
         /// <summary>
         /// The contract's header: who holds it, whether it is changing hands, its code; not its ledger. A vault's ledger
         /// is a list inside its state document, one row a holder, and <see cref="GetSmartContractState"/> builds every row
@@ -250,6 +264,16 @@ namespace VerifiedXCore.Models
             var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
                 .Select(x => new { x.PurchaseKeys }).FirstOrDefault();
             return row?.PurchaseKeys?.Count ?? 0;
+        }
+
+        /// <summary>Only the token rules of the oldest contract, without its code or ledger.</summary>
+        internal static TokenDetails? ProposalToken(string smartContractUID)
+        {
+            var scs = GetSCST();
+            if (scs == null || smartContractUID == null) return null;
+            var row = scs.Query().Where(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id)
+                .Select(x => new { x.TokenDetails }).FirstOrDefault();
+            return row?.TokenDetails;
         }
 
         /// <summary>Whom a contract is being sold to (null when no sale is in progress) and the purchase key of that sale, read without its ledger; null when there is no contract.</summary>

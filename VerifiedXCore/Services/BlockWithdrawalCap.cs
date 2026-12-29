@@ -123,9 +123,9 @@ namespace VerifiedXCore.Services
         public const int PoolDataRead = 1024 * 1024;
 
         /// <summary>
-        /// The withdrawals of a whole pool cut to what a block may carry, in the pool's order and by the same turns as
-        /// <see cref="Within"/>: what a producer leaves out takes none of the block's space from the rest
-        /// (MempoolSizeUtility.SizeMempoolDown). The priority lane is not cut here and counts for none of it, nor what goes along
+        /// Draw withdrawals from the approved rows in the same turns as <see cref="Within"/>, keeping their input order.
+        /// The size preview assumes every row passes. The proposal draws after the checks and again after a refill.
+        /// The priority lane is not cut here and counts for none of it, nor what goes along
         /// with it: of the exits waiting a block's own rules may take a few alone (BridgeIntraBlockGuard: one a lock). No more
         /// Data is read than <see cref="PoolDataRead"/>; those that do not fit in what is left of it wait as if the block were full.
         /// </summary>
@@ -140,11 +140,19 @@ namespace VerifiedXCore.Services
             {
                 if (ask.Tier < 2) { taken.Add(ask.Tx); continue; }
                 if (cut.Contains(ask.Sender)) continue;
-                var length = ask.Tx.Data?.Length ?? 0;
+                // A row of the pool's length and count are in its facts (read once from its text), so nothing is read here.
+                var facts = VerifiedXCore.Data.CandidateFacts.Known(ask.Tx);
+                var length = facts?.DataChars ?? ask.Tx.Data?.Length ?? 0;
                 if (room <= 0 || length > unread) { cut.Add(ask.Sender); continue; } // a shorter one may still be read
+                var count = facts?.WithdrawalCount ?? CountOf(ask.Tx);
+                if (count > room && room < MaxWithdrawalsPerBlock)
+                {
+                    // Only an uncached count actually read text here. Keep that read bounded even in a preview.
+                    if (facts == null) unread -= length;
+                    cut.Add(ask.Sender);
+                    continue;
+                }
                 unread -= length;
-                var count = CountOf(ask.Tx);
-                if (count > room && room < MaxWithdrawalsPerBlock) { cut.Add(ask.Sender); continue; }
                 taken.Add(ask.Tx);
                 room -= count;
             }

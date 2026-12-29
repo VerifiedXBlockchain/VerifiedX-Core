@@ -48,12 +48,18 @@ namespace VerifiedXCore.Services
         /// a second entry of the caster's over a hash is refused. Except: the witnesses an entry carries are not signed, so
         /// anyone holding a caster's text could hand it in first with witnesses that prove nothing. With
         /// <paramref name="proofCounts"/> (the release proof as the block's certificate reads it, where the block is in hand)
-        /// an entry whose proof passes replaces a kept one over the same hash whose proof does not.
+        /// an entry whose proof passes replaces a kept one over the same hash whose proof does not. A signature longer than one a
+        /// block is passed on with is refused: it counts for no certificate, and would keep the caster's own spelling of it out.
         /// </summary>
         public static bool TryAdd(long height, string casterAddress, string blockHash, CasterAttestation attestation, out string? error,
             Func<CasterAttestation, bool>? proofCounts = null)
         {
             error = null;
+            if (attestation.Signature is { Length: > BlockStaging.MaxAttestationSignatureChars })
+            {
+                error = "Signature too long";
+                return false;
+            }
             blockHash = (blockHash ?? "").ToLowerInvariant();
             // What the evidence watcher is shown once the lock is released (node-local; it never changes what is kept).
             CasterAttestation? kept;

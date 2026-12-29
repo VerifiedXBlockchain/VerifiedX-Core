@@ -43,14 +43,14 @@ namespace VerifiedXCore.Tests
             return SignedBy(Caster, Caster.Address, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, data, free: true);
         }
 
-        private async Task<(string Vault, string LockId, string Burn)> AHoldersBurn(bool gate = true)
+        private async Task<(string Vault, string LockId, string Burn)> AHoldersBurn(bool gate = true, System.Collections.Generic.IEnumerable<V>? keyHolders = null)
         {
             await Start();
             if (VerifiedXCore.Data.BlockchainData.GetBlockByHeight(0) == null)              // the chain a control names
                 VerifiedXCore.Data.BlockData.GetBlocks().Insert(new Block { Height = 0, Hash = "genesis-" + System.Guid.NewGuid().ToString("N"), Transactions = new System.Collections.Generic.List<VfxTx>() });
             SeatTheCommittee();
             Globals.BridgeBurnRefundHeight = Tip + 1;
-            var vault = await CreateVault(Tip + 1);
+            var vault = await CreateVault(Tip + 1, keyHolders: keyHolders);
             await Deposit(vault.Script, 1_000_000);
             var lockId = await Lock(vault.Uid, 0.004M);
             var burn = NewBurn();
