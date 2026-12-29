@@ -799,7 +799,11 @@ namespace VerifiedXCore.Services
 
             // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
             if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
-                _smallVaultRecords = VBTCContractV2.KeepAllBounded() ? sourceDb : null; // the next one looks again when there was anything to do
+            {
+                _smallVaultRecords = null; // the next one looks again when there was anything to do
+                try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
+            }
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));

@@ -93,7 +93,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             var uid = row["Uid"].IsString ? row["Uid"].AsString : null;
             var tooLong = (row["TooLong"].IsBoolean && row["TooLong"].AsBoolean) || (uid != null && !SmartContractMain.SmartContractData.IdTheChainCanHold(uid));
-            return (row["_id"].AsInt64, tooLong ? null : uid, tooLong);
+            return (row["_id"].IsNumber ? row["_id"].AsInt64 : 0, tooLong ? null : uid, tooLong);
         }
 
         /// <summary>The contracts' ids of a wallet collection's records, but for those too long for the chain, which are not loaded.</summary>
@@ -104,11 +104,12 @@ namespace VerifiedXCore.Bitcoin.Models
         /// The ids for startup and cleanup, a page at a time: each read is closed before a caller can delete a record or await work. A record an
         /// earlier build saved under an id no contract on the chain can have comes without that id (<c>Uid</c> is null and <c>TooLong</c> is set).
         /// The records there at the call, and none made after it: their store ids are taken then, for a restore puts records back under lower ones too.
+        /// One stored under another kind of id than this build gives is left alone.
         /// </summary>
         internal static IEnumerable<(long Id, string? Uid, bool TooLong)> RecordIds()
         {
             if (DbContext.DB_vBTC?.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS) is not { } records) return Array.Empty<(long, string?, bool)>();
-            return RecordIds(records, records.Query().Select("{ _id }").ToEnumerable().Select(r => r["_id"].AsInt64).ToHashSet());
+            return RecordIds(records, records.Query().Select("{ _id }").ToEnumerable().Select(r => r["_id"]).Where(id => id.IsNumber).Select(id => id.AsInt64).ToHashSet());
         }
 
         private static IEnumerable<(long Id, string? Uid, bool TooLong)> RecordIds(ILiteCollection<BsonDocument> records, HashSet<long> there)
@@ -116,13 +117,12 @@ namespace VerifiedXCore.Bitcoin.Models
             long after = 0, last = there.Count == 0 ? 0 : there.Max();
             while (after < last)
             {
-                var page = records.Query().Where(DbQuery.GT("_id", after)).OrderBy("_id").Select(IdsOnly).Limit(WalletRecordPage.Size).ToList();
+                var page = records.Query().Where(DbQuery.Between("_id", after + 1, last)).OrderBy("_id").Select(IdsOnly).Limit(WalletRecordPage.Size).ToList();
                 if (page.Count == 0) yield break;
                 foreach (var row in page)
                 {
                     var ids = IdsOf(row);
                     after = ids.Id;
-                    if (after > last) yield break;
                     if (there.Contains(after)) yield return ids;
                 }
             }
