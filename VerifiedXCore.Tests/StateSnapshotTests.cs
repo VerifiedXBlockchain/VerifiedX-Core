@@ -267,6 +267,64 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ContractDeletions_UseTheContractIndexInEachSlot_AndKeepTheNewCopy()
+        {
+            DbContext.DB = _live;
+            try
+            {
+                var blocks = _live.GetCollection<Block>(DbContext.RSRV_BLOCKS);
+                async Task Copy(long height)
+                {
+                    var hash = $"canon-{height}";
+                    blocks.Insert(new Block { Height = height, Hash = hash, Transactions = new List<Transaction>() });
+                    await StateSnapshotService.UpdateCycleAsync(height, hash);
+                }
+                ILiteCollection<BsonDocument> Contracts(int slot) => _snap.GetCollection($"s{slot}_scstate");
+                void Indexed(int slot)
+                {
+                    var plan = Contracts(slot).Query().Where(DbQuery.EQ("$.SmartContractUID", "sc:gone")).GetPlan();
+                    Assert.Equal("SmartContractUID", plan["index"]["name"].AsString);
+                }
+
+                using (StateWriteContext.WritingAt(35))
+                    foreach (var id in new[] { "sc:gone", "sc:again", "sc:keep" })
+                        SmartContractStateTrei.SaveSmartContract(NewContract(id));
+                foreach (var height in new long[] { 40, 50, 60 }) await Copy(height);
+                var slots = StateSnapshotService.GetSlots();
+                Assert.Equal(SnapshotManifest.SlotCount, slots.Count);
+                foreach (var slot in slots) Indexed(slot.SlotId);
+
+                // A slot from an earlier version can still have just the primary index.
+                var oldest = slots.Single(slot => slot.Height == 40).SlotId;
+                Assert.True(Contracts(oldest).DropIndex("SmartContractUID"));
+                using (StateWriteContext.WritingAt(65))
+                {
+                    SmartContractStateTrei.DeleteSmartContract(NewContract("sc:gone"));
+                    SmartContractStateTrei.DeleteSmartContract(NewContract("sc:again"));
+                }
+                using (StateWriteContext.WritingAt(66))
+                {
+                    var replacement = NewContract("sc:again");
+                    replacement.OwnerAddress = "replacement";
+                    SmartContractStateTrei.SaveSmartContract(replacement);
+                }
+
+                foreach (var height in new long[] { 70, 80, 90 })
+                {
+                    await Copy(height);
+                    var slot = StateSnapshotService.GetSlots().Single(s => s.Height == height);
+                    Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
+                    Indexed(slot.SlotId);
+                    Assert.Equal(0, SlotCount(slot.SlotId, "scstate", "sc:gone"));
+                    Assert.Equal(1, SlotCount(slot.SlotId, "scstate", "sc:keep"));
+                    var again = Assert.Single(Contracts(slot.SlotId).Find(DbQuery.EQ("$.SmartContractUID", "sc:again")));
+                    Assert.Equal("replacement", again["OwnerAddress"].AsString);
+                }
+            }
+            finally { DbContext.DB = null; }
+        }
+
+        [Fact]
         public async Task ARollback_DropsDeletionsFromTheDiscardedBlocks_AndKeepsTheOnesBelowIt()
         {
             DbContext.DB = _live; // anchored slots, so slot 40 diffs forward instead of being copied whole
