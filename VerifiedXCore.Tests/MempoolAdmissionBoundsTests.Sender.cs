@@ -1,5 +1,6 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Tests
@@ -164,6 +165,51 @@ namespace VerifiedXCore.Tests
             Assert.Equal(150, TransactionData.WaitingRowsReadForTests - before);
             Assert.Equal(whole, SenderWaitingLimit.WholeReadsForTests);
             Assert.Equal(waiting, PoolCount());
+        }
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task SenderRoom_ARefusedLocalSendRecordsNothing(bool reserve, bool validating)
+        {
+            var prior = Globals.ValidatorAddress;
+            try
+            {
+                Globals.ValidatorAddress = validating ? _sender.Address : "";
+                WaitingForSender(SenderWaitingLimit.Places);
+                var tx = Send(1M);
+                tx.TransactionStatus = TransactionStatus.Pending;
+                if (reserve)
+                {
+                    var account = new ReserveAccount
+                    {
+                        Address = _sender.Address, PublicKey = _sender.Pub, RecoveryAddress = _receiver.Address,
+                        AvailableBalance = 100M, LockedBalance = 2M,
+                    };
+                    await ReserveAccount.SaveReserveAccount(account);
+                    var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendReserveTransaction(tx, account));
+                    Assert.True(TransactionData.IsMempoolRefusal(refusal.Message));
+                    var saved = ReserveAccount.GetReserveAccountSingle(account.Address)!;
+                    Assert.Equal(100M, saved.AvailableBalance);
+                    Assert.Equal(2M, saved.LockedBalance);
+                }
+                else
+                {
+                    var account = new Account { Address = _sender.Address, PublicKey = _sender.Pub, Balance = 100M, IsValidating = validating };
+                    AccountData.GetAccounts().Insert(account);
+                    var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => WalletService.SendTransaction(tx, account));
+                    Assert.True(TransactionData.IsMempoolRefusal(refusal.Message));
+                    var saved = AccountData.GetSingleAccount(account.Address)!;
+                    Assert.Equal(100M, saved.Balance);
+                    Assert.Equal(validating, saved.IsValidating);
+                }
+                Assert.False(TransactionData.GetAll().Exists(x => x.Hash == tx.Hash));
+                Assert.False(TransactionData.GetPool().Exists(x => x.Hash == tx.Hash));
+                Assert.Equal(SenderWaitingLimit.Places, PoolCount());
+            }
+            finally { Globals.ValidatorAddress = prior; }
         }
 
         [Fact]
