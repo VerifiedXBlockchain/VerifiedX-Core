@@ -84,6 +84,8 @@ namespace VerifiedXCore.Services
         /// <summary>A survey is refreshed this often while the election is open, and counts as fresh for twice as long.</summary>
         private const long SurveySeconds = 15;
         private const int MaxProbeRecords = 8;
+        /// <summary>The most bytes of records a probe carries: with its certificate it stays under the 5 MB a validator's API reads.</summary>
+        internal const int MaxProbeRecordBytes = 4 * 1024 * 1024;
         private const int MaxProbeAttestations = 16;
         /// <summary>Claims of a block above or beside the tip that one survey checks.</summary>
         private const int MaxClaimsPerSurvey = 5;
@@ -856,7 +858,6 @@ namespace VerifiedXCore.Services
             }
             var storedBefore = CasterMembershipStore.RecordsFrom(record.RecordSeq);
             var wasCaster = Globals.IsBlockCaster;
-            record.KeepSignedElectionFields();
             if (!CasterMembershipStore.AdoptCarried(record, out refusal))
                 return false;
             CasterMembershipService.ReconcileBlockCastersToRecord(record);
@@ -1180,7 +1181,8 @@ namespace VerifiedXCore.Services
             var since = _peerSeq.TryGetValue(validator, out var seq) ? seq : head.RecordSeq - 2;
             if (since >= head.RecordSeq) return new List<CasterMembershipRecord>();
             since = Math.Max(since, head.RecordSeq - MaxProbeRecords);
-            return CasterMembershipStore.GetSince(since);
+            // Whatever the records hold, the probe is read: the validator pulls the ones left out.
+            return MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(since), MaxProbeRecordBytes);
         }
 
         private static int AckCount(long now) => _acks.Values.Count(at => now - at <= VreeElection.ReachWindowSeconds);

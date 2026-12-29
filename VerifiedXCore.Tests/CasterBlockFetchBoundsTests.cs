@@ -192,6 +192,53 @@ namespace VerifiedXCore.Tests
             finally { (Globals.HttpClientFactory, Globals.Nodes, NodeHttp.PeerHandlerForTests) = prior; }
         }
 
+        /// <summary>A node's height and its health are short answers: a peer that keeps sending is read no further than one.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task APeersHeightAndHealth_AreReadNoFurtherThanAShortAnswer(bool health)
+        {
+            var prior = (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                async Task<long?> Ask()
+                {
+                    if (health) return (await NetworkStallSurvey.CollectAsync(new[] { new NetworkStallSurvey.Node { Ip = Caster.PeerIP } })).Single().Height;
+                    var asked = typeof(ForkDetectionService).GetMethod("GetPeerTipHeightAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                    return await (Task<long?>)asked.Invoke(null, new object[] { Caster.PeerIP })!;
+                }
+                var honest = health ? "{\"Height\":41,\"TipHash\":\"aa\"}" : "\"41\"";
+                Answers(() => new System.IO.MemoryStream(Encoding.UTF8.GetBytes(honest)));
+                Assert.Equal(41, await Ask());
+
+                Counting? sent = null;
+                Answers(() => sent = new Counting(Encoding.UTF8.GetBytes(honest.PadRight(8 * 1024 * 1024))));
+                Assert.NotEqual(41, await Ask());
+                Assert.InRange(sent!.Read, 1, 512 * 1024);
+            }
+            finally { (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = prior; }
+
+            void Answers(System.Func<System.IO.Stream> body)
+            {
+                var peer = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body()) }));
+                (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = (peer, null);
+            }
+        }
+
+        private sealed class Counting : System.IO.MemoryStream
+        {
+            public new long Read;
+            public Counting(byte[] bytes) : base(bytes) { }
+            public override bool CanSeek => false; // so the answer names no length
+            public override async Task CopyToAsync(System.IO.Stream to, int size, CancellationToken cancel) { Read = Length; await base.CopyToAsync(to, size, cancel); }
+            public override async ValueTask<int> ReadAsync(System.Memory<byte> buffer, CancellationToken cancel = default)
+            {
+                var n = await base.ReadAsync(buffer, cancel);
+                Read += n;
+                return n;
+            }
+        }
+
         [Fact]
         public async Task ABlockAnswer_IsStillTaken()
         {

@@ -907,10 +907,10 @@ namespace VerifiedXCore.Data
 
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
-                block.MembershipRecord?.KeepSignedElectionFields();
-                if (block.MembershipRun != null)
-                    foreach (var record in block.MembershipRun)
-                        record?.KeepSignedElectionFields();
+                // The election or reset it carries is outside its hash, signatures included; a run's signatures are part of it.
+                if (block.MembershipRecord is { } carried)
+                    block.MembershipRecord = Services.MembershipRecordForm.Stored(carried, Services.MembershipRecordForm.SignersOf(carried, null));
+                block.MembershipRun = block.MembershipRun?.Select(r => r == null ? r! : Services.MembershipRecordForm.WithoutUnsignedFields(r)).ToList();
                 Services.MembershipChain.WriteRow(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
 

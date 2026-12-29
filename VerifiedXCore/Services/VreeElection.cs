@@ -1748,8 +1748,12 @@ namespace VerifiedXCore.Services
                 case CarriedVerdict.CannotJudge:
                     // A wallet or explorer node has no record store and requires no certificate. It keeps what it was given:
                     // the record is outside the block's hash, and whoever syncs from it judges the record for itself.
+                    // Nothing here says that it is genuine, so one larger than a genuine record can be is removed.
                     if (string.IsNullOrEmpty(Globals.ValidatorAddress) && CasterMembershipStore.GetCurrent() == null)
+                    {
+                        if (MembershipRecordForm.TooLarge(block.MembershipRecord!) != null) block.MembershipRecord = null;
                         return null;
+                    }
                     // Anyone can put a record on a good block. One whose certificate holds without it needs no record. "Holds"
                     // is strict: on a node with no record no certificate is required, and it would drop what it must keep.
                     var carried = block.MembershipRecord;

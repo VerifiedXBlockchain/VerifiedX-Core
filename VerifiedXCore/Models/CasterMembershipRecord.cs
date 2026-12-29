@@ -68,12 +68,16 @@ namespace VerifiedXCore.Models
         /// no replacement list unless the record uses the V2 election text.</summary>
         internal void KeepSignedElectionFields()
         {
-            if (!Services.VreeElection.IsVreeRecord(this))
-                EpochHash = "";
-            else if (SchemeVersion >= Services.VreeElection.SchemeVersionV2 || Services.ElectionTextV2.AppliesTo(this))
-                return;
-            if (Replaced is not { Count: 0 }) Replaced = new();
+            if (!SignsEpochHash()) EpochHash = "";
+            if (!SignsReplaced() && Replaced is not { Count: 0 }) Replaced = new();
         }
+
+        /// <summary>Whether this record's hash covers its <see cref="EpochHash"/>.</summary>
+        internal bool SignsEpochHash() => Services.VreeElection.IsVreeRecord(this);
+
+        /// <summary>Whether this record's hash covers its <see cref="Replaced"/>.</summary>
+        internal bool SignsReplaced() => Services.VreeElection.IsVreeRecord(this)
+            && (SchemeVersion >= Services.VreeElection.SchemeVersionV2 || Services.ElectionTextV2.AppliesTo(this));
     }
 
     /// <summary>One rotation signature: signer must be a member of the previous record's caster set.</summary>

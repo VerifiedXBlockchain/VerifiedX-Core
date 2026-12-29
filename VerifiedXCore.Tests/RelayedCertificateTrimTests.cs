@@ -115,6 +115,82 @@ namespace VerifiedXCore.Tests
             Assert.True(ConsensusCertificateVerifier.HasValidCertificate(stored));
         }
 
+        /// <summary>A certificate with no entry too many or too long to store, but more than the committee has members: the committee's votes are kept.</summary>
+        [Fact]
+        public async Task DirectValidation_KeepsNoMoreEntriesThanTheCommitteeHasMembers()
+        {
+            await StartTheChain();
+            var block = NextBlock(Committee.Take(3), null);
+            var sent = Named(block);
+            var other = NextBlock(Enumerable.Range(0, 40).Select(_ => NewKey()), null).ConsensusCertificate!.Attestations;
+            block.ConsensusCertificate!.Attestations.InsertRange(0, other.Take(20));
+            block.ConsensusCertificate.Attestations.AddRange(other.Skip(20));
+
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+            foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(block.Height)! })
+            {
+                Assert.Equal(block.Hash, kept.Hash);
+                Assert.Equal(sent, Named(kept));
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(kept));
+            }
+        }
+
+        /// <summary>The key of a vote's signature may have more leading "1"s, which the verifier reads past: the vote is kept, in its short form.</summary>
+        [Fact]
+        public async Task DirectValidation_KeepsAVoteWithALongerSpellingOfItsKey_InItsShortForm()
+        {
+            var prior = (Globals.CanonicalSignatureHeight, Globals.SlashableMessageV2Height);
+            try
+            {
+                Globals.CanonicalSignatureHeight = Globals.SlashableMessageV2Height = long.MaxValue;
+                await StartTheChain();
+                var block = NextBlock(Committee.Take(3), null);
+                var votes = block.ConsensusCertificate!.Attestations;
+                var (sent, short_) = (Named(block), votes.Select(a => a.Signature).ToList());
+                votes[1].Signature = MembershipRecordFormTests.Lengthened(votes[1].Signature, 5_000);
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(block));
+
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                var stored = BlockchainData.GetBlockByHeight(block.Height)!;
+                Assert.Equal(sent, Named(stored));
+                Assert.Equal(short_, stored.ConsensusCertificate!.Attestations.Select(a => a.Signature));
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(stored));
+            }
+            finally { (Globals.CanonicalSignatureHeight, Globals.SlashableMessageV2Height) = prior; }
+        }
+
+        /// <summary>
+        /// On a node that is catching up, below the height a download is asked for its certificate, nothing compares the block the certificate
+        /// names, or how the producer's signature is spelled. Both are stored as a producer writes them.
+        /// </summary>
+        [Fact]
+        public async Task TheStoredBlock_HasItsCertificateNameIt_AndItsProducersSignatureInItsShortForm()
+        {
+            var prior = (Globals.CanonicalSignatureHeight, Globals.DownloadCertificateHeight);
+            try
+            {
+                Globals.CanonicalSignatureHeight = Globals.DownloadCertificateHeight = long.MaxValue;
+                await StartTheChain();
+                var block = NextBlock(Committee.Take(3), null);
+                var sent = Relayed(block);
+                Globals.IsChainSynced = false;
+                var certificate = sent.ConsensusCertificate!;
+                certificate.BlockHash = certificate.WinnerAddress = certificate.PrevHash = new string('t', 50_000);
+                sent.ValidatorSignature = MembershipRecordFormTests.Lengthened(block.ValidatorSignature, 50_000);
+
+                Assert.True(await BlockValidatorService.ValidateBlock(sent, false, blockDownloads: true));
+                foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(block.Height)! })
+                {
+                    Assert.Equal(block.Hash, kept.GetBlockHash());
+                    Assert.Equal(block.ValidatorSignature, kept.ValidatorSignature);
+                    var own = kept.ConsensusCertificate!;
+                    Assert.Equal((block.Hash, block.Validator, block.PrevHash), (own.BlockHash, own.WinnerAddress, own.PrevHash));
+                    Assert.True(ConsensusCertificateVerifier.HasValidCertificate(kept));
+                }
+            }
+            finally { (Globals.CanonicalSignatureHeight, Globals.DownloadCertificateHeight) = prior; }
+        }
+
         [Fact]
         public async Task DirectValidation_KeepsTheEntryThatCountedBeforeTheFirstEntryRule()
         {
