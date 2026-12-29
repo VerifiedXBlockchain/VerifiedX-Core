@@ -797,8 +797,16 @@ namespace VerifiedXCore.Utilities
                 if (db == null || !cleared.Remove(db, out var tables)) return;
                 Attempt($"Data pages for {string.Join(", ", tables)}", () =>
                 {
-                    foreach (var page in db.GetCollection("$dump").FindAll())
+                    // A full dump holds on to the pages it reads. Finish each reader before
+                    // opening the next. Local tables can reuse pages or grow past this boundary.
+                    var last = db.GetCollection("$database").FindAll().Single()["lastPageID"];
+                    if (!last.IsInt32 || last.AsInt32 < 0) throw new System.IO.IOException("Missing or invalid last page ID.");
+                    for (long id = 0; id <= last.AsInt32; id++)
                     {
+                        var query = "$dump({pageID:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture) + "})";
+                        var page = db.GetCollection(query).FindAll().Single();
+                        if (!page["pageID"].IsInt32 || page["pageID"].AsInt32 != id)
+                            throw new System.IO.IOException($"Expected page {id} while checking cleared tables.");
                         if (page["pageType"].AsString != "Data") continue;
                         var name = page["collection"].AsString;
                         if (!tables.Remove(name)) continue;

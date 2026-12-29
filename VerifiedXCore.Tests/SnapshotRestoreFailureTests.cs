@@ -184,15 +184,92 @@ namespace VerifiedXCore.Tests
             foreach (var name in tables)
                 db.GetCollection(name).Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
             db.GetCollection("local").Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
-            var reads = 0;
+            var reads = new List<string>();
+            int last = -1;
             DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_BTC_ATTEST, (method, name) =>
             {
-                if (method == "Query" && name == "$dump") reads++;
+                if (method != "Query" || name?.StartsWith("$dump", StringComparison.Ordinal) != true) return;
+                if (reads.Count == 0) last = DbContext.DB_BtcAttest.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32;
+                reads.Add(name);
             });
             BlockRollbackUtility.WipeChainDerivedState();
-            Assert.Equal(1, reads);
+            Assert.True(last > 0);
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), reads);
             foreach (var name in tables) Assert.Empty(DbContext.DB_BtcAttest.GetCollection(name).FindAll());
             Assert.Single(DbContext.DB_BtcAttest.GetCollection("local").FindAll());
+        }
+
+        private static string PageQuery(int id) => "$dump({pageID:" + id + "})";
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(5)]
+        public void ADataPageAtTheLastIdStopsTheRepairEvenIfTheIndexesAreEmpty(int last)
+        {
+            var db = DbContext.DB_VBTCWithdrawalRequests;
+            var table = DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS;
+            db.GetCollection(table).Insert(Enumerable.Range(1, 8)
+                .Select(n => new LiteDB.BsonDocument { ["_id"] = n, ["payload"] = new byte[5000] }));
+            var seen = new List<string>();
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS,
+                (method, name) => { if (method == "Query" && name?.StartsWith("$dump", StringComparison.Ordinal) == true) seen.Add(name); },
+                onQuery: (name, query) =>
+                {
+                    if (name == "$database") query.Select = LiteDB.BsonExpression.Create("{lastPageID:" + last + "}");
+                    if (name == PageQuery(last))
+                        query.Select = LiteDB.BsonExpression.Create("{pageID:$.pageID,pageType:'Data',collection:'" + table + "'}");
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), seen);
+            Assert.Equal($"Could not clear chain state in {table}.", error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AMissingOrWrongPageStopsTheRepair(bool wrongId)
+        {
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests,
+                DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (_, _) => { },
+                onQuery: (name, query) =>
+                {
+                    if (name != PageQuery(0)) return;
+                    if (wrongId) query.Select = LiteDB.BsonExpression.Create("{pageID:1,pageType:'Empty'}");
+                    else query.Where.Add(LiteDB.BsonExpression.Create("$.pageID < 0"));
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Contains("Data pages for", error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
+        [Fact]
+        public void TheWalletCanReuseAndAddPagesWhileTheClearedTablesAreChecked()
+        {
+            var db = DbContext.DB_vBTC;
+            var cleared = DbContext.RSRV_VBTC_V2_CANCELLATIONS;
+            db.GetCollection(cleared).Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            var reads = new List<string>();
+            int last = -1;
+            DbContext.DB_vBTC = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_VBTC, (method, name) =>
+            {
+                if (method != "Query" || name?.StartsWith("$dump", StringComparison.Ordinal) != true) return;
+                reads.Add(name);
+                if (name != PageQuery(1)) return;
+                last = DbContext.DB_vBTC.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32;
+                // The file boundary is known. A separate writer now takes the space left by the clear and grows the file.
+                var writer = Task.Run(() => DbContext.DB_vBTC.GetCollection("local").Insert(
+                    Enumerable.Range(1, 32).Select(n => new LiteDB.BsonDocument { ["_id"] = n, ["value"] = new byte[5000] })));
+                Assert.True(writer.Wait(TimeSpan.FromSeconds(15)));
+                Assert.Equal(32, writer.Result);
+            });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(last >= 1);
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), reads);
+            Assert.True(DbContext.DB_vBTC.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32 > last);
+            Assert.Equal(32, DbContext.DB_vBTC.GetCollection("local").Count());
+            Assert.Empty(DbContext.DB_vBTC.GetCollection(cleared).FindAll());
         }
 
         [Fact]
@@ -201,7 +278,7 @@ namespace VerifiedXCore.Tests
             DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests,
                 DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (method, name) =>
                 {
-                    if (method == "Query" && name == "$dump") throw new IOException("Cannot read data pages.");
+                    if (method == "Query" && name == PageQuery(0)) throw new IOException("Cannot read data pages.");
                 });
             var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
             Assert.Contains(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS, error.Message);
