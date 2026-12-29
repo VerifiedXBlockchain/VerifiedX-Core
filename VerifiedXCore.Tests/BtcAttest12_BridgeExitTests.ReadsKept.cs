@@ -114,10 +114,13 @@ namespace VerifiedXCore.Tests
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
         }
 
-        [Fact]
-        public async Task OneHundredExitsRecordedTogether_ReadTheSameVaultsKeptPaymentsOnce()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneHundredExitsRecordedTogether_ReadTheSameVaultsKeptPaymentsOnce(bool extraRoom)
         {
             const int exits = 100, payments = 24;
+            var priorLimit = BtcWithdrawals.PinCoinReadBudgetForTests;
             var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight);
             try
             {
@@ -144,14 +147,26 @@ namespace VerifiedXCore.Tests
                 var batch = locks.Select((id, i) => Exit(burns[i], BtcDest, (id, vault.Uid, 0.0003M))).ToArray();
                 using var counts = CountedAttestStore.Install();
                 KeptPaymentsCache.ClearForTests();
+                // A new exit starts its own pass. Each pays 26 for the window (24 rows, 24 outputs),
+                // then 4 for the match and 25 for this address. One vault has 5,000 units by default.
+                var limit = BtcWithdrawals.PinCoinReadBudget * (extraRoom ? 2 : 1);
+                BtcWithdrawals.PinCoinReadBudgetForTests = extraRoom ? limit : null;
+                const int perExit = 26 + 4 + 25;
+                var tried = Math.Min(exits, (limit / 10 + perExit - 1) / perExit);
                 var before = BtcWithdrawals.ClaimsMatchedForTests;
                 await Apply(Tip + 1, batch);
-                Assert.Equal(exits, BtcWithdrawals.ClaimsMatchedForTests - before);
+                Assert.Equal(extraRoom ? 100 : 91, tried);
+                Assert.Equal(tried, BtcWithdrawals.ClaimsMatchedForTests - before);
                 Assert.Equal(payments, counts.Documents(BtcAttestStore.Payments));
                 Assert.All(burns, burn => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault.Uid).State));
-                Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault.Uid) >= payments + exits * BtcWithdrawals.PinMatchCharge);
+                Assert.Equal(tried * perExit, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
+                Assert.Equal(exits - tried, burns.Count(b => Part(b, vault.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
             }
-            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
+            finally
+            {
+                BtcWithdrawals.PinCoinReadBudgetForTests = priorLimit;
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior;
+            }
         }
 
         [Theory]
