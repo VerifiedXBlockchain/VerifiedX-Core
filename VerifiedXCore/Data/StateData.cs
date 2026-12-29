@@ -363,10 +363,10 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// Whether a stored row cannot be read, now or later, by the store's engine or by its mapper: it is damaged, or holds what does not
-        /// fit its class. Not a store that is full, closed or locked, nor a disk that fails, which may answer the next time.
+        /// fit its class. Not a store that is full, closed or locked, nor a disk that fails or a lack of memory: it may answer the next time.
         /// </summary>
         internal static bool IsRowUnreadable(Exception e) =>
-            e is not (LiteDB.LiteException or System.IO.IOException or ObjectDisposedException) && (IsStoreEngineFailure(e) || IsStoreDecodeFailure(e));
+            e is not (LiteDB.LiteException or System.IO.IOException or ObjectDisposedException or OutOfMemoryException) && (IsStoreEngineFailure(e) || IsStoreDecodeFailure(e));
 
         /// <summary>
         /// The collections the chain's state lives in, apart from the withdrawal store's (its own scope reports those): what

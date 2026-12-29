@@ -64,6 +64,25 @@ namespace VerifiedXCore.Tests
             Assert.False(StateTreiStatusService.NeedsRepair());
         }
 
+        private sealed class RowThatThrows
+        {
+            public int Id { get; set; }
+            public string Of { get => ""; set => throw (value == "memory" ? new OutOfMemoryException() : new FormatException()); }
+        }
+
+        /// <summary>A row the node had no memory to read is not a damaged one: it reads the next time, and is not left out.</summary>
+        [Theory]
+        [InlineData("memory", false)]
+        [InlineData("the row", true)]
+        public void ALackOfMemory_IsNoDamagedRow(string of, bool damaged)
+        {
+            using var db = new LiteDB.LiteDatabase(new MemoryStream());
+            db.GetCollection("rows").Insert(new LiteDB.BsonDocument { ["_id"] = 1, ["Of"] = of });
+            var ex = Xunit.Record.Exception(() => db.GetCollection<RowThatThrows>("rows").FindById(1));
+            Assert.True(StateData.IsStoreDecodeFailure(ex!));
+            Assert.Equal(damaged, StateData.IsRowUnreadable(ex!));
+        }
+
         /// <summary>A record that is there and in order still follows the vault, and one that cannot be written still counts.</summary>
         [Theory]
         [InlineData(false)]

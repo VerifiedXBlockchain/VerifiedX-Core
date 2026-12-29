@@ -139,6 +139,22 @@ namespace VerifiedXCore.Tests
             Assert.Equal(noted ? (1, BridgeLockStatus.Minted) : (0, BridgeLockStatus.Locked), (sent, Stored(record).Status));
         }
 
+        /// <summary>One record of a lock this node cannot read keeps none of the others waiting.</summary>
+        [Fact]
+        public async Task ALockWhoseRecordCannotBeRead_KeepsNoOtherWaiting()
+        {
+            var holder = await Holder();
+            var unreadable = NewLock(holder, BridgeLockStatus.Locked, inAVfxBlock: false);
+            StoreBufferPoolTests.Misshape(DbContext.DB_vBTC, BridgeLockRecord.GetCollection().Name, DbContext.DB_vBTC.GetCollection(BridgeLockRecord.GetCollection().Name).FindAll().Single()["_id"], nameof(BridgeLockRecord.MintNonce));
+            Assert.ThrowsAny<Exception>(() => BridgeLockRecord.GetByLockId(unreadable.LockId));
+            var missed = NewLock(holder, BridgeLockStatus.Locked, inAVfxBlock: false);
+            VBTCBridgeLockState.GetCollection().Insert(new VBTCBridgeLockState { LockId = missed.LockId, SmartContractUID = missed.SmartContractUID, OwnerAddress = holder, LockTxHash = missed.VfxLockTxHash, LockBlockHeight = 123 });
+            var failed = NewLock(holder, BridgeLockStatus.Failed);
+
+            Assert.Equal(0, await RecheckStoppedMintsAsync(TimeUtil.GetTime()));
+            Assert.All(new[] { missed, failed }, l => Assert.NotNull(Stored(l).NextAutoRetryAtUtc)); // each has its look planned
+        }
+
         // ── A send whose answer was lost ──────────────────────────────────────────────────────────────────────
 
         [Fact]

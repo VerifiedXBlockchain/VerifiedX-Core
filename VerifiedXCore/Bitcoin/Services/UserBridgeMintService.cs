@@ -1169,13 +1169,15 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         private static void NoteLocksOnChain()
         {
-            foreach (var record in BridgeLockRecord.GetCollection().Find(x => !x.VfxLockConfirmedOnChain).Where(x => Unfinished.Contains(x.Status)).ToList())
+            // Their ids alone, and each then on its own: one that cannot be read keeps none of the others waiting.
+            foreach (var lockId in BridgeLockRecord.GetCollection().Query().Where(x => !x.VfxLockConfirmedOnChain).Select(x => x.LockId).ToList())
                 try
                 {
-                    if (VBTCBridgeLockState.GetByLockId(record.LockId) is { } onChain && VBTCService.IsOwnersLock(onChain, record.OwnerAddress))
-                        BridgeLockRecord.TryMarkVfxLockConfirmed(record.LockId, onChain.LockTxHash, onChain.LockBlockHeight);
+                    if (BridgeLockRecord.GetByLockId(lockId) is { } record && Unfinished.Contains(record.Status)
+                        && VBTCBridgeLockState.GetByLockId(lockId) is { } onChain && VBTCService.IsOwnersLock(onChain, record.OwnerAddress))
+                        BridgeLockRecord.TryMarkVfxLockConfirmed(lockId, onChain.LockTxHash, onChain.LockBlockHeight);
                 }
-                catch (Exception ex) { ErrorLogUtility.LogError($"Bridge lock {record.LockId} could not be looked up in the chain's record: {ex.Message}", "UserBridgeMintService.NoteLocksOnChain"); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Bridge lock {lockId} could not be looked up in the chain's record: {ex.Message}", "UserBridgeMintService.NoteLocksOnChain"); }
         }
 
         /// <summary>The wait before a lock's next planned look.</summary>
