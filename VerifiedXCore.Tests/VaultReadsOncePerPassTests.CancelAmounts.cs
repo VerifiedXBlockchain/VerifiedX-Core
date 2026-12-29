@@ -133,8 +133,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(reads + 1, BtcWithdrawals.HeldLookupsForTests);
                 var charge = BtcWithdrawals.ClosesUsedForTests - initial;
                 // Each additional payment costs one unit in the window and one on the walk.
-                // The partial lookup counts the 24 held rows. A full one also pays for the match and close.
-                Assert.Equal((long)windowAndWalk + (room ? 16 + BtcWithdrawals.CloseCharge : 12), charge);
+                // The partial lookup counts the 24 held rows. The full lookup adds four stored
+                // payments and one unit of items, rounded up with the holds, then the close.
+                Assert.Equal((long)windowAndWalk + (room ? 15 + BtcWithdrawals.CloseCharge : 12), charge);
                 if (!room)
                 {
                     Assert.Equal(VaultWithdrawalState.Waiting, Row(request, uid).State);

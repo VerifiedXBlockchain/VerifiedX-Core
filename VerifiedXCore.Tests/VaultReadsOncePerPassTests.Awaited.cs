@@ -14,7 +14,7 @@ namespace VerifiedXCore.Tests
             new() { SmartContractUID = uid, Ref = reference, DestinationScriptHex = destination, AmountSats = amount, State = VaultWithdrawalState.Held };
 
         [Fact]
-        public async Task AwaitedLookup_OverBothCacheLimits_ReadsOnlyThisVaultAndDestination()
+        public async Task AwaitedLookup_OverBothCacheLimits_ReadsOnlyThisVaultOnce()
         {
             var previous = (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight, KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests);
             try
@@ -35,7 +35,10 @@ namespace VerifiedXCore.Tests
                 var payment = BtcAttestStore.PaymentsOfSeenSince(vault.Uid, 0).Single(p => p.Outputs.Single().ScriptHex == destination);
                 using var counts = CountedAttestStore.Install();
                 using (StateWriteContext.WritingAt(Tip)) BtcWithdrawals.ShareOfVouched(held, payment, Tip, null);
-                Assert.Equal(1L, counts.Documents(BtcAttestStore.Payments));
+                Assert.Equal(1L, counts.Queries(BtcAttestStore.Payments));
+                Assert.Equal(65L, counts.Documents(BtcAttestStore.Payments));
+                Assert.Equal(0L, counts.KeyPaymentQueries);
+                Assert.Equal(0, counts.OverlappingQueries);
             }
             finally { (Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight, KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = previous; }
         }
@@ -173,7 +176,8 @@ namespace VerifiedXCore.Tests
                     if (warm) Assert.Equal(2, BtcWithdrawals.AwaitedPayments(uid, height, null).Count);
                     Assert.False(BtcWithdrawals.HeldForVaultTurn(waiting, height, null));
                     Assert.Equal(1, counts.Queries(BtcAttestStore.Payments));
-                    Assert.Equal(10, counts.Documents(BtcAttestStore.Payments));
+                    Assert.Equal(12, counts.Documents(BtcAttestStore.Payments));
+                    Assert.Equal(0, counts.KeyPaymentQueries);
                     var first = BtcWithdrawals.VaultMatchUsedForTests(uid);
                     Assert.True(first > 2);
                     if (!warm) BtcAttestStore.NoteWritten();
@@ -223,12 +227,14 @@ namespace VerifiedXCore.Tests
                 using var write = StateWriteContext.WritingAt(height + 1);
                 using var counts = CountedAttestStore.Install();
                 BtcWithdrawals.OnBlockStart(height + 1);
-                Assert.Equal(1, counts.KeyPaymentQueries);
+                Assert.Equal(0, counts.KeyPaymentQueries);
+                Assert.True(counts.Queries(BtcAttestStore.Payments) > 0);
                 Assert.Equal(10.ToString("x64"), BtcWithdrawals.AwaitedPayments(uid, height + 1, null).Single().Key);
                 Assert.True(BtcAttestStore.Withdrawal("next")!.MatchMark!.UptoHeight >= height);
-                // Ten payment rows (two units each), a held row and a seek, then one whole payment to advance the pass.
-                Assert.Equal(24, BtcWithdrawals.TurnPartUnitsForTests);
-                Assert.True(BtcWithdrawals.PartCountedForTests >= 12);
+                // Twelve stored rows, one unit for their outputs and one held row,
+                // then two units for the whole payment advancing the pass.
+                Assert.Equal(16, BtcWithdrawals.TurnPartUnitsForTests);
+                Assert.Equal(8, BtcWithdrawals.PartCountedForTests);
                 Assert.Equal(BtcWithdrawals.PartCountedForTests, BtcWithdrawals.PinBudgetUsedForTests);
             }
             finally

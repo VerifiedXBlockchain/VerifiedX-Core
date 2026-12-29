@@ -227,7 +227,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (oldest first, then by reference). The one thing matching changes on a row without saving it is the share it would be
         /// fixed with (<see cref="ShareOfWaiting"/>, worked out again before every use): it is put back as saved before each spend.
         /// </summary>
-        internal sealed class ReportOpenRows
+        internal sealed partial class ReportOpenRows
         {
             private readonly string _vault;
             private readonly LiteDatabase _db;
@@ -267,7 +267,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool Of(LiteDatabase? db) => ReferenceEquals(db ?? BtcAttestStore.Db, _db);
 
             /// <summary>Everything kept is read again when next needed.</summary>
-            public void Drop() => (_open, _byDestination, _fixedByDestination, _fixedByAmount, Generation) = (null, null, null, null, Generation + 1);
+            public void Drop() => (_open, _byDestination, _fixedByDestination, _fixedByAmount, _bookings, Generation) = (null, null, null, null, null, Generation + 1);
 
             /// <summary>Moves on each time what is kept is dropped (<see cref="Drop"/>): a stamp of <see cref="Stamp"/> holds within one generation.</summary>
             public int Generation { get; private set; }
@@ -296,7 +296,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 RowsOfferedForTests++;
                 if (_open == null || _byDestination == null) return;
                 if (!ReferenceEquals(db ?? BtcAttestStore.Db, _db)) { Drop(); return; }
-                _held.Remove(row.Ref);
+                if (_held.Remove(row.Ref)) _bookings = null;
                 if (_open.Remove(row.Ref, out var was) && !string.IsNullOrEmpty(was.Row.DestinationScriptHex))
                 {
                     if (_byDestination.TryGetValue(was.Row.DestinationScriptHex, out var wasAt)) wasAt.Remove(row.Ref);
@@ -359,7 +359,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void Put(VaultWithdrawalRow row)
             {
                 _open![row.Ref] = (row, row.ShortfallShareSats);
-                if (row.State == VaultWithdrawalState.Held) _held[row.Ref] = row;
+                if (row.State == VaultWithdrawalState.Held)
+                {
+                    _held[row.Ref] = row;
+                    _bookings?.Added.Add(row);
+                }
                 if (string.IsNullOrEmpty(row.DestinationScriptHex)) return; // never paid by any (CouldPay)
                 var map = row.State switch
                 {

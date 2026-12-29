@@ -564,6 +564,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return payers; // each payment's outputs in their order: the index is sorted by hash, place, then output
         }
 
+        // The query that supplied the set is already closed. A payment found
+        // under several scripts is unpacked once, in Bitcoin height and txid
+        // order. PaidOutput checks the actual script even on a hash collision.
+        internal static IEnumerable<int> OpenPayers(KeptSet set, IEnumerable<string> destinations)
+        {
+            var selected = new HashSet<int>();
+            lock (Gate)
+            {
+                IndexOf(set);
+                foreach (var script in destinations)
+                    foreach (var at in PayersOf(set, TryBytes(script), script).Keys)
+                        if (set.Payments[at] is { Dropped: false, ClaimedByRef: null }) selected.Add(at);
+            }
+            if (selected.Count < set.Payments.Count / 8)
+                return selected.OrderBy(at => set.Payments[at].BitcoinHeight).ThenBy(at => set.Payments[at].Txid, StringComparer.Ordinal);
+            return set.ByAge!.Where(selected.Contains);
+        }
+
+        internal static VaultPaymentRow ForBooking(KeptSet set, int at) => Unpack(set.Payments[at], withInputs: false);
+
         /// <summary>
         /// What each payment of the set paid the vault's own keys, in all, and those keys' bytes: worked out once for a set of keys, kept while
         /// no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>), each output looked up in a set, not compared with every key.
@@ -824,7 +844,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A payment as the block's matching reads it, from its packed form; outputs of one transaction made once a block.</summary>
-        private static VaultPaymentRow Unpack(PackedPayment payment)
+        private static VaultPaymentRow Unpack(PackedPayment payment) => Unpack(payment, withInputs: true);
+
+        private static VaultPaymentRow Unpack(PackedPayment payment, bool withInputs)
         {
             var packed = payment.Outputs;
             var outputs = new List<BtcTxOutput>(packed.Sats.Length);
@@ -838,7 +860,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 });
             }
             List<string> inputs;
-            if (payment.Inputs is { } packedInputs)
+            if (!withInputs) inputs = new();
+            else if (payment.Inputs is { } packedInputs)
             {
                 inputs = new List<string>(packedInputs.Length / 36);
                 for (var i = 0; i < packedInputs.Length; i += 36)

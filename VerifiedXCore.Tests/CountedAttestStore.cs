@@ -22,6 +22,10 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
         private long _withTransactions;
         private long _keyPaymentQueries;
+        private int _openReaders;
+        private int _overlaps;
+        public int OpenReaders => Volatile.Read(ref _openReaders);
+        public int OverlappingQueries => Volatile.Read(ref _overlaps);
         private readonly ConcurrentDictionary<string, int> _scriptReads = new(StringComparer.Ordinal);
         public int DistinctScripts => _scriptReads.Count;
         public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
@@ -55,6 +59,7 @@ namespace VerifiedXCore.Tests
         {
             Interlocked.Exchange(ref _withTransactions, 0);
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
+            Interlocked.Exchange(ref _overlaps, 0);
             _scriptReads.Clear();
             _queries.Clear();
             _documents.Clear();
@@ -85,6 +90,7 @@ namespace VerifiedXCore.Tests
                 }
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
+                    if (Interlocked.Increment(ref _counts._openReaders) > 1) Interlocked.Increment(ref _counts._overlaps);
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
                     if (collection == BtcAttestStore.Payments && args[1] is LiteDB.Query query)
                         foreach (var test in query.Where)
@@ -107,6 +113,7 @@ namespace VerifiedXCore.Tests
         {
             private IBsonDataReader _inner = null!;
             private string _collection = "";
+            private int _closed;
             private CountedAttestStore _counts = null!;
 
             internal void Init(IBsonDataReader inner, string collection, CountedAttestStore counts)
@@ -125,6 +132,8 @@ namespace VerifiedXCore.Tests
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                     throw;
                 }
+                if (method.Name == nameof(IDisposable.Dispose) && Interlocked.Exchange(ref _closed, 1) == 0)
+                    Interlocked.Decrement(ref _counts._openReaders);
                 if (method.Name == nameof(IBsonDataReader.Read) && result is true)
                 {
                     _counts._documents.AddOrUpdate(_collection, 1, (_, n) => n + 1);
