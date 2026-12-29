@@ -113,6 +113,40 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>
+        /// Nor what the block producer keeps of each waiting transaction: one this node cannot read just now waits for the next block, and the
+        /// others go on.
+        /// </summary>
+        [Theory]
+        [InlineData("ReadDebits")]
+        [InlineData("ReadVbtcV2TransferOutflows")]
+        public async Task WhatAProducerKeeps_IsNotReadWithoutMemory(string reader)
+        {
+            var prior = Globals.StrictDataReaderHeight;
+            Globals.StrictDataReaderHeight = long.MaxValue;
+            CandidateFacts.ForgetAllForTests();
+            try
+            {
+                var tx = reader == "ReadDebits"
+                    ? Signed(TransactionType.FTKN_TX, 0M, 0, new { Function = "TokenTransfer()", ContractUID = Token, FromAddress = _sender.Address, ToAddress = _other.Address, Amount = 70M })
+                    : SendVbtc(0.7M, 0);
+                var (other, unread) = (Pay(1M, 1), new HashSet<string>());
+                HashSet<string> Read() => CandidateFacts.ReadMissing(new[] { tx, other }, 60_000, () => 0);
+
+                Assert.True(await OutOfMemoryIn(reader, () => { unread = Read(); return Task.CompletedTask; }) > 0);
+                Assert.Equal(new[] { tx.Hash }, unread);
+                Assert.True(CandidateFacts.Holds(other.Hash));
+
+                Assert.Empty(Read());
+                Assert.Contains(CandidateFacts.Of(tx).Debits, d => d.Amount is 70M or 0.7M);
+            }
+            finally
+            {
+                Globals.StrictDataReaderHeight = prior;
+                CandidateFacts.ForgetAllForTests();
+            }
+        }
+
+        /// <summary>
         /// The rule that keeps a vault's move apart from a change of its owner, and one request from its booking, does not take such a failure for
         /// "changes nothing": a block is not judged by it, and a producer leaves only that transaction for a later block.
         /// </summary>

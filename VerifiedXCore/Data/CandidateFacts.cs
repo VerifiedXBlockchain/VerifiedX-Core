@@ -248,7 +248,7 @@ namespace VerifiedXCore.Data
         private static T Safe<T>(Func<T> read, T otherwise)
         {
             try { return read(); }
-            catch (Exception) { return otherwise; }
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return otherwise; } // that one is this node's own, and the facts are kept
         }
 
         /// <summary>The contract a block at <paramref name="height"/> reads <paramref name="tx"/> as creating (LedgerIntegrityRules.CreatedContractUid).</summary>
@@ -429,7 +429,8 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Reads the facts of those of <paramref name="rows"/> it holds none of (rows the pool kept over a restart): finality votes,
         /// the Bitcoin attestation's transactions and exit controls first, then the oldest by arrival (MempoolSizeUtility.ArrivalKey),
-        /// until <paramref name="mostMs"/> of <paramref name="clock"/> are used (always one). Returns the hashes left unread.
+        /// until <paramref name="mostMs"/> of <paramref name="clock"/> are used (always one). Returns the hashes left unread, those
+        /// this node could not read just now among them.
         /// </summary>
         internal static HashSet<string> ReadMissing(IReadOnlyList<Transaction> rows, long mostMs, Func<long> clock)
         {
@@ -445,7 +446,7 @@ namespace VerifiedXCore.Data
                 .ThenBy(MempoolSizeUtility.ArrivalKey))
             {
                 if (read > 0 && clock() - started >= mostMs) { left.Add(tx.Hash); continue; }
-                Note(tx);
+                if (!Note(tx)) left.Add(tx.Hash);
                 read++;
             }
             return left;
@@ -470,11 +471,11 @@ namespace VerifiedXCore.Data
             ByHash.TryAdd(tx.Hash, read);
         }
 
-        /// <summary>Reads the facts of a transaction the mempool has just taken.</summary>
-        public static void Note(Transaction tx)
+        /// <summary>Reads the facts of a transaction the mempool has just taken. False when this node could not: they are read when they are next asked.</summary>
+        public static bool Note(Transaction tx)
         {
-            try { Of(tx); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx?.Hash} failed: {ex.Message}", "CandidateFacts.Note()"); }
+            try { Of(tx); return true; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading the facts of {tx?.Hash} failed: {ex.Message}", "CandidateFacts.Note()"); return false; }
         }
 
         public static void Forget(string? hash)
