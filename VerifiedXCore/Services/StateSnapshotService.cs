@@ -568,6 +568,8 @@ namespace VerifiedXCore.Services
                 var col = SnapshotManifest.GetManifest();
                 if (col == null) return Task.CompletedTask;
                 var manifests = rotation?.Slots ?? GetSlots();
+                // A scheduled turn also satisfies a pending request for the same anchor.
+                Interlocked.CompareExchange(ref _anchorPending, 0, anchorSlotId);
                 var finishing = _rebuild?.SlotId;
                 if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
                 {
@@ -583,6 +585,9 @@ namespace VerifiedXCore.Services
                     if (!kept.HasValue)
                     {
                         Volatile.Write(ref _anchorPending, anchorSlotId);
+                        // A deferred turn must leave room for a fresh copy while the mark stays unreadable.
+                        var empty = manifests.FirstOrDefault(x => x.SlotId <= SnapshotManifest.SlotCount && !IsUsable(x));
+                        if (empty != null) StartRebuild(empty, height);
                         return Task.CompletedTask;
                     }
                     if (kept == anchorSlotId) return Task.CompletedTask;

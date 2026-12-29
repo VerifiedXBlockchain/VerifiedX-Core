@@ -252,17 +252,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task RotationRechecksADeferredAnchorBeforeAdvancingIt(bool sameAnchor)
+        [InlineData(true, false, 220)]
+        [InlineData(false, false, 220)]
+        [InlineData(false, true, 300)]
+        [InlineData(false, false, 300)]
+        public async Task RotationRechecksADeferredAnchorBeforeAdvancingIt(bool sameAnchor, bool emptySlots, int readableAt)
         {
-            Chain(220);
+            Chain(310);
             Globals.IsChainSynced = true;
             Final(150);
             var prior = Finality.AcceptedFinalReadFailsForTests;
             try
             {
                 const int anchor = SnapshotManifest.AnchorSlot100;
+                if (!emptySlots)
+                    foreach (var tip in new[] { 130, 140 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
                 await StateSnapshotService.UpdateCycleAsync(150, "hash-150");
                 if (!sameAnchor) await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", anchor);
                 await StateSnapshotService.UpdateAnchorCycleAsync(170, "hash-170", sameAnchor ? anchor : SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
@@ -273,13 +277,22 @@ namespace VerifiedXCore.Tests
                 var held = sameAnchor ? 200L : 160L;
                 Assert.Equal(held, HeldAt());
                 Finality.AcceptedFinalReadFailsForTests = true;
-                await StateSnapshotService.UpdateDueCycleAsync(210, "hash-210");
-                Assert.Equal(held, HeldAt());
+                for (var tip = 210; tip < readableAt; tip += 10)
+                {
+                    await StateSnapshotService.UpdateDueCycleAsync(tip, $"hash-{tip}");
+                    Assert.Equal(held, HeldAt());
+                    if (StateSnapshotService.RebuildCopy is { } copy)
+                        Assert.True(await copy.WaitAsync(TimeSpan.FromSeconds(30)));
+                }
+                if (emptySlots) Assert.Equal(new[] { 150L, 160, 200, 220, 240 }, Slots().OrderBy(h => h));
                 if (!sameAnchor)
                 {
                     Finality.AcceptedFinalReadFailsForTests = false;
-                    await StateSnapshotService.UpdateDueCycleAsync(220, "hash-220");
-                    Assert.Equal(220L, HeldAt());
+                    await StateSnapshotService.UpdateDueCycleAsync(readableAt, $"hash-{readableAt}");
+                    Assert.Equal((long)readableAt, HeldAt());
+                    await StateSnapshotService.UpdateDueCycleAsync(readableAt + 10, $"hash-{readableAt + 10}");
+                    Assert.Equal((long)readableAt, HeldAt());
+                    Assert.Contains((long)readableAt + 10, Slots());
                 }
             }
             finally
