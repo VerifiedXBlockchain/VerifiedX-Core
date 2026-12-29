@@ -37,9 +37,37 @@ namespace VerifiedXCore.Services
         public string Signature { get; set; } = "";
         public string RecordHash { get; set; } = "";
         public string Refusal { get; set; } = "";
-        /// <summary>The candidates this elector's own probe found down at the tip, signed or not. A collector proposes only
-        /// the replacements enough electors found down to ratify (scheme 2); each elector still checks its own.</summary>
+        /// <summary>The candidates this elector's own probe found down at the tip, signed or not, as a hint for the rung's collector (scheme 2).</summary>
+        [JsonBound(ListSize.Validators)]
         public List<string> Down { get; set; } = new();
+        /// <summary>For the rung's collector: a mark this elector made just now (<see cref="VreeService.NewMark"/>).</summary>
+        public string? Mark { get; set; }
+        /// <summary>For the rung's collector: whom this elector's own probe found down, signed.</summary>
+        public VreeDownReport? Report { get; set; }
+    }
+
+    /// <summary>
+    /// Whom one elector's own probe found down, signed by it for a rung's collector (<see cref="VreeService.ReportMessage"/>). The collector replaces the members that enough electors
+    /// reported to ratify a rung, and shows the reports to the electors that found less.
+    /// </summary>
+    public class VreeDownReport
+    {
+        public string Elector { get; set; } = "";
+        [JsonBound(ListSize.Validators)]
+        public List<string> Down { get; set; } = new();
+        public string Signature { get; set; } = "";
+    }
+
+    /// <summary>What a rung's collector sends an elector that did not find every replaced member down itself: the electors' reports, and the marks they name.</summary>
+    public class VreeSignatureRequest
+    {
+        [JsonBound(ListSize.Validators)]
+        public List<string> Replaced { get; set; } = new();
+        public string Asked { get; set; } = "";
+        [JsonBound(ListSize.Validators)]
+        public List<string> Marks { get; set; } = new();
+        [JsonBound(ListSize.Validators)]
+        public List<VreeDownReport> Reports { get; set; } = new();
     }
 
     /// <summary>
@@ -109,12 +137,12 @@ namespace VerifiedXCore.Services
             _acks.Clear(); _peerSeq.Clear(); _lastProbeUnix = 0; _firstProbeUnix = 0; _reachCount = 0; _probedCommittee = "";
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
-            _electorViews.Clear();
+            _electorViews.Clear(); _marks.Clear(); _verifiedReports.Clear();
             ElectorTurns.ResetForTests();
         }
 
-        internal static void NoteSurveyForTests(string tipHash, bool committeeUnreachable, HashSet<string>? down = null) =>
-            _survey = new Survey(tipHash, TimeUtil.GetTime(), committeeUnreachable, down);
+        internal static void NoteSurveyForTests(string tipHash, bool committeeUnreachable, HashSet<string>? down = null, HashSet<string>? neverBegan = null) =>
+            _survey = new Survey(tipHash, TimeUtil.GetTime(), committeeUnreachable, down, null, neverBegan);
         internal static void ResetEvidenceForTests() => _evidence = null;
         internal static long LastSignedForTests => _lastSignedUnix;
 
@@ -166,7 +194,8 @@ namespace VerifiedXCore.Services
 
         /// <param name="Down">The election's candidates this probe found down at the tip (scheme 2: who a later rung may replace).</param>
         /// <param name="Tips">The tip each node that answered says it has, by address (<see cref="ElectorTurns"/>).</param>
-        private sealed record Survey(string TipHash, long At, bool CommitteeUnreachable, HashSet<string>? Down = null, Dictionary<string, (long Height, string Hash)>? Tips = null);
+        /// <param name="NeverBegan">Those of <paramref name="Down"/> that are down for having been elected and not begun, whatever they answer (VreeElection.NeverBegan).</param>
+        private sealed record Survey(string TipHash, long At, bool CommitteeUnreachable, HashSet<string>? Down = null, Dictionary<string, (long Height, string Hash)>? Tips = null, HashSet<string>? NeverBegan = null);
         private static volatile Survey? _survey;
         private static int _surveyRunning;
 
@@ -255,11 +284,12 @@ namespace VerifiedXCore.Services
             // found down: no record seats it.
             var down = VreeElection.DownAmong(candidates, replies, view.TipHeight);
             down.UnionWith(ValidatorBond.DepartedAmong(candidates.Select(c => c.Address), view.TipHeight + 1));
-            down.UnionWith(VreeElection.NeverBegan(CasterMembershipStore.HeldElection(), view, TimeUtil.GetTime()));
+            var never = VreeElection.NeverBegan(CasterMembershipStore.HeldElection(), view, TimeUtil.GetTime());
+            down.UnionWith(never);
             var passedOn = PassOnRatifiedAsync(view, self, replies);
             var tips = new Dictionary<string, (long Height, string Hash)>(StringComparer.Ordinal);
             foreach (var r in replies.Where(r => r.Height >= 0)) tips[r.Ip] = (r.Height, r.TipHash);
-            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down, tips);
+            _survey = new Survey(view.TipHash, TimeUtil.GetTime(), unreachable, down, tips, never);
             await passedOn;
         }
 
@@ -387,13 +417,18 @@ namespace VerifiedXCore.Services
         /// <summary>This validator's signature on rung <paramref name="rung"/> of the election in view, passing over
         /// <paramref name="replaced"/> (scheme 2), or why not.</summary>
         /// <param name="asked">The rung's collector's signature on this request (<see cref="AskMessage"/>): a later rung is signed for nobody else (VreeElection.CollectorOf).</param>
-        internal static VreeSignatureAnswer SignRung(VreeElection.ElectionView view, int rung, IReadOnlyList<string>? replaced = null, string? asked = null)
+        /// <param name="shown">The electors' reports of the replaced members, for one that did not find them all down itself (<see cref="IsReported"/>).</param>
+        internal static VreeSignatureAnswer SignRung(VreeElection.ElectionView view, int rung, IReadOnlyList<string>? replaced = null, string? asked = null, VreeSignatureRequest? shown = null)
         {
             var (self, key, publicKey) = LocalKey();
             if (string.IsNullOrEmpty(self) || key == null)
                 return new VreeSignatureAnswer { Refusal = "this node has no validator key" };
 
-            var refusal = VreeElection.SignRefusal(view, rung, FactsFor(view, self), replaced);
+            var facts = FactsFor(view, self);
+            var refusal = VreeElection.SignRefusal(view, rung, facts, replaced);
+            // Reports are looked at last, as each costs a check, and only where they are all that is missing.
+            if (refusal != null && shown?.Reports is { Count: > 0 } && VreeElection.SignRefusal(view, rung, facts, replaced, reported: true) == null && IsReported(view, rung, self, replaced!, asked, shown))
+                refusal = null;
             if (refusal != null)
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = refusal };
 
@@ -406,8 +441,7 @@ namespace VerifiedXCore.Services
             if (_mySignatures.TryGetValue($"{self}|{record.RecordHash}", out var known))
                 return new VreeSignatureAnswer { SignerAddress = self, Signature = known, RecordHash = record.RecordHash };
             // Last, as it is the one check that costs something.
-            if (view.CollectorOf(rung) is { } collector
-                && (SignatureService.ClaimedSigner(asked) != collector || !SignatureService.VerifySignature(collector, AskMessage(view.TipHeight, record.RecordHash), asked!)))
+            if (view.CollectorOf(rung) is { } collector && !IsCollectors(view, rung, record.RecordHash, asked))
                 return new VreeSignatureAnswer { SignerAddress = self, Refusal = $"rule 10: only {collector} collects rung {rung}, and it did not sign this request" };
 
             var signedBefore = rung > 0 || CasterMembershipStore.ElectionMarkFor(view.Epoch.EpochHash, rung, record.EffectiveFromHeight) != null;
@@ -435,22 +469,114 @@ namespace VerifiedXCore.Services
             return new VreeSignatureAnswer { SignerAddress = self, Signature = signature, RecordHash = record.RecordHash };
         }
 
+        /// <summary>Whether the one collector of this rung signed this request (<see cref="AskMessage"/>). No for rung 0, which has none.</summary>
+        private static bool IsCollectors(VreeElection.ElectionView view, int rung, string of, string? asked) =>
+            view.CollectorOf(rung) is { } collector && SignatureService.ClaimedSigner(asked) == collector && SignatureService.VerifySignature(collector, AskMessage(view.TipHeight, of), asked!);
+
+        // ── Reports of who is down ──────────────────────────────────────────────────────────────
+        //
+        // An elector signs a rung by its own probe of the moment. Others' reports say as much only if they are of the same moment, and nothing in a report could show that: electors' clocks
+        // differ, and a collector can keep a report for as long as it likes. So before each round the collector gets a mark from every elector, a random one, and has the reports name all the
+        // marks, by their hash (RoundOf). An elector that finds its own mark among them, made less than a minute ago by its own clock, knows that every report is younger.
+
+        /// <summary>How long an elector's mark holds: a round is four requests to each elector, of four seconds at most.</summary>
+        internal const long MarkSeconds = VreeElection.RungSeconds;
+
+        /// <summary>The last mark this node gave the collector of each rung, and when.</summary>
+        private static readonly ConcurrentDictionary<string, (long At, string Mark)> _marks = new(StringComparer.Ordinal);
+        /// <summary>The reports whose signature holds, by the hash of what was checked: a collector shows the same ones again.</summary>
+        private static readonly ConcurrentDictionary<string, byte> _verifiedReports = new(StringComparer.Ordinal);
+
+        private static string MarkKey(VreeElection.ElectionView view, int rung, string self) => $"{self}|{view.TipHash}|{view.Epoch.EpochHash}|{rung}";
+
+        internal static string NewMark(VreeElection.ElectionView view, int rung, string self)
+        {
+            var now = TimeUtil.GetTime();
+            foreach (var old in _marks.Where(m => now - m.Value.At > MarkSeconds)) _marks.TryRemove(old);
+            var mark = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            _marks[MarkKey(view, rung, self)] = (now, mark);
+            return mark;
+        }
+
+        /// <summary>What a rung's collector signs (<see cref="AskMessage"/>) to ask this elector for a mark or its report. It names the elector: nobody can pass the request on.</summary>
+        internal static string ReportsFor(VreeElection.ElectionView view, int rung, string elector) => $"down|{ConsensusMessageFormatter.NormalizeHash(view.Epoch.EpochHash)}|{rung}|{elector}";
+
+        /// <summary>A round of reports, by the marks the electors gave for it. Nobody could name it before the last of them was made.</summary>
+        internal static string RoundOf(IEnumerable<string> marks) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(",", marks))));
+
+        /// <summary>What an elector signs as its report: this election, the rung, the round (<see cref="RoundOf"/>), and whom its probe found down.</summary>
+        internal static string ReportMessage(VreeElection.ElectionView view, int rung, string round, IEnumerable<string> down) =>
+            $"VFX-VREE-DOWN-V1|{(Globals.IsTestNet ? "testnet" : "mainnet")}|{view.TipHeight}|{ConsensusMessageFormatter.NormalizeHash(view.Epoch.EpochHash)}|{rung}|{round}|{string.Join(",", down)}";
+
+        /// <summary>The candidates that rung <paramref name="rung"/> can replace, in rank order: five sat in the first, and at most five more a rung in their places (VreeElection.ReplacedRefusal).</summary>
+        private static IEnumerable<string> Replaceable(VreeElection.ElectionView view, int rung) =>
+            view.Epoch.Ranked.Take((int)Math.Min(view.Epoch.Ranked.Count, VreeElection.RungSize * (rung + 1L)));
+
+        private static VreeDownReport OwnReport(VreeElection.ElectionView view, int rung, IReadOnlySet<string> found, string round)
+        {
+            var (self, key, publicKey) = LocalKey();
+            var down = Replaceable(view, rung).Where(found.Contains).ToList();
+            return new VreeDownReport { Elector = self, Down = down, Signature = SignatureService.CreateSignature(ReportMessage(view, rung, round, down), key!, publicKey) };
+        }
+
+        /// <summary>
+        /// Whether a report can count, its signature aside: from an elector whose signature counts, and of members the rung can replace only. The same for the collector and for those it
+        /// shows the report, and no longer than it has to be.
+        /// </summary>
+        private static bool IsReport(VreeDownReport? report, IReadOnlySet<string> counted, IReadOnlySet<string> replaceable) =>
+            report?.Down != null && report.Signature is { Length: > 0 and <= 256 } && counted.Contains(report.Elector ?? "")
+            && report.Down.Count <= replaceable.Count && report.Down.All(a => a != null && replaceable.Contains(a));
+
+        private static bool IsSigned(VreeElection.ElectionView view, int rung, string round, VreeDownReport report)
+        {
+            var message = ReportMessage(view, rung, round, report.Down);
+            var id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{report.Elector}|{report.Signature}|{message}")));
+            if (_verifiedReports.ContainsKey(id)) return true;
+            if (!SignatureService.VerifySignature(report.Elector, message, report.Signature)) return false;
+            if (_verifiedReports.Count > 4_096) _verifiedReports.Clear();
+            _verifiedReports.TryAdd(id, 1);
+            return true;
+        }
+
+        /// <summary>
+        /// Whether enough electors to ratify a rung reported just now that they found all of <paramref name="replaced"/> down, as the rung's collector shows this node. Not where the request is not
+        /// the collector's, or the reports don't name a mark that this node made for it within <see cref="MarkSeconds"/>. Each elector counts once, and only with the whole list, as if it
+        /// signed it: members that some found down and others that others did were perhaps never down together. A false signature ends it, as an honest collector shows none.
+        /// </summary>
+        private static bool IsReported(VreeElection.ElectionView view, int rung, string self, IReadOnlyList<string> replaced, string? asked, VreeSignatureRequest shown)
+        {
+            if (!_marks.TryGetValue(MarkKey(view, rung, self), out var mine) || TimeUtil.GetTime() - mine.At is < 0 or > MarkSeconds || shown.Marks?.Contains(mine.Mark) != true
+                || !IsCollectors(view, rung, view.Build(rung, replaced).RecordHash, asked)) return false;
+            var (counted, replaceable, round) = (VreeElection.SignersCounted(view.Epoch, view.EffectiveFor(rung)), Replaceable(view, rung).ToHashSet(StringComparer.Ordinal), RoundOf(shown.Marks));
+            var reports = shown.Reports.Where(r => IsReport(r, counted, replaceable) && replaced.All(r.Down.Contains)).DistinctBy(r => r.Elector).Take(view.Epoch.RatifyNeeded).ToList();
+            return reports.Count == view.Epoch.RatifyNeeded && reports.All(r => IsSigned(view, rung, round, r));
+        }
+
         /// <summary>
         /// GetElectionSignature: a read like GetBlockHash. Rung 0 is one record, which anyone can compute, so giving its signature away costs nothing. A later one is
         /// signed for its collector only (<see cref="SignRung"/>); what this node found down it tells anyone.
         /// </summary>
-        /// <param name="replaced">The members the collector's rung passes over (scheme 2), comma-separated; each is checked against this node's own probe.</param>
+        /// <param name="replaced">The members the collector's rung passes over (scheme 2), comma-separated; each is checked against this node's own probe, or the reports shown.
+        /// None: the collector asks for a mark, or for this node's report.</param>
         /// <param name="asked">The collector's signature on this request (<see cref="AskMessage"/>).</param>
-        public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null, string? asked = null)
+        /// <param name="round">For this node's report: the round it is for (<see cref="RoundOf"/>).</param>
+        /// <param name="shown">The electors' reports, for a signature.</param>
+        public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null, string? asked = null, string? round = null, VreeSignatureRequest? shown = null)
         {
             var view = CurrentView();
             if (view == null || view.TipHeight != height)
                 return new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
             StartSurveyIfDue(view);
             var list = string.IsNullOrEmpty(replaced) ? new List<string>() : replaced.Split(',').Take(view.Epoch.Ranked.Count + 1).ToList();
-            var answer = SignRung(view, rung, list, asked);
-            if (view.ReplacesUnreachable(rung) && LocalKey().Address is { Length: > 0 } self)
-                answer.Down = FactsFor(view, self).Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            var answer = SignRung(view, rung, list, asked, shown);
+            if (!view.ReplacesUnreachable(rung) || LocalKey().Address is not { Length: > 0 } self) return answer;
+            var facts = FactsFor(view, self);
+            answer.Down = facts.Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
+            if (list.Count == 0 && VreeElection.MayReport(view, rung, facts) && IsCollectors(view, rung, ReportsFor(view, rung, self), asked))
+            {
+                if (string.IsNullOrEmpty(round)) answer.Mark = NewMark(view, rung, self);
+                else if (round.Length == 64 && round.All(Uri.IsHexDigit)) answer.Report = OwnReport(view, rung, facts.Down, round);
+            }
             return answer;
         }
 
@@ -513,55 +639,111 @@ namespace VerifiedXCore.Services
         /// <summary>How long a later rung has been open before rung 0 is collected late beside it: its collector goes first.</summary>
         internal const long FirstRungWaitsSeconds = 40;
 
-        private sealed record ElectorViews(long At, List<HashSet<string>> Views);
+        /// <summary>How many turns of the loop in a row a collector asks for the reports of a round.</summary>
+        private const int AskedAtOnce = 3;
+
+        /// <summary>How long a round of reports lasts. The electors' marks of it hold twice as long (<see cref="MarkSeconds"/>).</summary>
+        private const long RoundSeconds = 2 * SurveySeconds;
+
+        /// <summary>How many electors a collector shows the reports at a time.</summary>
+        private const int ShownAtOnce = 16;
+
+        /// <summary>What the electors told this node for a rung it collects, in the round it is in: their marks, whom each says it found down, and their signed reports. And the list it asked them to sign.</summary>
+        private sealed class ElectorViews
+        {
+            public long At;
+            public int Asked, Turns;
+            public List<string> Marks = new();
+            public readonly ConcurrentDictionary<string, HashSet<string>> Found = new(StringComparer.Ordinal);
+            public readonly ConcurrentDictionary<string, VreeDownReport> Reports = new(StringComparer.Ordinal);
+            public IReadOnlyList<string>? Proposed;
+        }
         private static readonly ConcurrentDictionary<string, ElectorViews> _electorViews = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// What each elector found down at this tip, its own answer to a request without replacements (refused at rule 9, which
-        /// costs it nothing), this node's own included. Kept for a survey period, so the collector does not ask every elector
-        /// again each tick.
+        /// Whom each elector found down, this node's own included. A round begins with a mark of every elector (<see cref="NewMark"/>), and goes on with their reports, which name the round these
+        /// marks make. Those that gave none are asked again at the next two turns of the loop, as one may only be slow. Then a new round, all anew: an elector takes no report that is older than
+        /// its own mark. A list proposed stays, but not once those elected before had their time and did not begin.
         /// </summary>
-        private static async Task<List<HashSet<string>>> ElectorViewsAsync(VreeElection.ElectionView view, int rung, string self)
+        private static async Task<ElectorViews> ElectorViewsAsync(VreeElection.ElectionView view, int rung, string self)
         {
-            var key = $"{view.TipHash}|{rung}";
-            if (_electorViews.TryGetValue(key, out var known) && TimeUtil.GetTime() - known.At < SurveySeconds) return known.Views;
+            var now = TimeUtil.GetTime();
+            foreach (var old in _electorViews.Where(v => now - v.Value.At > 5 * VreeElection.RungSeconds)) _electorViews.TryRemove(old);
+            var views = _electorViews.GetOrAdd($"{self}|{view.TipHash}|{view.Epoch.EpochHash}|{rung}|{string.Join(",", view.Epoch.Ranked.Where(a => _survey?.NeverBegan?.Contains(a) == true))}", _ => new ElectorViews());
+            var (_, key, publicKey) = LocalKey();
+            var begins = now - views.At >= RoundSeconds;
+            if (key == null || (!begins && views.Asked >= AskedAtOnce)) return views;
 
             var ranked = view.Epoch.Ranked.ToHashSet(StringComparer.Ordinal);
             HashSet<string> Of(IEnumerable<string>? down) =>
                 (down ?? Enumerable.Empty<string>()).Where(ranked.Contains).Take(ranked.Count).ToHashSet(StringComparer.Ordinal);
-
-            var views = new ConcurrentBag<HashSet<string>> { Of(FactsFor(view, self).Down) };
-            var others = view.Epoch.Electors.Where(e => e.Key != self && ContactIp(e.Value) != null).ToList();
-            await Task.WhenAll(others.Select(async elector =>
+            string Asks(string elector) => SignatureService.CreateSignature(AskMessage(view.TipHeight, ReportsFor(view, rung, elector)), key, publicKey);
+            var (counted, replaceable) = (VreeElection.SignersCounted(view.Epoch, view.EffectiveFor(rung)), Replaceable(view, rung).ToHashSet(StringComparer.Ordinal));
+            var others = view.Epoch.Electors.Where(e => e.Key != self && counted.Contains(e.Key) && ContactIp(e.Value) != null).ToDictionary(e => e.Key, e => ContactIp(e.Value)!);
+            async Task<VreeSignatureAnswer?> Ask(string elector, string ip, string round = "")
             {
-                var body = await HttpGet(ContactIp(elector.Value)!, $"GetElectionSignature/{view.TipHeight}/{rung}");
-                if (string.IsNullOrEmpty(body)) return;
-                VreeSignatureAnswer? answer;
-                try { answer = BoundedJson.Parse(body, BoundedJson.ValidatorApi).ToObject<VreeSignatureAnswer>(); } catch { return; }
-                if (answer?.SignerAddress == elector.Key) views.Add(Of(answer.Down));
-            }));
+                var body = await HttpGet(ip, $"GetElectionSignature/{view.TipHeight}/{rung}?asked={Uri.EscapeDataString(Asks(elector))}{round}");
+                if (string.IsNullOrEmpty(body)) return null;
+                try { return BoundedJson.Parse(body, BoundedJson.ValidatorApi, typeof(VreeSignatureAnswer)).ToObject<VreeSignatureAnswer>() is { } answer && answer.SignerAddress == elector ? answer : null; }
+                catch { return null; }
+            }
 
-            var list = views.ToList();
-            if (_electorViews.Count > 16) _electorViews.Clear();
-            _electorViews[key] = new ElectorViews(TimeUtil.GetTime(), list);
-            return list;
+            var facts = FactsFor(view, self);
+            var able = counted.Contains(self) && VreeElection.MayReport(view, rung, facts);
+            var marks = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            if (begins)
+            {
+                (views.At, views.Asked) = (now, 0);
+                views.Found.Clear();
+                views.Reports.Clear();
+                if (able) marks[self] = NewMark(view, rung, self);
+                await Task.WhenAll(others.Select(async elector =>
+                {
+                    if (await Ask(elector.Key, elector.Value) is not { } answer) return;
+                    views.Found[elector.Key] = Of(answer.Down);
+                    if (answer.Mark is { Length: 32 } mark) marks[elector.Key] = mark;
+                }));
+                views.Marks = marks.Values.OrderBy(m => m, StringComparer.Ordinal).ToList();
+            }
+            var round = RoundOf(views.Marks);
+            if (facts.SurveyFresh) views.Found[self] = Of(facts.Down);
+            if (able && !views.Reports.ContainsKey(self)) views.Reports[self] = OwnReport(view, rung, facts.Down, round);
+            await Task.WhenAll(others.Where(e => !views.Reports.ContainsKey(e.Key) && (!begins || marks.ContainsKey(e.Key))).Select(async elector =>
+            {
+                if ((await Ask(elector.Key, elector.Value, $"&round={round}"))?.Report is { } report && report.Elector == elector.Key
+                    && IsReport(report, counted, replaceable) && IsSigned(view, rung, round, report)) views.Reports[elector.Key] = report;
+            }));
+            (views.Asked, views.Turns) = (views.Asked + 1, views.Turns + 1);
+            return views;
         }
 
         /// <summary>
         /// A later rung of scheme 2, by its one collector (<see cref="VreeElection.CollectorOf"/>), whether it seats that one or not. An elector signs one record a
         /// rung, so before anyone is asked to commit, the electors are asked what they found down
-        /// (<see cref="ElectorViewsAsync"/>), and the replacements proposed are a list enough of the same electors found down
-        /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>). Each elector still signs only what its own probe found down.
+        /// (<see cref="ElectorViewsAsync"/>), and the replacements proposed are a list enough of the same electors reported down
+        /// whole to ratify it (<see cref="VreeElection.AgreedReplacements"/>). Each elector signs what its own probe found down, and one that found less is shown the reports.
+        /// The list stays the same once it was proposed, as those that signed it sign no other for this rung. While it still seats one that this node found down itself, or this node has no
+        /// survey to tell, the electors whose report is missing are asked twice more first: with one of them slow, a dishonest one could have a member that is down left in by not reporting it.
+        /// Where the reports agree on nobody, as with electors of an earlier version, which make none, the list goes by what the electors say without them.
         /// </summary>
         internal static async Task CollectLaterRungAsync(VreeElection.ElectionView view, int rung, string self)
         {
             var views = await ElectorViewsAsync(view, rung, self);
-            var replaced = VreeElection.AgreedReplacements(view.Epoch.Ranked, rung, views, view.Epoch.RatifyNeeded);
+            var (ranked, need, reports) = (view.Epoch.Ranked, view.Epoch.RatifyNeeded, views.Reports.Values.ToList());
+            var reported = VreeElection.AgreedReplacements(ranked, rung, reports.Select(r => r.Down.ToHashSet(StringComparer.Ordinal)).ToList(), need);
+            var replaced = views.Proposed ?? (reported.Count > 0 ? reported : VreeElection.AgreedReplacements(ranked, rung, views.Found.Values.ToList(), need));
             if (replaced.Count == 0) return;
-            await CollectRungAsync(view, rung, self, replaced);
+            var own = views.Found.GetValueOrDefault(self);
+            if (views.Proposed == null && views.Turns < AskedAtOnce && (reported.Count == 0 || own == null || VreeElection.Composition(ranked, replaced).Any(own.Contains))
+                && view.Epoch.Electors.Keys.Any(a => !views.Reports.ContainsKey(a) && own?.Contains(a) != true)) return;
+            var backing = reports.Where(r => replaced.All(r.Down.Contains)).ToList();
+            var shown = backing.Count >= need ? new VreeSignatureRequest { Replaced = replaced.ToList(), Marks = views.Marks, Reports = backing } : null;
+            await CollectRungAsync(view, rung, self, replaced, shown, () => views.Proposed = replaced);
         }
 
-        internal static async Task CollectRungAsync(VreeElection.ElectionView view, int rung, string self, IReadOnlyList<string>? replaced = null)
+        /// <param name="shown">The reports of the members a later rung replaces, for the electors that refuse it without them, a few at a time: they are some hundred bytes an elector, and each has seconds to take them.</param>
+        /// <param name="proposed">Called when this node is about to ask the others.</param>
+        internal static async Task CollectRungAsync(VreeElection.ElectionView view, int rung, string self, IReadOnlyList<string>? replaced = null, VreeSignatureRequest? shown = null, Action? proposed = null)
         {
             var record = view.Build(rung, replaced);
             if (string.IsNullOrEmpty(record.RecordHash) || record.Casters.Count < CasterMembershipStore.MinCommitteeSize) return;   // a rung this epoch cannot fill
@@ -577,26 +759,39 @@ namespace VerifiedXCore.Services
             var signatures = _collected.GetOrAdd(record.RecordHash, _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
             var (_, key, publicKey) = LocalKey();
             var asked = view.CollectorOf(rung) == self && key != null ? SignatureService.CreateSignature(AskMessage(view.TipHeight, record.RecordHash), key, publicKey) : null;
-            var mine = SignRung(view, rung, replaced, asked);
+            if (shown != null) shown.Asked = asked ?? "";
+            var mine = SignRung(view, rung, replaced, asked, shown);
             if (!string.IsNullOrEmpty(mine.Signature) && !string.IsNullOrEmpty(mine.SignerAddress))
                 signatures[mine.SignerAddress] = mine.Signature;
+            proposed?.Invoke();
 
             var payload = CasterMembershipStore.CanonicalPayload(record);
             var missing = view.Epoch.Electors.Where(e => e.Key != self && counted.Contains(e.Key) && !signatures.ContainsKey(e.Key) && ContactIp(e.Value) != null).ToList();
             var query = new List<string>();
             if (record.Replaced.Count > 0) query.Add($"replaced={Uri.EscapeDataString(string.Join(",", record.Replaced))}");
             if (asked != null) query.Add($"asked={Uri.EscapeDataString(asked)}");
-            var path = $"GetElectionSignature/{view.TipHeight}/{rung}" + (query.Count > 0 ? "?" + string.Join("&", query) : "");
+            var path = $"GetElectionSignature/{view.TipHeight}/{rung}";
+            var reports = shown == null ? null : JsonConvert.SerializeObject(shown);
+            bool Signed(string elector, string? body)
+            {
+                if (string.IsNullOrEmpty(body)) return false;
+                VreeSignatureAnswer? answer;
+                try { answer = JsonConvert.DeserializeObject<VreeSignatureAnswer>(body); } catch { return false; }
+                if (answer == null || string.IsNullOrEmpty(answer.Signature) || answer.SignerAddress != elector) return false;
+                if (!string.Equals(answer.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase)) return false;
+                if (!SignatureService.VerifySignature(elector, payload, answer.Signature)) return false;
+                signatures[elector] = answer.Signature;
+                return true;
+            }
+            using var showing = new SemaphoreSlim(ShownAtOnce);
             await Task.WhenAll(missing.Select(async elector =>
             {
-                var body = await HttpGet(ContactIp(elector.Value)!, path);
-                if (string.IsNullOrEmpty(body)) return;
-                VreeSignatureAnswer? answer;
-                try { answer = JsonConvert.DeserializeObject<VreeSignatureAnswer>(body); } catch { return; }
-                if (answer == null || string.IsNullOrEmpty(answer.Signature) || answer.SignerAddress != elector.Key) return;
-                if (!string.Equals(answer.RecordHash, record.RecordHash, StringComparison.OrdinalIgnoreCase)) return;
-                if (SignatureService.VerifySignature(elector.Key, payload, answer.Signature))
-                    signatures[elector.Key] = answer.Signature;
+                var ip = ContactIp(elector.Value)!;
+                var body = await HttpGet(ip, path + (query.Count > 0 ? "?" + string.Join("&", query) : ""));
+                if (Signed(elector.Key, body) || string.IsNullOrEmpty(body) || reports == null) return;
+                await showing.WaitAsync();
+                try { Signed(elector.Key, await HttpPost(ip, path, reports)); }
+                finally { showing.Release(); }
             }));
 
             var need = view.Epoch.RatifyNeeded;

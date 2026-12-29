@@ -182,8 +182,9 @@ namespace VerifiedXCore.Services
         // Under scheme 1 every rung drew a fresh window of five from the ranking, so electors able to block ratification
         // could withhold their signatures, rung after rung, until a window gave them a majority of the seats, then sign it.
         // Under scheme 2 a rung is the ranking's first five, passing over the members the record names as replaced, and an
-        // elector signs it only when its own probe found every one of them down. Withholding signatures then only delays
-        // an election (the seed reset ends a long stall); it no longer chooses who sits.
+        // elector signs it only when its own probe found every one of them down, or two thirds of the electors vouched just
+        // now that theirs did. Withholding signatures then only delays an election (the seed reset ends a long stall); it
+        // no longer chooses who sits.
 
         /// <summary>Whether an election record taking effect at <paramref name="effectiveHeight"/> is under scheme 2.</summary>
         public static bool ReplacesUnreachable(long effectiveHeight) => effectiveHeight >= Globals.VreeRungReplaceHeight;
@@ -251,21 +252,24 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The replacements a collector proposes from the electors' answers (<paramref name="views"/>, each what one elector
-        /// found down). An elector signs a list only when it found every entry down, so the list must be backed whole by
+        /// found down). An elector signs a list only when it, or two thirds of the electors, found every entry down, so the list must be backed whole by
         /// <paramref name="need"/> of the same electors: from the first five, in rank order, the first member found down by
         /// enough of the electors that back the list so far is passed over, and those electors back the list from then on.
-        /// The same answers give the same list on every collector. In rank order; empty when none is backed.
+        /// Each rung begins with another one of the first five: where the electors do not agree on some of them, whoever is passed over first decides who else can be, and one order
+        /// for all rungs could leave in the same members that are down each time.
+        /// The same answers give the same list on every collector of the rung. In rank order; empty when none is backed.
         /// </summary>
         public static List<string> AgreedReplacements(IReadOnlyList<string> ranked, int rung, IReadOnlyList<HashSet<string>> views, int need)
         {
             var replaced = new List<string>();
             if (rung <= 0) return replaced;
             IReadOnlyList<HashSet<string>> backers = views;
+            var first = ranked.ElementAtOrDefault((rung - 1) % RungSize);
             while (replaced.Count < (long)RungSize * rung && ranked.Count - replaced.Count - 1 >= Math.Min(RungSize, ranked.Count))
             {
                 string? next = null;
                 List<HashSet<string>>? nextBackers = null;
-                foreach (var member in Composition(ranked, replaced))
+                foreach (var member in Composition(ranked, replaced).OrderBy(a => a != first))
                 {
                     var backing = backers.Where(v => v.Contains(member)).ToList();
                     if (backing.Count >= need) { next = member; nextBackers = backing; break; }
@@ -988,7 +992,8 @@ namespace VerifiedXCore.Services
         /// Why a validator may not sign rung <paramref name="rung"/> of the election in view, passing over
         /// <paramref name="replaced"/> (scheme 2), or null. Each rule answers for itself.
         /// </summary>
-        public static string? SignRefusal(ElectionView view, int rung, SignFacts facts, IReadOnlyList<string>? replaced = null)
+        /// <param name="reported">Two thirds of the electors reported just now that they found all of <paramref name="replaced"/> down (VreeService.IsReported).</param>
+        public static string? SignRefusal(ElectionView view, int rung, SignFacts facts, IReadOnlyList<string>? replaced = null, bool reported = false)
         {
             if (!Active(view.EffectiveFor(Math.Max(rung, 0))))
                 return "election not active at this height";
@@ -1014,18 +1019,30 @@ namespace VerifiedXCore.Services
                 return $"rule 6: rung {rung} is above the rung open by the tip's age ({view.TimestampRung})";
             if (facts.RatifiedHold)
                 return "rule 7: a ratified rung was seen within the hold";
-            // Scheme 2: a member is passed over only when this validator's own probe found it down. Electors that withhold
+            // Scheme 2: a member is passed over only when this validator's own probe found it down, or two thirds of the electors
+            // reported just now that theirs found it down and all others the rung replaces. Electors that withhold
             // their signatures on a rung whose members answer cannot have it replaced: they need the honest electors for that.
+            // By its own probe alone, a member that answers some electors and not others had each list refused by somebody,
+            // while those that said they found it down signed nothing.
             if (view.ReplacesUnreachable(rung))
             {
                 if (ReplacedRefusal(view.Epoch.Ranked, rung, replaced) is { } shape)
                     return $"rule 9: {shape}";
                 foreach (var a in replaced ?? Array.Empty<string>())
-                    if (!facts.Down.Contains(a))
+                    if (!reported && !facts.Down.Contains(a))
                         return $"rule 9: {a} was not found down by this validator's probe at the tip";
             }
             return null;
         }
+
+        /// <summary>
+        /// Whether a validator reports for a rung whom its probe found down (VreeService.OwnReport): with a probe of the moment, also while its own clock or the committee's word keep it from
+        /// signing. That is for each elector that signs, and one that started late would be missing among the reports. Not in a hold, nor while a ratified five has its time to begin: what
+        /// happens in there is not to count right after it.
+        /// </summary>
+        public static bool MayReport(ElectionView view, int rung, SignFacts facts) =>
+            view.ReplacesUnreachable(rung) && Active(view.EffectiveFor(rung)) && !view.Epoch.Dark && facts.IsElector && facts.SurveyFresh && !facts.HoldActive && !facts.RatifiedHold
+            && rung <= view.TimestampRung + 1;
 
         /// <summary>
         /// Pure: rule 3 from a sweep of Health. Reachable means answering, casting and at the tip: a hung round loop still answers
