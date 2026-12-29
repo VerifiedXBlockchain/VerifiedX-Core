@@ -485,7 +485,7 @@ namespace VerifiedXCore.Bitcoin.Models
                     written += UpdateFields(x => new VBTCContractV2 { DKGProof = null }, x => x.Id == id && x.SmartContractUID == uid);
                 if (record.OwnerAddress?.Length > most)
                 {
-                    var owner = RecordedText(SmartContractStateTrei.GetSmartContractState(record.SmartContractUID)?.OwnerAddress);
+                    var owner = RecordedText(SmartContractStateTrei.GetSmartContractHeader(record.SmartContractUID)?.OwnerAddress);
                     written += UpdateFields(x => new VBTCContractV2 { OwnerAddress = owner }, x => x.Id == id && x.SmartContractUID == uid && x.OwnerAddress != null && x.OwnerAddress.Length > most);
                 }
                 if (record.DepositAddress?.Length > most)
@@ -697,7 +697,7 @@ namespace VerifiedXCore.Bitcoin.Models
             if (IsBounded(record)) return false;
             record.DKGProof = null;
             if (RecordedText(record.OwnerAddress) != record.OwnerAddress)
-                record.OwnerAddress = RecordedText(SmartContractStateTrei.GetSmartContractState(record.SmartContractUID)?.OwnerAddress);
+                record.OwnerAddress = RecordedText(SmartContractStateTrei.GetSmartContractHeader(record.SmartContractUID)?.OwnerAddress);
             record.DepositAddress = RecordedText(record.DepositAddress);
             record.FrostGroupPublicKey = RecordedText(record.FrostGroupPublicKey);
             record.LinkedContractUID = RecordedLinkedId(record.LinkedContractUID);
