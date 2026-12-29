@@ -45,6 +45,8 @@ namespace VerifiedXCore.Tests
         public string FirstBlock { get; set; } = "";
         /// <summary>Whether the next height is signed in the form that names the chain, or in the one before it.</summary>
         public bool NamesTheChain { get; set; } = true;
+        /// <summary>Whether the casters' log is on, with which each shows its rounds on the screen.</summary>
+        public bool ShowsItsRounds { get; set; }
 
         public static string CasterIp(int i) => $"10.8.0.{i + 1}";
         public static string ProducerIp(int i) => $"10.7.0.{i + 1}";
@@ -240,8 +242,8 @@ namespace VerifiedXCore.Tests
             await _node.Stand(setup);
             var self = _node.Casters[setup.Self];
             Globals.CLIVersion = "999.0.0";
-            Globals.StopConsoleOutput = Globals.StopValConsoleOutput = true;
-            Globals.CasterLogEnabled = ClusterLogs.Folder != null;
+            Globals.StopConsoleOutput = Globals.StopValConsoleOutput = !setup.ShowsItsRounds;
+            Globals.CasterLogEnabled = setup.ShowsItsRounds || ClusterLogs.Folder != null;
             Globals.BlockTime = 2_000;
             Globals.BlockTimeMin = 1_000;
             Globals.BlockTimeMax = 2_000;
@@ -356,24 +358,14 @@ namespace VerifiedXCore.Tests
         }
     }
 
-    /// <summary>
-    /// The casters' own logs of a run, written to the folder the variable CLUSTER_LOGS names; off without it. With its log on a
-    /// caster's round also draws on the console, which a test process has not: it is then given one without a window.
-    /// </summary>
+    /// <summary>The casters' own logs of a run, written to the folder the variable CLUSTER_LOGS names; off without it.</summary>
     internal static class ClusterLogs
     {
-        public static readonly string? Folder = OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLUSTER_LOGS") is { Length: > 0 } f ? f : null;
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
-        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
-        private static extern bool SetStdHandle(int which, IntPtr handle);
+        public static readonly string? Folder = Environment.GetEnvironmentVariable("CLUSTER_LOGS") is { Length: > 0 } f ? f : null;
 
         public static void Open()
         {
-            if (Folder == null) return;
-            Directory.CreateDirectory(Folder);
-            SetStdHandle(-11, CreateFileW("CONOUT$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero));
+            if (Folder != null) Directory.CreateDirectory(Folder);
         }
 
         public static void Write(CasterCluster cluster)

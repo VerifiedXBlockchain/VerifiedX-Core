@@ -116,6 +116,17 @@ namespace VerifiedXCore.Tests
             AllOnTheFirstBlock(cluster, 1, 2, 3);
         }
 
+        /// <summary>With the caster log on, a round is shown on the screen as it goes; a caster without one takes part all the same.</summary>
+        [Fact]
+        public async Task CastersThatShowTheirRounds_WithoutAConsole_TheHeightPasses()
+        {
+            var setup = await Blocks();
+            setup.ShowsItsRounds = true;
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2);
+            Assert.True(await Reach(cluster, _ => _sound, 60, 0, 1, 2), "the height is held");
+            AllOnTheFirstBlock(cluster, 0, 1, 2);
+        }
+
         /// <summary>The signers' copies are larger than what they were served: a node fills in a transaction's height when it checks it.</summary>
         [Fact]
         public async Task TheLargestBlockThatIsTaken_IsTakenFromItsSignersToo()
