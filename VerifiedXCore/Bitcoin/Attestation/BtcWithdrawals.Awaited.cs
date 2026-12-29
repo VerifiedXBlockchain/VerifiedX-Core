@@ -6,6 +6,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         // Rows read when building the awaited payment set, including incomplete reads.
         [ThreadStatic] internal static long AwaitedRowsReadForTests;
+        [ThreadStatic] internal static long HeldLookupsForTests;
 
         // Counts the contents of the ranges, including skipped entries, regardless of what is in memory.
         // Only a completed lookup can be used by the owner figure, a mark or a booking.
@@ -28,8 +29,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             public bool Read(string vault, LiteDatabase? db, long allowance, long units, long work)
             {
-                var held = HeldRows(vault, _height, db);
-                AwaitedRowsReadForTests += held.Count;
+                IReadOnlyCollection<VaultWithdrawalRow> held = !PaymentIndexOffForTests && _reportOpenRows != null
+                    && _height >= Globals.SignedPaymentSettlesHeight && _reportHeight >= Globals.SignedPaymentSettlesHeight
+                    && ReportOpenRowsOf(vault, db) is var report && report.Of(db)
+                    ? report.HeldForShortfall() : HeldRows(vault, _height, db);
                 if (held.Count == 0) return true;
                 bool Fits() => Units <= units && Work <= work && Charge <= allowance;
                 Units += held.Count;

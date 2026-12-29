@@ -242,6 +242,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A withdrawal held for booking may still be settled by its payment. It is neither
             // a waiting request that can be deferred nor a pin in the fixed-amount search.
             private readonly Dictionary<string, HashSet<string>> _heldByDestination = new(StringComparer.OrdinalIgnoreCase);
+            // A later coin of the same spend must see holds written by earlier coins.
+            private readonly SortedDictionary<string, VaultWithdrawalRow> _held = new(StringComparer.Ordinal);
+            public IReadOnlyCollection<VaultWithdrawalRow> HeldForShortfall()
+            {
+                EnsureRead();
+                return _held.Values;
+            }
             private HashSet<string>? _ownScripts;
             public HashSet<string> OwnScripts => _ownScripts ??= BtcAttestStore.ScriptRowsForVault(_vault, _db)
                 .Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -287,6 +294,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 RowsOfferedForTests++;
                 if (_open == null || _byDestination == null) return;
                 if (!ReferenceEquals(db ?? BtcAttestStore.Db, _db)) { Drop(); return; }
+                _held.Remove(row.Ref);
                 if (_open.Remove(row.Ref, out var was) && !string.IsNullOrEmpty(was.Row.DestinationScriptHex))
                 {
                     if (_byDestination.TryGetValue(was.Row.DestinationScriptHex, out var wasAt)) wasAt.Remove(row.Ref);
@@ -310,6 +318,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _fixedByDestination = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 _fixedByAmount = new Dictionary<string, FixedByAmount>(StringComparer.OrdinalIgnoreCase);
                 _heldByDestination.Clear();
+                _held.Clear();
                 foreach (var row in BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Waiting, _db)
                              .Concat(BtcAttestStore.WithdrawalsOf(_vault, VaultWithdrawalState.Pinned, _db))
                              .Concat(HeldRows(_vault, _vfxHeight, _db)))
@@ -348,6 +357,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void Put(VaultWithdrawalRow row)
             {
                 _open![row.Ref] = (row, row.ShortfallShareSats);
+                if (row.State == VaultWithdrawalState.Held) _held[row.Ref] = row;
                 if (string.IsNullOrEmpty(row.DestinationScriptHex)) return; // never paid by any (CouldPay)
                 var map = row.State switch
                 {
@@ -1623,8 +1633,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The vault's withdrawals held for a booking; none below the height, from which there are any.</summary>
-        private static List<VaultWithdrawalRow> HeldRows(string vault, long vfxHeight, LiteDatabase? db) =>
-            vfxHeight < Globals.SignedPaymentSettlesHeight ? new List<VaultWithdrawalRow>() : BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Held, db);
+        private static List<VaultWithdrawalRow> HeldRows(string vault, long vfxHeight, LiteDatabase? db)
+        {
+            if (vfxHeight < Globals.SignedPaymentSettlesHeight) return new();
+            var rows = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Held, db);
+            HeldLookupsForTests++;
+            AwaitedRowsReadForTests += rows.Count;
+            return rows;
+        }
 
         /// <summary>
         /// At a block's start: the withdrawals whose wait for a booking has passed are closed and refunded, at most
