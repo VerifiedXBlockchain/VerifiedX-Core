@@ -58,6 +58,13 @@ namespace VerifiedXCore.Models.SmartContracts
         public long? VaultAskedAt { get; set; }
 
         /// <summary>
+        /// When <see cref="OfAVault"/> was asked (unix time), as <see cref="PhasesAskedTime"/>: of code that can answer otherwise later with no
+        /// change of the contract, or whose read failed. Null for other code.
+        /// </summary>
+        [JsonIgnore]
+        public long? VaultAskedTime { get; set; }
+
+        /// <summary>
         /// Whether the contract evolves by itself, or names no feature any more, as its code in state said when it was last asked
         /// (<see cref="PhasesAskedAt"/>). The list of minted contracts leaves such a one out. Never taken from this copy, which other code can
         /// have been written over since, or minted in place of.
@@ -76,7 +83,7 @@ namespace VerifiedXCore.Models.SmartContracts
         /// <summary>
         /// When <see cref="EvolvesByItself"/> was asked (unix time), of code that can answer otherwise later with no change of the contract: it reads
         /// the clock, or is handed the chain's height. The note then holds for <see cref="SmartContractData.PhasesHoldSeconds"/>. Null for other
-        /// code. (Code that reads the clock is no vault's, whatever the time, so <see cref="OfAVault"/> needs none.)
+        /// code.
         /// </summary>
         [JsonIgnore]
         public long? PhasesAskedTime { get; set; }
@@ -132,19 +139,26 @@ namespace VerifiedXCore.Models.SmartContracts
                 TextsOnChain = sc.TextsOnChain,
                 OfAVault = sc.OfAVault,
                 VaultAskedAt = sc.VaultAskedAt,
+                VaultAskedTime = sc.VaultAskedTime,
                 Features = sc.Features?.Where(f => f != null).Select(f => new SmartContractFeatures { FeatureName = f.FeatureName }).ToList(),
                 PhasesAskedAt = sc.PhasesAskedAt,
                 PhasesAskedTime = sc.PhasesAskedTime,
                 EvolvesByItself = sc.EvolvesByItself,
             };
 
-            /// <summary>How long a note holds of what code says of its phases that can answer otherwise later (<see cref="PhasesAskedTime"/>).</summary>
+            /// <summary>How long a note holds of what code says that can answer otherwise later (<see cref="PhasesAskedTime"/>, <see cref="VaultAskedTime"/>).</summary>
             internal const int PhasesHoldSeconds = 60 * 60;
+
+            /// <summary>Whether a note asked at <paramref name="askedTime"/> still holds; one without a time holds until the contract changes.</summary>
+            private static bool Holds(long? askedTime) => askedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds;
 
             /// <summary>What is noted on the copy of the contract's phases, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
             internal static bool? NotedPhases(SmartContractMain copy, SmartContractHolding state) =>
-                copy.PhasesAskedAt == state.LastModifiedHeight
-                && (copy.PhasesAskedTime is not { } asked || Math.Abs(TimeUtil.GetTime() - asked) < PhasesHoldSeconds) ? copy.EvolvesByItself : null;
+                copy.PhasesAskedAt == state.LastModifiedHeight && Holds(copy.PhasesAskedTime) ? copy.EvolvesByItself : null;
+
+            /// <summary>What is noted on the copy of whether the contract is a vault's, null when its code in state (<paramref name="state"/>) is to be asked.</summary>
+            internal static bool? NotedVault(SmartContractMain copy, SmartContractHolding state) =>
+                copy.VaultAskedAt == state.LastModifiedHeight && Holds(copy.VaultAskedTime) ? copy.OfAVault : null;
 
             /// <summary>
             /// Notes on the copy with the record id <paramref name="id"/> what the contract's code in state (<paramref name="code"/>), as of
@@ -157,11 +171,15 @@ namespace VerifiedXCore.Models.SmartContracts
                 Note(id, state, x => new SmartContractMain { PhasesAskedAt = changedAt, PhasesAskedTime = asked, EvolvesByItself = evolvesByItself });
             }
 
-            /// <summary>Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a vault's.</summary>
-            internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault)
+            /// <summary>
+            /// Notes on the copy with the record id <paramref name="id"/> whether the contract's code in state, as of <paramref name="state"/>, makes it a
+            /// vault's: until the contract changes, or <paramref name="forAWhile"/> (<see cref="VaultAskedTime"/>).
+            /// </summary>
+            internal static void NoteVault(long id, SmartContractHolding state, bool ofAVault, bool forAWhile = false)
             {
                 var changedAt = state.LastModifiedHeight;
-                Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, OfAVault = ofAVault });
+                long? asked = forAWhile ? TimeUtil.GetTime() : null;
+                Note(id, state, x => new SmartContractMain { VaultAskedAt = changedAt, VaultAskedTime = asked, OfAVault = ofAVault });
             }
 
             /// <summary>
@@ -223,6 +241,7 @@ namespace VerifiedXCore.Models.SmartContracts
                 if(scMain != null)
                 {
                     scMain.IsPublished = true;
+                    scMain.PhasesAskedAt = scMain.VaultAskedAt = null; // as UpdateSmartContract
                     SCLogUtility.Log($"Smart Contract Has Been Minted to Network : {scMain.SmartContractUID}", "SmartContractMain.SetSmartContractIsPublished(string scUID)");
                     scs.UpdateSafe(scMain);
                 }              
@@ -626,7 +645,9 @@ namespace VerifiedXCore.Models.SmartContracts
 
             /// <remarks>
             /// A copy counted against the budget of copies sent here is measured again (a catch-up or an evolve gives it the chain's
-            /// states, which can take more than it did), and room is made for what it grew by.
+            /// states, which can take more than it did), and room is made for what it grew by. What was noted on the copy of the
+            /// contract's code goes: the state can have been taken back since the copy was read (<see cref="ForgetNotesAbove"/>), and a
+            /// note written back with it would stay.
             /// </remarks>
             public static bool UpdateSmartContract(SmartContractMain scMain)
             {
@@ -652,6 +673,7 @@ namespace VerifiedXCore.Models.SmartContracts
                             scMain = Stub(scMain, scMain.SmartContractUID);
                         }
                     }
+                    scMain.PhasesAskedAt = scMain.VaultAskedAt = null;
                     var written = scs.UpdateSafe(scMain);
                     // The running total moves by what this copy's count moved by, rather than being read from the store again.
                     if (written && stored != null && _receivedTotal != null) _receivedTotal += (scMain.ReceivedTextBytes ?? 0) - (stored.ReceivedTextBytes ?? 0);

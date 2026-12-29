@@ -480,9 +480,15 @@ namespace VerifiedXCore.Bitcoin.Services
         public static bool IsVbtcV2Contract(SmartContractStateTrei? scState) => IsVbtcV2Contract(scState, out _);
 
         /// <summary><see cref="IsVbtcV2Contract(SmartContractStateTrei?)"/>. <paramref name="failed"/>: the answer is a read that failed, which a later one may not.</summary>
-        internal static bool IsVbtcV2Contract(SmartContractStateTrei? scState, out bool failed)
+        internal static bool IsVbtcV2Contract(SmartContractStateTrei? scState, out bool failed) => IsVbtcV2Contract(scState, out failed, out _);
+
+        /// <summary>
+        /// <see cref="IsVbtcV2Contract(SmartContractStateTrei?, out bool)"/>. <paramref name="mayPass"/>: it failed, and maybe for a reason of this node
+        /// (its memory; a held failure does not say of what), so that says nothing of the code. Otherwise a failure is the code's own.
+        /// </summary>
+        internal static bool IsVbtcV2Contract(SmartContractStateTrei? scState, out bool failed, out bool mayPass)
         {
-            failed = false;
+            failed = mayPass = false;
             if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
                 return false;
             if (IsKnownVault(scState.SmartContractUID, RuleHeight)) return true;
@@ -522,12 +528,12 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (plain && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, out var fault))
                 {
                     if (fault == null) _vbtcV2ContractCache[(scState.SmartContractUID, runLimited)] = (digest, plain, true, false, false);
-                    failed = fault != null;
+                    failed = mayPass = fault != null;
                     return false;
                 }
                 if (!budgeted && DecompileFailureHeld(failureKey))
                 {
-                    failed = true;
+                    failed = mayPass = true;
                     return false; // a settled failure, until its hold lapses
                 }
                 scMain = SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units);
@@ -548,6 +554,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (onceKey != null) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, 0, false);
                 VerifiedXCore.Trillium.ContractReadWork.NoteCheckFailed(checkKey);
                 failed = true;
+                mayPass = VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, scState.ContractData);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
 
@@ -675,20 +682,24 @@ namespace VerifiedXCore.Bitcoin.Services
         /// Tokenization feature and not TokenizationV2 (a V2 vault is never treated as V1). Same reading as
         /// <see cref="IsVbtcV2Contract"/>; missing or undecompilable contract data is not a V1 contract.
         /// </summary>
-        public static bool IsVbtcV1Contract(SmartContractStateTrei? scState) => IsVbtcV1Contract(scState, out _);
+        public static bool IsVbtcV1Contract(SmartContractStateTrei? scState) => IsVbtcV1Contract(scState, out _, out _);
 
-        /// <summary><see cref="IsVbtcV1Contract(SmartContractStateTrei?)"/>. <paramref name="failed"/>: the answer is a read that failed, which a later one may not.</summary>
-        internal static bool IsVbtcV1Contract(SmartContractStateTrei? scState, out bool failed)
+        /// <summary>
+        /// <see cref="IsVbtcV1Contract(SmartContractStateTrei?)"/>. <paramref name="failed"/>: the answer is a read that failed, which a later one may not,
+        /// one a limit of this node's own reads stopped too. <paramref name="mayPass"/>: as for V2.
+        /// </summary>
+        internal static bool IsVbtcV1Contract(SmartContractStateTrei? scState, out bool failed, out bool mayPass)
         {
-            failed = false;
+            failed = mayPass = false;
             if (scState == null || string.IsNullOrEmpty(scState.SmartContractUID) || string.IsNullOrEmpty(scState.ContractData))
                 return false;
 
             var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(scState.ContractData)));
             // The same reading as a vault's from Globals.PathAuditRulesHeight: code that is not timeless is never a V1
             // contract, and is not run to ask. (Not cached under the rule: the cache has no place for which rule answered.)
-            if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, digest))
+            if (RuleHeight >= Globals.PathAuditRulesHeight && !VerifiedXCore.Services.LedgerIntegrityRules.ContractCodeIsTimeless(scState.ContractData, out var fault, digest))
             {
+                failed = mayPass = fault != null;
                 VerifiedXCore.Services.LedgerIntegrityRules.CountParsedOnly(scState.ContractData, digest);
                 return false;
             }
@@ -714,7 +725,7 @@ namespace VerifiedXCore.Bitcoin.Services
             // answer at another height is the code's own there.
             if (!budgeted && DecompileFailureHeld(failureKey, heightBefore))
             {
-                failed = true;
+                failed = mayPass = true;
                 return false; // a settled failure, until its hold lapses
             }
             var mark = VerifiedXCore.Services.ContractClock.HeightMark;
@@ -724,7 +735,11 @@ namespace VerifiedXCore.Bitcoin.Services
             // rewrite rules' and a sale completion's reads do: each read had a budget, but nothing bounded a block of them.
             var forItself = VerifiedXCore.Trillium.ContractReadScope.ReadsForItself;
             try { isV1 = DeclaresVbtcV1(SmartContractMain.GenerateSmartContractInMemory(scState.ContractData, out units)); }
-            catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself) { return false; } // as for V2
+            catch (VerifiedXCore.Trillium.ContractReadLimitException) when (forItself)
+            {
+                failed = true;
+                return false; // as for V2
+            }
             catch (Exception ex) when (!DecompileFaultIsNodeLocal(ex) && ex is not VerifiedXCore.Trillium.ContractReadLimitException) // a fault of this node's disk is passed on, as for V2
             {
                 // Counted only when it was read at one height, as an answer is kept (below).
@@ -733,6 +748,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     DecompileFailureSettled(failureKey, failedAt);
                 VerifiedXCore.Services.LedgerIntegrityRules.CountStoredRead(units, onceKey, false); // the work a failed read spent counts too
                 failed = true;
+                mayPass = VerifiedXCore.Services.LedgerIntegrityRules.TextFaultIsThisNodes(ex, scState.ContractData);
                 return false; // not cached: asked again next time, or once a settled failure's hold lapses
             }
             DecompileSucceeded(failureKey);
