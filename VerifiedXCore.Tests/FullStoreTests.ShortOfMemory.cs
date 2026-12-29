@@ -11,6 +11,11 @@ namespace VerifiedXCore.Tests
     /// <summary>A node that is out of memory for a moment is at fault itself, as one whose store is full is: what it could not read then says nothing.</summary>
     public partial class FullStoreTests
     {
+        private sealed class LacksMemory
+        {
+            public int Part { get => 0; set => throw new OutOfMemoryException("this node's own"); }
+        }
+
         /// <summary>
         /// A rule of the block that read nothing of a transaction for want of memory, and answered for it, let the block pass. It is no verdict
         /// now, and nobody is blamed; the block is taken once there is memory again.
@@ -71,6 +76,19 @@ namespace VerifiedXCore.Tests
                     Assert.True(watch.LackedMemory);
                 }
                 Assert.Equal($"9e{8:x30}:1", LedgerIntegrityRules.CreationNamedInText(mint));
+            }
+
+            // Nor is what comes before the parse left out of it, the check of the text's size and shape, or what is read of a part after it.
+            foreach (var read in new Action[]
+            {
+                () => BoundedJson.Parse("{}", new JsonShape(MaxDepth: int.MaxValue - 1, MaxItems: 1, MaxContainers: 1, MaxStringBytes: 1)), // more levels than an array can have
+                () => ConsensusData.ToObject<LacksMemory>(JToken.Parse("{\"Part\":1}")),
+                () => ConsensusData.ToObject<LacksMemory>(JToken.Parse("{\"Part\":1}"), 0),
+            })
+            {
+                using var one = NodeStateFaultException.Watching();
+                Assert.NotNull(Xunit.Record.Exception(read));
+                Assert.True(one.LackedMemory);
             }
 
             // Data that does not read is as before: the transaction's own fault, kept, and noted nowhere.

@@ -256,6 +256,33 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary><see cref="CeremonyFor"/> for the vault's key now.</summary>
+        /// <summary>
+        /// The proof of a moved vault's new key, read while this node was out of memory for a moment, was taken for none: the vault kept its old
+        /// key on this node alone, and the block counted as applied in full.
+        /// </summary>
+        [Fact]
+        public async Task AMovedKeysProof_ReadWithoutMemory_DoesNotCountAsAppliedInFull()
+        {
+            var prior = Globals.S3CVaultMoveHeight;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                await Mine(MoveBy(Minter, vault));
+                var made = S3C(vault, _pool, FrostDkgAttestation.RekeyThreshold(_pool.Count), Minter.Address);
+                var rekey = RekeyTx(vault, made.Proof);
+                Assert.True((await Verify(rekey, Tip + 1)).Ok);
+
+                var block = new VfxBlock { Height = Tip + 1, Hash = "short", StateRoot = "short", Timestamp = TimeUtil.GetTime(), Transactions = new List<VfxTx> { rekey } };
+                var applied = true;
+                Assert.True(await RawSendWaitingOverspendTests.OutOfMemoryIn(nameof(FrostDkgAttestation.ParseProof), async () => applied = await StateData.UpdateTreis(block)) > 0);
+
+                Assert.NotEqual(made.KeyUid, BtcAttestStore.ScriptRowForVault(vault)!.KeyUID);
+                Assert.False(applied);
+            }
+            finally { Globals.S3CVaultMoveHeight = prior; }
+        }
+
         private static (string KeyUid, string Proof) S3C(string vault, IEnumerable<V> participants, int threshold, string leader, bool possession = true, string? possessionUid = null, long ago = 0) =>
             CeremonyFor(BtcAttestStore.ScriptRowForVault(vault)!, vault, participants, threshold, leader, possession, possessionUid, ago);
 

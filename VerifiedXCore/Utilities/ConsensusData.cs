@@ -242,20 +242,20 @@ namespace VerifiedXCore.Utilities
         /// A typed read of part of Data. From the height <see cref="ToObject{T}(JToken)"/>, below it
         /// <c>token.ToObject&lt;T&gt;()</c>.
         /// </summary>
-        public static T? ToObject<T>(JToken token, long height) => IsStrict(height) ? ToObject<T>(token) : token.ToObject<T>();
+        public static T? ToObject<T>(JToken token, long height) => IsStrict(height) ? ToObject<T>(token) : TextReads.Parsed(token, t => t.ToObject<T>());
 
         /// <summary>
         /// A typed read of a token the strict reader gave. Newtonsoft binds a name to a member ignoring case when no
         /// member has that exact name, so <c>"amount"</c> filled <c>Amount</c> for a typed reader and nothing for an
         /// indexer: a name that matches a member only when case is ignored is refused, at every level.
         /// </summary>
-        public static T? ToObject<T>(JToken token)
+        public static T? ToObject<T>(JToken token) => TextReads.Parsed(token, t =>
         {
-            var mismatch = CaseMismatch(token, typeof(T), 0);
+            var mismatch = CaseMismatch(t, typeof(T), 0);
             if (mismatch != null)
                 throw new JsonSerializationException($"Data names \"{mismatch}\" in a case its reader does not use.");
-            return token.ToObject<T>(Serializer);
-        }
+            return t.ToObject<T>(Serializer);
+        });
 
         /// <summary>
         /// Whether a default reader would see an object or an array at the start of Data (after any whitespace and
@@ -576,10 +576,10 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// <paramref name="parse"/> of <paramref name="text"/>. That this node was out of memory for it is noted as it is thrown
+        /// <paramref name="parse"/> of <paramref name="text"/>, or of a part read of it. That this node was out of memory for it is noted as it is thrown
         /// (<see cref="Data.StateData.IsOutOfMemory"/>), so a verdict reached through a catch that answered for it is known to be none.
         /// </summary>
-        internal static T Parsed<T>(string text, Func<string, T> parse)
+        internal static T Parsed<TText, T>(TText text, Func<TText, T> parse)
         {
             try { return parse(text); }
             catch (Exception ex) when (Data.StateData.IsOutOfMemory(ex)) { throw; }
