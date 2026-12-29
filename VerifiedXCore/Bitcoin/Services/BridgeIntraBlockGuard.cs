@@ -253,7 +253,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (allocs != null)
             {
                 try { read = allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); }
-                catch { read = null; }
+                catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { read = null; }
             }
             var ids = (read ?? new()).Select(a => a?.LockId).Append(jobj["LockId"]?.ToString());
             return ids.Select(NormalizeLockId).Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).ToList();
@@ -270,7 +270,8 @@ namespace VerifiedXCore.Bitcoin.Services
         {
             if (jobj["Allocations"] is not JArray allocs) return false;
             try { allocs.ToObject<List<VerifiedXCore.Bitcoin.Models.PoolUnlockAllocation>>(); return false; }
-            catch { return true; }
+            // Not what the array says: a pool that took it for unreadable deleted a transaction every other node takes.
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { return true; }
         }
 
         /// <summary>
@@ -332,7 +333,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (tx == null || !AppliesTo(tx.TransactionType) || string.IsNullOrWhiteSpace(tx.Data)) return null;
             var readAsJudged = height >= Globals.SameBlockReadsHeight;
             try { return height >= Globals.CanonicalReadsHeight || readAsJudged ? ConsensusData.ParseObjectNoDates(tx.Data) : JObject.Parse(tx.Data); }
-            catch (Exception ex) when (!readAsJudged || VerifiedXCore.Data.StateData.IsTransactionDataFault(ex))
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex) && (!readAsJudged || VerifiedXCore.Data.StateData.IsTransactionDataFault(ex)))
             {
                 if (readAsJudged) refusal = VerifiedXCore.Services.TransactionValidatorService.UnreadableDataPrefix + ex.Message;
                 return null;

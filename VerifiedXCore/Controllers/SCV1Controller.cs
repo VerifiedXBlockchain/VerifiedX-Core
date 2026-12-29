@@ -207,11 +207,9 @@ namespace VerifiedXCore.Controllers
         internal static HashSet<string> VaultRecordIds()
         {
             var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var uid in VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetDb().Query().Select(x => x.SmartContractUID).ToEnumerable())
-                if (uid != null) ids.Add(uid);
+            ids.UnionWith(VerifiedXCore.Bitcoin.Models.VBTCContractV2.ContractUids());
             if (VerifiedXCore.Bitcoin.Models.TokenizedBitcoin.GetDb() is { } v1)
-                foreach (var uid in v1.Query().Select(x => x.SmartContractUID).ToEnumerable())
-                    if (uid != null) ids.Add(uid);
+                ids.UnionWith(VerifiedXCore.Bitcoin.Models.VBTCContractV2.UidsIn(v1));
             return ids;
         }
 

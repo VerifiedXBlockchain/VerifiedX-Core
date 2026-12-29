@@ -526,7 +526,7 @@ namespace VerifiedXCore.Services
             if (WindowRefusal(messageHeight, Math.Max(ra.EffectiveFromHeight, rb.EffectiveFromHeight), height) is { } window) { timed = true; return (window, null); }
             string pa, pb;
             try { (pa, pb) = (CasterMembershipStore.CanonicalPayload(ra), CasterMembershipStore.CanonicalPayload(rb)); }
-            catch { return ("A record in the evidence cannot be read.", null); }
+            catch (Exception ex) { StateData.IsOutOfMemory(ex); return ("A record in the evidence cannot be read.", null); }
             // The V2 text holds every field the chain acts on and no IP, key or probe result, so an honest elector, which signs
             // one record per epoch and rung, never signs two texts there: any two different texts are the offence, the same
             // caster set on two forks included.
@@ -549,7 +549,7 @@ namespace VerifiedXCore.Services
             if (t is not JObject o || o["Record"] is not JObject r || o["Signature"]?.Type != JTokenType.String) return null;
             if (r["Casters"] is not JArray casters || casters.Count == 0 || casters.Count > MaxRecordCasters) return null;
             CasterMembershipRecord? record;
-            try { record = r.ToObject<CasterMembershipRecord>(); }
+            try { record = TextReads.Parsed(r, written => written.ToObject<CasterMembershipRecord>()); }
             catch { return null; }
             var sig = o["Signature"]!.Value<string>();
             // Election records only, each of an epoch: a maintenance hold has neither epoch nor rung (all at rung 0), so two
