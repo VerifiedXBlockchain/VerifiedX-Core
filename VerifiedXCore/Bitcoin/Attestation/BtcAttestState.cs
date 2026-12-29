@@ -739,6 +739,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
             // payment's write and its sum's would leave them short with the marker in place. Read a short page at a time.
             RebuildPaymentSizes(db);
+            RebuildKeyCoins(db);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
@@ -888,7 +889,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
+            var store = db ?? Db;
+            try
+            {
+                WithKeyCoins(store, () =>
+                {
+                    store.GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row);
+                    RefreshKeyCoins(store, row);
+                });
+            }
             finally { NoteScriptsWritten(row.SmartContractUID, db); }
         }
 
@@ -1157,7 +1166,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             GiveBackLocks.CoinWritten(coin, previous);
             var pinsOnly = PinsOnly(coin, previous, d);
             NoteWritten(pinsOnly);
-            d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
+            WithKeyCoins(d, () =>
+            {
+                var changes = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
+                CountKeyCoin(changes, previous, -1);
+                CountKeyCoin(changes, coin, 1);
+                d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
+                ApplyKeyCoins(d, changes);
+            });
             VaultFigures.OnCoinSaved(coin, previous, d);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
@@ -1198,6 +1214,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var coins = new List<VaultCoinRow>();
             var moved = new SortedDictionary<string, (long Unspent, long Pinned)>(StringComparer.Ordinal);
+            var byKey = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
             foreach (var (coin, previous) in changes)
             {
                 if (!PinsOnly(coin, previous, d))
@@ -1209,6 +1226,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
                 coin.LastModifiedHeight = StateWriteContext.WriteHeight;
                 GiveBackLocks.CoinWritten(coin, previous);
+                CountKeyCoin(byKey, previous, -1);
+                CountKeyCoin(byKey, coin, 1);
                 coins.Add(coin);
                 if (coin.Status == previous.Status || coin.ValueSats == 0) continue; // both held: the totals move only between free and pinned
                 var freed = coin.Status == VaultCoinStatus.Unspent ? coin.ValueSats : -coin.ValueSats;
@@ -1217,7 +1236,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             if (coins.Count == 0) return;
             NoteWritten(keepsHeldCoins: true);
-            d.GetCollection<VaultCoinRow>(Coins).Upsert(coins);
+            WithKeyCoins(d, () =>
+            {
+                d.GetCollection<VaultCoinRow>(Coins).Upsert(coins);
+                ApplyKeyCoins(d, byKey);
+            });
             foreach (var (vault, by) in moved)
             {
                 var total = Total(vault, d);
@@ -2302,6 +2325,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
                 VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
                 RebuildPaymentSizes(d); // of no payments, its marker kept
+                d.GetCollection(KeyCoins).DeleteAll();
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

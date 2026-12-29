@@ -1,0 +1,153 @@
+using LiteDB;
+using System.Text;
+using VerifiedXCore.Data;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    public static partial class BtcAttestStore
+    {
+        // Derived from the live coins and keys. Never copied to a slot or included in the state commitment.
+        internal const string KeyCoins = "btc_key_coins";
+
+        internal sealed class KeyCoinRow
+        {
+            [BsonId] public string Id { get; set; } = "";
+            public string Vault { get; set; } = "";
+            public string ScriptHex { get; set; } = "";
+            public int Generation { get; set; }
+            public bool Sibling { get; set; }
+            public bool Retired { get; set; }
+            public bool Stranded { get; set; }
+            public bool Due { get; set; }
+            public long FreeCount { get; set; }
+            public long FreeSats { get; set; }
+            public long HeldCount { get; set; }
+
+            internal void SetKey(VaultDepositScriptRow key)
+            {
+                ScriptHex = key.ScriptHex;
+                Generation = key.Generation;
+                Sibling = key.SiblingOfScriptHex != null;
+                Retired = key.RetiredAtVfxHeight > 0;
+                Stranded = key.StrandedSinceVfxHeight > 0;
+                Due = key.RekeyDueSinceVfxHeight > 0;
+            }
+
+            internal void Add(KeyCoinRow other)
+            {
+                FreeCount += other.FreeCount;
+                FreeSats += other.FreeSats;
+                HeldCount += other.HeldCount;
+            }
+        }
+
+        // The spelling of the vault and script matters to the free coin ranges. Keep the components
+        // distinct even on a case-insensitive store. Limit the byte length of either part of a store key.
+        private static string KeyCoinPart(string text)
+        {
+            var bytes = Encoding.UTF8.GetBytes(text);
+            return bytes.Length <= 200 ? Convert.ToHexString(bytes) : "Z" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        }
+
+        private static string KeyCoinId(string vault, string? script) =>
+            KeyCoinPart(vault) + "|" + (string.IsNullOrEmpty(script) ? "0" : "1" + KeyCoinPart(script));
+
+        private static void CountKeyCoin(Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultCoinRow? coin, int sign)
+        {
+            if (coin == null || string.IsNullOrEmpty(coin.SmartContractUID)) return;
+            static bool Payment(string? r) => !string.IsNullOrEmpty(r) && !BtcWithdrawals.IsSweepReference(r);
+            var free = coin.Status == VaultCoinStatus.Unspent && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BtcWithdrawals.SweepFeeRate);
+            var held = coin.Status == VaultCoinStatus.Pinned && (Payment(coin.PinnedToRef) || coin.AlsoPinnedTo?.Any(Payment) == true);
+            if (!free && !held) return;
+            var at = (coin.SmartContractUID, string.IsNullOrEmpty(coin.ScriptHex) ? null : coin.ScriptHex);
+            if (!changes.TryGetValue(at, out var row)) changes[at] = row = new KeyCoinRow();
+            if (free)
+            {
+                row.FreeCount += sign;
+                row.FreeSats += sign * coin.ValueSats;
+            }
+            if (held) row.HeldCount += sign;
+        }
+
+        // A coin without a script follows the vault's first key, which can change when a sibling
+        // arrives. Keep its subtotal apart and combine it with that key only when reading.
+        private static void ApplyKeyCoins(LiteDatabase db, Dictionary<(string Vault, string? Script), KeyCoinRow> changes)
+        {
+            var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
+            foreach (var ((vault, script), delta) in changes)
+            {
+                if (delta.FreeCount == 0 && delta.FreeSats == 0 && delta.HeldCount == 0) continue;
+                var id = KeyCoinId(vault, script);
+                var row = rows.FindById(id);
+                if (row == null)
+                {
+                    row = new KeyCoinRow { Id = id, Vault = vault };
+                    var key = script == null ? FirstScriptRowForVault(vault, db) : ScriptRow(script, db);
+                    if (key != null && (script == null || key.ScriptHex == script) && db.Collation.Compare(vault, key.SmartContractUID) == 0)
+                        row.SetKey(key);
+                }
+                row.Add(delta);
+                if (row.FreeCount < 0 || row.FreeSats < 0 || row.HeldCount < 0 || (row.FreeCount == 0 && row.FreeSats != 0))
+                    throw new InvalidOperationException("The stored coin count of a vault key disagrees with its coins.");
+                if (row.FreeCount == 0 && row.HeldCount == 0) rows.Delete(id);
+                else rows.Upsert(row);
+            }
+        }
+
+        private static void RefreshKeyCoins(LiteDatabase db, VaultDepositScriptRow key)
+        {
+            var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
+            var vault = key.SmartContractUID;
+            if (string.IsNullOrEmpty(vault)) return;
+            if (rows.FindById(KeyCoinId(vault, key.ScriptHex)) is { } named)
+            {
+                named.SetKey(key);
+                rows.Update(named);
+            }
+            if (rows.FindById(KeyCoinId(vault, null)) is { } early && FirstScriptRowForVault(vault, db) is { } first)
+            {
+                early.SetKey(first);
+                rows.Update(early);
+            }
+        }
+
+        private static void WithKeyCoins(LiteDatabase db, Action write)
+        {
+            var began = db.BeginTrans();
+            try
+            {
+                write();
+                if (began) db.Commit();
+            }
+            catch
+            {
+                if (began) db.Rollback();
+                throw;
+            }
+        }
+
+        internal static void RebuildKeyCoins(LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            if (d == null) return;
+            var sums = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
+            foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1);
+            d.GetCollection<KeyCoinRow>(KeyCoins).DeleteAll();
+            ApplyKeyCoins(d, sums);
+        }
+
+        internal static List<KeyCoinRow> CoinsByKey(string vault, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var prefix = KeyCoinPart(vault) + "|";
+            var byScript = new Dictionary<string, KeyCoinRow>(StringComparer.Ordinal);
+            foreach (var row in d.GetCollection<KeyCoinRow>(KeyCoins).Find(DbQuery.Between("_id", prefix, prefix + "2")))
+            {
+                if (row.Vault != vault || string.IsNullOrEmpty(row.ScriptHex)) continue;
+                if (byScript.TryGetValue(row.ScriptHex, out var named)) named.Add(row);
+                else byScript.Add(row.ScriptHex, row);
+            }
+            return byScript.Values.OrderBy(r => r.Generation).ThenByDescending(r => r.Sibling).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
+        }
+    }
+}

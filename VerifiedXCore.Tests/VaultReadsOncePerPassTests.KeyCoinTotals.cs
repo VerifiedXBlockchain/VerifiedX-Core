@@ -1,0 +1,110 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class VaultReadsOncePerPassTests
+    {
+        [Fact]
+        public async Task TheCoinsOfEachKey_AgreeWithAFullCountAfterWritesRestartAndRollback()
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip + 1);
+            var db = BtcAttestStore.Db;
+            const string vault = "key-totals";
+            string Script(int n) => "5120" + n.ToString("x64");
+            void Key(int n, bool retired = false, bool stranded = false, bool due = false)
+            {
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                {
+                    SmartContractUID = vault, ScriptHex = Script(n), Generation = n,
+                    RetiredAtVfxHeight = retired ? Tip + 1 : 0, StrandedSinceVfxHeight = stranded ? Tip + 1 : 0,
+                    RekeyDueSinceVfxHeight = due ? Tip + 1 : 0
+                }, db);
+            }
+            string Outpoint(int n) => BtcAttestStore.OutpointKey((n + 50_000).ToString("x64"), 0);
+            void Put(int n, int key, long sats, VaultCoinStatus status = VaultCoinStatus.Unspent, string? holder = null)
+            {
+                var coin = new VaultCoinRow
+                {
+                    SmartContractUID = vault, Outpoint = Outpoint(n), ValueSats = sats, CreatedInHeight = 1,
+                    ScriptHex = key == 0 ? null : Script(key), Status = status, PinnedToRef = holder
+                };
+                BtcAttestStore.SaveCoin(coin, BtcAttestStore.Coin(coin.Outpoint, db), db);
+            }
+
+            void Check()
+            {
+                var scripts = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll()
+                    .Where(k => k.SmartContractUID == vault).OrderBy(k => k.Generation)
+                    .ThenBy(k => k.SiblingOfScriptHex == null).ThenBy(k => k.ScriptHex, StringComparer.Ordinal).ToList();
+                var coins = db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().Where(c => c.SmartContractUID == vault).ToList();
+                var expected = new List<(string, int, bool, bool, bool, long, long, long)>();
+                foreach (var key in scripts)
+                {
+                    var here = coins.Where(c => (c.ScriptHex ?? scripts[0].ScriptHex) == key.ScriptHex).ToList();
+                    var free = here.Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= 576).ToList();
+                    var held = here.LongCount(c => c.Status == VaultCoinStatus.Pinned &&
+                        (c.AlsoPinnedTo ?? new List<string>()).Append(c.PinnedToRef).Any(r => !string.IsNullOrEmpty(r) && !r.StartsWith("sweep:", StringComparison.Ordinal)));
+                    if (free.Count + held > 0)
+                        expected.Add((key.ScriptHex, key.Generation, key.RetiredAtVfxHeight > 0, key.StrandedSinceVfxHeight > 0,
+                            key.RekeyDueSinceVfxHeight > 0, free.Count, free.Sum(c => c.ValueSats), held));
+                }
+                var actual = BtcAttestStore.CoinsByKey(vault, db)
+                    .Select(k => (k.ScriptHex, k.Generation, k.Retired, k.Stranded, k.Due, k.FreeCount, k.FreeSats, k.HeldCount)).ToList();
+                Assert.Equal(expected, actual);
+            }
+
+            Key(2);
+            Key(3);
+            Put(0, 0, 2_000);
+            Put(1, 2, 575);
+            Put(2, 2, 576);
+            Put(3, 3, 7_000, VaultCoinStatus.Pinned, "withdrawal");
+            Put(4, 3, 3_000, VaultCoinStatus.Pinned, "sweep:1");
+            Check();
+            Key(1, retired: true);
+            Key(2, retired: true, stranded: true);
+            Key(3, due: true);
+            Check();
+
+            var old = BtcAttestStore.Coin(Outpoint(4), db)!;
+            var shared = BtcAttestStore.Coin(Outpoint(4), db)!;
+            shared.AlsoPinnedTo = new() { "withdrawal" };
+            var freed = BtcAttestStore.Coin(Outpoint(3), db)!;
+            freed.PinnedToRef = null;
+            freed.Status = VaultCoinStatus.Unspent;
+            BtcAttestStore.SaveCoinHolders(new[] { (shared, old), (freed, BtcAttestStore.Coin(Outpoint(3), db)!) }, db);
+            Check();
+            Assert.True(db.BeginTrans());
+            Key(2, retired: true);
+            Put(2, 1, 1_200);
+            Put(4, 3, 3_000, VaultCoinStatus.Frozen);
+            Check();
+            Assert.True(db.Rollback());
+            Check();
+
+            var random = new Random(901);
+            for (var step = 0; step < 64; step++)
+            {
+                var state = (VaultCoinStatus)random.Next(5);
+                Put(random.Next(9), random.Next(4), random.Next(330, 20_000), state,
+                    state == VaultCoinStatus.Pinned ? (step % 2 == 0 ? "sweep:2" : "request") : null);
+                Check();
+            }
+            Assert.DoesNotContain(BtcAttestStore.KeyCoins, BtcAttestStore.AllCollections);
+            db.GetCollection(BtcAttestStore.KeyCoins).DeleteAll();
+            using var reopened = CountedAttestStore.Install();
+            db = BtcAttestStore.Db;
+            Check();
+            BtcAttestStore.WipeAll(db);
+            Check();
+            Assert.Empty(db.GetCollection(BtcAttestStore.KeyCoins).FindAll());
+        }
+    }
+}
