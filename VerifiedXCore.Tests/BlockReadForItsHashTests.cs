@@ -43,7 +43,6 @@ namespace VerifiedXCore.Tests
         {
             ["P2P/P2PServer.cs SendBlockList"] = "serves the blocks",
             ["Services/CasterSeatService.cs ResumeAttemptAsync"] = "reads their certificates",
-            ["Services/VreeElection.cs a field"] = "the elections' seam, whose calls are looked at as such",
         };
 
         /// <summary>
