@@ -78,5 +78,52 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(new[] { $"{102:x64}:0", $"{103:x64}:0", $"{40:x64}:0" }, pin.Inputs);
             }
         }
+
+        [Theory]
+        [InlineData(8, 50)]
+        [InlineData(65, 1)]
+        public async Task SweepPlan_TheBlockPinsEachInputOnceAndLeavesNoFreeBalance(int keys, int inputs)
+        {
+            var prior = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                const string vault = "planned-sweeps";
+                using (StateWriteContext.WritingAt(Tip))
+                {
+                    for (int n = 1; n <= keys + 1; n++)
+                    {
+                        var script = OutputKey(n);
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            SmartContractUID = vault, ScriptHex = script, Generation = n,
+                            RetiredAtVfxHeight = n <= keys ? Tip : 0
+                        });
+                        if (n > keys) continue;
+                        for (int i = 0; i < inputs; i++)
+                            BtcAttestStore.SaveCoin(new VaultCoinRow
+                            {
+                                Outpoint = $"{n:x64}:{i}", SmartContractUID = vault, ScriptHex = script,
+                                ValueSats = 70_000 + i, CreatedInHeight = 1, Status = VaultCoinStatus.Unspent
+                            }, null);
+                    }
+                }
+
+                Assert.Equal(keys * inputs, BtcAttestStore.CoinsByKey(vault).Sum(k => k.FreeCount));
+                using var counts = CountedAttestStore.Install();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                await Apply(Next(retry: true));
+                clock.Stop();
+                System.Console.WriteLine($"{keys} sweeps of {inputs} inputs in a block took {clock.ElapsedMilliseconds} ms, read {counts.Documents(BtcAttestStore.Coins)} coins and {counts.Documents(BtcAttestStore.Scripts)} scripts");
+                var sweeps = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Where(r => r.IsSweep).ToList();
+                Assert.Equal(keys, sweeps.Count);
+                Assert.All(sweeps, s => Assert.Equal(inputs, Assert.Single(s.Pins).Inputs.Count));
+                Assert.Equal(keys * inputs, sweeps.SelectMany(s => s.Pins.Single().Inputs).Distinct().Count());
+                Assert.Empty(BtcAttestStore.CoinsByKey(vault));
+                Assert.Empty(BtcAttestStore.FreeCoinsOf(vault));
+            }
+            finally { RestoreBudgetHeights(prior); }
+        }
     }
 }
