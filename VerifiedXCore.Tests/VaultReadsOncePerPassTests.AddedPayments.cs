@@ -72,6 +72,31 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task PaymentAdded_GrowthPastTheCacheLimitLeavesTheOtherVaultInPlace()
+        {
+            await Start();
+            var old = KeptPaymentsCache.MaxBytesForTests;
+            try
+            {
+                KeptPaymentsCache.ClearForTests();
+                BtcAttestStore.SavePayment(BookingPayment("small", 1, 1, Tip, (BookingAddress(1), 1_000)));
+                BtcAttestStore.SavePayment(BookingPayment("growing", 2, 1, Tip, (BookingAddress(2), 1_000)));
+                var small = KeptPaymentsCache.PackedSeenSince("small", 0, Tip, null);
+                var size = KeptPaymentsCache.SizeForTests;
+                Assert.Equal(1, KeptPaymentsCache.PackedSeenSince("growing", 0, Tip, null).PaymentCount);
+                KeptPaymentsCache.MaxBytesForTests = KeptPaymentsCache.SizeForTests.Bytes;
+                var reads = KeptPaymentsCache.StoreReadsForTests;
+                var wide = Enumerable.Range(1, 128).Select(i => (BookingAddress(i), 1_000L)).ToArray();
+                BtcAttestStore.SavePayment(BookingPayment("growing", 3, 1, Tip, wide));
+                Assert.Equal(size, KeptPaymentsCache.SizeForTests);
+                Assert.Equal(2, KeptPaymentsCache.PackedSeenSince("growing", 0, Tip, null).PaymentCount);
+                Assert.Same(small, KeptPaymentsCache.PackedSeenSince("small", 0, Tip + 1, null));
+                Assert.Equal(reads, KeptPaymentsCache.StoreReadsForTests);
+            }
+            finally { KeptPaymentsCache.MaxBytesForTests = old; }
+        }
+
+        [Fact]
         public async Task PaymentAdded_GrowsIntoTheBlockAndThenPastBothLimits()
         {
             await Start();

@@ -823,12 +823,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _bytes += bytes;
                 _uses.Remove(kept.Use);
                 _uses.AddLast(kept.Use);
-                while (_bytes > Limit && _uses.First is { } least && least.Value != key) Remove(least.Value);
                 if (_bytes <= Limit) return;
-                // Too large to keep between blocks. Count even shared outputs
-                // against the block's separate limit from here on.
+                // As on a fresh read, evict smaller vaults only if this one would fit on its own.
+                // A block-only entry counts all its outputs, including any shared with other vaults.
+                bytes = kept.Bytes + next.Sum(p => p.Outputs.Bytes);
+                if (bytes <= Limit)
+                {
+                    while (_bytes > Limit && _uses.First is { } least && least.Value != key) Remove(least.Value);
+                    if (_bytes <= Limit) return;
+                }
                 Remove(key);
-                bytes = EntryBytes + next.Sum(p => BytesOf(p) + p.Outputs.Bytes);
             }
             else
             {
