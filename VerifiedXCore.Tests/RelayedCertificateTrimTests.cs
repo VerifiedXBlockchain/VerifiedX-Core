@@ -151,7 +151,10 @@ namespace VerifiedXCore.Tests
                 // Earlier blocks can have whitespace in the Base64 field. Only the stored copy needs the short form.
                 entries[0].Signature = original[0].PadLeft(BlockStaging.MaxAttestationSignatureChars + 1);
                 Assert.True(ConsensusCertificateVerifier.HasValidCertificate(block));
-                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                var received = Relayed(block);
+                var votes = received.ConsensusCertificate!.Attestations;
+                Assert.True(await BlockValidatorService.ValidateBlock(received, false));
+                Assert.Equal(entries[0].Signature, votes[0].Signature); // the watcher sees the signature as received
                 foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(block.Height)! })
                 {
                     Assert.Equal(block.Hash, kept.Hash);

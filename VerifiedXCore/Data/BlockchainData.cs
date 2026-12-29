@@ -858,6 +858,9 @@ namespace VerifiedXCore.Data
                 if (blockCheck != null)
                     throw new BlockNotStoredException(block.Height, $"the store already holds block {blockCheck.Hash} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
+                // The watcher checks the received entries after a successful write. Only the
+                // reduced certificate belongs on disk and on the tip.
+                var received = block.ConsensusCertificate?.Attestations;
                 Services.BlockStaging.TrimStoredCertificate(block);
 
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
@@ -899,7 +902,7 @@ namespace VerifiedXCore.Data
                 _ = ValidatorService.UpdateActiveValidators(block);
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
-                Services.EvidenceWatcher.SawBlock(block);    // node-local: the certificate's texts against those this node holds
+                Services.EvidenceWatcher.SawBlock(block, received);
 
                 if (notifyCLI)
                 {

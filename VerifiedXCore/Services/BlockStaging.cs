@@ -230,9 +230,17 @@ namespace VerifiedXCore.Services
             // spelling to fit on disk. Keep all other signatures exactly as received.
             if (!SignatureSpelling.StrictAt(block.Height))
             {
-                foreach (var entry in counted)
-                    if (entry.Signature.Length > MaxAttestationSignatureChars)
-                        entry.Signature = SignatureSpelling.NodeForm(entry.Signature);
+                for (var i = 0; i < counted.Count; i++)
+                {
+                    var entry = counted[i];
+                    if (entry.Signature.Length <= MaxAttestationSignatureChars) continue;
+                    // The original entry is still needed by the local watcher.
+                    counted[i] = new CasterAttestation
+                    {
+                        CasterAddress = entry.CasterAddress, Signature = SignatureSpelling.NodeForm(entry.Signature),
+                        Timestamp = entry.Timestamp, Text = entry.Text, Proof = entry.Proof
+                    };
+                }
             }
             certificate.Attestations = counted;
             TrimCertificate(block);
