@@ -1318,6 +1318,68 @@ namespace VerifiedXCore.Tests
             Assert.True(await first);
         }
 
+        private sealed class DataFile : MemoryStream
+        {
+            public Action? BeforeWrite;
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                BeforeWrite?.Invoke();
+                base.Write(buffer, offset, count);
+            }
+
+            public LiteDatabase Open()
+            {
+                var db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings
+                {
+                    DataStream = this, LogStream = new MemoryStream()
+                })));
+                db.GetCollection("entries").Insert(new BsonDocument { ["_id"] = 1 });
+                db.WaitForLog();
+                return db;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneLongMoveUsesTheWholeBudget_AndItsWriteMustSucceed(bool fail)
+        {
+            using var first = new DataFile();
+            using var second = new DataFile();
+            using var peers = first.Open();
+            using var bans = second.Open();
+            var saved = (DbContext.DB_Peers, DbContext.DB_Banlist);
+            (DbContext.DB_Peers, DbContext.DB_Banlist) = (peers, bans);
+            var completed = false;
+            var next = false;
+            try
+            {
+                var stores = DbContext.Stores();
+                Assert.True(stores.FindIndex(x => x.Db == peers) < stores.FindIndex(x => x.Db == bans));
+                NodeShutdown.Limit = TimeSpan.FromSeconds(8);
+                first.BeforeWrite = () =>
+                {
+                    first.BeforeWrite = null;
+                    Thread.Sleep(2200);
+                    completed = true;
+                    if (fail) throw new IOException("checkpoint write failed");
+                };
+                second.BeforeWrite = () => next = true;
+                Pay(7M);
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended();
+                Assert.True(completed);
+                Assert.False(next);
+                Assert.Equal(!fail, _markAtTheEnd);
+                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+            }
+            finally
+            {
+                first.BeforeWrite = second.BeforeWrite = null;
+                (DbContext.DB_Peers, DbContext.DB_Banlist) = saved;
+            }
+        }
+
         [Fact]
         public async Task ACheckpointWriteThatFailsAfterTheBudget_LeavesTheMarkUnset()
         {
