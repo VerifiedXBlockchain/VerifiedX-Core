@@ -114,6 +114,45 @@ namespace VerifiedXCore.Tests
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
         }
 
+        [Fact]
+        public async Task OneHundredExitsRecordedTogether_ReadTheSameVaultsKeptPaymentsOnce()
+        {
+            const int exits = 100, payments = 24;
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight);
+            try
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = (1, 1, 1, 1);
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 5_000_000);
+                var locks = new List<string>();
+                for (var i = 0; i < exits; i++) locks.Add(await Lock(vault.Uid, 0.0003M));
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100)); // holds the only free coin
+                while (IsLook(Tip + 1)) await Apply(Tip + 1);
+
+                var script = NBitcoin.BitcoinAddress.Create(BtcDest, NBitcoin.Network.Main).ScriptPubKey.ToHex();
+                using (VerifiedXCore.Data.StateWriteContext.WritingAt(Tip))
+                    for (var n = 1; n <= payments; n++)
+                        BtcAttestStore.SavePayment(new VaultPaymentRow
+                        {
+                            SmartContractUID = vault.Uid, Txid = n.ToString("x64"), SeenAtVfxHeight = Tip, BitcoinHeight = n,
+                            InputSats = 1_046, Outputs = new List<BtcTxOutput> { new() { ScriptHex = script, Sats = 546 } }
+                        });
+
+                var burns = locks.Select(_ => NewBurn()).ToArray();
+                var batch = locks.Select((id, i) => Exit(burns[i], BtcDest, (id, vault.Uid, 0.0003M))).ToArray();
+                using var counts = CountedAttestStore.Install();
+                KeptPaymentsCache.ClearForTests();
+                var before = BtcWithdrawals.ClaimsMatchedForTests;
+                await Apply(Tip + 1, batch);
+                Assert.Equal(exits, BtcWithdrawals.ClaimsMatchedForTests - before);
+                Assert.Equal(payments, counts.Documents(BtcAttestStore.Payments));
+                Assert.All(burns, burn => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault.Uid).State));
+                Assert.True(BtcWithdrawals.VaultMatchUsedForTests(vault.Uid) >= payments + exits * BtcWithdrawals.PinMatchCharge);
+            }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior; }
+        }
+
         [Theory]
         [InlineData(100)]
         [InlineData(12)]
