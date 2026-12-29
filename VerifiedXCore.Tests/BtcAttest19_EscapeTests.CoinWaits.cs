@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
         /// Free coins of the vault as its own payments leave them: each of <paramref name="payments"/> spent <paramref name="spent"/> of the
         /// vault's coins ten Bitcoin blocks ago and made <paramref name="made"/> new ones.
         /// </summary>
-        private static void SeedChange(string uid, int payments, int spent, int made, long sats = 10_000)
+        internal static void SeedChange(string uid, int payments, int spent, int made, long sats = 20_000)
         {
             var height = Meta.EventsThroughHeight + BtcAttestRules.Depth - 10;
             var script = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
@@ -30,7 +30,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Ten requests on a vault whose coins one payment of 400 coins made: their block fixes each and reads the 400 once. From the
+        /// Ten requests on a vault whose coins one payment of 1,000 coins made: their block fixes each and reads the 1,000 once. From the
         /// height they count once for the budget too, and the same when what the node held is let go between two rows.
         /// </summary>
         [Fact]
@@ -41,15 +41,15 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 0;
-                const int spent = 400, asked = 10;
+                const int spent = 1_000, asked = 10;
                 async Task<(long Read, long Counted, string Fixed)> Block(bool counted, bool letGo)
                 {
                     Globals.CoinWaitsCountedHeight = counted ? Tip : long.MaxValue;
                     var vault = await CreateVault(Tip < H1 + 1 ? H1 + 1 : Tip + 1, keyHolders: Signers);
                     await Deposit(vault.Script, 5_000_000);
                     await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                     // holds the only large coin
-                    SeedChange(vault.Uid, 1, spent, 20);
-                    var requests = Enumerable.Range(0, asked).Select(i => Request(vault.Uid, 0.00005M, feeRate: 10)).ToArray();
+                    SeedChange(vault.Uid, 1, spent, 60);                                                        // more than a request looks at from the largest down
+                    var requests = Enumerable.Range(0, asked).Select(i => Request(vault.Uid, 0.0001M, feeRate: 10)).ToArray();
                     var counts = CountedAttestStore.Install();
                     BtcWithdrawals.DropKeptBetweenRowsForTests = letGo;
                     try { await Apply(Tip + 1, requests); }
@@ -93,10 +93,10 @@ namespace VerifiedXCore.Tests
                     await Deposit(vault.Script, 5_000_000);
                     await Mine(Request(vault.Uid, 0.001M, feeRate: 100));                                     // holds the only large coin
                 }
-                SeedChange(large.Uid, 5, 300, 4);
-                SeedCoins(other.Uid, BtcAttestStore.ScriptRowForVault(other.Uid)!.ScriptHex, 20, _ => 10_000);
+                SeedChange(large.Uid, 5, 300, 12);
+                SeedCoins(other.Uid, BtcAttestStore.ScriptRowForVault(other.Uid)!.ScriptHex, 20, _ => 20_000);
                 BtcWithdrawals.PinCoinReadBudgetForTests = 1_500;                                              // the five payments' coins are 1,505
-                VfxTx Ask(string uid) => Request(uid, 0.00005M, feeRate: 10);
+                VfxTx Ask(string uid) => Request(uid, 0.0001M, feeRate: 10);
                 var (own, another) = (Enumerable.Range(0, 3).Select(_ => Ask(large.Uid)).ToList(), Ask(other.Uid));
                 await Apply(Tip + 1, own.Append(another).ToArray());
                 Assert.Equal(1_505, BtcWithdrawals.CoinWaitsReadForTests);

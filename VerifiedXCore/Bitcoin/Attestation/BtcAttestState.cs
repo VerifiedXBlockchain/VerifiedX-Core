@@ -970,9 +970,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Moves with <see cref="HeldCoinsVersion"/>, except for the writes that say nothing of a coin, a key or Bitcoin's height: a
-        /// vault's ledger entries, its totals other than what its coins move, and its kept payments. How long coins wait
-        /// (BtcDepositMaturity) is kept under it: kept under the others, a block read the same coins again after each transfer and each
-        /// withdrawal it fixed. Node-local; never stored.
+        /// vault's ledger entries, its totals other than what its coins move, its kept payments, and a spent coin of which only the
+        /// holders changed (a withdrawal settled by the payment that spent it). How long coins wait (BtcDepositMaturity) is kept under
+        /// it: kept under the others, a block read the same coins again after each transfer and each withdrawal it fixed or settled.
+        /// Node-local; never stored.
         /// </summary>
         public static long CoinsVersion => Interlocked.Read(ref _coinsVersion);
         private static long _coinsVersion;
@@ -1001,11 +1002,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly string[] PinFields =
             { nameof(VaultCoinRow.Status), nameof(VaultCoinRow.PinnedToRef), nameof(VaultCoinRow.AlsoPinnedTo), nameof(VaultCoinRow.FreeOf), nameof(VaultCoinRow.LastModifiedHeight) };
 
+        private static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
+
         /// <summary>Whether <paramref name="coin"/> differs from <paramref name="previous"/> only in its pins, held before and after.</summary>
-        private static bool PinsOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
+        private static bool PinsOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d) => Held(coin.Status) && HoldersOnly(coin, previous, d);
+
+        /// <summary>The same, or not held before nor after (<see cref="CoinsVersion"/>).</summary>
+        private static bool HoldersOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
         {
-            static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
-            if (previous == null || !Held(previous.Status) || !Held(coin.Status)) return false;
+            if (previous == null || coin.Status != previous.Status && !(Held(previous.Status) && Held(coin.Status))) return false;
             var before = d.Mapper.ToDocument(previous);
             var after = d.Mapper.ToDocument(coin);
             foreach (var field in PinFields) { before.Remove(field); after.Remove(field); }
@@ -1168,11 +1173,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.WriteHeight;
             GiveBackLocks.CoinWritten(coin, previous);
-            var pinsOnly = PinsOnly(coin, previous, d);
-            NoteWritten(pinsOnly);
+            var holdersOnly = HoldersOnly(coin, previous, d);
+            var pinsOnly = holdersOnly && Held(coin.Status);
+            NoteWritten(pinsOnly, ofCoins: !holdersOnly);
             d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
             VaultFigures.OnCoinSaved(coin, previous, d);
-            NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            NoteWritten(pinsOnly, ofCoins: !holdersOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
             {
                 if (newHeights != null) newHeights.Add(coin);

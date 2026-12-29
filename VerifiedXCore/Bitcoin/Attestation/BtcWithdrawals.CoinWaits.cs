@@ -41,6 +41,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static T ReadingHowLongCoinsWait<T>(string scUID, LiteDatabase? db, Func<BtcDepositMaturity.Reading, T> search)
         {
             if (_pinBudget is not { } budget || !ReferenceEquals(budget.Db, db)) return search(new BtcDepositMaturity.Reading(db));
+            // Apart from what is counted: a request would otherwise find read, and not count, what a sweep of the same block has read.
+            if (_retryReads == null) return search((budget.CoinWaitsUncounted ??= new CoinWaits()).Reading(db));
             var waits = budget.CoinWaits ??= new CoinWaits();
             var before = waits.Units;
             var found = search(waits.Reading(db));
@@ -50,9 +52,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static void ChargeCoinWaits(PinBudget budget, string scUID, long units)
         {
-            if (units == 0 || _retryReads == null || budget.Height < Globals.CoinWaitsCountedHeight) return; // only the passes of a block's apply count
+            if (units == 0 || budget.Height < Globals.CoinWaitsCountedHeight) return;
             if (_chargingCloses) { budget.Closes.Count(scUID, units); return; }
             budget.Used += units;
+            budget.UsedOnceABlock += units;
             if (budget.InRetry) return; // its whole try is counted for the block's start
             if (IsHeldVault(scUID)) budget.StartWork += units;
             else budget.LargestNewRead = Math.Max(budget.LargestNewRead, units);
