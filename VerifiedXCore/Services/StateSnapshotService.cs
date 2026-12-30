@@ -337,6 +337,8 @@ namespace VerifiedXCore.Services
 
         internal static Task UpdateDueCycleAsync(long height, string? blockHash)
         {
+            if (height % SnapshotCadence != 0)
+                return Globals.IsChainSynced && FinishDueAtThisBlock ? FinishCaughtUp(height, blockHash) : Task.CompletedTask;
             var anchor = AnchorDue(height, out var rotation);
             if (!anchor.HasValue) return Task.CompletedTask;
             if (anchor.Value != 0)
@@ -663,6 +665,8 @@ namespace VerifiedXCore.Services
             public LiteDatabase Store = null!;
             public long WithdrawalRebuildsBefore;
             public Task<bool> Copy = Task.FromResult(false);
+            /// <summary>Caught up in pages by a roll (<see cref="CatchUp"/>): finished at the next block, not the next cycle.</summary>
+            public bool CaughtUp;
         }
 
         private static volatile SlotRebuild? _rebuild;
@@ -875,6 +879,8 @@ namespace VerifiedXCore.Services
             public Task Copy = Task.CompletedTask;
             /// <summary>Copying with no read held: each page of rows is read on its own (<see cref="ChangedRowsInPages"/>).</summary>
             public bool CatchingUp;
+            /// <summary>Rows copied from the held reads (tests).</summary>
+            public long HeldRows;
 
             public bool Stopped => Store != null && (StopAsked || Generation != Volatile.Read(ref _stateGeneration)
                 || !ReferenceEquals(Store, DbContext.DB_Snapshot) || DbBackgroundWork.CloseRequested);
@@ -892,6 +898,14 @@ namespace VerifiedXCore.Services
         internal static Task? RollCopy => _roll?.Copy;
 
         private static bool RollUnderWay => _roll is { } roll && !roll.Copy.IsCompleted;
+
+        /// <summary>Rows the last roll copied from its held reads (tests).</summary>
+        internal static long LastRollHeldRowsForTests => _roll?.HeldRows ?? 0;
+
+        private static void CopiedFromHeldReads(int rows)
+        {
+            if (_rollHere is { Store: not null, CatchingUp: false } roll) roll.HeldRows += rows;
+        }
 
         /// <summary>Whether the roll under way was told to stop (tests).</summary>
         internal static bool RollStopAskedForTests => _roll?.StopAsked == true;
@@ -959,7 +973,7 @@ namespace VerifiedXCore.Services
                 if (Interlocked.CompareExchange(ref roll.Handover, 1, 0) != 0) return false;
                 opened.Set();
                 RollStepForTests?.Invoke("opened");
-                var exact = roll.FullCopy || RowsToCopyAtMost(roll, HeldReadRows);
+                var exact = roll.FullCopy || RowsToCopyAtMost(roll.SinceHeight, HeldReadRows);
                 if (exact) CopySlot(roll, held);
                 else
                 {
@@ -1001,26 +1015,36 @@ namespace VerifiedXCore.Services
         internal static int HeldReadRows = 20_000;
 
         /// <summary>
-        /// Whether at most <paramref name="limit"/> rows of the stamped collections changed since the slot's height; counted no further.
-        /// The collections copied whole are copied from the held read whatever their size: the slot must hold them as they stood.
+        /// Whether a copy from held reads stays within <paramref name="limit"/> rows: the rows of the collections copied whole, then those
+        /// of the stamped collections changed since <paramref name="sinceHeight"/>; counted no further than the limit. The collections
+        /// copied whole have no stamps and are copied whole whatever their size, as the slot must hold them as they stood: past the limit
+        /// on their own, the changed rows are still let in up to a tenth of it, or no copy would ever end.
         /// </summary>
-        private static bool RowsToCopyAtMost(SlotRoll roll, int limit)
+        private static bool RowsToCopyAtMost(long sinceHeight, int limit)
         {
-            var left = limit;
+            var whole = 0;
+            foreach (var spec in Specs.Where(x => !x.DiffTracked))
+            {
+                if (spec.SourceDb() is not { } db) continue;
+                whole += db.GetCollection(spec.SourceColl).Query().Limit(limit - whole + 1).ToEnumerable().Count();
+                if (whole > limit) break;
+            }
+            var left = Math.Max(limit - whole, limit / 10);
             foreach (var spec in Specs.Where(x => x.DiffTracked))
             {
                 if (spec.SourceDb() is not { } db) continue;
-                left -= db.GetCollection(spec.SourceColl).Query().Where(DbQuery.GT("LastModifiedHeight", roll.SinceHeight)).Limit(left + 1).ToEnumerable().Count();
+                left -= db.GetCollection(spec.SourceColl).Query().Where(DbQuery.GT("LastModifiedHeight", sinceHeight)).Limit(left + 1).ToEnumerable().Count();
                 if (left < 0) return false;
             }
             return true;
         }
 
         /// <summary>
-        /// Too many rows changed since the slot's height for one held read: the stamped collections' changed rows are copied into the slot
-        /// a page at a time, each page read on its own, and the slot is left to be finished as a retaken one from this roll's block
-        /// (<see cref="FinishRebuild"/>): every row written after it carries a later stamp, so that cycle copies it again from its own
-        /// reads. When a slot is being retaken already, this one is left as it was.
+        /// Too many rows changed since the slot's height for one held read. With no read held, the stamped collections' changed rows are
+        /// copied into the slot a page at a time, each page read on its own, in passes: each pass from the block the one before began at,
+        /// until the rows left fit in a held read. The slot is then finished from that block as a retaken one, at the next block
+        /// (<see cref="FinishDueAtThisBlock"/>): every row written after a pass began carries a later stamp, so the finish copies it again
+        /// from its own held reads. When a slot is being retaken already, this one is left as it was.
         /// </summary>
         private static void CatchUp(SlotRoll roll)
         {
@@ -1035,22 +1059,50 @@ namespace VerifiedXCore.Services
             var sw = System.Diagnostics.Stopwatch.StartNew();
             MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
             roll.CatchingUp = true;
-            foreach (var spec in Specs.Where(x => x.DiffTracked))
+            var since = roll.SinceHeight;
+            var reached = roll.Height; // every row written after the reads were opened is stamped above it
+            var passes = 0;
+            do
             {
-                StopIfAsked();
-                DiffCopy(spec, slot.SlotId, roll.SinceHeight);
+                foreach (var spec in Specs.Where(x => x.DiffTracked))
+                {
+                    StopIfAsked();
+                    DiffCopy(spec, slot.SlotId, since);
+                }
+                passes++;
+                since = reached;
+                // The block applied before this pass may still be writing: its rows are taken again.
+                reached = Math.Max(since, (Globals.LastBlock?.Height ?? since) - 1);
             }
+            while (!RowsToCopyAtMost(since, HeldReadRows));
             lock (Marking)
             {
                 StopIfAsked();
                 _rebuild = new SlotRebuild
                 {
-                    SlotId = slot.SlotId, BaseHeight = roll.Height, Generation = roll.Generation, Store = roll.Store!,
-                    WithdrawalRebuildsBefore = roll.WithdrawalRebuildsBefore, Copy = Task.FromResult(true),
+                    SlotId = slot.SlotId, BaseHeight = since, Generation = roll.Generation, Store = roll.Store!,
+                    WithdrawalRebuildsBefore = roll.WithdrawalRebuildsBefore, Copy = Task.FromResult(true), CaughtUp = true,
                 };
             }
-            LogUtility.Log($"[Snapshot] Slot {slot.SlotId}: more than {HeldReadRows} rows changed since {roll.SinceHeight}; caught up in pages in {sw.ElapsedMilliseconds} ms, finished from {roll.Height} by a later cycle.", "StateSnapshotService");
+            LogUtility.Log($"[Snapshot] Slot {slot.SlotId}: more than {HeldReadRows} rows changed since {roll.SinceHeight}; caught up in {passes} pass(es) in pages in {sw.ElapsedMilliseconds} ms, finished from {since} at the next block.", "StateSnapshotService");
         }
+
+        /// <summary>Between cycles: a block finishes a slot caught up in pages, from its own held reads, and does nothing else.</summary>
+        private static Task FinishCaughtUp(long height, string? blockHash)
+        {
+            if (_isSnapshotting || RollUnderWay || DbContext.DB_Snapshot == null || Globals.TreisUpdating) return Task.CompletedTask;
+            if (StateTreiStatusService.GetStatus() is { IsSynced: false } || WithdrawalStoreBeingRebuilt(height)) return Task.CompletedTask;
+            _isSnapshotting = true;
+            try { FinishRebuild(height, blockHash, GetSlots()); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Snapshot] Finishing a caught-up slot at height {height} failed: {ex}", "StateSnapshotService.FinishCaughtUp"); }
+            finally { _isSnapshotting = false; }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// A slot caught up in pages waits for its exact copy: the next block applied hands it over, whatever its height (BlockValidatorService).
+        /// </summary>
+        internal static bool FinishDueAtThisBlock => _rebuild is { CaughtUp: true } rebuild && rebuild.Copy.IsCompleted && !RollUnderWay && !_isSnapshotting;
 
         /// <summary>On a roll's thread: stops it once the state was replaced, or it was asked to stop. Its slot is left unusable.</summary>
         private static void StopIfAsked()
@@ -1193,11 +1245,13 @@ namespace VerifiedXCore.Services
                 {
                     StopIfAsked();
                     dest.Insert(batch);
+                    CopiedFromHeldReads(batch.Count);
                     batch.Clear();
                 }
             }
             if (batch.Count > 0)
                 dest.Insert(batch);
+            CopiedFromHeldReads(batch.Count);
 
             // The rows just copied carry their statuses as they stand.
             if (spec.Tag == ReserveRowsTag)
@@ -1225,6 +1279,7 @@ namespace VerifiedXCore.Services
             {
                 StopIfAsked();
                 dest.Upsert(doc);
+                CopiedFromHeldReads(1);
             }
 
             // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under

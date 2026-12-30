@@ -2406,7 +2406,7 @@ namespace VerifiedXCore.Services
                     // On a synced node the block waits only for the copy's reads of the state to be opened; the rows are
                     // copied off this path. Gated off during initial download/resync, but for the few anchors
                     // a node needs near its last final block (StateSnapshotService.AnchorDue).
-                    if (block.Height % StateSnapshotService.SnapshotCadence == 0
+                    if ((block.Height % StateSnapshotService.SnapshotCadence == 0 || StateSnapshotService.FinishDueAtThisBlock)
                         && !Globals.IsResyncing
                         && !BlockRollbackUtility.IsResetTreisRunning)
                     {

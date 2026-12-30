@@ -394,12 +394,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// More rows changed since the slot's height than one held read copies: the reads are ended, the changed rows are caught up a page
-        /// at a time with no read held, and the slot is finished exactly by a later cycle from the block it was caught up at.
+        /// at a time with no read held, and the next block finishes the slot from held reads that copy no more rows than the limit. A
+        /// finish that meets too many rows again catches up again. Each finished slot holds exactly the state at its block.
         /// </summary>
         [Fact]
-        public async Task MoreChangedRowsThanOneHeldReadTakes_AreCaughtUpWithNoReadHeld_AndTheSlotIsFinishedExactlyLater()
+        public async Task MoreChangedRowsThanOneHeldReadTakes_AreCaughtUpWithNoReadHeld_AndNoHeldReadCopiesMoreThanTheLimit()
         {
-            var prior = StateSnapshotService.HeldReadRows;
+            var (prior, priorTip) = (StateSnapshotService.HeldReadRows, Globals.LastBlock);
             try
             {
                 await Synced(async () =>
@@ -407,28 +408,49 @@ namespace VerifiedXCore.Tests
                     await SlotsAt40To60();
                     StateSnapshotService.HeldReadRows = 100;
                     var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                    var held = new List<long>();
+                    async Task Block(long height)
+                    {
+                        Globals.LastBlock = BlockAt(height);
+                        _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(height));
+                        await StateSnapshotService.UpdateDueCycleAsync(height, $"canon-{height}");
+                    }
+
                     for (var i = 0; i < 1_200; i++) SeedAccount("many-" + i, i, stamp: 65); // more than two pages
                     bool? readHeld = null;
                     StateSnapshotService.RollStepForTests = step =>
                     {
                         if (step == "catching up") readHeld = !StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(_live));
                     };
-                    await BlockAtCadence(70);
+                    await Block(70);
                     Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
                     StateSnapshotService.RollStepForTests = null;
+                    held.Add(StateSnapshotService.LastRollHeldRowsForTests);
                     Assert.False(readHeld); // the store's log moved: no read of the roll's was open
                     Assert.Equal(SnapshotSlotStatus.Updating, Slot(slotId).Status);
-                    Assert.NotNull(StateSnapshotService.RebuildCopy);
+                    Assert.True(StateSnapshotService.FinishDueAtThisBlock);
                     Assert.Equal(1_199m, SlotBalance(slotId, "many-1199"));
 
-                    SeedAccount("many-0", 1_000m, stamp: 75);
-                    SeedAccount("late", 1m, stamp: 75);
-                    TokenVotes().Insert(TokenVote("vote-at-75"));
-                    await BlockAtCadence(80); // few rows since 70: finished from the held read
+                    // Block 71 changes too many rows again: caught up again, from it.
+                    for (var i = 0; i < 500; i++) SeedAccount("many-" + i, 2_000 + i, stamp: 71);
+                    await Block(71);
+                    Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    held.Add(StateSnapshotService.LastRollHeldRowsForTests);
+                    Assert.True(StateSnapshotService.FinishDueAtThisBlock);
+
+                    // Block 72 changes a few: it finishes the slot from its own held reads.
+                    for (var i = 0; i < 20; i++) SeedAccount("few-" + i, i, stamp: 72);
+                    TokenVotes().Insert(TokenVote("vote-at-72"));
+                    await Block(72);
                     var atBlock = LiveState();
-                    await RollDone();
+                    Assert.True(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    held.Add(StateSnapshotService.LastRollHeldRowsForTests);
                     Assert.Equal(SnapshotSlotStatus.Valid, Slot(slotId).Status);
-                    Assert.Equal(80, Slot(slotId).Height);
+                    Assert.Equal(72, Slot(slotId).Height);
+                    Assert.False(StateSnapshotService.FinishDueAtThisBlock);
+                    Assert.All(held, rows => Assert.InRange(rows, 0, 100));
+                    Assert.True(held[^1] > 20); // the finish did copy from its held reads: the rows of 72 and the whole collections
+
                     foreach (var coll in StateSnapshotService.SourceCollectionNames)
                         _live.GetCollection(coll).DeleteAll();
                     Assert.True(StateSnapshotService.RestoreSlotToLive(slotId));
@@ -437,7 +459,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                StateSnapshotService.HeldReadRows = prior;
+                (StateSnapshotService.HeldReadRows, Globals.LastBlock) = (prior, priorTip);
                 StateSnapshotService.RollStepForTests = null;
             }
         }
