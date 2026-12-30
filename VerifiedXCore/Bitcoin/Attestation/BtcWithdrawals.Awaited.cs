@@ -15,6 +15,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public readonly Dictionary<string, long> Payments = new(StringComparer.Ordinal);
             public long Units, Work;
+            // A report charges only the rows visited and amount searches performed.
+            // Work still includes the skipped rows for the block's ordered walk.
+            public long AssignmentSteps;
             public long Charge => (Units + PartUnitsPerCharge - 1) / PartUnitsPerCharge + Work / PartWorkPerCharge;
             private readonly long _version = BtcAttestStore.WritesVersion;
             private readonly long _keys = BtcAttestStore.AllKeysVersion;
@@ -35,18 +38,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 public Destination(List<VaultWithdrawalRow> rows) => _rows = rows;
 
-                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own, int room)
+                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own, int room, ref long steps)
                 {
                     if (before != null && string.CompareOrdinal(_rows[0].Ref, before) >= 0) return (null, 0);
                     // The common report has just one payment. Build only for a second search at this address.
                     if (_tried && _rows.Count > 4 && !PaymentIndexOffForTests)
-                        return (_index ??= new BookingRows(_rows, height)).First(payment, before, height, db, own);
+                        return (_index ??= new BookingRows(_rows, height)).First(payment, before, height, db, own, ref steps);
                     _tried = true;
                     var tried = 0;
                     foreach (var row in _rows)
                     {
                         if (before != null && string.CompareOrdinal(row.Ref, before) >= 0) break;
                         if (++tried > room) break;
+                        steps++;
                         RowsWalkedForTests++;
                         if (PaidOutput(row, payment.Outputs, payment.InputSats, height, db, own, atLeastItsOwn: false) != null)
                             return (row.Ref, tried);
@@ -77,7 +81,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var row in rows) _amounts.Add(row);
                 }
 
-                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own)
+                public (string? Reference, int Tried) First(VaultPaymentRow payment, string? before, long height, LiteDatabase? db, HashSet<string> own, ref long steps)
                 {
                     var destination = _rows[0].DestinationScriptHex!;
                     string? first = null;
@@ -85,6 +89,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         foreach (var (amount, index) in PaymentOutputs.Of(payment.Outputs, payment.InputSats).AmountsTo(destination))
                         {
+                            steps++;
                             var reference = _amounts.OldestAccepting(amount, payment.Outputs[index].Sats);
                             if (reference != null && (first == null || string.CompareOrdinal(reference, first) < 0)) first = reference;
                         }
@@ -151,7 +156,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         if (!byScript.TryGetValue(script, out var range) || range.Remaining == 0) continue;
                         var room = RowsLeft(range.Remaining);
-                        var (reference, tried) = range.First(payment, chosen, _height, db, own, room);
+                        var (reference, tried) = range.First(payment, chosen, _height, db, own, room, ref AssignmentSteps);
                         Work += Math.Min(tried, room + 1L);
                         if (tried > room) return false;
                         if (reference != null) (chosen, source) = (reference, range);
