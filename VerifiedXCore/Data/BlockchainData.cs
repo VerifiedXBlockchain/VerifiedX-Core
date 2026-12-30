@@ -903,6 +903,7 @@ namespace VerifiedXCore.Data
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
                 Services.MembershipChain.WriteRow(block);
+                Services.BlockApplyRecord.BeforeStoring(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
 
                 // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.

@@ -175,6 +175,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "privmerkle", SourceDb = () => DbContext.DB_Privacy, SourceColl = PrivacyDbContext.PRIV_MERKLE_NODES },
         };
 
+        /// <summary>The open stores that hold chain state, each once.</summary>
+        internal static IEnumerable<LiteDatabase> StateStores() => Specs.Select(x => x.SourceDb()).OfType<LiteDatabase>().Distinct();
+
         private static string SlotCollName(int slot, string tag) => $"s{slot}_{tag}";
 
         private const string ReserveRowsTag = "rsrvtx";
