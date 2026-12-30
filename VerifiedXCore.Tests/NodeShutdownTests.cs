@@ -445,6 +445,91 @@ namespace VerifiedXCore.Tests
 
         // ── Work on the state outside a block ────────────────────────────────────────────────────
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExitWaitsForTransactionFailureRecoveryAndRefusesALateStart(bool exitFirst)
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            StateTreiStatusService.SetSynced(Tip);
+            StateSnapshotService.InvalidateAbove(-1);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            Assert.Equal(Tip, StateSnapshotService.PickVerifiedSlotForRestore(Tip)!.Height);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            var tip = Globals.LastBlock;
+            var before = StateTreiStatusService.GetStatus()!;
+            var last = typeof(BlockValidatorService).GetField("_lastTxFailRestoreHeight", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var exhausted = typeof(BlockValidatorService).GetField("_lastRecoveryExhaustedLogUtc", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var prior = last.GetValue(null);
+            var priorLog = exhausted.GetValue(null);
+            using var replay = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim(exitFirst);
+            using var closing = new ManualResetEventSlim();
+            NodeShutdown.BeforeStoresCloseForTests = closing.Set;
+            StateData.ApplyStepForTests = h =>
+            {
+                if (h != tip.Height) return;
+                replay.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException("Replay was not released.");
+            };
+
+            Task Recover() => BlockValidatorService.RecoverAfterTransactionFailures(tip.Height, tip.Hash);
+            Task recovery = Task.CompletedTask;
+            Task leaving = Task.CompletedTask;
+            last.SetValue(null, -1L);
+            try
+            {
+                if (exitFirst)
+                {
+                    // Keep the stores open while a separate caller tries to begin a restore.
+                    using var other = NodeShutdown.BeginStateWork();
+                    Assert.NotNull(other);
+                    using (ExecutionContext.SuppressFlow()) leaving = Task.Run(() => NodeShutdown.ExitAsync(0, "test"));
+                    Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+                    using (ExecutionContext.SuppressFlow()) recovery = Task.Run(Recover);
+                    await recovery;
+                    Assert.False(replay.IsSet);
+                    Assert.Equal(-1L, (long)last.GetValue(null)!);
+                    var after = StateTreiStatusService.GetStatus()!;
+                    Assert.Equal(before.LastFailureReason, after.LastFailureReason);
+                    Assert.Equal(before.LastSyncTime, after.LastSyncTime);
+                    Assert.Equal(before.IsSynced, after.IsSynced);
+                }
+                else
+                {
+                    recovery = Task.Run(Recover);
+                    Assert.True(replay.Wait(TimeSpan.FromSeconds(20)));
+                    Assert.True(SnapshotRestoreUtility.IsRestoreRunning);
+                    leaving = NodeShutdown.ExitAsync(0, "test");
+                    Assert.True(SpinWait.SpinUntil(() => NodeShutdown.Stopping, 10_000));
+                    Assert.False(closing.Wait(1000));
+                    Assert.False(_ended.Task.IsCompleted);
+                    release.Set();
+                    await recovery;
+                    Assert.Equal(tip.Height, (long)last.GetValue(null)!);
+                }
+                Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+                Assert.Equal(priorLog, exhausted.GetValue(null));
+                await leaving;
+                Assert.Equal(0, await Ended());
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(1M, ReceivedIn(_filesAtTheEnd));
+            }
+            finally
+            {
+                release.Set();
+                try { await Task.WhenAll(recovery, leaving); }
+                finally
+                {
+                    StateData.ApplyStepForTests = null;
+                    NodeShutdown.BeforeStoresCloseForTests = null;
+                    last.SetValue(null, prior);
+                    exhausted.SetValue(null, priorLog);
+                }
+            }
+        }
+
         [Fact]
         public async Task ARollbackOrRestoreUnderWay_IsWaitedFor_AndNoneBeginsOnTheWayOut()
         {

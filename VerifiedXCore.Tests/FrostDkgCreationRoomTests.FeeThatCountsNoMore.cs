@@ -157,6 +157,7 @@ namespace VerifiedXCore.Tests
             await chain.Mine();
             (decimal, int) Wallet() => (AccountData.GetSingleAccount(owner.Address)!.Balance, TransactionData.GetAll().Find(t => t.FromAddress == owner.Address).Count());
             var (paid, shown) = (new List<Transaction>(), new List<(decimal, int)>());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
             try
             {
                 chain.OnTip = () => { if (paid.Count > 0 && chain.Waiting().Count > 0) shown.Add(Wallet()); };
@@ -164,11 +165,8 @@ namespace VerifiedXCore.Tests
                 {
                     if (attempt != 2) return;
                     Assert.Equal((9M, 2), Wallet());
-                    while (BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.Count == 0) chain.Drop(1);
-                    var fee = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.ToList();
-                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                    var fee = await chain.RollBackFeeBlock();
                     Assert.Equal((10M, 0), Wallet());
-                    chain.Mined.Clear();
                     (paid, chain.LeftOutOf) = (fee, 5);
                 }));
                 Assert.True(run.Result != null, run.Error);
@@ -177,7 +175,11 @@ namespace VerifiedXCore.Tests
                 Assert.All(shown, wallet => Assert.Equal((9M, 2), wallet));
                 Assert.Equal((9M, 2), Wallet());
             }
-            finally { FrostMPCService.AttemptRunnerForTests = null; }
+            finally
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+            }
         }
 
         /// <summary>A dropped fee that no block takes again is waited for as long as one just sent. Then the creation goes on as one whose fee was not paid, and says so; no other fee is sent.</summary>

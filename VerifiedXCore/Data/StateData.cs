@@ -777,6 +777,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiFrom = new AccountStateTrei
                                 {
+                                    FirstBlockWrite = new AccountStateTrei.AccountWrite { Height = block.Height, Created = true },
                                     Key = tx.FromAddress,
                                     Nonce = tx.Nonce + 1, //increase Nonce for next use
                                     Balance = 0, //subtract from the address
@@ -791,6 +792,7 @@ namespace VerifiedXCore.Data
                                     continue;
                             }
 
+                            from.FirstBlockWrite ??= new AccountStateTrei.AccountWrite { Height = block.Height };
                             if (!tx.FromAddress.StartsWith("xRBX"))
                             {
                                 from.Nonce += 1;
@@ -853,6 +855,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiTo = new AccountStateTrei
                                 {
+                                    FirstBlockWrite = new AccountStateTrei.AccountWrite { Height = block.Height, Created = true },
                                     Key = tx.ToAddress,
                                     Nonce = 0,
                                     Balance = 0.0M,
@@ -872,6 +875,7 @@ namespace VerifiedXCore.Data
                             }
                             else
                             {
+                                to.FirstBlockWrite ??= new AccountStateTrei.AccountWrite { Height = block.Height };
                                 to.StateRoot = block.StateRoot;
                                 if (!tx.FromAddress.StartsWith("xRBX"))
                                 {

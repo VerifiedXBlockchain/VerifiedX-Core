@@ -33,6 +33,8 @@ namespace VerifiedXCore.Models.SmartContracts
             public long MinimumVoteRequirement { get; set; }
             public string FromAddress { get; set; }
             public VotingDays VotingEndDays { get; set; }
+            /// <summary>Optional: the fee in VFX its owner chose (FeeCalcService.ChoiceRefusal); left out, the smallest fee. As TKV2Controller.TransferToken's.</summary>
+            public decimal? Fee { get; set; }
         }
 
         public string GetTokenTopicUID()

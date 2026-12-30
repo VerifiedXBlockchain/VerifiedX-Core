@@ -40,6 +40,8 @@ namespace VerifiedXCore.Data
         internal (string? Function, string? ContractUID) PaymentCall { get; }
         /// <summary>The call the rules on stored contract code read, of any transaction that may read code (<see cref="ReadRuleCall"/>).</summary>
         internal (string? Function, string? ContractUID) RuleCall { get; }
+        /// <summary>How many characters the contract's code has that such a transaction carries in its call (SmartContractDeployBinding.ReadPayload).</summary>
+        public int CodeChars { get; }
         /// <summary>The function GetSCTXFunctionAndUID reads (the creation refusal's key).</summary>
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
@@ -169,7 +171,11 @@ namespace VerifiedXCore.Data
             }
             ScFunction = Safe(() => TransactionUtility.GetSCTXFunctionAndUID(tx).Item4, null);
             MayReadCode = Safe(() => LedgerIntegrityRules.MayReadContractCode(tx, height), true);
-            if (MayReadCode) RuleCall = ReadRuleCall(tx, height);
+            if (MayReadCode)
+            {
+                var call = Safe(() => SmartContractDeployBinding.ReadPayload(tx.Data, height), default); // as ReadRuleCall reads it
+                (RuleCall, CodeChars) = ((call.Function, call.ContractUID), call.Data?.Length ?? 0);
+            }
             // As the debit guard of a proposal at this height reads them (one whose Data it cannot read goes to its full check,
             // and the closing passes leave it out as they would).
             Debits = Safe(() => SameBlockDebitGuard.ProposalDebits(tx, height, out var debits) ? debits : debits, new List<(SameBlockDebitGuard.DebitKey, decimal)>());
