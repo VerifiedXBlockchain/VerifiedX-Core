@@ -887,6 +887,49 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A call that lapsed and that nobody made anew keeps no place from a new one, however many reserves left one: at once when no block is counted for it, else an hour later. Until then its
+        /// count stays, for the owner to go on with.
+        /// </summary>
+        [Theory]
+        [InlineData("each lapsed before a block counted", true)]
+        [InlineData("one with blocks counted lapsed over an hour ago", true)]
+        [InlineData("one with blocks counted lapsed a minute ago", false)]
+        public async Task CallsThatLapsed_MakeRoomForNewOnes(string kept, bool makesRoom)
+        {
+            var (r, stolen) = await AReserveThatPaid();
+            await WithPeers(async () =>
+            {
+                var counted = kept.StartsWith("one");
+                var call = CallsBack(r, stolen, _seconds);
+                if (counted) await Without(Globals.LastBlock.Height + 11, _ => call);
+                Assert.Equal(counted ? 7 : 0, ReserveCallsLeftOut.MostForTests().Blocks >= 7 ? 7 : 0);
+                if (counted) _seconds = call.Timestamp + Globals.MaxTxAgeSeconds + (makesRoom ? 3_660 : 60);
+
+                // As many as are kept, each of another reserve.
+                var others = Enumerable.Range(0, ReserveCallsLeftOut.MostKept - (counted ? 1 : 0)).Select(i => new Transaction
+                {
+                    FromAddress = "xRBXother" + i, TransactionType = TransactionType.RESERVE, Timestamp = _seconds - (counted ? 0 : Globals.MaxTxAgeSeconds + 1), Hash = "other" + i,
+                    Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = $"{i:x64}" }),
+                }).ToList();
+                StateData.GetAccountStateTrei().InsertBulk(others.Select(o => new AccountStateTrei { Key = o.FromAddress, Balance = 1M }));
+                foreach (var tx in others) ReserveCallsLeftOut.Arrived(tx, TransactionData.GetPool());
+                Assert.Equal(ReserveCallsLeftOut.MostKept, ReserveCallsLeftOut.MostForTests().Kept);
+
+                var (late, payment) = (NewReserve(), new Transaction { Hash = Guid.NewGuid().ToString("N") });
+                ReserveTransactions.SaveReserveTx(new ReserveTransactions { Hash = payment.Hash, FromAddress = late.Vault.Address, ToAddress = late.Payee.Address, Amount = 1M, TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = _seconds + 80_000 });
+                var anew = Waits(CallsBack(late, payment, _seconds));                              // a Recover() has its place before any CallBack()
+                await ReserveCallsLeftOut.PassOnAsync();
+                Assert.Equal((kept, makesRoom), (kept, _passedOn.Contains(anew.Hash)));
+                Assert.Equal(ReserveCallsLeftOut.MostKept, ReserveCallsLeftOut.MostForTests().Kept);
+                Assert.Equal(!makesRoom, ReserveCallsLeftOut.MostForTests().Blocks > 0);
+
+                var goesOn = makesRoom ? anew : CallsBack(r, stolen, _seconds);
+                await Without(Globals.LastBlock.Height + (makesRoom ? 33 : 29), _ => goesOn);       // from the start it takes 33
+                Assert.Equal("30 of its blocks left out a reserve's CallBack()", ReserveCallsLeftOut.Proof(0));
+            });
+        }
+
+        /// <summary>
         /// Whoever has the reserve's key can ask for thousands of payments back. What came before them stays, and so does a Recover() that comes after: it is passed on at the next turn, and the
         /// blocks without it count.
         /// </summary>

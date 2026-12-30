@@ -57,7 +57,10 @@ namespace VerifiedXCore.Services
         internal const int PassedOnATurn = 8;
         /// <summary>The seconds after which a call that blocks still leave out is passed on once more.</summary>
         internal const long AgainAfterSeconds = 60;
-        /// <summary>The calls kept. When there are more, the reserve with the most loses one: the newest of its CallBack()s that no block is counted for, or that the fewest are.</summary>
+        /// <summary>
+        /// The calls kept. When there are more, one that is over makes room (<see cref="IsOver"/>), the longest lapsed first. Without any, the reserve with the most loses one: the newest of its
+        /// CallBack()s that no block is counted for, or that the fewest are.
+        /// </summary>
         internal const int MostKept = 4_096;
 
         /// <summary>One thing a reserve wants done, whichever transactions ask for it: a payment called back, or the reserve recovered.</summary>
@@ -187,6 +190,13 @@ namespace VerifiedXCore.Services
             return Math.Max(SameBlockDebitGuard.MostCallFee, SameBlockDebitGuard.MostCallFee + TransactionValidatorService.CallBackRest - (payment?.TransactionType == TransactionType.TX ? payment.Amount : 0M));
         }
 
+        /// <summary>
+        /// Whether a call lapsed and nobody made it anew: at once when nothing is counted for it, else after as long again as a CallBack() is good for. Until then its owner may, and goes on with
+        /// what is counted.
+        /// </summary>
+        private static bool IsOver(Call call) =>
+            Now() >= call.LapsesAt + (call.Blocks.Count + call.All.Count == 0 && call.PassedOver == null ? 0 : Globals.MaxTxAgeSeconds);
+
         /// <summary>The entry of what <paramref name="tx"/> asks for, with it as the one that waits, to be passed on when it is new.</summary>
         /// <param name="takesOver">It takes the place of one that was good until now: producers had the one or the other all the while. After any other they have none until they get this one.</param>
         private static Call Note(string of, Transaction tx, decimal least, bool takesOver)
@@ -196,7 +206,7 @@ namespace VerifiedXCore.Services
                 Calls[of] = call = new Call { Reserve = tx.FromAddress, Least = least, Noted = ++_number };
                 Spent.Add(call.Reserve);
                 if (Calls.Count > MostKept)                                                        // the new one itself, when its reserve has the most
-                    Calls.Remove(Calls.GroupBy(c => c.Value.Reserve).GroupBy(own => own.Count()).MaxBy(size => size.Key)!.SelectMany(size => size)
+                    Calls.Remove(Calls.Where(c => c.Key != of && IsOver(c.Value)).OrderBy(c => c.Value.LapsesAt).Select(c => c.Key).FirstOrDefault() ?? Calls.GroupBy(c => c.Value.Reserve).GroupBy(own => own.Count()).MaxBy(size => size.Key)!.SelectMany(size => size)
                         .OrderBy(c => IsRecover(c.Key)).ThenBy(c => c.Value.Blocks.Count + c.Value.All.Count).ThenByDescending(c => c.Value.Noted).First().Key);
             }
             if (call.Hash == tx.Hash) return call;
