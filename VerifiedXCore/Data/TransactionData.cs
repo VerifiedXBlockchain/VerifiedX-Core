@@ -776,9 +776,12 @@ namespace VerifiedXCore.Data
             return lockIds;
         }
 
-        /// <summary>Call when a transaction is removed from the mempool so private nullifier reservations can be cleared.</summary>
-        public static void ReleasePrivateMempoolNullifiersForTx(string txHash) =>
+        /// <summary>Call when a transaction is removed from the mempool so private nullifier reservations can be cleared, and its bytes leave the pool's total.</summary>
+        public static void ReleasePrivateMempoolNullifiersForTx(string txHash)
+        {
+            MempoolEvictionUtility.NoteLeft(txHash);
             MempoolNullifierTracker.ReleaseClaimsForTxHash(txHash);
+        }
 
         /// <summary>
         /// Removes from the mempool the transaction a received copy was refused as, and releases its nullifier claims. Only

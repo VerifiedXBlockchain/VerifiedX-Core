@@ -83,7 +83,7 @@ namespace VerifiedXCore.Utilities
                 return (false, feeValidation.reason, none);
 
             var stats = GetAdmissionStats();
-            var (besideCount, besideBytes) = (beside?.Count ?? 0, beside?.Sum(SizeOf) ?? 0L);
+            var (besideCount, besideBytes) = (beside?.Count ?? 0, beside?.Sum(CalculateTransactionSize) ?? 0L); // measured only: they do not wait yet
             var canAdd = CanAddToMempool(tx, stats.count + besideCount, stats.sizeBytes + besideBytes);
             if (canAdd.canAdd)
                 return (true, canAdd.reason, none);
@@ -680,6 +680,27 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>
+        /// Those that left the pool by another way than <see cref="NoteRemoved"/> (a block took them, for one), whose bytes are still in the
+        /// total: taken off it before it is next asked. Noted here and not taken off at once, since a recount holds the total's lock while it
+        /// reads the whole pool, and a block does not wait for that. Only those the total counts, each once, so never more than the pool had.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> LeftUncounted = new(StringComparer.Ordinal);
+
+        /// <summary>Notes that the transaction with <paramref name="hash"/> was removed from the pool. Waits for no lock.</summary>
+        internal static void NoteLeft(string? hash)
+        {
+            if (!string.IsNullOrEmpty(hash) && SizeByHash.ContainsKey(hash)) LeftUncounted[hash] = 0;
+        }
+
+        /// <summary>Takes the bytes of those that left (<see cref="NoteLeft"/>) off the total. Under <see cref="AdmissionStatsLock"/>.</summary>
+        private static void TakeOffThoseThatLeft()
+        {
+            foreach (var hash in LeftUncounted.Keys)
+                if (LeftUncounted.TryRemove(hash, out _) && SizeByHash.TryRemove(hash, out var size))
+                    _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
+        }
+
         /// <summary>Test seam: runs in NoteRemoved between taking a row's size entry and taking its size off the total.</summary>
         internal static Action? NoteRemovedForTests;
 
@@ -735,7 +756,11 @@ namespace VerifiedXCore.Utilities
         /// <summary>Counts a transaction just put in the pool toward its byte total, whoever sent it: what takes it out takes its bytes off again.</summary>
         internal static void CountBytes(Transaction tx)
         {
-            lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
+            lock (AdmissionStatsLock)
+            {
+                TakeOffThoseThatLeft(); // it may be one of them, back again
+                _cachedSizeBytes += SizeOf(tx);
+            }
         }
 
         private static readonly object AdmissionStatsLock = new();
@@ -760,8 +785,8 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// The pool's entry count and byte size for an admission decision. The count is read from the index. The byte
-        /// total is recounted at most every <see cref="AdmissionSizeCacheTtl"/>; in between, admissions add to it and
-        /// evictions subtract from it, so it never reads lower than what this check let in.
+        /// total is recounted at most every <see cref="AdmissionSizeCacheTtl"/>; in between, what enters the
+        /// pool is added to it and what leaves is taken off, so it never reads lower than what this check let in.
         /// </summary>
         public static (int count, long sizeBytes) GetAdmissionStats()
         {
@@ -769,6 +794,7 @@ namespace VerifiedXCore.Utilities
             var count = mempool.Count();
             lock (AdmissionStatsLock)
             {
+                TakeOffThoseThatLeft();
                 if (DateTime.UtcNow - _cachedSizeAtUtc >= AdmissionSizeCacheTtl)
                 {
                     var rows = mempool.FindAll().ToList();
