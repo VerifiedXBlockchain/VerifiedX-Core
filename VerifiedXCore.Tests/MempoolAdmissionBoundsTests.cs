@@ -539,6 +539,37 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// What leaves the pool while a recount reads it is not in the new total, also of a pool kept over a restart, none of whose rows
+        /// has been measured yet.
+        /// </summary>
+        [Fact]
+        public void WhatLeavesDuringARecount_IsNotInItsTotal_AlsoTheFirstAfterARestart()
+        {
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            var pool = TransactionData.GetPool();
+            var hashes = Enumerable.Range(0, 3).Select(i => $"kept{i}-{Guid.NewGuid():N}").ToArray(); // measured by no other test
+            try
+            {
+                foreach (var hash in hashes) Pool(hash, TransactionRating.A, 1);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                MempoolEvictionUtility.RecountReadForTests = () =>
+                {
+                    Assert.Equal(1, pool.DeleteManySafe(DbQuery.EQ("Hash", hashes[1])));
+                    TransactionData.ReleasePrivateMempoolNullifiersForTx(hashes[1]); // as a block does
+                };
+                Assert.Equal(MempoolEvictionUtility.CalculateTransactionSize(pool.FindAll().First()) * 2, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+            }
+            finally
+            {
+                MempoolEvictionUtility.RecountReadForTests = null;
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         /// <summary>A full pool makes room from its own rows: that the vBTC store can not be read keeps no payment out.</summary>
         [Fact]
         public void AFullPool_MakesRoomForAPayment_WhileTheVbtcStoreCanNotBeRead()

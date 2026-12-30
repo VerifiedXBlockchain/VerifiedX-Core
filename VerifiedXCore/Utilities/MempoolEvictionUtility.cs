@@ -683,15 +683,22 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// Those that left the pool by another way than <see cref="NoteRemoved"/> (a block took them, for one), whose bytes are still in the
         /// total: taken off it before it is next asked. Noted here and not taken off at once, since a recount holds the total's lock while it
-        /// reads the whole pool, and a block does not wait for that. Only those the total counts, each once, so never more than the pool had.
+        /// reads the whole pool, and a block does not wait for that. Only those the total counts, each once, so never more than the pool had,
+        /// and those that leave during a recount, which may have read them and not measured them yet.
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> LeftUncounted = new(StringComparer.Ordinal);
+
+        private static volatile bool _recounting;
 
         /// <summary>Notes that the transaction with <paramref name="hash"/> was removed from the pool. Waits for no lock.</summary>
         internal static void NoteLeft(string? hash)
         {
-            if (!string.IsNullOrEmpty(hash) && SizeByHash.ContainsKey(hash)) LeftUncounted[hash] = 0;
+            // The recount is asked about first: once it is over, every row it counted has its size.
+            if (!string.IsNullOrEmpty(hash) && (_recounting || SizeByHash.ContainsKey(hash))) LeftUncounted[hash] = 0;
         }
+
+        /// <summary>Tests only: runs in a recount once it has read the pool, before it measures what it read.</summary>
+        internal static Action? RecountReadForTests;
 
         /// <summary>Takes the bytes of those that left (<see cref="NoteLeft"/>) off the total. Under <see cref="AdmissionStatsLock"/>.</summary>
         private static void TakeOffThoseThatLeft()
@@ -794,19 +801,25 @@ namespace VerifiedXCore.Utilities
             var count = mempool.Count();
             lock (AdmissionStatsLock)
             {
-                TakeOffThoseThatLeft();
                 if (DateTime.UtcNow - _cachedSizeAtUtc >= AdmissionSizeCacheTtl)
                 {
-                    var rows = mempool.FindAll().ToList();
-                    var live = new HashSet<string>(rows.Where(t => t.Hash != null).Select(t => t.Hash), StringComparer.Ordinal);
-                    foreach (var gone in SizeByHash.Keys.Where(h => !live.Contains(h)).ToList())
-                        SizeByHash.TryRemove(gone, out _);
-                    foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
-                        ArrivedAtUtc.TryRemove(gone, out _);
-                    Data.CandidateFacts.KeepOnly(live);
-                    _cachedSizeBytes = rows.Sum(SizeOf);
-                    _cachedSizeAtUtc = DateTime.UtcNow;
+                    _recounting = true;
+                    try
+                    {
+                        var rows = mempool.FindAll().ToList();
+                        RecountReadForTests?.Invoke();
+                        var live = new HashSet<string>(rows.Where(t => t.Hash != null).Select(t => t.Hash), StringComparer.Ordinal);
+                        foreach (var gone in SizeByHash.Keys.Where(h => !live.Contains(h)).ToList())
+                            SizeByHash.TryRemove(gone, out _);
+                        foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
+                            ArrivedAtUtc.TryRemove(gone, out _);
+                        Data.CandidateFacts.KeepOnly(live);
+                        _cachedSizeBytes = rows.Sum(SizeOf);
+                        _cachedSizeAtUtc = DateTime.UtcNow;
+                    }
+                    finally { _recounting = false; }
                 }
+                TakeOffThoseThatLeft(); // after a recount too: those that left while it read the pool
                 return (count, _cachedSizeBytes);
             }
         }
