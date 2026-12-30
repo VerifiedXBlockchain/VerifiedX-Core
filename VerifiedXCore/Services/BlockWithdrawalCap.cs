@@ -16,7 +16,7 @@ namespace VerifiedXCore.Services
     public static class BlockWithdrawalCap
     {
         /// <summary>
-        /// The most withdrawals a block carries, counted by <see cref="CountOf"/>: about as many requests on one vault each as a
+        /// The most withdrawals a block carries, counted by <see cref="InBlock"/>: about as many requests on one vault each as a
         /// producer's 1 MB holds, or a hundred raises or exits, no fewer than Bitcoin can take in a block's time.
         /// </summary>
         public const int MaxWithdrawalsPerBlock = 1_000;
@@ -29,7 +29,7 @@ namespace VerifiedXCore.Services
         public const int CoinsReadAgainCount = 10;
 
         /// <summary>
-        /// The withdrawals a transaction counts for: a request one for each vault it draws on, a cancellation one, a raise, a release,
+        /// The count from the text alone: a request one for each vault it draws on, a cancellation one, a raise, a release,
         /// a holder's control of its exit and a booked payment <see cref="CoinsReadAgainCount"/>, a bridge exit as many or one for
         /// each of its locks when they are more; 0 for any other transaction. Read as the block's application reads Data: only a
         /// request of several vaults has inputs, whatever one on a single vault carries beside, and they are whatever reads as
@@ -42,6 +42,20 @@ namespace VerifiedXCore.Services
             TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC => Math.Max(LeastOf(tx), ListedIn<PoolUnlockAllocation>(tx.Data, "Allocations", null)),
             _ => LeastOf(tx),
         };
+
+        // A pool row can predate the exit. Only its text count can be kept. The producer's cut and
+        // the two block checks ask the parent state how many parts the holder's rate will act on.
+        private static int InBlock(Transaction tx, long height, int? fromText = null)
+        {
+            var count = fromText ?? CountOf(tx);
+            if (height < Globals.ExitFeeWorkHeight || tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL
+                || BtcWithdrawals.ParseExitControl(tx.Data, height) is not { Action: BtcWithdrawals.RateAction } rate
+                || BtcWithdrawals.LiveExitOf(rate.BurnHash) is not { } exit) return count;
+
+            // One more than fits already needs a block to itself. No need to read its remaining parts.
+            var parts = BtcAttestStore.ExitPartCount(exit.ExitTxHash, exit.ExitVfxHeight, MaxWithdrawalsPerBlock / CoinsReadAgainCount + 1);
+            return Math.Max(count, parts * CoinsReadAgainCount);
+        }
 
         /// <summary>The least a transaction of its kind counts for, 0 for one that is no withdrawal: known without reading its Data.</summary>
         private static int LeastOf(Transaction tx) => tx.TransactionType switch
@@ -79,7 +93,7 @@ namespace VerifiedXCore.Services
             long withdrawals = 0, carriers = 0;
             foreach (var tx in transactions)
             {
-                var count = CountOf(tx);
+                var count = InBlock(tx, height);
                 if (count == 0) continue;
                 withdrawals += count;
                 if (++carriers > 1 && withdrawals > MaxWithdrawalsPerBlock) return true;
@@ -103,7 +117,7 @@ namespace VerifiedXCore.Services
         public static List<Transaction> Within(List<Transaction> chosen, long height)
         {
             if (!Over(chosen, height)) return chosen;
-            var asking = InTurn(chosen, height).Select(a => (a.Tx, a.Tier, a.Sender, Count: CountOf(a.Tx))).ToList();
+            var asking = InTurn(chosen, height).Select(a => (a.Tx, a.Tier, a.Sender, Count: InBlock(a.Tx, height))).ToList();
             var taken = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);
             var cut = new HashSet<string>(StringComparer.Ordinal);
             var room = MaxWithdrawalsPerBlock;
@@ -140,11 +154,11 @@ namespace VerifiedXCore.Services
             {
                 if (ask.Tier < 2) { taken.Add(ask.Tx); continue; }
                 if (cut.Contains(ask.Sender)) continue;
-                // A row of the pool's length and count are in its facts (read once from its text), so nothing is read here.
+                // The pool's facts have the length and the part of the count that depends only on its text.
                 var facts = VerifiedXCore.Data.CandidateFacts.Known(ask.Tx);
                 var length = facts?.DataChars ?? ask.Tx.Data?.Length ?? 0;
                 if (room <= 0 || length > unread) { cut.Add(ask.Sender); continue; } // a shorter one may still be read
-                var count = facts?.WithdrawalCount ?? CountOf(ask.Tx);
+                var count = InBlock(ask.Tx, height, facts?.WithdrawalCount);
                 if (count > room && room < MaxWithdrawalsPerBlock)
                 {
                     // Only an uncached count actually read text here. Keep that read bounded even in a preview.

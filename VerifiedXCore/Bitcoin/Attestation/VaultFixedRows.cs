@@ -308,7 +308,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Coins = coins, NewestCoins = newestCoins, NewestTxid = txid, NewestIsRelease = Has(16), LiveRelease = Has(32),
                     RaiseOrder = Has(512) ? "" : null, CoinSats = Has(64) ? Numbers() : null, CoinHeights = Has(128) ? Numbers() : null, CoinsKeyScriptHex = _key,
                 };
-                if (says.RaiseOrder != null) says.RaiseOrder = FixedFigures.RaiseOrderAt(IsSweep, says.NewestAt);
+                if (says.RaiseOrder != null) says.RaiseOrder = FixedFigures.RaiseOrderAt(IsSweep, says.NewestAt) + BtcAttestStore.OrderTagOf(reference);
                 return new FixedWithdrawal(reference, _vault, Has(1), Has(2), destination!, payable, minPayout, says);
             }
 

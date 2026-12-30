@@ -54,11 +54,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// An exit part or sweep whose next raise by rule its own figures allow: by the block its newest transaction was fixed in, exit parts and sweeps
-        /// apart. Null for every other row, and for one that can bear no more: those stay fixed and are not looked at again.
+        /// apart, with the tag of the reference to break ties. Null for every other row, and for one that can bear no more: those stay fixed and are not looked at again.
         /// </summary>
         public string? RaiseOrder { get; set; }
 
-        internal static string? RaiseOrderOf(FixedWithdrawal row) => BtcWithdrawals.RuleMayRaise(row) ? RaiseOrderAt(row.IsSweep, row.Says.NewestAt) : null;
+        internal static string? RaiseOrderOf(FixedWithdrawal row) => BtcWithdrawals.RuleMayRaise(row) ? RaiseOrderAt(row.IsSweep, row.Says.NewestAt) + BtcAttestStore.OrderTagOf(row.Ref) : null;
         internal static string RaiseOrderAt(bool isSweep, long newestAt) => (isSweep ? "S" : "E") + Math.Max(0, newestAt).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
 
         internal static FixedFigures Of(VaultWithdrawalRow row)
@@ -223,16 +223,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Those of them whose newest transaction has been out for as long as the rule gives it at this block, and that it may raise once more
         /// as far as their figures tell; and any whose figures are not read. All of them while the figures were not worked out.
         /// </summary>
-        internal static List<FixedWithdrawal> DueForRaise(long vfxHeight, LiteDatabase? db)
+        internal static List<FixedWithdrawal> DueForRaise(long vfxHeight, LiteDatabase? db, FeeRaisePass? pass = null, int most = int.MaxValue)
         {
             if (!FixedFigures.AllWorkedOut) return RaisedByRule(db);
             var d = db ?? BtcAttestStore.Db;
-            var due = FixedFigures.NotRead.Select(r => new BsonValue(r)).ToList();
+            var behind = FixedFigures.NotRead.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var due = behind.Select(r => new BsonValue(r)).ToList();
+            // A page of each kind suffices for the first page of the two together. The last tried
+            // row can still be there after a rewind. Append a digit to start strictly after its tag.
             foreach (var (isSweep, after) in new[] { (false, (long)BtcAttestRules.StuckPinBlocks), (true, BtcWithdrawals.SweepStuckBlocks) })
-                if (vfxHeight >= after)
-                    due.AddRange(d.GetCollection(FixedFigures.Collection).Query()
-                        .Where(DbQuery.Between(nameof(FixedFigures.RaiseOrder), FixedFigures.RaiseOrderAt(isSweep, 0), FixedFigures.RaiseOrderAt(isSweep, vfxHeight - after)))
-                        .Select("{ Ref: $._id }").ToEnumerable().Select(r => r["Ref"]));
+            {
+                if (vfxHeight < after) continue;
+                var from = pass != null && pass.DueAt >= after
+                    ? FixedFigures.RaiseOrderAt(isSweep, pass.DueAt - after) + pass.AfterTag + "0"
+                    : FixedFigures.RaiseOrderAt(isSweep, 0);
+                var to = FixedFigures.RaiseOrderAt(isSweep, vfxHeight - after) + new string('9', 40);
+                if (string.CompareOrdinal(from, to) > 0) continue;
+                due.AddRange(d.GetCollection(FixedFigures.Collection).Query()
+                    .Where(DbQuery.Between(nameof(FixedFigures.RaiseOrder), from, to))
+                    .OrderBy(BsonExpression.Create(nameof(FixedFigures.RaiseOrder)))
+                    .Select("{ Ref: $._id }").ToEnumerable().Select(r => r["Ref"])
+                    .Where(r => !behind.Contains(r.AsString)).Take(most));
+            }
             return due.Chunk(500).SelectMany(some => Read(d, new[] { DbQuery.In("_id", some) }, _ => true)).Where(w => w.IsBridgeExit || w.IsSweep).DistinctBy(w => w.Ref).ToList();
         }
 

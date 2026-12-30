@@ -296,6 +296,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? CoinTurnsAfter { get; set; }
         /// <summary>The same for the round of the vaults with exits held so, which have one of their own (BtcWithdrawals.TurnsForCoinReads).</summary>
         public string? ExitCoinTurnsAfter { get; set; }
+        /// <summary>From ExitFeeWorkHeight, the last fee raise tried in an unfinished pass. Null between passes.</summary>
+        public FeeRaisePass? FeeRaises { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -336,6 +338,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         public long StartedAt { get; set; }
         public string AfterKey { get; set; } = "";
+    }
+
+    /// <summary>A thirtieth block's fee raises, by the height due and then the tag of the withdrawal.</summary>
+    public sealed class FeeRaisePass
+    {
+        public long StartedAt { get; set; }
+        public long DueAt { get; set; }
+        public string AfterTag { get; set; } = "";
     }
 
     /// <summary>A first lap over all vaults, then laps over only those with keys left to visit.</summary>
@@ -2606,6 +2616,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static List<VaultWithdrawalRow> ExitParts(string exitTxHash, long exitVfxHeight, LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(x => x.RequestHash == exitTxHash)
                 .Where(x => x.IsBridgeExit && x.RequestVfxHeight == exitVfxHeight).ToList();
+
+        // Count the same rows as ExitParts by their request index, without opening the transactions they hold.
+        internal static int ExitPartCount(string hash, long height, int most) =>
+            VerifiedXCore.Data.NodeStateFaultException.OnRead("the parts of a bridge exit", () =>
+                Db.GetCollection(Withdrawals).Query().Where(DbQuery.EQ(nameof(VaultWithdrawalRow.RequestHash), hash))
+                    .Select("{ IsBridgeExit: $.IsBridgeExit, RequestVfxHeight: $.RequestVfxHeight }").ToEnumerable()
+                    .Where(r => r["IsBridgeExit"] == true && r["RequestVfxHeight"] == height).Take(most).Count());
 
         /// <summary>The requests still waiting for a pin that were mined before <paramref name="vfxHeight"/>.</summary>
         /// <summary>The withdrawals requested in one block that are still waiting.</summary>
