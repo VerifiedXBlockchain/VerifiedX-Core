@@ -142,11 +142,14 @@ namespace VerifiedXCore.P2P
                 throw new HubException("Server at maximum capacity. Too many global connections.");
             }
 
-            if (Globals.PeerRequestBytes + sizeCost > Globals.MaxPeerRequestBytesAllIPs)
+            if (Globals.PeerRequestBytes + sizeCost > MostPeerRequestBytes(messageType))
             {
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
 
+            // A transaction that waits for a place stops waiting when its connection ends: nobody hears its answer, and it holds its bytes.
+            // One that finds a place is judged to its end, also when its sender has left.
+            var gone = messageType == SignalRMessageType.Transaction ? context.ConnectionAborted : default;
             if (Globals.MessageLocks.TryGetValue(ipAddress, out var Lock))
             {
                 Lock.RecordRequest(now);
@@ -158,19 +161,19 @@ namespace VerifiedXCore.P2P
                     throw new HubException("Too much buffer usage.  Message was dropped.");
                 }
 
-                return await SignalRQueue(Lock, sizeCost, messageType, func);
+                return await SignalRQueue(Lock, sizeCost, messageType, func, gone);
             }
             else
             {
                 var newLock = new MessageLock { BufferCost = 0, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
                 if (Globals.MessageLocks.TryAdd(ipAddress, newLock))
-                    return await SignalRQueue(newLock, sizeCost, messageType, func);
+                    return await SignalRQueue(newLock, sizeCost, messageType, func, gone);
                 else
                 {
                     Lock = Globals.MessageLocks[ipAddress];
                     Lock.RecordRequest(now);
 
-                    return await SignalRQueue(Lock, sizeCost, messageType, func);
+                    return await SignalRQueue(Lock, sizeCost, messageType, func, gone);
                 }
             }
         }
@@ -213,7 +216,7 @@ namespace VerifiedXCore.P2P
         /// Atomically adds a request's cost to its peer's budget and to the peer hubs' total, or throws without
         /// charging either when one of them would be exceeded. The caller releases the cost when the request ends.
         /// </summary>
-        private static void ReserveBufferCost(MessageLock Lock, int sizeCost)
+        private static void ReserveBufferCost(MessageLock Lock, int sizeCost, SignalRMessageType messageType)
         {
             if (sizeCost < 0)
                 throw new HubException("Too much buffer usage.  Message was dropped.");
@@ -227,13 +230,17 @@ namespace VerifiedXCore.P2P
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
 
-            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > Globals.MaxPeerRequestBytesAllIPs)
+            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > MostPeerRequestBytes(messageType))
             {
                 Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                 Interlocked.Add(ref Lock.BufferCost, -sizeCost);
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
         }
+
+        /// <summary>What the requests of every address together may hold for one of this kind to be let in: a part is kept for blocks.</summary>
+        private static long MostPeerRequestBytes(SignalRMessageType messageType) =>
+            Globals.MaxPeerRequestBytesAllIPs - (messageType == SignalRMessageType.Block ? 0 : Globals.PeerRequestBytesForBlocks);
 
         /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
         private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
@@ -247,7 +254,7 @@ namespace VerifiedXCore.P2P
             place.Release();
         }
 
-        private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func)
+        private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func, CancellationToken gone)
         {
             // HAL-16 Fix: Select appropriate semaphore based on message type
             // This prevents TXs from blocking blocks - critical for chain health
@@ -261,7 +268,7 @@ namespace VerifiedXCore.P2P
 
             // The cost is charged before the request waits for its slot: a waiting request already holds its
             // decoded payload, so it counts against the per-peer and global budgets like a running one.
-            ReserveBufferCost(Lock, sizeCost);
+            ReserveBufferCost(Lock, sizeCost, messageType);
 
             // The delay runs from the request's arrival, so the time it waits for a slot counts toward it. Started once the
             // slot was taken, a burst's later requests waited out every earlier batch's delay before their own and passed
@@ -271,11 +278,16 @@ namespace VerifiedXCore.P2P
             var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
 
             T Result = default;
-            var begun = 0L;
+            try { if (!semaphore.Wait(0)) await semaphore.WaitAsync(gone); }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Add(ref Lock.BufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
+                return Result;
+            }
+            var begun = Environment.TickCount64;
             try
             {
-                await semaphore.WaitAsync();
-                begun = Environment.TickCount64;
                 Interlocked.Increment(ref Lock.ConnectionCount);
                 
                 // HAL-054 Fix: Track global resources

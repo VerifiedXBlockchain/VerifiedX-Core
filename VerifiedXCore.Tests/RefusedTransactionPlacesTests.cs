@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
             Globals.BannedIPs ??= new();
         }
 
-        internal static HubCallerContext Caller(string ip)
+        internal static HubCallerContext Caller(string ip, CancellationToken ends = default)
         {
             var features = new FeatureCollection();
             var connection = new Mock<IHttpConnectionFeature>();
@@ -42,6 +42,7 @@ namespace VerifiedXCore.Tests
             var context = new Mock<HubCallerContext>();
             context.Setup(x => x.Features).Returns(features);
             context.Setup(x => x.ConnectionId).Returns(Guid.NewGuid().ToString());
+            context.Setup(x => x.ConnectionAborted).Returns(ends);
             return context.Object;
         }
 
@@ -197,6 +198,85 @@ namespace VerifiedXCore.Tests
                 await End(Task.WhenAll(calls));
                 NodeShutdown.ResetForTests();
             }
+        }
+
+        /// <summary>The calls of a connection that ends stop waiting for a place: what they hold is given back at once, and no place they never had. Those refused before hold their places only.</summary>
+        [Theory]
+        [InlineData("node")]
+        [InlineData("validator")]
+        [InlineData("caster")]
+        public async Task WhenTheirConnectionEnds_TheCallsThatWaitGiveBackWhatTheyHold(string hub)
+        {
+            await Start();
+            var refused = Payment(Funded(), 1_000M);
+            using var ends = new CancellationTokenSource();
+            var caller = Caller("172.29.0.7", ends.Token);
+            var before = Globals.PeerRequestBytes;
+            var calls = Array.Empty<Task<string>>();
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                calls = Enumerable.Range(0, Places).Select(_ => Task.Run(() => Send(hub, caller, refused))).ToArray();
+                await Until(() => calls.All(c => c.IsCompleted), 20);
+                var held = Globals.MessageLocks["172.29.0.7"];
+                Assert.Equal(0, held.TxSemaphore.CurrentCount); // they keep their places while the block is applied
+                Assert.Equal((before, 0), (Globals.PeerRequestBytes, held.BufferCost)); // and nothing else
+
+                calls = Enumerable.Range(0, OpenCalls).Select(_ => Task.Run(() => Send(hub, caller, refused))).ToArray();
+                await Until(() => held.BufferCost == OpenCalls * P2PServer.TransactionQueueCost(refused), 20);
+                Assert.DoesNotContain(calls, c => c.IsCompleted);
+                ends.Cancel();
+                await Until(() => calls.All(c => c.IsCompleted), 2);
+                Assert.Equal((before, 0, 0), (Globals.PeerRequestBytes, held.BufferCost, held.TxSemaphore.CurrentCount));
+            }
+            finally
+            {
+                ends.Cancel();
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+            }
+            await Until(() => Globals.MessageLocks["172.29.0.7"].TxSemaphore.CurrentCount == Places, 10);
+            await Task.Delay(300);
+            Assert.Equal(Places, Globals.MessageLocks["172.29.0.7"].TxSemaphore.CurrentCount);
+        }
+
+        /// <summary>A wallet or a peer that sends one transaction and leaves: it is judged and taken, whether its sender leaves before or while it is judged.</summary>
+        [Theory]
+        [InlineData("node", true)]
+        [InlineData("node", false)]
+        [InlineData("validator", true)]
+        [InlineData("caster", true)]
+        public async Task ATransactionWhoseSenderHasLeft_IsStillTaken_WhenThereIsAPlace(string hub, bool leftBefore)
+        {
+            await Start();
+            var good = Payment(Funded(), 1M);
+            using var ends = new CancellationTokenSource();
+            if (leftBefore) ends.Cancel();
+            void Leaves(string of) => ends.Cancel();
+            if (!leftBefore) SignatureService.BeforeVerifyOfForTests += Leaves; // while its signature is checked
+            try
+            {
+                Assert.Equal("ATMP", await Send(hub, Caller("172.29.0.10", ends.Token), good));
+                Assert.True(ends.IsCancellationRequested);
+                Assert.NotNull(TransactionData.GetPool().FindOne(x => x.Hash == good.Hash));
+                Assert.Equal(Places, Globals.MessageLocks["172.29.0.10"].TxSemaphore.CurrentCount);
+            }
+            finally { SignatureService.BeforeVerifyOfForTests -= Leaves; }
+        }
+
+        /// <summary>However much waiting transactions of all addresses hold together, the largest block is still let in.</summary>
+        [Fact]
+        public async Task WhenTransactionsHoldAllTheyMay_ABlockIsStillLetIn()
+        {
+            var before = Globals.PeerRequestBytes;
+            Globals.PeerRequestBytes = Globals.MaxPeerRequestBytesAllIPs - Globals.PeerRequestBytesForBlocks; // the count, not the memory
+            try
+            {
+                await Assert.ThrowsAsync<HubException>(() => P2PServer.SignalRQueue(Caller("172.29.0.8"), 2_000, SignalRMessageType.Transaction, () => Task.FromResult("ATMP")));
+                Assert.True(await P2PServer.SignalRQueue(Caller("172.29.0.9"), 2_100_000, SignalRMessageType.Block, () => Task.FromResult(true)));
+                // One address's blocks hold no more than an address may.
+                await Assert.ThrowsAsync<HubException>(() => P2PServer.SignalRQueue(Caller("172.29.0.9"), Globals.MaxPeerRequestBytesPerIP + 1, SignalRMessageType.Block, () => Task.FromResult(true)));
+            }
+            finally { Globals.PeerRequestBytes = before; }
         }
 
         /// <summary>What an exit does first (NodeShutdown.CloseOnceAsync), and nothing else of it.</summary>

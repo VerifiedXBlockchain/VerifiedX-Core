@@ -3357,6 +3357,8 @@ namespace VerifiedXCore
         /// hub's traffic takes the other's room.
         /// </summary>
         public const long MaxPeerRequestBytesAllIPs = 20L * MaxPeerRequestBytesPerIP;
+        /// <summary>The part of <see cref="MaxPeerRequestBytesAllIPs"/> only blocks may use, so that waiting transactions and queries never leave a block no room: about twenty of the largest.</summary>
+        public const long PeerRequestBytesForBlocks = 4L * MaxPeerRequestBytesPerIP;
 
         #endregion
 
