@@ -265,17 +265,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly Dictionary<string, bool> _classMatters = new(StringComparer.Ordinal);
 
             /// <summary>
-            /// Whether a holder counts otherwise for an S3C key than for a public one (<see cref="IsHealthy"/>). Only a holder that
-            /// has exited while the bonds apply, or one the seats heard from that is not active, can: for any other both take the
-            /// same path, and neither is worked out for this.
+            /// Whether a holder can count otherwise for an S3C key than for a public one (<see cref="IsHealthy"/>): only one that has
+            /// exited while the bonds apply, or one the seats heard from that is not active. For any other both take the same path.
+            /// Neither count is worked out for this: a holder's S3C count is worked out only for a key whose class is S3C.
             /// </summary>
             private bool ClassMatters(string address)
             {
                 if (_classMatters.TryGetValue(address, out var matters)) return matters;
-                matters = ((!_active.Contains(address) && _heard?.Contains(address) == true)
-                        || (VerifiedXCore.Services.ValidatorBond.Active(_height)
-                            && VerifiedXCore.Services.ValidatorBond.Row(address, _db) is { ExitHeight: not 0 }))
-                    && Counts(address, true) != Counts(address, false);
+                matters = (!_active.Contains(address) && _heard?.Contains(address) == true)
+                    || (VerifiedXCore.Services.ValidatorBond.Active(_height)
+                        && VerifiedXCore.Services.ValidatorBond.Row(address, _db) is { ExitHeight: not 0 });
                 return _classMatters[address] = matters;
             }
 
