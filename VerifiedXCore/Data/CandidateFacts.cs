@@ -67,7 +67,7 @@ namespace VerifiedXCore.Data
         internal bool IsVaultTransfer { get; }
         internal (string Asset, string? Root, string? FeeRoot)? PoolRoots { get; }
         internal (string Address, string Uid)? TokenEntry { get; }
-        /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.RecoverOverItsSize, TransactionData.NoProducerTakes).</summary>
+        /// <summary>Why a mempool and a proposal do not take it in its form or size (BtcAttestTxValidator.FormRefusal, SameBlockDebitGuard.ReserveCallRefusal, TransactionData.NoProducerTakes).</summary>
         public string? FormRefusal { get; }
         /// <summary>The token entries a Recover() names to leave their rows (RecoveryTokens.Leaving), empty for any other.</summary>
         public List<SameBlockDebitGuard.DebitKey> Leaving { get; }
@@ -188,7 +188,7 @@ namespace VerifiedXCore.Data
             TokenCredit = Safe(() => SameBlockDebitGuard.TokenCreditOf(tx, height), null);
             FormRefusal = VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.FormRefusal(tx, height), null)
-                : Safe(() => SameBlockDebitGuard.RecoverOverItsSize(tx) ?? TransactionData.NoProducerTakes(tx), null);
+                : Safe(() => SameBlockDebitGuard.ReserveCallRefusal(tx, forCache: true) ?? TransactionData.NoProducerTakes(tx), null);
             Leaving = Clock.IsRecover ? Safe(() => RecoveryTokens.Leaving(tx, height), new List<SameBlockDebitGuard.DebitKey>()) : new List<SameBlockDebitGuard.DebitKey>();
             SiblingKey = Safe(() => TransactionData.ContractSiblingKey(tx), (null, false, false));
             NftStep = Safe(() => LedgerIntegrityRules.NftStepTextOf(tx, height), null);
@@ -233,7 +233,7 @@ namespace VerifiedXCore.Data
             ProposalReadsCode = !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
                 && !MempoolSizeUtility.IsCasterBridgeTransaction(tx)
                 && (MayReadCode || StoredBody != null && (tx.TransactionType == TransactionType.RESERVE
-                    ? ReserveCall == "Recover()" : MempoolSizeUtility.PriorityKind(tx)));
+                    ? ReserveCall.Length > 0 : MempoolSizeUtility.PriorityKind(tx)));
             Evidence = tx.TransactionType == TransactionType.VALIDATOR_EVIDENCE ? Safe(() => SlashingEvidence.PendingOf(tx), null) : null;
             StalledReport = tx.TransactionType == TransactionType.VBTC_V2_BTC_STALLED_REPORT
                 ? Safe(() => VerifiedXCore.Bitcoin.Attestation.BtcReport.TryParse(tx.Data, out var report, out _) ? report : null, null) : null;

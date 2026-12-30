@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
             "Services/CasterDiscoveryService.cs",               // stale-entry pruning (candidates are seats from SeatRolesHeight)
             "Services/LedgerIntegrityRules.cs",                 // ceremony check below SeatRolesHeight
             "Services/NetworkStallSurvey.cs",
+            "Services/ReserveCallsLeftOut.cs",                  // whom the casters draw a producer from: whether this node came first itself (node-local)
             "Services/TransactionValidatorService.cs",          // registration and exit rules
             "Services/ValidatorBond.cs",                        // the bonds start from the active set
             "Services/ValidatorSeats.cs",                       // the first seats read who was seen recently

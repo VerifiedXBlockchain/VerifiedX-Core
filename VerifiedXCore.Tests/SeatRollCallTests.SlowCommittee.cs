@@ -309,15 +309,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A chain that is on time, and nodes that are not: cut off for a while, again and again, or slower at taking blocks than the chain is at
-        /// making them, and faster again later. Whenever one waited long enough to call the committee slow, it is so far behind that
-        /// it does not sign.
+        /// making them, and faster again later. Whenever one waited long enough to call the committee slow, or took its last blocks long enough after their
+        /// dates, it is so far behind that it does not sign.
         /// </summary>
         [Fact]
         public async Task OnAChainThatIsOnTime_NoNodeEverCallsTheCommitteeSlow()
         {
             await NetworkThatEndsTerms();
             var random = new Random(1_200);
-            var (looksSlow, closest) = (0, long.MaxValue);
+            var (looksSlow, looksDatedBack, closest) = (0, 0, long.MaxValue);
             for (var run = 0; run < 12; run++)
             {
                 const int blocks = 1_200;                                                          // those the node takes, of a chain that goes on
@@ -333,10 +333,12 @@ namespace VerifiedXCore.Tests
                 }
                 var rows = DbContext.DB_Config!.GetCollection<VreeElection.BlockArrival>(VreeElection.ArrivalCollection);
                 rows.DeleteAll();
-                rows.InsertBulk(arrivals.Select((a, i) => new VreeElection.BlockArrival { Id = i + 1, At = a }));
+                rows.InsertBulk(arrivals.Select((a, i) => new VreeElection.BlockArrival { Id = i + 1, At = a, Made = made[i] }));
                 for (var i = TermEnd.SlowBlocks; i < blocks; i += 3)
                 {
-                    if (!(TermEnd.LastBlocksTook(i + 1) > TermEnd.SlowSeconds)) continue;
+                    var longAgo = TermEnd.LastBlocksDatedBack(i + 1) > TermEnd.DatedBackSeconds;   // it takes them long after they were made
+                    if (longAgo) looksDatedBack++;
+                    if (!longAgo && !(TermEnd.LastBlocksTook(i + 1) > TermEnd.SlowSeconds)) continue;
                     var network = made.Count(m => m <= arrivals[i]);                               // the height of a peer that is on time
                     Assert.NotEqual(made.Length, network);
                     looksSlow++;
@@ -344,7 +346,7 @@ namespace VerifiedXCore.Tests
                     await WithPeers(Each(network, 5), () => { Assert.True(P2P.P2PClient.MayBeBehind(i + 1, TermEnd.SlowBlocks)); return Task.CompletedTask; });
                 }
             }
-            Assert.True(looksSlow > 100, $"{looksSlow} times");
+            Assert.True(looksSlow > 100 && looksDatedBack > 100, $"{looksSlow} times, {looksDatedBack} of them for the dates");
             Assert.True(closest > 3 * TermEnd.SlowBlocks, $"{closest} blocks behind at the least");
         }
 
@@ -352,7 +354,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A wallet that no order reached asks for one while blocks come slowly, though finality goes on, and gets it. It goes on asking when the
-        /// committee is on time again, as one that knows of the order would be, for as long as an order may be ahead of it.
+        /// committee is on time again, as one that knows of the order would be, for as long as an order may be ahead of it. Else it asks only every two minutes.
         /// </summary>
         [Fact]
         public async Task ANodeWithoutAnOrder_AsksWhileBlocksComeSlowly_AndAWhileAfter()
@@ -360,10 +362,18 @@ namespace VerifiedXCore.Tests
             await NetworkThatEndsTerms();
             VreeService.LocalKey = () => ("", null, "");                                           // a wallet
             Globals.ValidatorAddress = "";
-            async Task<bool> Asks() => (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+            var last = 0L;
+            async Task<bool> Asks()
+            {
+                var asks = (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+                if (asks) last = _seconds;
+                return asks;
+            }
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             await RunCommittee(740, _ => _seats, Honest, due: due);
             Waited(Each(12));
+            await Asks();
+            _seconds += TermEndService.QuietPullSeconds - 1;
             Assert.False(await Asks());                                                            // on time: nothing to ask for
             await RunCommittee(762, _ => _seats, Honest, due: due, seconds: _ => 80);
             Assert.True(await Asks());
@@ -374,7 +384,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(Finality.CommitteeStopsFinality(tip));
                 if (tip % 3 != 0) continue;                                                        // it asks at most every half minute
                 if (TermEnd.LastBlocksTook(tip) > TermEnd.SlowSeconds / 2) slow = tip;
-                Assert.Equal((tip, tip <= TermEnd.EndsAtFor(slow)), (tip, await Asks()));
+                Assert.Equal((tip, tip <= TermEnd.EndsAtFor(slow) || _seconds - last >= TermEndService.QuietPullSeconds), (tip, await Asks()));
             }
             Assert.InRange(slow, 765, 790);
         }

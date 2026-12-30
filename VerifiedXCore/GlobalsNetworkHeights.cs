@@ -202,6 +202,9 @@ namespace VerifiedXCore
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
             Globals.RecoverySameAccountHeight = Globals.IsTestNet ? Globals.RecoverySameAccountTestnetHeight : Globals.RecoverySameAccountHeight;
+            Globals.CallBackCostHeight = Globals.IsTestNet ? Globals.CallBackCostTestnetHeight : Globals.CallBackCostHeight;
+            Globals.DrawByKeyHeight = Globals.IsTestNet ? Globals.DrawByKeyTestnetHeight : Globals.DrawByKeyHeight;
+            Globals.SignedReserveWaitHeight = Globals.IsTestNet ? Globals.SignedReserveWaitTestnetHeight : Globals.SignedReserveWaitHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
             Globals.CheckpointFoldHeight = Globals.IsTestNet ? Globals.CheckpointFoldTestnetHeight : Globals.CheckpointFoldHeight;
             Globals.WithdrawalMatchBudgetHeight = Globals.IsTestNet ? Globals.WithdrawalMatchBudgetTestnetHeight : Globals.WithdrawalMatchBudgetHeight;
@@ -348,6 +351,9 @@ namespace VerifiedXCore
             // the elected branch must let go of the committee records of the branch it leaves: on any network.
             Globals.EarlyTermEndHeight = Math.Max(Globals.EarlyTermEndHeight, Math.Max(Globals.MembershipUncarriedReplaceHeight,
                 Math.Max(Globals.SeatRollCallHeight, Globals.DrawnCommitteeHeight)));
+            // A reserve's payments wait for checkpoints a third of the seats alone cannot sign, and only once the electors can end the term of a
+            // committee whose dates the validators do not sign: on any network.
+            Globals.SignedReserveWaitHeight = Math.Max(Globals.SignedReserveWaitHeight, Math.Max(Globals.EarlyTermEndHeight, Globals.FinalityLeastVotesHeight));
             // A key's holders count by the roll call only once it is taken, an S3C key is told apart from CeremonyLivenessHeight,
             // a seat's sign of life as a block found it is kept from SweepAndStepAgreeHeight, and who asked to leave is told from
             // MigrateFirstHeight (without it a leaving seat would count for its keys to its exit point). And only once the electors can end
@@ -646,6 +652,21 @@ namespace VerifiedXCore
         /// <summary>Marigold's provisional height for recovery to the same account. Check against the tip before rollout.</summary>
         public const long CustomTestNetRecoverySameAccountHeight = 259_300;
         /// <summary>
+        /// Marigold's height for what a CallBack() costs and leaves (Globals.CallBackCostHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetCallBackCostHeight = 259_300;
+        /// <summary>
+        /// Marigold's height for the draw of block makers by their keys (Globals.DrawByKeyHeight): unset. Every caster there needs the build before it, so
+        /// it is set, ahead of the tip, on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetDrawByKeyHeight = long.MaxValue;
+        /// <summary>
+        /// Marigold's height for reserve payments that wait between signed checkpoints (Globals.SignedReserveWaitHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetSignedReserveWaitHeight = 259_300;
+        /// <summary>
         /// Marigold's height for vault key rows keeping their vault's class (Globals.KeyClassRecordedHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -912,6 +933,9 @@ namespace VerifiedXCore
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoverySameAccountHeight = CustomTestNetRecoverySameAccountHeight;
+            Globals.CallBackCostHeight = CustomTestNetCallBackCostHeight;
+            Globals.DrawByKeyHeight = CustomTestNetDrawByKeyHeight;
+            Globals.SignedReserveWaitHeight = CustomTestNetSignedReserveWaitHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
             Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;
             Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;

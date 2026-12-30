@@ -26,7 +26,9 @@ namespace VerifiedXCore.Services
     /// standing still acknowledges it no more, and a committee that lost two thirds of the validators stands down; the chain stalls and
     /// the electors choose another (VreeElection). One that runs altered software goes on instead, and as its chain never
     /// stalls no election opens. Nor does one for a committee that makes each block just before an election would open: a term is counted
-    /// in blocks, so it would sit for weeks. So the electors end its term themselves, at a block that is still ahead: from there every
+    /// in blocks, so it would sit for weeks. Nor for one that keeps a reserve account's CallBack() or Recover() out of blocks until the
+    /// payment has settled, which is sooner than its term ends. Nor for one that dates its blocks hours back, though what waits for a time on the
+    /// chain goes by those dates. So the electors end its term themselves, at a block that is still ahead: from there every
     /// node takes only a block that carries an election, the chain stands still for whoever holds the order, and the
     /// ordinary emergency election follows.
     ///
@@ -71,6 +73,16 @@ namespace VerifiedXCore.Services
         /// chain is there, and a node it reached later has a few blocks to take back, not a day's.
         /// </summary>
         public static long EndsAtFor(long checkpoint) => checkpoint + Globals.FinalityVoteDelayBlocks + 2 * Globals.FinalityEpochBlocks;
+
+        /// <summary>
+        /// How many blocks before the next committee takes over a term may be ended early at the latest. A node the order reached too late follows the committee until it goes over
+        /// to the elected branch, and that it no longer does once the next committee began on its own. The blocks give it the time: those up to where an order is late, the
+        /// stall an election opens at, two more rungs of it and one turn of asking for it.
+        /// </summary>
+        internal const long BlocksBeforeTheNext = 50;
+
+        /// <summary>The last block a term may be ended before: <see cref="BlocksBeforeTheNext"/> before the committee drawn for its lapse takes over.</summary>
+        private static long LatestEnd(CasterMembershipRecord term) => term.LapseHeight + VreeElection.HandoverBlocks - BlocksBeforeTheNext;
 
         /// <summary>The text an elector signs.</summary>
         public static string Text(long checkpoint, string checkpointHash) =>
@@ -129,32 +141,64 @@ namespace VerifiedXCore.Services
         internal static long? LastBlocksTook(long tip) => VreeElection.WaitedFor(tip - SlowBlocks, tip, SlowestWaitSeconds);
 
         /// <summary>
+        /// How far back a committee may date its last <see cref="SlowBlocks"/> blocks, each of them. A block is dated no earlier than the one before it and
+        /// no later than the clock, so to let a payment wait for less than its time a committee has to let the chain's dates stand for as long, block
+        /// after block; one block dated right ends it. A block made ready before an outage and taken after it is dated back too, but it is one. No two blocks in
+        /// a row, on any network, were dated more than two minutes before a transaction in them was sent.
+        /// </summary>
+        internal const long DatedBackSeconds = 3_600;
+
+        /// <summary>
+        /// A validator signs no checkpoint dated longer than this before it came (FinalityVoteService). Long enough that a committee whose checkpoints are not signed for it is
+        /// always held to account: no block since the last checkpoint, at most twice <see cref="SlowBlocks"/> below, is dated later than this one, so either each was dated more than
+        /// <see cref="DatedBackSeconds"/> before it came, or half of them took more than <see cref="SlowSeconds"/>.
+        /// </summary>
+        internal const long UnsignedSeconds = DatedBackSeconds + 2 * SlowSeconds;
+
+        /// <summary>How far back each of the last <see cref="SlowBlocks"/> blocks was dated at the least as this node took it, or null when it did not note that of each of them.</summary>
+        internal static long? LastBlocksDatedBack(long tip) => VreeElection.DatedBackBy(tip - SlowBlocks + 1, tip);
+
+        /// <summary>
+        /// Whether this node may still be taking blocks that were made while it was cut off: in the hour before the tip came it waited for one of them for twice as long
+        /// as the committee's word can put an election off, or noted nothing for as long. No committee keeps the chain standing for that, except in the hour a term has for
+        /// maintenance; and one that dates its blocks an hour back has made blocks for longer than that hour. The blocks of a branch this
+        /// node left since count as taken.
+        /// </summary>
+        private static bool CatchesUp(long tip) => !VreeElection.FollowedFor(tip, DatedBackSeconds, 2 * SlowestWaitSeconds);
+
+        /// <summary>
         /// What this node holds against the committee in office, for which its term may be ended, or null: that it keeps finality standing
-        /// still (Finality.CommitteeStopsFinality), or that it is slow. That is judged by when this node took the blocks, never by the times in them,
-        /// which are the committee's word, and only over blocks the committee made after another of its own: the wait for its first
-        /// is that of the committee before and of the election. A node that takes blocks late says nothing: one that falls behind waits
-        /// longer for them than the chain did.
+        /// still (Finality.CommitteeStopsFinality), that it leaves a reserve's call out of blocks (<see cref="ReserveCallsLeftOut"/>), that it is slow, or
+        /// that it dates its blocks far back. Slow is judged by when this node took the
+        /// blocks, never by the times in them, which are the committee's word; dated back by the one against the other. Both only over blocks the committee
+        /// made after another of its own: the wait for its first is that of the committee before and of the election. A node most of whose peers are further says
+        /// nothing: one that falls behind waits longer for the blocks than the chain did, and takes them long after they were made. Of the dates neither does one
+        /// that did not follow the chain through the last hour (<see cref="CatchesUp"/>), as its peers may have been cut off with it.
         /// </summary>
         /// <param name="term">The term the committee serves; read from the chain when not given.</param>
         internal static string? ProofAgainst(long tip, CasterMembershipRecord? term = null)
         {
             if (Finality.CommitteeStopsFinality(tip) is { } stops) return stops;
-            if ((term ?? TermAt(tip + 1)) is not { } serving || tip - SlowBlocks < serving.EffectiveFromHeight) return null;
-            if (LastBlocksTook(tip) is not long took || took <= SlowSeconds || P2P.P2PClient.MayBeBehind(tip, SlowBlocks)) return null;
-            return $"its last {SlowBlocks} blocks took {took}s to come";
+            if ((term ?? TermAt(tip + 1)) is not { } serving) return null;
+            if (ReserveCallsLeftOut.Proof(serving.EffectiveFromHeight) is { } leavesOut) return leavesOut;
+            if (tip - SlowBlocks < serving.EffectiveFromHeight) return null;
+            var held = LastBlocksTook(tip) is long took && took > SlowSeconds ? $"its last {SlowBlocks} blocks took {took}s to come"
+                : LastBlocksDatedBack(tip) is long back && back > DatedBackSeconds && !CatchesUp(tip) ? $"its last {SlowBlocks} blocks were each dated {back}s or more before they came" : null;
+            return held == null || P2P.P2PClient.MayBeBehind(tip, SlowBlocks) ? null : held;
         }
 
         /// <summary>
         /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
         /// a proof against the committee in office (<see cref="ProofAgainst"/>), while the
-        /// end is far enough ahead for the order to spread and before the term's own rotation opens. A signature given twice
+        /// end is far enough ahead for the order to spread and far enough before the next committee takes over (<see cref="BlocksBeforeTheNext"/>). That one may be ratified
+        /// by then: where the chain stops before the lapse the electors elect all the same (VreeElection.ViewAt). A signature given twice
         /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
         /// </summary>
         internal static string? SignRefusal(long checkpoint, string self, out Electors? electors)
         {
             electors = null;
             var tip = Globals.LastBlock;
-            if (tip == null || !Globals.IsChainSynced || Globals.IsResyncing || Globals.IsBootstrapMode) return "this node does not follow the chain";
+            if (tip == null || !Globals.IsChainSynced || Globals.IsResyncing || (Globals.IsBootstrapMode && ChainStands)) return "this node does not follow the chain";
             var endsAt = EndsAtFor(checkpoint);
             if (!Active(endsAt)) return "a term is not ended early at this height";
             if (checkpoint <= 0 || checkpoint % Globals.FinalityEpochBlocks != 0) return "no checkpoint";
@@ -162,13 +206,19 @@ namespace VerifiedXCore.Services
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted) return $"this node was outvoted on the slashing digest: {outvoted}";
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
-            if (endsAt > VreeElection.RotationOpensAt(term!)) return "the term's own rotation opens before";
+            if (endsAt > LatestEnd(term!)) return "the next committee takes over soon";
             if (ProofAgainst(tip.Height, term) == null) return "no proof against the committee";
             if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
             electors = ElectorsAt(checkpoint, hash);
             if (electors == null || electors.Epoch.Dark) return "too few electors";
             return electors.Counted.Contains(self) ? null : "this validator is no elector";
         }
+
+        /// <summary>
+        /// Whether no block came for as long as a seed node takes for a chain that stopped. It reads that from the tip's date alone
+        /// (Globals.IsChainStalledForBootstrap), which says so of a chain that goes on with its dates far back.
+        /// </summary>
+        private static bool ChainStands => VreeElection.StallSeconds() > Globals.BootstrapChainStallThresholdSeconds;
 
         // ── Judging ─────────────────────────────────────────────────────────────────────────────
 
@@ -185,7 +235,7 @@ namespace VerifiedXCore.Services
             if (Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough) < order.Checkpoint) return "its checkpoint is above this node's tip";
             if (!OnThisChain(order)) return "its checkpoint is another chain's";
             if (Finality.FinalThrough() is not long final || final >= order.EndsAt) return "a block at or above its end is final";
-            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > VreeElection.RotationOpensAt(term)) return "the term's own rotation opens before its end";
+            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > LatestEnd(term)) return "the next committee takes over soon after its end";
 
             if (order.Signatures.Count < VreeElection.MinElectors) return "too few signatures";
             if (ValidatorSeats.SetInForceAt(order.Checkpoint) is not { } seats || order.Signatures.Count > seats.Members.Count) return "more signatures than seats";

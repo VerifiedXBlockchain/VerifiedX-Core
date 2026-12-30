@@ -12,16 +12,15 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A write the store made and then threw for (LiteDB's checkpoint of its log after the commit) is swallowed by the Safe
-    /// writers: the row is stored, but the object kept for a rollback by id has none, so that rollback leaves the row behind,
-    /// and a state built again then holds a row the stored commitment never had. A node counts such a write as an incomplete
-    /// apply; the random histories end as no result on one (see CheckpointAccumulatorTests.History), never as a difference.
+    /// The checkpoint of a store's log after a commit can fail (a full or failing disk) with the commit already in the log. The
+    /// write then returns as stored (StoreRoom): it is not counted as a lost write of the block, the object kept for a rollback by
+    /// id has its id, and that rollback takes the row back, so a state built again holds what the stored commitment holds.
     /// </summary>
     [Collection("DbContextSequential")]
     public class CheckpointHistoryStoreFaultTests
     {
         [Fact]
-        public void AnInsertThatWasStoredThenThrew_IsLeftBehindByTheTestsRollback_AndOnlyTheWholeBuildMoves()
+        public void AnInsertWhoseCheckpointFailsAfterItsCommit_IsNotCountedLost_AndARollbackByItsIdTakesItBack()
         {
             using var fixture = new CheckpointAccumulatorTests();
             var original = DbContext.DB_AccountStateTrei;
@@ -55,19 +54,16 @@ namespace VerifiedXCore.Tests
                 Assert.True(data.Failed);
                 lost = scope.Count;
             }
-            Assert.Equal(1, lost);                                               // a node counts it: the block's apply is incomplete (UpdateTreis)
-            Assert.Equal(0, added.Id);                                           // what the test's history logs for its rollback
+            Assert.Equal(0, lost);                                               // the commit is in the log: the block's apply is whole
+            Assert.NotEqual(0, added.Id);                                        // what the test's history logs for its rollback
             Assert.NotNull(trei.FindOne(x => x.Key == "xNew"));                  // and the row is there
 
-            // The test's rollback of block c + 1 looks the row up by that id, finds none, and goes on (History.PutBack).
-            Assert.Null(trei.FindById(added.Id));
-            // Block c + 1 starts again: the commitment is the one stored, and the test compares it with the state as it is now.
+            // The test's rollback of block c + 1 looks the row up by that id and takes it back (History.PutBack).
+            Assert.True(trei.Delete(added.Id));
+            // Block c + 1 starts again: the commitment is the one stored, and the state as it is now gives it again.
             Start(c + 1);
             Assert.Equal(stored.Commitment, CheckpointCommitment.At(c)!.Commitment);
-            Assert.NotEqual(CheckpointCommitment.Compute(c, stored.Previous).Commitment, stored.Commitment);   // the "value difference"
-
-            trei.Delete(trei.FindOne(x => x.Key == "xNew").Id);                  // the rollback the test meant
-            Assert.Equal(CheckpointCommitment.Compute(c, stored.Previous).Commitment, stored.Commitment);      // the kept value was right
+            Assert.Equal(CheckpointCommitment.Compute(c, stored.Previous).Commitment, stored.Commitment);
         }
 
         private sealed class CheckpointData : MemoryStream

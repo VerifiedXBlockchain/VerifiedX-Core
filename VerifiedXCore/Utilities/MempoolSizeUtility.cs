@@ -16,8 +16,8 @@ namespace VerifiedXCore.Utilities
         /// The transactions whose timing matters to the chain and its funds, in the order the lane takes them: the Bitcoin
         /// report or rewind (the chain's view of Bitcoin waits for it), vault re-keys (a vault whose holders fall below its
         /// threshold first is lost), finality votes, validator heartbeats and registrations (a validator leaves the active set without
-        /// one), reserve Recover() (refused ten minutes after it is signed) and the casters' bridge transactions (an exit
-        /// waits on them, and the votes most carry age out within the hour); last a stalled Bitcoin report, which a block
+        /// one), a reserve's Recover() (refused ten minutes after it is signed) and its CallBack() (refused once the payment has settled), and the
+        /// casters' bridge transactions (an exit waits on them, and the votes most carry age out within the hour); last a stalled Bitcoin report, which a block
         /// takes only when no report or rewind waits (one report a block: a stalled one taken first, backdated by its sender,
         /// held the report back). Null for every other transaction.
         /// </summary>
@@ -29,7 +29,7 @@ namespace VerifiedXCore.Utilities
             // waits once and is carried once, so they are a third of a block at most every checkpoint.
             TransactionType.VBTC_V2_VAULT_REKEY or TransactionType.VBTC_V2_PAYMENT_BOOKED or TransactionType.FINALITY_VOTES => 1,
             TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT or TransactionType.VBTC_V2_VALIDATOR_REGISTER => 2,
-            TransactionType.RESERVE when IsRecover(tx) => 3,
+            TransactionType.RESERVE when IsRecover(tx) || IsCallBack(tx) => 3,
             // The casters' bridge transactions: fee-free, sent only by the committee's submitter and bounded by the burns on
             // Base, and the votes most carry age out within the hour (a user's bridge lock pays its own fee and is not among them).
             _ when IsCasterBridgeTransaction(tx) => 3,
@@ -133,6 +133,19 @@ namespace VerifiedXCore.Utilities
             return (Data.CandidateFacts.Known(tx) is { } facts ? facts.ReserveCall : ReserveCallOf(tx)) == "Recover()";
         }
 
+        /// <summary>
+        /// The most characters of Data a mempool and a proposal take for a CallBack() (SameBlockDebitGuard.ReserveCallRefusal): its function and
+        /// the payment's hash are 99 in every one on the main network. Long ones would use up the room recoveries share with it.
+        /// </summary>
+        internal const int MostCallBackChars = 512;
+
+        /// <summary>Whether a RESERVE row is a CallBack() that has priority, read as <see cref="IsRecover"/> reads one.</summary>
+        internal static bool IsCallBack(Transaction tx)
+        {
+            return Data.CandidateFacts.Known(tx) is { } facts ? facts.ReserveCall == "CallBack()" && facts.DataChars <= MostCallBackChars
+                : ReserveCallOf(tx) == "CallBack()" && tx.Data.Length <= MostCallBackChars;
+        }
+
 
         /// <summary>
         /// The most candidates a producer checks in full for one block, all lanes together (<see cref="LaneBudget"/>): what one
@@ -203,7 +216,7 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public enum Lane
         {
-            /// <summary>What has priority (<see cref="PriorityLaneRank"/>), a reserve's Recover() among it: one place per sender.</summary>
+            /// <summary>What has priority (<see cref="PriorityLaneRank"/>), a reserve's Recover() and CallBack()s among it: one place per sender, and one for each CallBack().</summary>
             Priority = 0,
             /// <summary>
             /// Ordinary payments (TransactionType.TX) that may read no contract code: they call no contract and claim no name, though
@@ -250,7 +263,7 @@ namespace VerifiedXCore.Utilities
             or TransactionType.VBTC_V2_BTC_REORG or TransactionType.VBTC_V2_BTC_STALLED_REPORT or TransactionType.VBTC_V2_VAULT_REKEY;
 
         /// <summary>
-        /// Count all priority work other than the recoveries themselves, including the first turn
+        /// Count all priority work other than reserves' recoveries and call-backs themselves, including the first turn
         /// of each bridge kind, the evidence at the front and reports taken before the byte split.
         /// </summary>
         public static bool AheadOfRecovers(Transaction tx) => tx.TransactionType != TransactionType.RESERVE && PriorityKind(tx);
@@ -280,7 +293,7 @@ namespace VerifiedXCore.Utilities
                 || tx.TransactionType.ToString().StartsWith("VBTC_V2_", StringComparison.Ordinal)))
                 foreach (var uid in ContractUidsIn(tx.Data))
                     if (!keys.Contains(uid, StringComparer.OrdinalIgnoreCase)) keys.Add(uid); // LiteDB lookups ignore case
-            // One that names no contract takes its turns with its sender's (a reserve's CallBack(), a name's owner's registrations).
+            // One that names no contract takes its turns with its sender's (a reserve's further CallBack()s, a name's owner's registrations).
             if (keys.Count == 0) keys.Add($"{tx.TransactionType} {Privacy.PrivateTransactionTypes.CutSender(tx) ?? "#" + tx.Hash}");
             return keys;
         }
@@ -586,8 +599,11 @@ namespace VerifiedXCore.Utilities
             private readonly Dictionary<Transaction, long> _sizes = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _readers = new(ReferenceEqualityComparer.Instance);
             private readonly HashSet<Transaction> _offered = new(ReferenceEqualityComparer.Instance);
-            /// <summary>The other transactions of reserves with a Recover() waiting, not offered while that Recover() may be taken (<see cref="Release"/>).</summary>
-            private readonly Dictionary<string, List<Transaction>> _besideRecover = new(StringComparer.Ordinal);
+            /// <summary>
+            /// What waits of a reserve with a Recover() or CallBack(), in the order a block takes it: its Recover()s, its CallBack()s, the rest. The later ones are
+            /// not offered while one before them may be taken (<see cref="Failed"/>): whoever has the reserve's key can send others to keep these out.
+            /// </summary>
+            private readonly Dictionary<string, List<HashSet<Transaction>>> _ofReserves = new(StringComparer.Ordinal);
             private readonly HashSet<Transaction> _withheld = new(ReferenceEqualityComparer.Instance);
             /// <summary>The contracts the pool's contract calls name (<see cref="GroupsOf"/>).</summary>
             private readonly HashSet<string> _namedByCalls = new(StringComparer.OrdinalIgnoreCase);
@@ -614,11 +630,12 @@ namespace VerifiedXCore.Utilities
                 foreach (var tx in TakeEvidence(eligible, PartOf(PriorityLaneBytes, Lane.Priority), out _))
                     (Data.CandidateFacts.Of(tx).ProposalReadsCode ? rest : priority).Add(tx);
                 var quick = rest.Where(tx => PriorityKind(tx) && !Data.CandidateFacts.Of(tx).ProposalReadsCode).ToList();
-                var recovering = new HashSet<string>(rest.Where(x => x.TransactionType == TransactionType.RESERVE && IsRecover(x)).Select(x => x.FromAddress ?? ""), StringComparer.Ordinal);
-                foreach (var tx in rest.Where(x => x.FromAddress != null && recovering.Contains(x.FromAddress) && !(x.TransactionType == TransactionType.RESERVE && IsRecover(x))))
+                static int StepOf(Transaction x) => x.TransactionType != TransactionType.RESERVE ? 2 : IsRecover(x) ? 0 : IsCallBack(x) ? 1 : 2;
+                var calling = rest.Where(x => x.FromAddress != null && StepOf(x) < 2).Select(x => x.FromAddress!).ToHashSet(StringComparer.Ordinal);
+                foreach (var own in rest.Where(x => x.FromAddress != null && calling.Contains(x.FromAddress)).GroupBy(x => x.FromAddress!, StringComparer.Ordinal))
                 {
-                    _withheld.Add(tx);
-                    (_besideRecover.TryGetValue(tx.FromAddress!, out var rows) ? rows : _besideRecover[tx.FromAddress!] = new List<Transaction>()).Add(tx);
+                    _ofReserves[own.Key] = own.GroupBy(StepOf).OrderBy(step => step.Key).Select(step => new HashSet<Transaction>(step, ReferenceEqualityComparer.Instance)).ToList();
+                    foreach (var tx in _ofReserves[own.Key].Skip(1).SelectMany(step => step)) _withheld.Add(tx);
                 }
                 // Stalled reports among themselves: most signers with no credit yet first, then by report hash, never by the
                 // timestamp their sender chose.
@@ -634,7 +651,7 @@ namespace VerifiedXCore.Utilities
                 // place per sender (the Bitcoin attestation's sender-less transactions are bounded by their one-per-block rules
                 // and validator signatures). After reports, votes and bookings, validators keep their
                 // usual places unless a burn or caster transaction is waiting. Then these three kinds
-                // share turns with exit controls and recoveries. Only recoveries can use their reserve.
+                // share turns with exit controls, recoveries and call-backs. Only the last two can use their reserve, in turn.
                 // Within a kind, a vault's or reserve's rows take their places
                 // alternately by when this node first saw the vault's or reserve's first row, oldest first, and by the lowest
                 // SHA-256 of the previous block's hash and the vault or reserve: what is added once that hash is known cannot move
@@ -642,7 +659,8 @@ namespace VerifiedXCore.Utilities
                 static bool RecoverRow(Transaction x) => x.TransactionType == TransactionType.RESERVE && IsRecover(x);
                 var thirdRank = laneOrder.Where(x => PriorityLaneRank(x) == 3).ToList();
                 var recovers = InPlaces(thirdRank.Where(RecoverRow), x => x.FromAddress ?? "", seed);
-                var exits = InPlaces(thirdRank.Where(x => !RecoverRow(x)), x => Data.CandidateFacts.Of(x).Groups[0], seed);
+                var callBacks = InPlaces(thirdRank.Where(x => x.TransactionType == TransactionType.RESERVE && !RecoverRow(x)), x => x.FromAddress ?? "", seed);
+                var exits = InPlaces(thirdRank.Where(x => x.TransactionType != TransactionType.RESERVE), x => Data.CandidateFacts.Of(x).Groups[0], seed);
                 var controls = InPlaces(quick.Where(x => x.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL),
                     x => Data.CandidateFacts.Of(x).Groups[0], seed);
                 var burns = quick.Where(x => !InPriorityLane(x) && x.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
@@ -654,7 +672,7 @@ namespace VerifiedXCore.Utilities
                     byKind.AddRange(validators);
                     validators.Clear();
                 }
-                var kinds = new[] { burns, exits, validators, controls, recovers };
+                var kinds = new[] { burns, exits, validators, controls, recovers, callBacks };
                 var priorityTurns = kinds.Max(kind => kind.Count);
                 for (var i = 0; i < priorityTurns; i++)
                     foreach (var kind in kinds)
@@ -662,7 +680,9 @@ namespace VerifiedXCore.Utilities
                 laneOrder = laneOrder.Where(x => PriorityLaneRank(x) < 2).Concat(byKind).Concat(laneOrder.Where(x => PriorityLaneRank(x) > 3)).ToList();
                 var placed = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tx in laneOrder)
-                    if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType) || placed.Add(tx.FromAddress ?? ""))
+                    // Every CallBack() has a place, each reserve's first before another's second: those of one reserve save a payment each.
+                    if (VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)
+                        || (tx.TransactionType == TransactionType.RESERVE && !RecoverRow(tx)) || placed.Add(tx.FromAddress ?? ""))
                         priority.Add(tx);
                 var inPriority = new HashSet<Transaction>(priority, ReferenceEqualityComparer.Instance);
                 // A sender at a time: each sender's first, then each one's second, and so on, and within a turn by rating and
@@ -776,7 +796,7 @@ namespace VerifiedXCore.Utilities
                 : tx.TransactionType == TransactionType.TX ? Lane.Payments
                 : PriorityKind(tx) ? Lane.Priority : Lane.Rest;
 
-            /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover().</summary>
+            /// <summary>Whether a candidate may still be offered: not offered yet, and not withheld beside its reserve's Recover() or CallBack().</summary>
             public bool IsOpen(Transaction tx) => !_offered.Contains(tx) && !_withheld.Contains(tx);
 
             public void Offered(Transaction tx) => _offered.Add(tx);
@@ -785,13 +805,18 @@ namespace VerifiedXCore.Utilities
             public void OfferAgain(Transaction tx) => _offered.Remove(tx);
 
             /// <summary>
-            /// The reserve's Recover() will not be taken (it failed, or can no longer be valid): its other transactions, withheld
-            /// beside it, are candidates as any others.
+            /// A candidate will not be taken (it failed, or can no longer be valid). When it was the last of its reserve's Recover()s, or of its CallBack()s, what
+            /// was withheld beside it is a candidate as any other (<see cref="_ofReserves"/>): true then.
             /// </summary>
-            public void Release(string reserve)
+            public bool Failed(Transaction tx)
             {
-                if (_besideRecover.Remove(reserve, out var rows))
-                    foreach (var tx in rows) _withheld.Remove(tx);
+                if (tx.FromAddress == null || !_ofReserves.TryGetValue(tx.FromAddress, out var steps) || !steps[0].Remove(tx) || steps[0].Count > 0) return false;
+                steps.RemoveAt(0);
+                if (steps.Count > 0)
+                    foreach (var next in steps[0]) _withheld.Remove(next);
+                else
+                    _ofReserves.Remove(tx.FromAddress);
+                return steps.Count > 0;
             }
 
             /// <summary>A transaction's size as the cut measures it, measured once.</summary>

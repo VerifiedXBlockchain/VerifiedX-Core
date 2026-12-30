@@ -348,7 +348,11 @@ namespace VerifiedXCore.Data
             rsrvTransactions.EnsureIndexSafe(x => x.FromAddress);
             // The snapshot reads the rows changed since a slot's height.
             rsrvTransactions.EnsureIndexSafe(x => x.LastModifiedHeight);
-            try { rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); } // round 34
+            try
+            {
+                rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); // round 34
+                rsrvTransactions.EnsureIndex(ReserveTransactions.HandoverIndexName, ReserveTransactions.HandoverIndexExpression);
+            }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every
             // request row ever stored, on every node, and the table only grows (fifth review, round 33). Readers keep the
@@ -852,6 +856,44 @@ namespace VerifiedXCore.Data
             DB_Privacy.Dispose();
             DB_BtcAttest.Dispose();
             DB_Snapshot.Dispose();
+        }
+
+        /// <summary>
+        /// How long the checkpoint before a block waits for readers, over all stores together; the block lock is held meanwhile. Past
+        /// it each store is tried once more, and a log left is moved after a later commit or by the request hold (StoreRoom.MoveLogIfFarPast).
+        /// </summary>
+        internal static TimeSpan CheckPointBeforeBlockWait = TimeSpan.FromMilliseconds(300);
+
+        /// <summary>
+        /// The checkpoint before every 150th block: each store's log is moved once no reader holds the store. It never waits for the
+        /// store's exclusive lock, which would hold the store's new reads behind it, it waits for readers no longer than
+        /// <see cref="CheckPointBeforeBlockWait"/> in all, and it stops once the node is on its way out.
+        /// </summary>
+        internal static async Task CheckPointBeforeBlockAsync()
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var (_, db) in Stores())
+            {
+                while (!Services.NodeShutdown.Stopping)
+                {
+                    // A snapshot's held read is not waited for: the store's commits are put on disk in its log, and its log is moved if it
+                    // can be now. Never the store's own checkpoint, which waits for every reader once the held read has ended.
+                    if (StoreRoom.EngineAtExit(db) is StoreRoom { HasHeldRead: true } room)
+                    {
+                        try
+                        {
+                            db.WaitForLog();
+                            StoreRoom.MoveLogIfIdle(room);
+                        }
+                        catch (Exception) { } // as the checkpoint before: the next one, or the next start, moves it
+                        break;
+                    }
+                    try { if (StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(db))) break; }
+                    catch (Exception) { break; } // as the checkpoint before: the next one, or the next start, moves it
+                    if (clock.Elapsed >= CheckPointBeforeBlockWait) break;
+                    await Task.Delay(10);
+                }
+            }
         }
 
         public static async Task CheckPoint()

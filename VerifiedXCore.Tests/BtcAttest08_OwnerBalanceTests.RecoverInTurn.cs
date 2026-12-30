@@ -76,9 +76,13 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        [Fact]
-        public async Task ARecoveryThatComesToAYoungVaultLater_HandsItOverOnceBuried_AlsoOnAReplay()
+        /// <summary>With payments that wait between two signed checkpoints, of which there are none here: the vault does not wait for them, a payment past its time does.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecoveryThatComesToAYoungVaultLater_HandsItOverOnceBuried_AlsoOnAReplay(bool signedWaits)
         {
+            var priorWaits = Globals.SignedReserveWaitHeight;
             var prior = (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultAccountingV3Height, Globals.BlockWriteLimitHeight, Globals.CsReportV3RulesHeight, Globals.RecoveryOverflowStaysHeight, Globals.ReserveRecoverReadsEveryRowHeight, Globals.ValidatorBondHeight);
             (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultAccountingV3Height) = (1, 1, 1);
             try
@@ -99,6 +103,10 @@ namespace VerifiedXCore.Tests
                 StateWriteContext.Clear();
                 Globals.CsReportV3RulesHeight = Globals.RecoveryOverflowStaysHeight = Globals.ReserveRecoverReadsEveryRowHeight = Globals.BlockWriteLimitHeight = Tip + 1;
                 Globals.ValidatorBondHeight = long.MaxValue;
+                Globals.SignedReserveWaitHeight = signedWaits ? Tip + 1 : long.MaxValue;
+                var payment = new string('d', 64);
+                ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(new ReserveTransactions { Id = Guid.NewGuid(), Hash = payment, FromAddress = "xRBXanother", ToAddress = "RPayee", Amount = 1M, Height = Tip,
+                    ConfirmTimestamp = Globals.LastBlock.Timestamp - 3_600, TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending });
                 foreach (var block in AppliedBlocks) BlockchainData.GetBlocks().InsertSafe(block);
                 StateTreiStatusService.SetSynced(Tip);
                 var slot = Tip;
@@ -134,6 +142,7 @@ namespace VerifiedXCore.Tests
                 {
                     Assert.Equal((recovery, null, false), (Vault().OwnerAddress, Vault().NextOwner, Vault().IsLocked));
                     Assert.Equal(ReserveTransactionStatus.Confirmed, Assert.Single(Handing()).ReserveTransactionStatus);
+                    Assert.Equal(signedWaits ? ReserveTransactionStatus.Pending : ReserveTransactionStatus.Confirmed, ReserveTransactions.GetTransactions(payment)!.ReserveTransactionStatus);
                     Assert.Equal(400, SmartContractStateTrei.GetSCST()!.FindAll().Count(c => c.OwnerAddress == recovery && c.ContractData == "x"));
                 }
                 HandedOver();
@@ -147,6 +156,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight, Globals.VaultAccountingV3Height, Globals.BlockWriteLimitHeight, Globals.CsReportV3RulesHeight, Globals.RecoveryOverflowStaysHeight, Globals.ReserveRecoverReadsEveryRowHeight, Globals.ValidatorBondHeight) = prior;
+                Globals.SignedReserveWaitHeight = priorWaits;
                 SnapshotRestoreUtility.ClearStateDestroyed();
             }
         }
