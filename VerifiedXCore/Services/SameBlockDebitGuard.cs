@@ -1117,6 +1117,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static List<TransactionData.WaitingRow> StillCovered(IReadOnlyCollection<TransactionData.WaitingRow> waiting, LiteDB.ILiteCollection<Transaction> pool, State? held = null)
         {
+            using var figures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: true);
             var state = held ?? State.ForPolicy();
             bool Covered(TransactionData.WaitingRow row)
             {

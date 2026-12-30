@@ -1,6 +1,7 @@
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -59,6 +60,32 @@ namespace VerifiedXCore.Tests
             reads.Reset();
             Assert.Equal(after, Compare());
             Assert.Equal(0, reads.Documents(BtcAttestStore.Coins));
+        }
+
+        [Fact]
+        public async Task CountingWaitingSendsForAPlainPayment_SharesTheAdmissionRead()
+        {
+            await Start();
+            var vault = await CreateVault(H1 + 1, keyHolders: Signers);
+            await Deposit(vault.Script, 150_000);
+            for (int i = 0; i < 4; i++) await Deposit(vault.Script, 20_000);
+            var pool = TransactionData.GetPool();
+            var send = Transfer(vault.Uid, 0.0001m);
+            pool.Insert(send);
+            var waiting = TransactionData.WaitingRows(pool, x => x.Hash == send.Hash);
+            Assert.Single(waiting);
+            using var reads = CountedAttestStore.Install();
+            VaultFigureReads.OffForTests = true;
+            try { Assert.Equal(waiting, SameBlockDebitGuard.StillCovered(waiting, pool)); }
+            finally { VaultFigureReads.OffForTests = false; }
+            reads.Reset();
+            Assert.Equal(waiting, SameBlockDebitGuard.StillCovered(waiting, pool));
+            Assert.InRange(reads.Documents(BtcAttestStore.Coins), 4, 5);
+            BtcAttestStore.NoteAccountingWrite();
+            reads.Reset();
+            Assert.Equal(waiting, SameBlockDebitGuard.StillCovered(waiting, pool));
+            Assert.Equal(0, reads.Documents(BtcAttestStore.Coins));
+            Assert.False(VaultFigureReads.InAdmission);
         }
     }
 }
