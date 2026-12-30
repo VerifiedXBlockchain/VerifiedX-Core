@@ -27,7 +27,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static string VaultKey(LiteDatabase db, string uid)
         {
             var collation = db.Collation;
-            var key = collation.Culture.CompareInfo.GetSortKey(uid, collation.SortOptions).KeyData;
+            // Ordinal compares UTF-16 code units directly. GetSortKey rejects that option.
+            ReadOnlySpan<byte> key = collation.SortOptions == System.Globalization.CompareOptions.Ordinal
+                ? System.Runtime.InteropServices.MemoryMarshal.AsBytes(uid.AsSpan())
+                : collation.Culture.CompareInfo.GetSortKey(uid, collation.SortOptions).KeyData;
             return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key));
         }
 
