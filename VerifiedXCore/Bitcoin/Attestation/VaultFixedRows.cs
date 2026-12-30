@@ -95,6 +95,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal void Set(string reference, FixedWithdrawal? now)
         {
             _payments = null;
+            _paymentsTried = false;
             var at = PlaceOf(reference);
             if (at >= 0) Remove(at);
             if (now != null) Insert(at >= 0 ? at : ~at, Pack(now));

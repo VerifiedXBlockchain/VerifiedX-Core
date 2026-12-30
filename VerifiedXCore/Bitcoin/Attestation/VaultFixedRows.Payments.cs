@@ -61,10 +61,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         private PaymentSums? _payments;
+        private bool _paymentsTried;
 
         internal PaymentSums? PaymentsByKey()
         {
-            lock (_shared) return _payments ??= SumPayments();
+            lock (_shared)
+            {
+                if (!_paymentsTried) _payments = SumPayments();
+                _paymentsTried = true;
+                return _payments;
+            }
         }
 
         internal IEnumerable<FixedWithdrawal> Others(PaymentSums sums) => sums.Other.Select(i => _rows[i].Open());
@@ -72,7 +78,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private PaymentSums? SumPayments()
         {
             var sums = new PaymentSums();
-            var known = new Dictionary<string, (string Script, long Sats)>(StringComparer.Ordinal);
+            var known = new Dictionary<string, (string Script, long Sats, int Row)>(StringComparer.Ordinal);
+            var shared = new Dictionary<int, List<int>>();
+            void Link(int a, int b)
+            {
+                if (!shared.TryGetValue(a, out var list)) shared[a] = list = new();
+                list.Add(b);
+            }
             var exits = new HashSet<string>(StringComparer.Ordinal);
             var inputs = new HashSet<string>(StringComparer.Ordinal);
             var other = new HashSet<string>(StringComparer.Ordinal);
@@ -91,17 +103,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 // As in CoinsOfFixed the last note of each live coin wins. Only the newest inputs are booked.
                 for (var j = 0; j < row.Coins.Count; j++)
-                    known[row.Coins[j]] = (note.CoinsKeyScriptHex, note.CoinSats[j]);
+                {
+                    var input = row.Coins[j];
+                    if (known.TryGetValue(input, out var previous) && previous.Row != i)
+                    {
+                        Link(previous.Row, i);
+                        Link(i, previous.Row);
+                    }
+                    known[input] = (note.CoinsKeyScriptHex, note.CoinSats[j], i);
+                }
                 inputs.UnionWith(row.NewestCoins);
                 if (row.IsBridgeExit) exits.UnionWith(row.NewestCoins);
             }
-            // A note shared with a row still to be read has to be considered with it.
-            if (other.Overlaps(known.Keys)) return null;
+            // A takeover can share a coin with an earlier payment, which can itself share another.
+            // Read just those rows together in their original order, so the last note still wins.
+            var separate = new HashSet<int>();
+            var pending = new Queue<int>();
+            foreach (var input in other)
+                if (known.TryGetValue(input, out var note) && separate.Add(note.Row)) pending.Enqueue(note.Row);
+            while (pending.TryDequeue(out var row))
+                if (shared.TryGetValue(row, out var neighbours))
+                    foreach (var next in neighbours)
+                        if (separate.Add(next)) pending.Enqueue(next);
+            if (separate.Count > 0)
+            {
+                sums.Other.AddRange(separate);
+                sums.Other.Sort();
+            }
             inputs.ExceptWith(SweptAmong(inputs));
             foreach (var input in inputs)
             {
                 if (string.IsNullOrEmpty(input)) continue;
                 if (!known.TryGetValue(input, out var coin)) return null;
+                if (separate.Contains(coin.Row)) continue;
                 if (!sums.Keys.TryGetValue(coin.Script, out var key)) sums.Keys[coin.Script] = key = new ByKey();
                 key.Add(exits.Contains(input), coin.Sats);
             }

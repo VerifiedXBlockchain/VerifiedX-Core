@@ -63,6 +63,56 @@ namespace VerifiedXCore.Tests
             Check(2);
         }
 
+        [Fact]
+        public async Task ANewPaymentSharingAnInputOnlyOpensThePaymentsTiedToIt()
+        {
+            using var heights = new FixedRowHeights();
+            await Start();
+            var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+            FixedOnOneCoinEach(uid, 117, false, "paid");
+            VaultWithdrawalRow Paid(int i) => BtcAttestStore.Withdrawal($"paid{i}|{uid}")!;
+            // The new payment shares the first coin. Another payment holds that coin and a second one.
+            var both = Paid(0);
+            (both.Ref, both.RequestHash) = ($"both|{uid}", "both");
+            both.Pins[0].Inputs.Add(Paid(1).Pins[0].Inputs[0]);
+            both.CoinSats!.Add(6_400);
+            both.CoinHeights!.Add(3_000);
+            BtcAttestStore.SaveWithdrawal(both);
+            var late = Paid(0);
+            (late.Ref, late.RequestHash) = ($"late|{uid}", "late");
+            (late.CoinSats, late.CoinHeights, late.CoinsKeyScriptHex) = (null, null, null);
+            BtcAttestStore.SaveWithdrawal(late);
+            ReplaceTheKey(uid);
+            long Fees(bool summed) => BtcWithdrawals.ReadSweepFeesAhead(uid, null, Tip + 1, useTotals: summed);
+            var expected = Fees(false);
+            Assert.True(expected > 0);
+            Assert.Equal(expected, Fees(true));
+            var opened = 0;
+            VaultFixedRows.OpenedForTests = () => opened++;
+            try { Assert.Equal(expected, Fees(true)); }
+            finally { VaultFixedRows.OpenedForTests = null; }
+            Assert.Equal(4, opened);
+        }
+
+        [Fact]
+        public async Task AWriteBesideARollbackCanStillBeKept()
+        {
+            using var heights = new FixedRowHeights();
+            await Start();
+            var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+            FixedOnOneCoinEach(uid, 2, false, "paid");
+            var before = KeptFixedRows.Of(uid);
+            var row = BtcAttestStore.Withdrawal("paid0|" + uid)!;
+            row.Pins[0].FeeRate = 31;
+            FixedFigures.FailBetweenForTests = KeptFixedRows.RolledBack;
+            try { BtcAttestStore.SaveWithdrawal(row); }
+            finally { FixedFigures.FailBetweenForTests = null; }
+            var after = KeptFixedRows.Of(uid);
+            Assert.NotSame(before, after);
+            Assert.Equal(31, after.Find(row.Ref)!.Pays);
+            Assert.Same(after, KeptFixedRows.Of(uid));
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

@@ -51,6 +51,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _bytes;
         /// <summary>Moves on when everything is let go: a read that began before is not kept.</summary>
         private static long _forgotten;
+        // A rollback drops the entries but does not end another thread's write. Only Forget clears those.
+        private static long _writesReset;
 
         /// <summary>Tests only: every call reads the store.</summary>
         internal static bool OffForTests;
@@ -67,19 +69,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var store = db ?? BtcAttestStore.Db;
             if (OffForTests || !FixedFigures.AllWorkedOut || store == null || string.IsNullOrEmpty(scUID)) return FromStore(scUID, store);
             var key = KeyOf(store, scUID);
-            var mark = MarkOf(store, scUID);
-            long forgotten;
-            lock (Gate)
+            long mark, forgotten;
+            for (int attempt = 0; ; attempt++)
             {
-                forgotten = _forgotten;
-                if (_byVault.TryGetValue(key, out var kept) && kept.Mark == mark)
+                mark = MarkOf(store, scUID);
+                lock (Gate)
                 {
-                    (kept.HandedOut, kept.UsedAt) = (true, Now);
-                    if (!CheckForTests) return kept.Rows;
+                    forgotten = _forgotten;
+                    if (_byVault.TryGetValue(key, out var kept) && kept.Mark == mark)
+                    {
+                        (kept.HandedOut, kept.UsedAt) = (true, Now);
+                        if (CheckForTests) Check(kept.Rows, FromStore(scUID, store), scUID);
+                        return kept.Rows;
+                    }
+                    // A write may have finished between the two reads. Try its mark once more.
+                    if (attempt != 0 || (kept == null && !_changing.ContainsKey(key))) break;
                 }
-                else kept = null;
-                if (kept != null) Check(kept.Rows, FromStore(scUID, store), scUID);
-                if (kept != null) return kept.Rows;
             }
             var rows = FromStore(scUID, store);
             if (MarkOf(store, scUID) != mark) return rows; // written while they were read
@@ -106,11 +111,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 _changing[key] = _changing.GetValueOrDefault(key) + 1;
                 _byVault.TryGetValue(key, out var kept);
-                return new Change(key, kept, _forgotten);
+                return new Change(key, kept, _writesReset);
             }
         }
 
-        internal readonly record struct Change(string? Key, object? Kept, long Forgotten);
+        internal readonly record struct Change(string? Key, object? Kept, long WritesReset);
 
         // A partial write can leave the old mark on a new row. No entry is safe until the figures are rebuilt.
         internal static void Failed(Change change)
@@ -141,7 +146,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var isFixed = row.State == VaultWithdrawalState.Pinned;
             if (!isFixed && !wasFixed)
             {
-                lock (Gate) End(change.Key);
+                lock (Gate) if (change.WritesReset == _writesReset) End(change.Key);
                 return;
             }
             // What was kept is of the rows this thread sees when it is under the mark this thread sees.
@@ -152,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (isFixed && now == null) kept = null;
             lock (Gate)
             {
-                if (change.Forgotten != _forgotten) return;
+                if (change.WritesReset != _writesReset) return;
                 Remove(change.Key, out var previous); // account for its old size before changing it
                 if (!End(change.Key) || kept == null || previous != kept) return;
                 if (kept.HandedOut) (kept.Rows, kept.HandedOut) = (kept.Rows.Copy(), false);
@@ -180,6 +185,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 _forgotten++;
                 _byVault.Clear();
+                _writesReset++;
                 _changing.Clear();
                 _bytes = 0;
             }
