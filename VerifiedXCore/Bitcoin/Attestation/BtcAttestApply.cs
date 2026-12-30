@@ -47,7 +47,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
                 // And at RekeyDueTimeBackfillHeight itself, so a key already due has its time from that very block.
-                if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
+                // From KeyClassRecordedHeight a bounded part of the keys in each block of a count, the count begun in such a block.
+                if (vfxHeight >= Globals.KeyClassRecordedHeight)
+                    BtcVaultKeys.CountHealthSlice(vfxHeight, db, blockTimestamp);
+                else if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
                     BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it

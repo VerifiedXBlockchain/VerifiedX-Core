@@ -1898,8 +1898,12 @@ namespace VerifiedXCore
         /// keys' health count takes the class from there instead of reading each vault's contract (and, after a start, running its
         /// code). The class is the vault's as recorded: its code cannot change once made, and a read that fails on one node no longer
         /// changes what that node counts. A row recorded before
-        /// the height has none, and its vault is read as before. Every node of a network has it before the height: the rows it records
-        /// are committed with the class. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// the height has none, and its vault is read as before. And from it the count goes through at most
+        /// Bitcoin.Attestation.BtcVaultKeys.HealthRowsPerBlock key rows a block (BtcVaultKeys.CountHealthSlice): begun in a block that
+        /// counted every key before, it goes on in the blocks after until it has counted every row, its place kept in the state; a
+        /// key is written, due or stranded, in the block that counts it. Below it a block counted every key ever recorded. Every node
+        /// of a network has it before the height: the rows it records and the place are committed. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it.
         /// </summary>
         public static long KeyClassRecordedHeight = long.MaxValue;
         public const long KeyClassRecordedTestnetHeight = long.MaxValue;
