@@ -115,6 +115,61 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OneHundredExitsRecordedTogether_ReadTheSameVaultsKeptPaymentsOnce(bool extraRoom)
+        {
+            const int exits = 100, payments = 24;
+            var priorLimit = BtcWithdrawals.PinCoinReadBudgetForTests;
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight);
+            try
+            {
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = (1, 1, 1, 1);
+                await Start();
+                var vault = await CreateVault(H1 + 1);
+                await Deposit(vault.Script, 5_000_000);
+                var locks = Enumerable.Range(0, exits).Select(_ => Guid.NewGuid().ToString("N")).ToArray();
+                await Apply(Tip + 1, locks.Select(id => LockTx(vault.Uid, id, 0.0003M)).ToArray());
+                Assert.All(locks, id => Assert.NotNull(VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GetByLockId(id)));
+                await Mine(Request(vault.Uid, 0.001M, feeRate: 100)); // holds the only free coin
+                while (IsLook(Tip + 1)) await Apply(Tip + 1);
+
+                var script = NBitcoin.BitcoinAddress.Create(BtcDest, NBitcoin.Network.Main).ScriptPubKey.ToHex();
+                using (VerifiedXCore.Data.StateWriteContext.WritingAt(Tip))
+                    for (var n = 1; n <= payments; n++)
+                        BtcAttestStore.SavePayment(new VaultPaymentRow
+                        {
+                            SmartContractUID = vault.Uid, Txid = n.ToString("x64"), SeenAtVfxHeight = Tip, BitcoinHeight = n,
+                            InputSats = 1_046, Outputs = new List<BtcTxOutput> { new() { ScriptHex = script, Sats = 546 } }
+                        });
+
+                var burns = locks.Select(_ => NewBurn()).ToArray();
+                var batch = locks.Select((id, i) => Exit(burns[i], BtcDest, (id, vault.Uid, 0.0003M))).ToArray();
+                using var counts = CountedAttestStore.Install();
+                KeptPaymentsCache.ClearForTests();
+                // A new exit starts its own pass. Each pays 26 for the window (24 rows, 24 outputs),
+                // then 4 for the match and 25 for this address. One vault has 5,000 units by default.
+                var limit = BtcWithdrawals.PinCoinReadBudget * (extraRoom ? 2 : 1);
+                BtcWithdrawals.PinCoinReadBudgetForTests = extraRoom ? limit : null;
+                const int perExit = 26 + 4 + 25;
+                var tried = Math.Min(exits, (limit / 10 + perExit - 1) / perExit);
+                var before = BtcWithdrawals.ClaimsMatchedForTests;
+                await Apply(Tip + 1, batch);
+                Assert.Equal(extraRoom ? 100 : 91, tried);
+                Assert.Equal(tried, BtcWithdrawals.ClaimsMatchedForTests - before);
+                Assert.Equal(payments, counts.Documents(BtcAttestStore.Payments));
+                Assert.All(burns, burn => Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, vault.Uid).State));
+                Assert.Equal(tried * perExit, BtcWithdrawals.VaultMatchUsedForTests(vault.Uid));
+                Assert.Equal(exits - tried, burns.Count(b => Part(b, vault.Uid).WaitingReason == BtcWithdrawals.PinBudgetWaitingReason));
+            }
+            finally
+            {
+                BtcWithdrawals.PinCoinReadBudgetForTests = priorLimit;
+                (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.VreeActivationHeight) = prior;
+            }
+        }
+
+        [Theory]
         [InlineData(100)]
         [InlineData(12)]
         public async Task AnAdmittedExit_FinishesTheFirstBookingLookupOfBothVaults(int budget)
