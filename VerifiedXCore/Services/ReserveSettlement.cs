@@ -15,7 +15,6 @@ namespace VerifiedXCore.Services
         // Charge a figure even if an earlier send has already paid for a read of the same vault.
         internal const int WithFigure = 5;
         internal const int Turns = Units / 4 / WithFigure;
-        private static int Cost(ReserveTransactions row) => row.TransactionType == TransactionType.TX ? 1 : WithFigure;
 
         // The height and hash belong to the send. The store gives a row a different ID on every node.
         private const string Place = "FORMAT($.ConfirmTimestamp, 'D19') + '|' + FORMAT($.Height, 'D19') + '|' + $.Hash";
@@ -37,7 +36,7 @@ namespace VerifiedXCore.Services
                 var world = WorldTrei.GetWorldTreiRecord() ?? new WorldTrei { StateRoot = block.StateRoot };
                 if (world.ReserveSettledAt == block.Height) return true;
                 if (world.ReserveSettledAt > block.Height) throw new IOException("Reserve settlement is ahead of the block being applied.");
-                var batch = ForBlock(rows, block.Timestamp, world);
+                var batch = ForBlock(rows, block.Timestamp, world, block.Height);
                 if (batch.Count == 0) return true;
 
                 beforeFirst?.Invoke(block);
@@ -53,25 +52,33 @@ namespace VerifiedXCore.Services
             }
         }
 
-        internal static List<ReserveTransactions> ForBlock(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world)
+        internal static List<ReserveTransactions> ForBlock(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world, long height = 0)
         {
+            var sizes = new BlockWriteLimit.RowSizes(height);
+            var prices = new Dictionary<string, long>(StringComparer.Ordinal);
+            long Cost(ReserveTransactions row) => prices.TryGetValue(row.Hash, out var cost)
+                ? cost : prices[row.Hash] = sizes.OfSettlement(row);
+
             // Close each reader before opening another. The upper bound is before the first send of that second.
             var end = ChangeOrder.Number(before);
-            List<ReserveTransactions> Page(string start, int units)
+            List<ReserveTransactions> Page(string start, int units, bool includeNext = false)
             {
                 var page = new List<ReserveTransactions>();
                 // The block clock can move back past the last handover tried.
                 if (string.CompareOrdinal(start, end) >= 0) return page;
+                long left = units;
                 foreach (var row in rows.Query().Where(DbQuery.Between(ByTime, start, end)).OrderBy(BsonExpression.Create(ByTime)).Limit(units + 1).ToEnumerable())
                 {
                     if (page.Count == 0 && At(row) == start) continue;
-                    if ((units -= Cost(row)) < 0) break;
-                    page.Add(row);
+                    left -= Cost(row);
+                    if (left >= 0 || includeNext || page.Count == 0) page.Add(row);
+                    if (left < 0) break;
                 }
                 return page;
             }
 
-            var oldest = Page("0", Units + WithFigure);
+            // Read the first row beyond the allowance too. Its size can exceed the entire allowance.
+            var oldest = Page("0", Units, includeNext: true);
             if (oldest.Sum(Cost) <= Units)
             {
                 world.AfterReserve = world.AfterDelayedSend = null;
@@ -80,13 +87,13 @@ namespace VerifiedXCore.Services
 
             var chosen = new List<ReserveTransactions>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            int room = Units;
+            long room = Units;
             void Take(IEnumerable<ReserveTransactions> candidates, int leave)
             {
                 foreach (var row in candidates)
                 {
                     if (seen.Contains(row.Hash)) continue;
-                    if (Cost(row) > room - leave) break;
+                    if (chosen.Count > 0 && Cost(row) > room - leave) break;
                     chosen.Add(row);
                     seen.Add(row.Hash);
                     room -= Cost(row);
@@ -94,6 +101,7 @@ namespace VerifiedXCore.Services
             }
 
             Take(oldest, Units / 2);
+            if (room <= 0) return chosen;
             Take(ReserveTurns(rows, before, world), Units / 4);
             // A recovery can claim a waiting row, and a change of hands can wait for a deposit to mature.
             // In either case keep advancing through the rest, even if the oldest page never changes.
