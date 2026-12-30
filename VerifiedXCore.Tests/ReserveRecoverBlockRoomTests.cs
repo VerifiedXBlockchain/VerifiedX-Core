@@ -2119,9 +2119,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A row's facts read its text once for each way it is read (an array, an object, a token, and the scan for text written as
-        /// a date that no date can hold), however many facts ask for it: a dense row of any kind is read at most four times
-        /// (TextReads), where each fact parsed it again before.
+        /// A row's facts read its text once for each way it is read (an array, which text that is an object is found not to be at its first
+        /// character, an object, an object whose dates stay text, a token, and the scan for text written as a date that no date can
+        /// hold), however many facts ask for it: a dense row of any kind is read at most five times (TextReads), where each fact parsed it again before.
         /// </summary>
         [Fact]
         public void ARowsFacts_ReadItsTextOnceForEachWayItIsRead()
@@ -2139,7 +2139,7 @@ namespace VerifiedXCore.Tests
                 var (parsed, asked) = (TextReads.ParsesForTests, TextReads.AskedForTests);
                 CandidateFacts.Of(tx);
                 Assert.True(TextReads.AskedForTests - asked > 3, $"{type}: asked {TextReads.AskedForTests - asked}");
-                Assert.InRange(TextReads.ParsesForTests - parsed, 1, 4);
+                Assert.InRange(TextReads.ParsesForTests - parsed, 1, 5);
             }
         }
 
