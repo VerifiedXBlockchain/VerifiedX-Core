@@ -296,6 +296,12 @@ namespace VerifiedXCore.Tests
             Assert.True(await Take(block));
             Assert.Equal(Key(j, h), Assert.Single(PairsOf(j)).Key);
             Assert.Equal(2, KeptTexts(h, j.Address));   // the store's text and the certificate's real one
+            foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(h)! })
+            {
+                var votes = kept.ConsensusCertificate!.Attestations;
+                Assert.True(votes.Count < block.ConsensusCertificate.Attestations.Count);
+                Assert.Equal(votes.Count, votes.Select(a => a.CasterAddress).Distinct().Count());
+            }
         }
     }
 }

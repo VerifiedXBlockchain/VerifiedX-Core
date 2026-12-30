@@ -1629,6 +1629,27 @@ namespace VerifiedXCore.Tests
             Assert.False(StateTreiStatusService.IsSynced());
         }
 
+        /// <summary>The "skip" argument leaves out the wait after an improper stop, and not the check that such a stop asks for.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AStartThatSkipsTheWait_TrustsOnlyTheStateOfARunThatEndedInOrder(bool inOrder)
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            StateTreiStatusService.SetSynced(Tip);
+            var rec = Settings.GetSettings()!;
+            rec.CorrectShutdown = inOrder;
+            rec.LastShutdown = DateTime.Now.AddMinutes(-5);
+            Assert.True(Settings.GetSettingsDb()!.Update(rec));
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await StartupService.RunSettingChecks(skipStateSync: true);
+
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(12), $"the start took {clock.Elapsed}");
+            Assert.Equal(inOrder, StateTreiStatusService.IsSynced());
+        }
+
         /// <summary>Every way a running node ends goes through NodeShutdown, and nothing else sets the mark.</summary>
         [Fact]
         [Trait("Category", "CodeRules")]

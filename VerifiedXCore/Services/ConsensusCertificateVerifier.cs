@@ -118,7 +118,7 @@ namespace VerifiedXCore.Services
         /// cannot be judged here) counts nothing.
         /// </summary>
         public static void CountV2(IEnumerable<CasterAttestation>? list, HashSet<string> attestors, AttestationV2Expected? expected, ReleaseProof.Judges? judges,
-            int need, IDictionary<string, CasterAttestation> counted)
+            int need, IDictionary<string, CasterAttestation> counted, Dictionary<(string, string, string), bool>? verified = null)
         {
             if (list == null || expected == null) return;
             var looked = new HashSet<string>(StringComparer.Ordinal);
@@ -129,7 +129,7 @@ namespace VerifiedXCore.Services
                 if (counted.ContainsKey(a.CasterAddress) || !attestors.Contains(a.CasterAddress) || !looked.Add(a.CasterAddress)) continue;
                 if (!AttestationV2.TryParse(a.Text, out var text) || !AttestationV2.Names(text!, expected)) continue;
                 // A proof is read only for a text that carries a member's valid signature (rule D spec 3.3).
-                if (SignatureService.VerifySignature(a.CasterAddress, a.Text!, a.Signature) && ReleaseProof.Check(text!, a.CasterAddress, a.Proof, judges))
+                if (SignatureService.VerifySignature(a.CasterAddress, a.Text!, a.Signature) && ReleaseProof.Check(text!, a.CasterAddress, a.Proof, judges, verified))
                 {
                     KeepReadFields(a, expected.Height);
                     counted[a.CasterAddress] = a;
@@ -276,14 +276,15 @@ namespace VerifiedXCore.Services
         /// <see cref="Globals.CertificateCheckBoundHeight"/> that is <see cref="CountAttestations"/>; before it, an attestor's
         /// entry counts when its signature verifies, wherever it stands in the list. From the V2 height it is <see cref="CountV2"/>.
         /// </summary>
-        public static void CountAttestationsAsAt(Block block, IEnumerable<CasterAttestation>? list, int need, IDictionary<string, CasterAttestation> counted)
+        public static void CountAttestationsAsAt(Block block, IEnumerable<CasterAttestation>? list, int need, IDictionary<string, CasterAttestation> counted,
+            Dictionary<(string, string, string), bool>? verified = null)
         {
             if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
             {
                 using (MembershipChain.Judging(block))
                 {
                     var expected = AttestationV2.ExpectedFor(block);
-                    CountV2(list, AttestorSetFor(block), expected, ReleaseProof.JudgesAt(block, expected?.Committee), need, counted);
+                    CountV2(list, AttestorSetFor(block), expected, ReleaseProof.JudgesAt(block, expected?.Committee), need, counted, verified);
                 }
                 return;
             }

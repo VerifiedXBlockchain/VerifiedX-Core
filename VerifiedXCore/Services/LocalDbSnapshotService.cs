@@ -1,5 +1,6 @@
 using LiteDB;
 using VerifiedXCore.Data;
+using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Services
@@ -40,9 +41,33 @@ namespace VerifiedXCore.Services
             DbContext.RSRV_DB_BTC_ATTEST,
         };
 
+        /// <summary>
+        /// Why the files are not to be copied, or null. A run that was cut off can have left its last block half in the state. The settings say
+        /// so to this node's own start, and a node started from the copy has none: it would take that state for whole. A folder without a
+        /// record of a run is copied, as a start takes it for good too.
+        /// </summary>
+        private static string? NotToBeCopied(string dbDir)
+        {
+            var settings = Path.Combine(dbDir, DbContext.RSRV_DB_SETTINGS);
+            if (!File.Exists(settings)) return null;
+            try
+            {
+                using var db = new LiteDatabase(new ConnectionString { Filename = settings, Connection = ConnectionType.Direct, ReadOnly = false });
+                return db.GetCollection<Settings>(DbContext.RSRV_SETTINGS).Query().FirstOrDefault()?.CorrectShutdown == false
+                    ? "the last run of this node did not end in order, so its last block may be missing from part of the files" : null;
+            }
+            catch (Exception ex) { return $"how the last run of this node ended cannot be read ({ex.Message})"; }
+        }
+
         internal static Task CreateChainSnapshotAsync()
         {
             var dbDir = GetPathUtility.GetDatabasePath().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (NotToBeCopied(dbDir) is { } reason)
+            {
+                LogUtility.Log($"Chain DB snapshot not made: {reason}", "LocalDbSnapshotService.CreateChainSnapshotAsync()");
+                ConsoleWriterService.Output($"Chain DB snapshot NOT made: {reason}. This start checks the state. Once the node runs, stop it in order and ask for the snapshot again.");
+                return Task.CompletedTask;
+            }
             var stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture);
             var destDir = Path.Combine(dbDir, "snapshots", stamp);
             Directory.CreateDirectory(destDir);

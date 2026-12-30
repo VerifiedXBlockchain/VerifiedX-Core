@@ -59,6 +59,60 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AStoredPromotion_KeepsItsSignedFieldsInBothCopies()
+        {
+            await StartAtTheHeight();
+            var start = NextBlock(null, new List<CasterMembershipRecord> { _anchor });
+            _anchor.EpochHash = "unused";
+            _anchor.Replaced = new List<string> { Casters[0].Address };
+            Assert.Equal(_anchor.RecordHash, CasterMembershipStore.ComputeRecordHash(_anchor));
+
+            Assert.True(await Take(start));
+            var stored = Data.BlockchainData.GetBlockByHeight(start.Height)!;
+            Assert.Equal(start.Hash, stored.GetBlockHash());
+            foreach (var record in new[] { Assert.Single(stored.MembershipRun!), MembershipChain.RecordFor(start.Height + 1)! })
+            {
+                Assert.Equal(_anchor.RecordHash, CasterMembershipStore.ComputeRecordHash(record));
+                Assert.True(string.IsNullOrEmpty(record.EpochHash));
+                Assert.Empty(record.Replaced);
+            }
+        }
+
+        [Theory]
+        [InlineData(VreeElection.EmergencyElectionChangeType)]
+        [InlineData(VreeElection.ScheduledRotationChangeType)]
+        [InlineData(VreeElection.MaintenanceHoldChangeType)]
+        public async Task AStoredAnchor_RetainsItsSignedElectionFields(string change)
+        {
+            await StartAtTheHeight();
+            _anchor.ChangeType = change;
+            _anchor.EpochHash = new string('a', 64);
+            _anchor.SchemeVersion = VreeElection.SchemeVersionV2;
+            _anchor.Replaced = new List<string> { Casters[0].Address };
+            _anchor.RecordHash = CasterMembershipStore.ComputeRecordHash(_anchor);
+            Globals.MembershipAnchorRecordHash = _anchor.RecordHash;
+            var start = NextBlock(null, new List<CasterMembershipRecord> { _anchor });
+            Assert.True(await Take(start));
+            var stored = Data.BlockchainData.GetBlockByHeight(start.Height)!;
+            foreach (var record in new[] { Assert.Single(stored.MembershipRun!), MembershipChain.RecordFor(start.Height + 1)! })
+            {
+                Assert.Equal(_anchor.RecordHash, CasterMembershipStore.ComputeRecordHash(record));
+                Assert.Equal(_anchor.EpochHash, record.EpochHash);
+                Assert.Equal(_anchor.Replaced, record.Replaced);
+            }
+        }
+
+        [Fact]
+        public async Task AStoredPromotion_IsCheckedBeforeUnusedFieldsAreRemoved()
+        {
+            await StartAtTheHeight();
+            _anchor.EpochHash = "a|b";
+            var start = NextBlock(null, new List<CasterMembershipRecord> { _anchor });
+            Assert.False(await Take(start));
+            Assert.Null(Data.BlockchainData.GetBlockByHeight(start.Height));
+        }
+
+        [Fact]
         public async Task BeforeTheChainStarts_ARunThatDoesNotBeginWithTheAnchor_IsRefused()
         {
             await StartAtTheHeight();
