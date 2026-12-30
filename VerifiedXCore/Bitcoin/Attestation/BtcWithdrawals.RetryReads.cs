@@ -864,7 +864,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void ChargeHeldCoinRead(string outpointOrRef, int coins, long vfxHeight)
         {
-            if (_sweepVisit != null) { _sweepVisit.Used += coins; return; }
+            if (_sweepVisit != null) { _sweepVisit.CountHeld(outpointOrRef, coins); return; }
             if (_pinBudget == null || _retryReads == null) return;
             // With the vaults counted, and dropped with them; no contract's id begins so.
             if ((_chargedTakeable ??= new HashSet<string>(StringComparer.Ordinal)).Add("held|" + outpointOrRef)) ChargePinWork(vfxHeight, coins);

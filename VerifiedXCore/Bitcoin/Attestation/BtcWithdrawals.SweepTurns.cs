@@ -18,6 +18,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool Deferred;
             private readonly long _room;
 
+            // TakeableAmong keeps each coin and each exit decision through this visit.
+            private readonly HashSet<string> _heldReads = new(StringComparer.Ordinal);
+
+            public void CountHeld(string outpointOrRef, int coins)
+            {
+                if (_heldReads.Add(outpointOrRef)) Used += coins;
+            }
+
             public SweepVisit(string? after, long left)
             {
                 After = after;
