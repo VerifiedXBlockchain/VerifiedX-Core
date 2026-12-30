@@ -200,6 +200,7 @@ namespace VerifiedXCore
             Globals.EarlyTermEndHeight = Globals.IsTestNet ? Globals.EarlyTermEndTestnetHeight : Globals.EarlyTermEndHeight;
             Globals.RecoveryTokensNamedHeight = Globals.IsTestNet ? Globals.RecoveryTokensNamedTestnetHeight : Globals.RecoveryTokensNamedHeight;
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
+            Globals.RecoverySameAccountHeight = Globals.IsTestNet ? Globals.RecoverySameAccountTestnetHeight : Globals.RecoverySameAccountHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
             Globals.CheckpointFoldHeight = Globals.IsTestNet ? Globals.CheckpointFoldTestnetHeight : Globals.CheckpointFoldHeight;
             Globals.WithdrawalMatchBudgetHeight = Globals.IsTestNet ? Globals.WithdrawalMatchBudgetTestnetHeight : Globals.WithdrawalMatchBudgetHeight;
@@ -657,6 +658,8 @@ namespace VerifiedXCore
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
         public const long CustomTestNetMembershipRunFormHeight = 259_300;
+        /// <summary>Marigold's provisional height for recovery to the same account. Check against the tip before rollout.</summary>
+        public const long CustomTestNetRecoverySameAccountHeight = 259_300;
         /// <summary>
         /// Marigold's height for signed payments settling their bridge exits (Globals.SignedExitPaymentSettlesHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
@@ -917,6 +920,7 @@ namespace VerifiedXCore
             Globals.SignedExitPaymentSettlesHeight = CustomTestNetSignedExitPaymentSettlesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
+            Globals.RecoverySameAccountHeight = CustomTestNetRecoverySameAccountHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
             Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;
             Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;

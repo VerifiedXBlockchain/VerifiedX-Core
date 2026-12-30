@@ -560,6 +560,8 @@ namespace VerifiedXCore.Data
             // In-memory diagnostic ring (exposed via valapi GetRejectionLog) — the errorlog file
             // stops writing at 100MB and is not remotely readable, so this is the only reliable
             // way to see WHY a validation failed without SSH access.
+            location = Services.BlockDiagnostics.Quoted(location);
+            message = Services.BlockDiagnostics.Quoted(message);
             Services.BlockDiagnostics.RecordRollback(location, message);
 
             if(isStateUpdating)

@@ -137,15 +137,16 @@ namespace VerifiedXCore.Tests
                     await PeerBlock(requests);
                     Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, Tip % BtcAttestRules.TakeRetryBlocks != 0 ? 1 + spent : 0, 1 + spent);
                 }
-                var again = Request(vaults[0], 10_000, 60);
+                var owner = vaults.Take(large).OrderBy(v => v, StringComparer.Ordinal).Last(); // of the vaults that ask in every block, the last in the round
+                var again = Request(owner, 10_000, 60);
                 await Block(again);
                 var asked = Request(busy, 10_000, 5);
                 await Block(asked);
                 var since = Tip;
                 Assert.Equal((true, since), (Row(asked, busy).WaitsForCoinReads, BtcWithdrawals.HeldSince(Row(asked, busy))));
-                var newer = Request(vaults[0], 10_000, 61);
-                await Block(Cancel(Minter, vaults[0], again.Hash), newer);
-                Assert.True(BtcWithdrawals.HeldSince(Row(newer, vaults[0])) > since);
+                var newer = Request(owner, 10_000, 61);
+                await Block(Cancel(Minter, owner, again.Hash), newer);
+                Assert.True(BtcWithdrawals.HeldSince(Row(newer, owner)) > since);
 
                 var turns = new List<string> { BtcAttestStore.GetMeta()!.CoinTurnsAfter! };
                 while (Row(asked, busy).State == VaultWithdrawalState.Waiting && Tip - since < 60)
@@ -159,6 +160,36 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(turns.Count, turns.Distinct().Count());
                 Assert.InRange(Tip - since, 1, large + 2); // a turn for each, and a retry's block
                 Assert.All(vaults.Take(large), v => Assert.Contains(WaitingForTheirTurn(), w => w.SmartContractUID == v));
+            }
+            finally { BtcWithdrawals.PinCoinReadBudgetForTests = null; }
+        }
+
+        /// <summary>
+        /// Two vaults that spent many coins hold requests, the first by the round's order very many. The other has so many payments kept that a block has room to
+        /// match a request of it only before the first one's: it does not lose its turn, but is the first in the next block.
+        /// </summary>
+        [Fact]
+        public async Task AVaultWhoseTurnFindsNoRoom_IsTheFirstInTheNextBlock()
+        {
+            using var rules = new RulesOfCoinsThatWait();
+            try
+            {
+                await Start();
+                var vaults = new List<string> { await VaultThatSpent(8, 40), await VaultThatSpent(8, 40) }.OrderBy(v => v, StringComparer.Ordinal).ToArray();
+                await BeforeARetry(20);
+                for (var n = 0; n < 560; n++) BtcAttestStore.SavePayment(BookingPayment(vaults[1], 5_000 + n, 100, Tip, (BookingAddress(77), 14_000)));
+                BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, 300).Select(i => HeldForItsTurn(vaults[0], $"old{i}", Tip - 1))
+                    .Append(HeldForItsTurn(vaults[1], "one", Tip)).ToList(), null);
+                BtcWithdrawals.PinCoinReadBudgetForTests = TurnsBudget;
+                VaultWithdrawalRow One() => BtcAttestStore.Withdrawal($"{vaults[1]}|one")!;
+
+                await Apply(Tip + 1);
+
+                Assert.Equal((vaults[0], VaultWithdrawalState.Waiting), (BtcAttestStore.GetMeta()!.CoinTurnsAfter, One().State));
+                Assert.NotNull(BtcWithdrawals.HeldSince(One()));
+                await Apply(Tip + 1);
+                Assert.Equal(VaultWithdrawalState.Pinned, One().State);
+                Assert.Contains(WaitingForTheirTurn(), w => w.SmartContractUID == vaults[0]);
             }
             finally { BtcWithdrawals.PinCoinReadBudgetForTests = null; }
         }

@@ -175,6 +175,7 @@ namespace VerifiedXCore.Tests
                     }
                     blocks.Insert(BlockAt(2000));
                     await StateSnapshotService.UpdateAnchorCycleAsync(2000, "canon-2000", slot, rebuildInBackground: true);
+                    await RollDone();
                     var rolled = StateSnapshotService.GetSlots().Single(s => s.SlotId == slot);
                     Assert.Equal(SnapshotSlotStatus.Valid, rolled.Status);
                     Assert.Equal(2000, rolled.Height);

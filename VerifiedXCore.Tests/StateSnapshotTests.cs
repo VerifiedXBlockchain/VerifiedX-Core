@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
         private readonly string _snapPath;
         private readonly LiteDatabase _live;
         private readonly LiteDatabase _snap;
+        private readonly bool _priorSynced = Globals.IsChainSynced;
 
         public StateSnapshotTests()
         {
@@ -56,6 +57,7 @@ namespace VerifiedXCore.Tests
             DbContext.DB_Snapshot = _snap;
 
             Globals.TreisUpdating = false;
+            Globals.IsChainSynced = true; // the cycles here are a synced node's; one that catches up says so
             Globals.LastBlock = new Block { Height = 100 };
             StateWriteContext.Clear();
 
@@ -67,8 +69,10 @@ namespace VerifiedXCore.Tests
         {
             StateWriteContext.Clear();
             StateSnapshotService.BackgroundCopyDoneForTests = null;
+            StateSnapshotService.RollStepForTests = null;
             try { StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
-            StateSnapshotService.ForgetRebuildForTests();
+            StateSnapshotService.ForgetRebuildForTests(); // a roll under way is stopped and waited for first
+            Globals.IsChainSynced = _priorSynced;
             try { _live.Dispose(); } catch { }
             try { _snap.Dispose(); } catch { }
             DbContext.DB_AccountStateTrei = null;
@@ -269,8 +273,11 @@ namespace VerifiedXCore.Tests
         private void AssertContractLookup(int slot)
         {
             var contracts = _snap.GetCollection($"s{slot}_scstate");
-            var plan = contracts.Query().Where(DbQuery.EQ("$.SmartContractUID", "sc:gone")).GetPlan();
-            Assert.Equal("SmartContractUID", plan["index"]["name"].AsString);
+            // Read to its end: GetPlan stops at the first row and leaves the read open, which a checkpoint on another thread waits for.
+            using var plan = _snap.Execute($"EXPLAIN SELECT $ FROM {contracts.Name} WHERE $.SmartContractUID = @0", "sc:gone");
+            Assert.True(plan.Read());
+            Assert.Equal("SmartContractUID", plan.Current["index"]["name"].AsString);
+            Assert.False(plan.Read());
         }
 
         [Fact]
@@ -954,6 +961,13 @@ namespace VerifiedXCore.Tests
         {
             _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(height));
             await StateSnapshotService.UpdateCycleAsync(height, $"canon-{height}", rebuildInBackground: true);
+            await RollDone();
+        }
+
+        /// <summary>Waits for the slot a block-path cycle handed over to be rolled forward.</summary>
+        private static async Task RollDone()
+        {
+            if (StateSnapshotService.RollCopy is { } roll) await roll.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
         private List<string> LiveReserveRows() =>
@@ -1287,6 +1301,7 @@ namespace VerifiedXCore.Tests
                     await BlockPathCycle(80); // 60 → 80
                     _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(90));
                     await StateSnapshotService.UpdateAnchorCycleAsync(90, "canon-90", SnapshotManifest.AnchorSlot100, rebuildInBackground: true); // 60 → 90
+                    await RollDone();
                     await BlockPathCycle(100); // 70 → 100: every usable slot is past 75 now
                     var usable = StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid).ToList();
                     Assert.Equal(3, usable.Count);
@@ -1325,6 +1340,7 @@ namespace VerifiedXCore.Tests
                     copy = StateSnapshotService.RebuildCopy!;
                     _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(80));
                     await StateSnapshotService.UpdateAnchorCycleAsync(80, "canon-80", SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
+                    await RollDone();
                     Assert.Same(copy, StateSnapshotService.RebuildCopy); // the anchor waits
                     Assert.Equal(SnapshotSlotStatus.Empty, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot100).Status);
                 }
@@ -1382,6 +1398,7 @@ namespace VerifiedXCore.Tests
                 // Block 1000's anchor cycle goes to finishing the fine slot.
                 _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(1000));
                 await StateSnapshotService.UpdateAnchorCycleAsync(1000, "canon-1000", SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
+                await RollDone();
                 Assert.Equal(1000, StateSnapshotService.GetSlots().Where(x => x.SlotId <= SnapshotManifest.SlotCount).Max(x => x.Height));
                 Assert.Equal(60, StateSnapshotService.GetSlots().Single(x => x.SlotId == SnapshotManifest.AnchorSlot1000).Height);
 
@@ -1421,6 +1438,7 @@ namespace VerifiedXCore.Tests
 
                 _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(100));
                 await StateSnapshotService.UpdateAnchorCycleAsync(100, "canon-100", SnapshotManifest.AnchorSlot100, rebuildInBackground: true);
+                await RollDone();
                 Assert.DoesNotContain(StateSnapshotService.GetSlots(), x => x.SlotId == SnapshotManifest.AnchorSlot100 && x.Status != SnapshotSlotStatus.Empty);
 
                 await BlockPathCycle(110); // the anchor's copy starts
