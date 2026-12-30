@@ -72,6 +72,65 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task SweepTurn_OnlyTheRoundThatVisitedASiblingContinuesAfterIt(bool sameRound)
+        {
+            var prior = BudgetHeights();
+            var height = Globals.SweepsInTurnHeight;
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                Globals.SweepsInTurnHeight = 1;
+                const string vault = "between-rounds";
+                var db = BtcAttestStore.Db;
+                using (StateWriteContext.WritingAt(Tip))
+                {
+                    for (int i = 1; i <= 3; i++)
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            SmartContractUID = vault, ScriptHex = OutputKey(i), Generation = i == 3 ? 2 : 1,
+                            SiblingOfScriptHex = i == 2 ? OutputKey(1) : null, RetiredAtVfxHeight = i == 3 ? 0 : Tip
+                        });
+                    VaultCoinRow Coin(int n, VaultCoinStatus status) => new()
+                    {
+                        SmartContractUID = vault, ScriptHex = OutputKey(n), Outpoint = $"{n:x64}:0",
+                        ValueSats = 70_000, CreatedInHeight = 1, Status = status
+                    };
+                    var first = Coin(2, VaultCoinStatus.Unspent);
+                    BtcAttestStore.SaveCoin(first, null);
+                    var sibling = BtcAttestStore.NextSweepKey(vault, null, db)!;
+                    Assert.Equal(OutputKey(2), sibling.ScriptHex);
+                    var start = Tip - Tip % BtcAttestRules.TakeRetryBlocks;
+                    BtcAttestStore.SaveSweepPlace(vault, new SweepPosition
+                    {
+                        StartedAt = sameRound ? start : start - BtcAttestRules.TakeRetryBlocks, AfterKey = sibling.SweepOrder!
+                    }, db);
+                    BtcAttestStore.SaveCoin(Coin(2, VaultCoinStatus.Spent), first);
+                    Assert.Null(BtcAttestStore.NextSweepVault(null, db));
+
+                    var meta = BtcAttestStore.GetMeta()!;
+                    meta.Sweeps = new SweepPass { StartedAt = start, Continuing = true };
+                    BtcAttestStore.SaveMeta(meta);
+                    BtcAttestStore.SaveCoin(Coin(1, VaultCoinStatus.Unspent), null);
+                }
+                CountedAttestStore.Install().Dispose();
+                await Apply(Next(retry: false));
+                Assert.Equal(sameRound ? 1 : 0, BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Count);
+                Assert.Null(BtcAttestStore.GetMeta()!.Sweeps);
+                await Apply(Next(retry: true));
+                Assert.Equal(OutputKey(1), Assert.Single(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned)).SweepFromScriptHex);
+                Assert.Null(BtcAttestStore.Total(vault).SweepPlace);
+            }
+            finally
+            {
+                Globals.SweepsInTurnHeight = height;
+                RestoreBudgetHeights(prior);
+            }
+        }
+
+        [Theory]
         [InlineData(false, false, 80, 1)]
         [InlineData(true, false, 80, 1)]
         [InlineData(true, true, 80, 1)]
@@ -115,7 +174,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(70_000L * inputs * moved, total.PinnedSats);
                     Assert.Equal(70_000L * inputs * (keys - moved), total.UnspentSats);
                     Assert.Equal(keys - moved, BtcAttestStore.CoinsByKey(large).Count);
-                    Assert.Equal(moved < keys, total.SweepAfterKey != null);
+                    Assert.Equal(moved < keys, total.SweepPlace != null);
                 }
                 using (StateWriteContext.WritingAt(Tip))
                 {

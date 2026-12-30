@@ -224,7 +224,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long SweepFeeSats { get; set; }
         /// <summary>The last replaced key visited in an unfinished sweep round, including the order of siblings.</summary>
-        public string? SweepAfterKey { get; set; }
+        public SweepPosition? SweepPlace { get; set; }
         /// <summary>
         /// What this vault has paid back to the requesters of settled withdrawals of the share they were not paid
         /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all. Taken off the owner's figure: a completed
@@ -280,9 +280,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long LastModifiedHeight { get; set; }
     }
 
+    /// <summary>A vault can disappear from the key totals before its next turn. Only its own round can resume here.</summary>
+    public sealed class SweepPosition
+    {
+        public long StartedAt { get; set; }
+        public string AfterKey { get; set; } = "";
+    }
+
     /// <summary>A first lap over all vaults, then laps over only those with keys left to visit.</summary>
     public sealed class SweepPass
     {
+        public long StartedAt { get; set; }
         public string? AfterVault { get; set; }
         public bool Continuing { get; set; }
         public bool More { get; set; }
@@ -1338,11 +1346,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         // A fix moves free coins into the pinned total. Read again after the visit before saving its place.
-        internal static void SaveSweepPlace(string vault, string? after, LiteDatabase? db)
+        internal static void SaveSweepPlace(string vault, SweepPosition? place, LiteDatabase? db)
         {
             var d = db ?? Db;
             var total = Total(vault, d);
-            total.SweepAfterKey = after;
+            total.SweepPlace = place;
             SaveSweepTotal(total, d);
         }
 

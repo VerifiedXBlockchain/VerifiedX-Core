@@ -64,7 +64,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null || meta.Sweeps == null && height % BtcAttestRules.TakeRetryBlocks != 0) return;
-            SweepPass? pass = meta.Sweeps ?? new SweepPass();
+            SweepPass? pass = meta.Sweeps ?? new SweepPass { StartedAt = height };
             long left = SweepAllowance;
             while (left >= PinSearchCharge)
             {
@@ -72,12 +72,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (vault == null)
                 {
                     if (!pass.More) { pass = null; break; }
-                    pass = new SweepPass { Continuing = true };
+                    pass = new SweepPass { StartedAt = pass.StartedAt, Continuing = true };
                     continue;
                 }
 
                 left -= PinSearchCharge;
-                var previous = BtcAttestStore.Total(vault, db).SweepAfterKey;
+                var place = BtcAttestStore.Total(vault, db).SweepPlace;
+                var previous = place?.StartedAt == pass.StartedAt ? place.AfterKey : null;
                 if (!pass.Continuing || previous != null)
                 {
                     var visit = new SweepVisit(pass.Continuing ? previous : null, left);
@@ -89,7 +90,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // If the first key would not fit, give this vault first place in the next block.
                     if (visit.Deferred) break;
                     left -= visit.Used;
-                    if (visit.After != previous) BtcAttestStore.SaveSweepPlace(vault, visit.After, db);
+                    if (visit.After != previous || place != null && previous == null)
+                    {
+                        var next = visit.After == null ? null : new SweepPosition { StartedAt = pass.StartedAt, AfterKey = visit.After };
+                        BtcAttestStore.SaveSweepPlace(vault, next, db);
+                    }
                     if (visit.After != null) pass.More = true;
                 }
                 pass.AfterVault = vault;
