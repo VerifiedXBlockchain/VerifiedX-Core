@@ -281,6 +281,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and commits, as it did.
         /// </summary>
         public string? ShareRoundAfter { get; set; }
+        /// <summary>
+        /// From Globals.CoinWaitsCountedHeight: the last vault that spent many coins to have had its turn among the held rows
+        /// (BtcWithdrawals.TurnsForCoinReads); the next block goes on after it. Null until one has had one, so the row reads, and commits, as it did.
+        /// </summary>
+        public string? CoinTurnsAfter { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -793,12 +798,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static AttestationMetaRow? GetMeta(LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<AttestationMetaRow>(Meta).FindById(AttestationMetaRow.TheId);
 
-        public static void SaveMeta(AttestationMetaRow meta, LiteDatabase? db = null)
+        /// <remarks><paramref name="placeOnly"/>: only how far a pass has got changed, which says nothing of a coin or Bitcoin's height (<see cref="CoinsVersion"/>).</remarks>
+        public static void SaveMeta(AttestationMetaRow meta, LiteDatabase? db = null, bool placeOnly = false)
         {
             meta.Id = AttestationMetaRow.TheId;
             meta.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<AttestationMetaRow>(Meta).Upsert(meta); }
-            finally { NoteWritten(); }
+            finally { if (placeOnly) NoteWrittenNotOfCoins(); else NoteWritten(); }
         }
 
         // ── Headers ─────────────────────────────────────────────────────────────────────────────────────────

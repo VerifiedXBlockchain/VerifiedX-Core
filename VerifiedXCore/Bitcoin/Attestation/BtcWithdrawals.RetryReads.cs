@@ -918,7 +918,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             bool Eligible(VaultWithdrawalRow row) => !row.IsBridgeExit && !done.Contains(row.Ref) && waitsForItsTurn?.Invoke(row) != true
                 && row.State == VaultWithdrawalState.Waiting && row.CancelRequestedAtVfxHeight == null
-                && !PastItsWindow(row, height) && !string.IsNullOrEmpty(row.SmartContractUID)
+                && !ClosesUntried(row, height) && !string.IsNullOrEmpty(row.SmartContractUID)
                 && !string.IsNullOrEmpty(row.DestinationScriptHex);
 
             var extra = partial ? BtcAttestStore.FirstHeldRowsByVault(HeldDrawVaultLimit + 1, db).ToList() : null;
@@ -1051,7 +1051,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     closes.Add((first, first.SmartContractUID ?? "", parts.Where(p => p.CancelRequestedAtVfxHeight != null).Min(p => p.CancelRequestedAtVfxHeight!.Value)));
                 }
                 else if (row.CancelRequestedAtVfxHeight is { } cancelled) closes.Add((row, row.SmartContractUID ?? "", cancelled));
-                else if (PastItsWindow(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
+                else if (ClosesUntried(row, vfxHeight)) closes.Add((row, row.SmartContractUID ?? "", row.RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS));
             }
             // Finish the recorded cancels before using the remaining allowance on held
             // expiries. An exit in this list always has a recorded cancel on a part.
@@ -1073,6 +1073,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether a waiting row's window has passed, as the block's start closes rows (BtcWithdrawals.PastTheirWindow).</summary>
         private static bool PastItsWindow(VaultWithdrawalRow row, long vfxHeight) =>
             row.State == VaultWithdrawalState.Waiting && row.RequestVfxHeight < vfxHeight - VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+
+        /// <summary>
+        /// Whether a held row is closed at its turn without a try on its vault's coins: its window passed while it was held. From
+        /// Globals.CoinWaitsCountedHeight not one held once its window had passed: it was kept for the coins of a withdrawal that pays less
+        /// (<see cref="KeptForTakeoverUntil"/>), only the retry of all waiting rows tries it, and that retry held it instead. Its turn is that try.
+        /// </summary>
+        private static bool ClosesUntried(VaultWithdrawalRow row, long vfxHeight) => PastItsWindow(row, vfxHeight)
+            && !(vfxHeight >= Globals.CoinWaitsCountedHeight && HeldSince(row) is { } since && PastItsWindow(row, since));
 
         /// <summary>
         /// A held row closed at its vault's turn (from Globals.WithdrawalMatchBudgetHeight), matched to the vault's kept payments first,

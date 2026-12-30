@@ -118,9 +118,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// At a block's start, before the other held rows: the turns of the vaults whose rows wait for coin reads, one row of each, while the
         /// block has room (<see cref="CoinReadsAllowance"/>). The first has its turn whatever the block's start has counted; the next ones until
-        /// their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vault of the longest held row is first, so a vault is reached once those that waited before it
-        /// have been: a request made anew goes behind all that wait. In every fourth block the order is drawn by vault instead: one vault
-        /// with very many old rows would otherwise be first for as long as they last. While a vault still waits for its turn no new request
+        /// their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their ids, from the one after the last that had a turn
+        /// (<see cref="AttestationMetaRow.CoinTurnsAfter"/>), so each has one before any has its second, however many rows it holds, how long it has held them
+        /// and what is asked or cancelled meanwhile; of a vault's rows the longest held is first. While a vault still waits for its turn no new request
         /// of such a vault is read in the block. Returns whether a held row is still to wait: its vault had no turn and is not read.
         /// </summary>
         private static Func<VaultWithdrawalRow, bool> TurnsForCoinReads(List<VaultWithdrawalRow> inTurn, HashSet<string> done, bool partial, long vfxHeight, LiteDatabase? db)
@@ -134,7 +134,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(r => r.WaitsForCoinReads == true && !done.Contains(r.Ref) && r.State == VaultWithdrawalState.Waiting && r.CancelRequestedAtVfxHeight == null).ToList();
             var until = (start.StartWork + StartShareNow) / 2;
             var left = false;
-            foreach (var held in vfxHeight % 4 == 3 ? HeldInTurnByVault(waiting, vfxHeight) : LongestHeldFirst(waiting))
+            var after = waiting.Count == 0 ? null : BtcAttestStore.GetMeta(db)?.CoinTurnsAfter;
+            var last = after;
+            foreach (var held in LongestHeldFirst(waiting).OrderBy(r => string.CompareOrdinal(r.SmartContractUID, after) > 0 ? 0 : 1)
+                         .ThenBy(r => r.SmartContractUID, StringComparer.Ordinal))
             {
                 var vault = held.SmartContractUID;
                 if (had.Contains(vault) || waits.Counted(vault)) continue;
@@ -142,10 +145,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A large vault's row is matched to its kept payments first: another of its rows may have been.
                 if (held.MatchMark is not { Void: false, Pass: 0 } && Matchable(held, vfxHeight) && IsLargeVault(vault, vfxHeight, db)) continue;
                 if (waits.OfMany >= CoinReadsAllowanceNow || had.Count > 0 && start.StartWork >= until) { left = true; break; }
-                had.Add(vault);
+                had.Add(last = vault);
                 done.Add(held.Ref);
                 BeginRowReads();
                 TryHeld(held, drawn: had.Count == 1, start, vfxHeight, db);
+            }
+            if (last != after && BtcAttestStore.GetMeta(db) is { } meta)
+            {
+                meta.CoinTurnsAfter = last;
+                BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
             }
             waits.Leave(left || partial);
             return row => row.WaitsForCoinReads == true && !had.Contains(row.SmartContractUID) && !waits.Counted(row.SmartContractUID);

@@ -668,13 +668,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A waiting row the retry comes to with its share counted: held, an exit whole, as if the block's budget had held it back. The held rows' tries
-        /// go by the longest held and by the vaults in turn, and one held is not closed before it is tried or its window is over. Not one held
-        /// already, which keeps its place, nor one past its window, which has ways of its own to its end.
+        /// go by the longest held and by the vaults in turn, and one held is not closed before it is tried or its window is over; one held past its
+        /// window (kept for another withdrawal's coins) is not closed before it is tried (<see cref="ClosesUntried"/>). Not one held already, which keeps its place.
         /// </summary>
         private static void HoldForItsTurn(VaultWithdrawalRow row, PinBudget budget, long vfxHeight, LiteDatabase? db)
         {
             if (row.State != VaultWithdrawalState.Waiting || HeldSince(row) != null || row.CancelRequestedAtVfxHeight != null
-                || PastItsWindow(row, vfxHeight) || string.IsNullOrEmpty(row.DestinationScriptHex)) return;
+                || string.IsNullOrEmpty(row.DestinationScriptHex)) return;
             var held = new List<VaultWithdrawalRow> { row };
             if (row.IsBridgeExit)
             {

@@ -114,14 +114,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Sixteen vaults, each of which takes a block's allowance alone, ask in one block, and in every block after it. A vault that spent as many and
-        /// asks once after them has its turn when those before it have had theirs; no request made later is read before it but in the blocks that draw
-        /// the order. A block reads one of them at most. An owner who cancels and asks again waits from then.
+        /// Sixteen vaults, each of which takes a block's allowance alone, hold more old requests than their turns can try, and ask again in every block. A
+        /// vault that spent as many and asks once after them has its turn when each of them has had one. A block reads one of them at most. An owner who cancels
+        /// and asks again waits from then.
         /// </summary>
         [Fact]
-        public async Task VaultsThatSpentManyCoins_HaveTheirTurns_TheLongestHeldFirst_WhateverIsAskedAfterThem()
+        public async Task VaultsThatSpentManyCoins_HaveTheirTurnsOneAfterTheOther_HoweverManyRequestsTheyHold()
         {
-            const int large = 16, spent = 800;
+            const int large = 16, spent = 800, old = 60;
             using var rules = new RulesOfCoinsThatWait();
             try
             {
@@ -131,35 +131,98 @@ namespace VerifiedXCore.Tests
                 var busy = vaults[^1];
                 BtcWithdrawals.PinCoinReadBudgetForTests = TurnsBudget;
                 await BeforeARetry(28);
-                VfxTx[] OfTheOthers() => vaults.Take(large).Select(v => Request(v, 10_000, 60)).ToArray();
+                BtcAttestStore.SaveWithdrawals(vaults.Take(large).SelectMany(v => Enumerable.Range(0, old).Select(i => HeldForItsTurn(v, $"old{i}", Tip - 1))).ToList(), null);
                 async Task Block(params VfxTx[] requests)
                 {
-                    var (waiting, height) = (WaitingForTheirTurn(), Tip + 1);
                     await PeerBlock(requests);
-                    Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, waiting.Count > 0 && height % BtcAttestRules.TakeRetryBlocks != 0 ? 1 + spent : 0, 1 + spent);
-                    if (waiting.Count > 0 && height % BtcAttestRules.TakeRetryBlocks != 0 && height % 4 != 3)
-                        Assert.NotEqual(BtcWithdrawals.PinBudgetWaitingReason, BtcAttestStore.Withdrawal(waiting[0].Ref)!.WaitingReason);
+                    Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, Tip % BtcAttestRules.TakeRetryBlocks != 0 ? 1 + spent : 0, 1 + spent);
                 }
-                var first = OfTheOthers();
-                await Block(first);
+                var again = Request(vaults[0], 10_000, 60);
+                await Block(again);
                 var asked = Request(busy, 10_000, 5);
                 await Block(asked);
                 var since = Tip;
                 Assert.Equal((true, since), (Row(asked, busy).WaitsForCoinReads, BtcWithdrawals.HeldSince(Row(asked, busy))));
+                var newer = Request(vaults[0], 10_000, 61);
+                await Block(Cancel(Minter, vaults[0], again.Hash), newer);
+                Assert.True(BtcWithdrawals.HeldSince(Row(newer, vaults[0])) > since);
 
-                if ((Tip + 1) % 4 == 3) await Block();                                                          // the order is drawn in that one
-                var last = WaitingForTheirTurn().Last(w => w.SmartContractUID != busy);
-                var again = (Tx: first.Single(r => r.Hash == last.RequestHash), Vault: last.SmartContractUID);
-                var newer = Request(again.Vault, 10_000, 61);
-                await Block(Cancel(Minter, again.Vault, again.Tx.Hash), newer);
-                Assert.True(BtcWithdrawals.HeldSince(Row(newer, again.Vault)) > since);
-
-                while (Row(asked, busy).State == VaultWithdrawalState.Waiting && Tip - since < 40) await Block(OfTheOthers());
+                var turns = new List<string> { BtcAttestStore.GetMeta()!.CoinTurnsAfter! };
+                while (Row(asked, busy).State == VaultWithdrawalState.Waiting && Tip - since < 60)
+                {
+                    await Block(vaults.Take(large).Select(v => Request(v, 10_000, 60)).ToArray());
+                    if (Tip % BtcAttestRules.TakeRetryBlocks != 0) turns.Add(BtcAttestStore.GetMeta()!.CoinTurnsAfter!);
+                }
 
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(asked, busy).State);
-                Assert.InRange(Tip - since, 1, large * 4 / 3 + 3);
+                Assert.Equal(busy, turns[^1]);
+                Assert.Equal(turns.Count, turns.Distinct().Count());
+                Assert.InRange(Tip - since, 1, large + 2); // a turn for each, and a retry's block
+                Assert.All(vaults.Take(large), v => Assert.Contains(WaitingForTheirTurn(), w => w.SmartContractUID == v));
             }
             finally { BtcWithdrawals.PinCoinReadBudgetForTests = null; }
+        }
+
+        private static VaultWithdrawalRow HeldForItsTurn(string uid, string request, long since) => new()
+        {
+            Ref = $"{uid}|{request}", RequestHash = request, SmartContractUID = uid, Requester = uid, AmountSats = 10_000, FeeRate = 5, RequestVfxHeight = Tip,
+            DestinationScriptHex = Elsewhere().ToHex(), State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason,
+            HeldSinceVfxHeight = since, WaitsForCoinReads = true,
+        };
+
+        /// <summary>
+        /// A request is kept past its window for the coin of a withdrawal that pays less, until that one has stopped moving. The one retry it is kept for has no
+        /// room to try it, or leaves it to its vault's turn because the vault spent many coins, or its vault has very many payments kept: it is held, and
+        /// fixed on that coin within the next blocks.
+        /// </summary>
+        [Theory]
+        [InlineData("no room")]
+        [InlineData("many coins spent")]
+        [InlineData("many payments kept")]
+        public async Task ARequestKeptPastItsWindow_ThatTheRetryHolds_IsStillFixed(string why)
+        {
+            using var rules = new RulesOfCoinsThatWait();
+            var prior = BtcAttestRules.StuckPinBlocksOverride;
+            try
+            {
+                BtcAttestRules.StuckPinBlocksOverride = 370;
+                await Start();
+                var others = new List<string>();
+                for (var v = 0; v < 4; v++) others.Add(await VaultThatSpent(1, 1));
+                var vault = await VaultThatSpent(why == "many coins spent" ? 8 : 1, 1);
+                var slow = Request(vault, 10_000, 1);
+                await ValidThenApply(Tip + 1, slow);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(slow, vault).State);
+                var retry = Tip + 370 + BtcAttestRules.TakeRetryBlocks - 1;
+                retry -= retry % BtcAttestRules.TakeRetryBlocks;
+                var own = Request(vault, 10_000, 5);
+                await ValidThenApply(Tip + 1, own);
+                Assert.Equal(VaultWithdrawalState.Waiting, Row(own, vault).State);
+                while (Tip < retry - 3) await Apply(Tip + 1);
+                Assert.True(Tip > Row(own, vault).RequestVfxHeight + VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS);
+                var seen = BtcAttestStore.GetMeta()!.EventsThroughHeight + BtcAttestRules.Depth;
+                foreach (var uid in others)
+                    BtcAttest19_EscapeTests.SeedCoins(uid, BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex, 300, _ => 50_000,
+                        (c, _) => (c.CreatedInHeight, c.RequiredDepthAtCredit) = (seen - 2, BtcDepositMaturity.MostRequired), tag: "young");
+                await PeerBlock(others.Select(uid => Request(uid, 40_000, 60)));
+                await Apply(Tip + 1);
+                if (why == "many payments kept")
+                {
+                    var row = Row(own, vault);
+                    row.MatchMark = new MatchMark { Since = row.RequestVfxHeight };
+                    BtcAttestStore.SaveWithdrawal(row);
+                }
+                Assert.Equal((VaultWithdrawalState.Waiting, (long?)null), (Row(own, vault).State, BtcWithdrawals.HeldSince(Row(own, vault))));
+                BtcWithdrawals.PinCoinReadBudgetForTests = 1_000;
+
+                await Apply(Tip + 1);
+
+                Assert.Equal((retry, (VaultWithdrawalState.Waiting, (long?)retry)), (Tip, (Row(own, vault).State, BtcWithdrawals.HeldSince(Row(own, vault)))));
+                for (var i = 0; i < 6 && Row(own, vault).State == VaultWithdrawalState.Waiting; i++) await Apply(Tip + 1);
+                Assert.Equal(VaultWithdrawalState.Pinned, Row(own, vault).State);
+                Assert.Equal(Row(slow, vault).Pins[^1].Inputs, Row(own, vault).Pins[^1].Inputs);
+            }
+            finally { (BtcAttestRules.StuckPinBlocksOverride, BtcWithdrawals.PinCoinReadBudgetForTests) = (prior, null); }
         }
 
         /// <summary>
@@ -183,12 +246,7 @@ namespace VerifiedXCore.Tests
                 (script.SmartContractUID, script.ScriptHex) = (uid, new NBitcoin.Key().PubKey.GetScriptPubKey(NBitcoin.ScriptPubKeyType.TaprootBIP86).ToHex());
                 BtcAttestStore.SaveScript(script);
                 BtcAttest19_EscapeTests.SeedChange(uid, 1, spent, 1);
-                rows.Add(new VaultWithdrawalRow
-                {
-                    Ref = $"{uid}|held{v}", RequestHash = $"held{v}", SmartContractUID = uid, Requester = like.Uid, AmountSats = 10_000, FeeRate = 5, RequestVfxHeight = Tip,
-                    DestinationScriptHex = Elsewhere().ToHex(), State = VaultWithdrawalState.Waiting, WaitingReason = BtcWithdrawals.PinBudgetWaitingReason,
-                    HeldSinceVfxHeight = v == many - 1 ? Tip : Tip - 1, WaitsForCoinReads = true,
-                });
+                rows.Add(HeldForItsTurn(uid, $"held{v}", v == many - 1 ? Tip : Tip - 1));
             }
             BtcAttestStore.SaveWithdrawals(rows, null);
             var since = Tip;
