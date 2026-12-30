@@ -88,7 +88,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal("$dump({pageID:" + scans + "})", name);
                     scans++;
                 }
-                if (method == "DeleteMany" && stop != null && stop == name) throw new IOException("Clear failed.");
+                if (method is "DeleteMany" or "DropCollection" && stop != null && stop == name) throw new IOException("Clear failed."); // a clear empties or makes anew
                 if (name == BtcAttestStore.HeldByKey && method == "Insert") heldSeed = scans;
                 if (name == BtcAttestStore.PaymentSizes && method == "Insert") seeded = scans;
             });
