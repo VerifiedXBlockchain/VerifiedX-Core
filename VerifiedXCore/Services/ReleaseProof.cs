@@ -89,21 +89,25 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The witnesses of <paramref name="proof"/> that a stored certificate keeps beside the text <paramref name="t"/>: of those
-        /// <see cref="Check"/> reads, what <see cref="Select"/> picks for each block the text names, none twice. They are never more than
-        /// Check reads, so a text that counts with the proof counts with them. Null when a block is not proven: the text does not count.
+        /// <see cref="Check"/> reads, one of each other member of the record for each block the text names (<see cref="Against"/>), none
+        /// twice. Members the certificate does not count are among them: a node that has not applied such a member's exit or slash yet
+        /// counts its text and needs one more. So whatever members a node with this record counts, the text counts with these exactly
+        /// when it counts with the whole proof; and they are never more than Check reads. Null when a block is not proven here: the
+        /// text does not count.
         /// </summary>
-        internal static List<AttestationWitness>? Needed(AttestationV2Fields t, string signer, IEnumerable<AttestationWitness>? proof, Judges judges,
+        internal static List<AttestationWitness>? Proving(AttestationV2Fields t, string signer, IEnumerable<AttestationWitness>? proof, Judges judges,
             Dictionary<(string, string, string), bool> verified)
         {
             var read = Read(proof, judges);
-            var needed = new List<AttestationWitness>();
+            var everyMember = judges with { Countable = judges.Record };
+            var proving = new List<AttestationWitness>();
             var taken = new HashSet<(string, string, string)>();
             foreach (var entry in t.GaveUp)
             {
-                if (Select(t.Chain, t.Height, signer, entry, read, judges, verified) is not { } chosen) return null;
-                needed.AddRange(chosen.Where(w => taken.Add((w.CasterAddress, w.Text, w.Signature))));
+                if (!CheckEntry(t.Chain, t.Height, signer, entry, read, judges, verified)) return null;
+                proving.AddRange(Against(t.Chain, t.Height, signer, entry, read, everyMember, verified).Where(w => taken.Add((w.CasterAddress, w.Text, w.Signature))));
             }
-            return needed;
+            return proving;
         }
 
         /// <summary>
@@ -136,21 +140,27 @@ namespace VerifiedXCore.Services
         /// <see cref="CheckEntry"/> for <paramref name="entry"/>, chosen by what each says, not where it stands; null when they
         /// do not suffice. What a caster keeps to release a block, and later carries: at most a quorum of texts per block given up.
         /// </summary>
-        public static List<AttestationWitness>? Select(string chain, long height, string signer, GaveUpEntry entry, IEnumerable<AttestationWitness> candidates, Judges judges,
-            Dictionary<(string, string, string), bool>? verified = null)
+        public static List<AttestationWitness>? Select(string chain, long height, string signer, GaveUpEntry entry, IEnumerable<AttestationWitness> candidates, Judges judges)
         {
             var need = judges.Required - judges.Uncountable;
-            var chosen = new List<AttestationWitness>();
+            var chosen = Against(chain, height, signer, entry, candidates, judges, new Dictionary<(string, string, string), bool>()).Take(Math.Max(0, need)).ToList();
+            return chosen.Count >= need ? chosen : null;
+        }
+
+        /// <summary>
+        /// Copies of the witnesses that speak against <paramref name="entry"/>, one of each countable member: its first in the order of the
+        /// texts, the members in address order. Each is checked as it is asked for.
+        /// </summary>
+        private static IEnumerable<AttestationWitness> Against(string chain, long height, string signer, GaveUpEntry entry, IEnumerable<AttestationWitness> candidates, Judges judges,
+            Dictionary<(string, string, string), bool> verified)
+        {
             var provers = new HashSet<string>(StringComparer.Ordinal);
-            verified ??= new Dictionary<(string, string, string), bool>();
             foreach (var w in candidates.Where(w => w != null).OrderBy(w => w.CasterAddress, StringComparer.Ordinal).ThenBy(w => w.Text, StringComparer.Ordinal))
             {
-                if (chosen.Count >= need) break;
                 if (provers.Contains(w.CasterAddress ?? "") || !IsAgainst(chain, height, signer, entry, w, judges, verified)) continue;
                 provers.Add(w.CasterAddress);
-                chosen.Add(new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature });
+                yield return new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature };
             }
-            return chosen.Count >= need ? chosen : null;
         }
 
         /// <summary>

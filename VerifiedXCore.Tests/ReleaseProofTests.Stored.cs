@@ -23,12 +23,12 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// What a stored certificate keeps of a vote's witnesses. The verifier reads some and passes over the ones that prove nothing; the
-    /// stored block, the tip and what is made of them keep, for each block the vote names as given up, only the witnesses that prove it.
-    /// Whether a vote counts is the same with what is kept, on whatever way the block came.
+    /// stored block, the tip and what is made of them keep, for each block the vote names as given up, one proving witness of each other
+    /// member. Whether a vote counts is the same with what is kept, on whatever way the block came and whatever members a node counts.
     /// </summary>
     public partial class ReleaseProofTests
     {
-        public enum Way { Push, HeightSync, ToAValidator, ToACaster, OwnCertificate, Direct }
+        public enum Way { Push, HeightSync, ToAValidator, ToACaster, OwnCertificate, Direct, CatchUp, ForkRepair }
 
         /// <summary>Witnesses that prove nothing, each as long as an entry keeps.</summary>
         private static IEnumerable<AttestationWitness> Useless(int count, char c) => Enumerable.Range(0, count).Select(_ => new AttestationWitness
@@ -106,6 +106,26 @@ namespace VerifiedXCore.Tests
                     Assert.Contains(own.ConsensusCertificate!.Attestations, a => a.Proof?.Count > 3);
                     Assert.True(await BlockValidatorService.ValidateBlock(own, false));
                     return;
+                case Way.CatchUp:
+                    // A caster pushes the block to this one, which is behind.
+                    Globals.BlockCasters = new ConcurrentBag<Peers> { new() { PeerIP = "10.0.0.9", ValidatorAddress = _members[1].Address } };
+                    var route = Route();
+                    route.HttpContext.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.9");
+                    await route.ReceiveCatchUpBlock(Relayed(sent));
+                    return;
+                case Way.ForkRepair:
+                    // This node took another block at the height, and goes over to the branch of the one sent.
+                    var other = At(1);
+                    Certify(other, _members.Take(3).Select(m => Entry(m, Says(other))));
+                    Assert.True(await Take(other));
+                    NodeHttp.PeerHandlerForTests = new Serving(sent);
+                    try { Assert.True(await ForkRecoveryUtility.ReorgToBranchAsync(sent.Height, sent.Hash, "10.0.0.1", "Stored")); }
+                    finally
+                    {
+                        NodeHttp.PeerHandlerForTests = null;
+                        Globals.CasterApprovedBlockHashDict.TryRemove(sent.Height, out _); // the repair approved it there
+                    }
+                    return;
                 default:
                     Assert.True(await Take(sent));
                     return;
@@ -126,6 +146,10 @@ namespace VerifiedXCore.Tests
         [InlineData(Way.ToACaster, 5, 2, '語')]
         [InlineData(Way.OwnCertificate, 3, 1, 'w')]
         [InlineData(Way.OwnCertificate, 5, 2, 'w')]
+        [InlineData(Way.CatchUp, 3, 1, 'w')]
+        [InlineData(Way.CatchUp, 5, 2, 'w')]
+        [InlineData(Way.ForkRepair, 3, 1, 'w')]
+        [InlineData(Way.ForkRepair, 5, 2, 'w')]
         [InlineData(Way.Direct, 3, 1, '語')]
         [InlineData(Way.Direct, 4, 1, 'w')]
         public async Task AStoredVote_KeepsOnlyTheWitnessesThatProveIt_HoweverTheBlockCame(Way way, int votes, int naming, char c)
@@ -195,7 +219,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Any witnesses in any order, for one to four blocks given up: a vote counts with what is kept exactly when it counts with what it
-        /// came with, no witness is kept twice or beyond what the proof takes, and keeping them again changes nothing.
+        /// came with, also on a node that counts other members than the one that kept them. No witness is kept twice, none beyond one of
+        /// each member for each block, and keeping them again changes nothing.
         /// </summary>
         [Theory]
         [InlineData(3)]
@@ -229,7 +254,7 @@ namespace VerifiedXCore.Tests
                 var proof = Enumerable.Range(0, random.Next(26)).Select(_ => pool[random.Next(pool.Count)]).ToList();
 
                 var counts = ReleaseProof.Check(text, signer.Address, proof, judges);
-                var kept = ReleaseProof.Needed(text, signer.Address, proof, judges, new());
+                var kept = ReleaseProof.Proving(text, signer.Address, proof, judges, new());
                 var which = $"case {i}: {gone.Count} of {size} gone, {need} needed for each of {text.GaveUp.Count}, {proof.Count} came, {kept?.Count} kept";
                 Assert.True(counts == (kept != null), which);
                 if (kept == null) { not++; continue; }
@@ -237,11 +262,112 @@ namespace VerifiedXCore.Tests
                 List<(string, string, string)> Of(IEnumerable<AttestationWitness> list) => list.Select(w => (w.CasterAddress, w.Text, w.Signature)).ToList();
                 Assert.True(ReleaseProof.Check(text, signer.Address, kept, judges), which);
                 Assert.Equal(kept.Count, Of(kept).Distinct().Count());
-                Assert.True(kept.Count <= text.GaveUp.Count * need, which);
+                Assert.True(kept.Count <= text.GaveUp.Count * (size - 1), which);
+                var verified = new Dictionary<(string, string, string), bool>();
+                for (var counted = 0; counted < 1 << size; counted++)
+                {
+                    var there = all with { Countable = _members.Where((_, m) => (counted & 1 << m) != 0).Select(m => m.Address).ToHashSet(StringComparer.Ordinal) };
+                    Assert.True(ReleaseProof.Check(text, signer.Address, proof, there, verified) == ReleaseProof.Check(text, signer.Address, kept, there, verified), $"{which}, members counted there {Convert.ToString(counted, 2)}");
+                }
                 Assert.Subset(Of(proof).ToHashSet(), Of(kept).ToHashSet());
-                Assert.Equal(Of(kept), Of(ReleaseProof.Needed(text, signer.Address, kept, judges, new())!));
+                Assert.Equal(Of(kept), Of(ReleaseProof.Proving(text, signer.Address, kept, judges, new())!));
             }
             Assert.True(proven >= 20 && not >= 20, $"{proven} proven, {not} not");
+        }
+
+        /// <summary>
+        /// A member that left, or was slashed, no longer counts here, so a block given up needs one witness less. A validator two blocks
+        /// behind still counts that member and needs all three, the member's own among them: a probe of the tip gets the same answer from
+        /// it with the certificate this node stored as with the one it received.
+        /// </summary>
+        [Theory]
+        [InlineData(false, true, 1, 2, 3)]
+        [InlineData(true, true, 1, 2, 3)]
+        [InlineData(false, true, 1, 2, 4)]
+        [InlineData(true, true, 1, 2, 4)]
+        [InlineData(false, true, 1, 2, 3, 4)]
+        [InlineData(true, true, 1, 2, 3, 4)]
+        [InlineData(false, false, 1, 2)]
+        [InlineData(true, false, 1, 2)]
+        public async Task AValidatorBehind_AnswersAProbeTheSame_WithTheStoredCertificateAsWithTheOneReceived(bool slashed, bool taken, params int[] witnesses)
+        {
+            var prior = Globals.SlashBurnHeight;
+            try
+            {
+                await StartTheChain(5);
+                Globals.SlashBurnHeight = Tip + 1;
+                Globals.FinalityVoteHeight = long.MaxValue;
+                void Bond(V m, long left = 0) => ValidatorBondRows.Upsert(new ValidatorBondRow
+                {
+                    Address = m.Address, BondedAtHeight = 1, FundedSinceHeight = 1, ExitHeight = slashed ? 0 : left, SlashedAtHeight = slashed && left > 0 ? left : null,
+                });
+                foreach (var m in _members) Bond(m);
+                var behind = Tip;
+                for (var i = 0; i < 2; i++)
+                {
+                    var block = At(1);
+                    Certify(block, _members.Take(3).Select(m => Entry(m, Says(block))));
+                    Assert.True(await Take(block));
+                    if (i == 0) Bond(_members[4], Tip); // (what this block recorded)
+                }
+                var (x1, x2, z) = (At(1), At(3), At(6));
+                Assert.Equal(1, Judges(z).Uncountable);
+                Certify(z, _members.Take(3).Select(m => m != _members[0] ? Entry(m, Says(z)) : Entry(m, Says(z, null, (x1, x1.Timestamp), (x2, x2.Timestamp)),
+                    Useless(3, 'w').Concat(witnesses.Select(i => Witness(_members[i], Says(z)))).ToList())));
+                Assert.True(await Take(z));
+                var stored = BlockchainData.GetBlockByHeight(z.Height)!;
+                Assert.Equal(witnesses.Length, stored.ConsensusCertificate!.Attestations[0].Proof!.Count);
+
+                Bond(_members[4]); // the validator behind has not applied the block that recorded it
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(3));
+                Assert.Equal(behind, Tip);
+                Assert.Equal(taken, ConsensusCertificateVerifier.HasValidProbeCertificate(Header(z)));
+                Assert.Equal(taken, ConsensusCertificateVerifier.HasValidProbeCertificate(Header(stored)));
+            }
+            finally { Globals.SlashBurnHeight = prior; }
+        }
+
+        private static LiteDB.ILiteCollection<ValidatorBondRow> ValidatorBondRows => DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+
+        public enum Others { SignedOnce, SignedFiveBlocks, SignedToFillIt }
+
+        /// <summary>
+        /// The most bytes one vote takes in the stored block, with useless witnesses in every place left: where the other four signed once at
+        /// the height; where each signed five blocks in turn, and the vote names them so that each of a member's first four texts is the only
+        /// one to prove one of them; and where all four signed the longest texts there are, only to fill it.
+        /// </summary>
+        [Theory]
+        [InlineData(Others.SignedOnce, 'w', 3_500)]
+        [InlineData(Others.SignedOnce, '語', 3_500)]
+        [InlineData(Others.SignedFiveBlocks, 'w', 12_600)]
+        [InlineData(Others.SignedFiveBlocks, '語', 12_600)]
+        [InlineData(Others.SignedToFillIt, 'w', 17_800)]
+        [InlineData(Others.SignedToFillIt, '語', 17_800)]
+        public async Task TheLargestVote_TakesNoMoreThanItsWitnessesDo(Others others, char c, int most)
+        {
+            await StartTheChain(5);
+            var blocks = Enumerable.Range(1, 5).Select(i => At(i)).ToList();
+            var z = At(6);
+            static string Hash(int i) => HashingService.GenerateHash("given up " + i).ToLowerInvariant();
+            var named = others == Others.SignedFiveBlocks ? Enumerable.Range(1, 4).Select(i => (blocks[i].Hash, blocks[i - 1].Timestamp)).ToList()
+                : Enumerable.Range(0, 4).Select(i => (Hash(i), blocks[0].Timestamp)).ToList();
+            IEnumerable<string> TextsOf(V m) => others switch
+            {
+                Others.SignedOnce => new[] { Says(z) },
+                Others.SignedFiveBlocks => Enumerable.Range(0, 4).Select(i => Says(blocks[i], null, blocks.Take(i).Select(b => (b, b.Timestamp)).ToArray())),
+                _ => Enumerable.Range(0, 4).Select(i => AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(z.Height), z.Height, z.Hash, new string('W', 64), z.PrevHash,
+                    long.MaxValue, Committee, Enumerable.Range(0, 4).Select(e => new GaveUpEntry(e == i ? Hash(9) : Hash(e), long.MaxValue - 1)).OrderBy(e => e.Hash, StringComparer.Ordinal).ToList(), Hash(8)))),
+            };
+            var proof = _members.Skip(1).SelectMany(m => TextsOf(m).Select(t => Witness(m, t))).ToList();
+            var expected = others == Others.SignedOnce ? 4 : 16;
+            Assert.Equal(expected, proof.Count);
+            Certify(z, _members.Take(3).Select(m => Entry(m, m == _members[0] ? Says(z, null, named) : Says(z), m == _members[0] ? proof.Concat(Useless(20 - expected, c)).ToList() : null)));
+
+            Assert.True(await Take(z));
+            var stored = BlockchainData.GetBlockByHeight(z.Height)!.ConsensusCertificate!.Attestations[0];
+            Assert.Equal(expected, stored.Proof!.Count);
+            var bytes = Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(stored));
+            Assert.True(bytes <= most, $"{others}: {bytes} bytes, longest text {stored.Proof.Max(w => w.Text.Length)}, longest signature {stored.Proof.Max(w => w.Signature.Length)}");
         }
 
         /// <summary>
