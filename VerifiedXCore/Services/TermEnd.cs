@@ -141,11 +141,19 @@ namespace VerifiedXCore.Services
         internal static long? LastBlocksDatedBack(long tip) => VreeElection.DatedBackBy(tip - SlowBlocks + 1, tip);
 
         /// <summary>
+        /// Whether this node may still be taking blocks that were made while it was cut off: in the hour before the tip came it waited for one of them for twice as long
+        /// as the committee's word can put an election off, or noted nothing for as long. No committee keeps the chain standing for that, except in the hour a term has for
+        /// maintenance; and one that dates its blocks an hour back has made blocks for longer than that hour.
+        /// </summary>
+        private static bool CatchesUp(long tip) => !VreeElection.FollowedFor(tip, DatedBackSeconds, 2 * SlowestWaitSeconds);
+
+        /// <summary>
         /// What this node holds against the committee in office, for which its term may be ended, or null: that it keeps finality standing
         /// still (Finality.CommitteeStopsFinality), that it is slow, or that it dates its blocks far back. Slow is judged by when this node took the
         /// blocks, never by the times in them, which are the committee's word; dated back by the one against the other. Both only over blocks the committee
-        /// made after another of its own: the wait for its first is that of the committee before and of the election. A node that takes blocks late says nothing:
-        /// one that falls behind waits longer for them than the chain did, and takes them long after they were made.
+        /// made after another of its own: the wait for its first is that of the committee before and of the election. A node most of whose peers are further says
+        /// nothing: one that falls behind waits longer for the blocks than the chain did, and takes them long after they were made. Of the dates neither does one
+        /// that did not follow the chain through the last hour (<see cref="CatchesUp"/>), as its peers may have been cut off with it.
         /// </summary>
         /// <param name="term">The term the committee serves; read from the chain when not given.</param>
         internal static string? ProofAgainst(long tip, CasterMembershipRecord? term = null)
@@ -153,21 +161,22 @@ namespace VerifiedXCore.Services
             if (Finality.CommitteeStopsFinality(tip) is { } stops) return stops;
             if ((term ?? TermAt(tip + 1)) is not { } serving || tip - SlowBlocks < serving.EffectiveFromHeight) return null;
             var held = LastBlocksTook(tip) is long took && took > SlowSeconds ? $"its last {SlowBlocks} blocks took {took}s to come"
-                : LastBlocksDatedBack(tip) is long back && back > DatedBackSeconds ? $"its last {SlowBlocks} blocks were each dated {back}s or more before they came" : null;
+                : LastBlocksDatedBack(tip) is long back && back > DatedBackSeconds && !CatchesUp(tip) ? $"its last {SlowBlocks} blocks were each dated {back}s or more before they came" : null;
             return held == null || P2P.P2PClient.MayBeBehind(tip, SlowBlocks) ? null : held;
         }
 
         /// <summary>
         /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
         /// a proof against the committee in office (<see cref="ProofAgainst"/>), while the
-        /// end is far enough ahead for the order to spread and before the term's own rotation opens. A signature given twice
+        /// end is far enough ahead for the order to spread and no later than the term's own. The next committee may be ratified by then: where the chain
+        /// stops before the lapse the electors elect all the same (VreeElection.ViewAt). A signature given twice
         /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
         /// </summary>
         internal static string? SignRefusal(long checkpoint, string self, out Electors? electors)
         {
             electors = null;
             var tip = Globals.LastBlock;
-            if (tip == null || !Globals.IsChainSynced || Globals.IsResyncing || Globals.IsBootstrapMode) return "this node does not follow the chain";
+            if (tip == null || !Globals.IsChainSynced || Globals.IsResyncing || (Globals.IsBootstrapMode && ChainStands)) return "this node does not follow the chain";
             var endsAt = EndsAtFor(checkpoint);
             if (!Active(endsAt)) return "a term is not ended early at this height";
             if (checkpoint <= 0 || checkpoint % Globals.FinalityEpochBlocks != 0) return "no checkpoint";
@@ -175,13 +184,19 @@ namespace VerifiedXCore.Services
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted) return $"this node was outvoted on the slashing digest: {outvoted}";
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
-            if (endsAt > VreeElection.RotationOpensAt(term!)) return "the term's own rotation opens before";
+            if (endsAt > term!.LapseHeight) return "the term lapses before";
             if (ProofAgainst(tip.Height, term) == null) return "no proof against the committee";
             if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
             electors = ElectorsAt(checkpoint, hash);
             if (electors == null || electors.Epoch.Dark) return "too few electors";
             return electors.Counted.Contains(self) ? null : "this validator is no elector";
         }
+
+        /// <summary>
+        /// Whether no block came for as long as a seed node takes for a chain that stopped. It reads that from the tip's date alone
+        /// (Globals.IsChainStalledForBootstrap), which says so of a chain that goes on with its dates far back.
+        /// </summary>
+        private static bool ChainStands => VreeElection.StallSeconds() > Globals.BootstrapChainStallThresholdSeconds;
 
         // ── Judging ─────────────────────────────────────────────────────────────────────────────
 
@@ -198,7 +213,7 @@ namespace VerifiedXCore.Services
             if (Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough) < order.Checkpoint) return "its checkpoint is above this node's tip";
             if (!OnThisChain(order)) return "its checkpoint is another chain's";
             if (Finality.FinalThrough() is not long final || final >= order.EndsAt) return "a block at or above its end is final";
-            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > VreeElection.RotationOpensAt(term)) return "the term's own rotation opens before its end";
+            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > term.LapseHeight) return "the term lapses before its end";
 
             if (order.Signatures.Count < VreeElection.MinElectors) return "too few signatures";
             if (ValidatorSeats.SetInForceAt(order.Checkpoint) is not { } seats || order.Signatures.Count > seats.Members.Count) return "more signatures than seats";

@@ -29,17 +29,20 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(21 * 3_600, true)]
-        [InlineData(3_700, true)]
-        [InlineData(3_500, false)]
-        [InlineData(0, false)]
-        public async Task BlocksDatedFarBack_AreValid_AndAreHeldAgainstTheirCommittee(long back, bool held)
+        [InlineData(21 * 3_600, true, true)]
+        [InlineData(3_700, true, true)]
+        [InlineData(3_500, true, false)]
+        [InlineData(0, true, false)]
+        [InlineData(21 * 3_600, false, false)]                                                     // a node that did not follow the chain in the hour before says nothing
+        public async Task BlocksDatedFarBack_AreValid_AndAreHeldAgainstTheirCommittee(long back, bool followed, bool held)
         {
             await Start();
             var peers = Enumerable.Range(1, 5).Select(i => new NodeInfo { NodeIP = $"198.51.100.{i}", NodeHeight = 1 }).ToList();
             try
             {
                 foreach (var p in peers) Globals.Nodes[p.NodeIP] = p;
+                while (Tip < 6) await ChainTakesDated(Now);
+                if (followed) for (var i = 0; i < 6; i++) VreeElection.NoteArrival(Tip - i, Now - 720 * i, Now - 720 * i);
                 var stands = Globals.LastBlock.Timestamp = Now - back;
                 var term = new CasterMembershipRecord { EffectiveFromHeight = Tip };
                 for (var i = 0; i < TermEnd.SlowBlocks; i++)

@@ -336,17 +336,19 @@ namespace VerifiedXCore.Tests
             Assert.Equal(("", true, "an order ends this term already"), (then.Signature, then.OrderStands, then.Refusal));
         }
 
-        /// <summary>The term's own rotation opens at 1,140: no order ends a term after that, and the last one that may ends it at 1,132.</summary>
+        /// <summary>The term lapses at 1,200: no order ends it after that, and the last one that may ends it at 1,192, when its rotation has long opened.</summary>
         [Fact]
-        public async Task ATermWhoseRotationIsNear_IsNotEndedEarly()
+        public async Task ATermThatLapsesSoon_IsNotEndedAfterItsLapse()
         {
             await NetworkThatEndsTerms();
-            Assert.Equal(1_140, VreeElection.RotationOpensAt(VreeElection.TermOf(MembershipChain.RecordFor(700), MembershipChain.BySeqAt(700))!));
-            await RunCommittee(Opens(110), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.True(TermEndService.AnswerSignature(1_100).Signature.Length > 0);
-            await RunCommittee(Opens(111), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.Equal("the term's own rotation opens before", TermEndService.AnswerSignature(1_110).Refusal);
-            Assert.Equal("the term's own rotation opens before its end", TermEndService.Take(Order(1_110, Outside.Take(4))));
+            var term = VreeElection.TermOf(MembershipChain.RecordFor(700), MembershipChain.BySeqAt(700))!;
+            Assert.Equal((1_140, 1_200), (VreeElection.RotationOpensAt(term), term.LapseHeight));
+            await RunCommittee(Opens(116), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.True(TermEndService.AnswerSignature(1_160).Signature.Length > 0);
+            await RunCommittee(Opens(117), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.Equal("the term lapses before", TermEndService.AnswerSignature(1_170).Refusal);
+            Assert.Equal("the term lapses before its end", TermEndService.Take(Order(1_170, Outside.Take(4))));
+            Assert.Null(TermEndService.Take(Order(1_160, Outside.Take(4))));
         }
 
         /// <summary>

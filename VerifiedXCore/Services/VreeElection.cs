@@ -936,7 +936,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The election open at this tip: the rotation from an elected committee's lapse, otherwise an emergency once the
+        /// The election open at this tip: the rotation from an elected committee's lapse (a drawn one's: from the block it opens at), otherwise an emergency once the
         /// tip is stale. Rungs of one election are siblings: they all succeed the record below any rung already installed.
         /// </summary>
         public static ElectionView? ViewAt(CasterMembershipRecord? head, long tipHeight, string? tipHash, long tipAgeSeconds, Func<long, CasterMembershipRecord?> bySeq, long tipTimestampAgeSeconds = -1)
@@ -951,7 +951,10 @@ namespace VerifiedXCore.Services
             // A drawn term's rotation is signed from its seed's block, a deadline before the lapse; a stall in that window is
             // an emergency (its later rungs, taking effect at the tip, would come before the lapse no block could carry).
             var stalledBeforeLapse = term?.ChangeType == DrawnTermChangeType && tipHeight < term.LapseHeight && tipAgeSeconds >= ElectSeconds;
-            if (term != null && tipHeight >= RotationOpensAt(term) && !stalledBeforeLapse)
+            // A committee that such an emergency elected gets no rotation of its own at that lapse. It would be for the same opening block as the one of the committee
+            // before it, which the electors have signed, and an elector signs one record for a block and rung: it could never be ratified. Its term lapses into an emergency.
+            var electedWhileOpen = term?.ChangeType == DrawnTermChangeType && term.EffectiveFromHeight > RotationOpensAt(term);
+            if (term != null && tipHeight >= RotationOpensAt(term) && !stalledBeforeLapse && !electedWhileOpen)
             {
                 var rotation = EpochForRotation(term, governing!);
                 if (rotation != null)
@@ -1631,6 +1634,30 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static long? DatedBackBy(long from, long to) =>
             NotedFor(from, to) is { } noted && noted.All(a => a.Made != null) ? noted.Min(a => a.At - a.Made!.Value) : null;
+
+        /// <summary>
+        /// Whether this node followed the chain through the last <paramref name="seconds"/> seconds before the block at <paramref name="to"/> came: it noted when blocks came
+        /// for as long, and never waited <paramref name="most"/> seconds or more for the next one.
+        /// </summary>
+        internal static bool FollowedFor(long to, long seconds, long most)
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            try
+            {
+                if (Arrivals() is not { } arrivals) return false;
+                long? last = null, next = null;
+                for (var top = to; top > to - SlashingEvidence.WindowBlocks; top -= 200)
+                    foreach (var one in arrivals.Find(DbQuery.Between("_id", top - 199, top)).OrderByDescending(a => a.Id))
+                    {
+                        last ??= one.At;
+                        if (next - one.At >= most) return false;
+                        if (last - one.At >= seconds) return true;
+                        next = one.At;
+                    }
+                return false;
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading how long blocks came up to {to}: {ex.Message}", "VreeElection.FollowedFor()"); return false; }
+        }
 
         /// <summary>What this node noted of the blocks from <paramref name="from"/> to <paramref name="to"/>, in their order, or null when one is missing.</summary>
         private static List<BlockArrival>? NotedFor(long from, long to)
