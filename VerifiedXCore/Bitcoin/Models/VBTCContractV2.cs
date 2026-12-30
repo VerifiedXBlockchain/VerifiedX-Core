@@ -596,7 +596,7 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Writes the owner of a vault to its record, that field only, where the record names another: for a block that changed the owner,
+        /// Writes the new owner and clears any companion check against the previous owner when a block transfers a vault,
         /// after its write to the state. Whether it was written. A damaged record is left as it is (<see cref="GetContractToNote"/>); any other
         /// fault of the store is the caller's.
         /// </summary>
@@ -604,7 +604,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             if (RecordedText(owner) is not { } now || GetContractToNote(smartContractUID) is not { } record || record.OwnerAddress == now) return false;
             var id = record.Id;
-            return UpdateFields(x => new VBTCContractV2 { OwnerAddress = now }, x => x.Id == id && x.SmartContractUID == smartContractUID) > 0;
+            return UpdateFields(x => new VBTCContractV2 { OwnerAddress = now, TakenByAnotherVault = false }, x => x.Id == id && x.SmartContractUID == smartContractUID) > 0;
         }
 
         /// <summary>
@@ -894,14 +894,13 @@ namespace VerifiedXCore.Bitcoin.Models
 
         /// <summary>
         /// Writes what a block noted of a vault's withdrawals (the status, the active request, the history), those fields only: the owner, the
-        /// balance or another field can have been written since <paramref name="contract"/> was read. One not in its form yet is written whole.
+        /// balance or another field can have been written since <paramref name="contract"/> was read.
         /// </summary>
         public static void UpdateContract(VBTCContractV2 contract)
         {
             try
             {
                 BeforeNoteWrittenForTests?.Invoke(contract.SmartContractUID);
-                if (!IsBounded(contract)) { WriteBack(GetDb(), contract); return; }
                 var (id, uid, status, history) = (contract.Id, contract.SmartContractUID, contract.WithdrawalStatus, contract.WithdrawalHistory);
                 var (hash, amount, destination) = (contract.ActiveWithdrawalRequestHash, contract.ActiveWithdrawalAmount, contract.ActiveWithdrawalBTCDestination);
                 var (rate, time) = (contract.ActiveWithdrawalFeeRate, contract.ActiveWithdrawalRequestTime);
