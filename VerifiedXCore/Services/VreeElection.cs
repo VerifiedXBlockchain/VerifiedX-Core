@@ -1289,9 +1289,7 @@ namespace VerifiedXCore.Services
         {
             var block = BlockAt(c.EffectiveFromHeight);
             if (block == null) return false;
-            // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
-            if (block.MembershipRecord?.RecordHash == c.RecordHash && (!ElectionTextV2.AppliesTo(c)
-                || CasterMembershipStore.ComputeCasterEntriesHash(block.MembershipRecord) == CasterMembershipStore.ComputeCasterEntriesHash(c))) return true;
+            if (CopyOn(block, c) != null) return true;
             var withRecord = new Block
             {
                 Height = block.Height, Hash = block.Hash, PrevHash = block.PrevHash, Validator = block.Validator, Version = block.Version,
@@ -1299,6 +1297,38 @@ namespace VerifiedXCore.Services
             };
             return JudgeCarried(withRecord) == CarriedVerdict.Valid && withRecord.ConsensusCertificate != null && ConsensusCertificateVerifier.VerifyOrNotRequired(withRecord);
         }
+
+        /// <summary>
+        /// An election as this node stores it. One past its height is taken by the block that carries it (<see cref="OwnChainCarries"/>), and its
+        /// own signatures are not looked at: where the block has others, and those ratify the record, they are the ones kept. The record as it came
+        /// where they do not, and where the block cannot be read: storing the records never waits for it.
+        /// </summary>
+        internal static CasterMembershipRecord AsOnOwnBlock(CasterMembershipRecord c, Func<long, CasterMembershipRecord?> bySeq)
+        {
+            try
+            {
+                if (!(Globals.LastBlock?.Height >= c.EffectiveFromHeight) || BlockAt(c.EffectiveFromHeight) is not { } block || CopyOn(block, c) is not { } own || SameSignatures(own, c)) return c;
+                if (bySeq(c.RecordSeq - 1) is not { } prev) return c;
+                // An emergency election replaces the members of the record before it. The store's newest record is not asked for them: the records are being written.
+                var epoch = c.ChangeType == EmergencyElectionChangeType
+                    ? EpochForStall(c.EffectiveFromHeight - 1, c.EpochHash, prev.Casters.Select(m => m.Address).ToHashSet(StringComparer.Ordinal))
+                    : EpochFor(prev, c, bySeq);
+                return ContentRefusal(epoch, prev, own) == null ? MembershipRecordForm.Copy(c, own.Signatures) : c;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The election at {c.EffectiveFromHeight} is stored as it came, its block could not be read: {ex.Message}", "VreeElection.AsOnOwnBlock()");
+                return c;
+            }
+        }
+
+        private static bool SameSignatures(CasterMembershipRecord a, CasterMembershipRecord b) =>
+            (a.Signatures ?? new()).Select(s => (s?.SignerAddress, s?.Signature)).SequenceEqual((b.Signatures ?? new()).Select(s => (s?.SignerAddress, s?.Signature)));
+
+        // From the V2 height one record hash allows other caster IPs and keys, so the entries must be the block's too.
+        private static CasterMembershipRecord? CopyOn(Block block, CasterMembershipRecord c) =>
+            block.MembershipRecord is { } copy && copy.RecordHash == c.RecordHash && (!ElectionTextV2.AppliesTo(c)
+                || CasterMembershipStore.ComputeCasterEntriesHash(copy) == CasterMembershipStore.ComputeCasterEntriesHash(c)) ? copy : null;
 
         private static ElectionEpoch? EpochFor(CasterMembershipRecord prev, CasterMembershipRecord c, Func<long, CasterMembershipRecord?> bySeq) =>
             c.ChangeType == EmergencyElectionChangeType
@@ -1771,8 +1801,12 @@ namespace VerifiedXCore.Services
                 case CarriedVerdict.CannotJudge:
                     // A wallet or explorer node has no record store and requires no certificate. It keeps what it was given:
                     // the record is outside the block's hash, and whoever syncs from it judges the record for itself.
+                    // Nothing here says that it is genuine, so one larger than a genuine record can be is removed.
                     if (string.IsNullOrEmpty(Globals.ValidatorAddress) && CasterMembershipStore.GetCurrent() == null)
+                    {
+                        if (MembershipRecordForm.TooLarge(block.MembershipRecord!) != null) block.MembershipRecord = null;
                         return null;
+                    }
                     // Anyone can put a record on a good block. One whose certificate holds without it needs no record. "Holds"
                     // is strict: on a node with no record no certificate is required, and it would drop what it must keep.
                     var carried = block.MembershipRecord;

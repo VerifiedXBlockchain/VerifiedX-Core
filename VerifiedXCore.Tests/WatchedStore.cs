@@ -17,7 +17,11 @@ namespace VerifiedXCore.Tests
         private string? _keepRowsOnClear;
         private Action<string, Query>? _onQuery;
 
-        public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
+        public void WaitForLog()
+        {
+            _called(nameof(WaitForLog), null);
+            ((ILogWait)_inner).WaitForLog();
+        }
 
         public static LiteDatabase InPlaceOf(LiteDatabase open, string file, Action<string, string?> called,
             string? keepRowsOnClear = null, Action<string, Query>? onQuery = null)
@@ -31,6 +35,16 @@ namespace VerifiedXCore.Tests
             watched._keepRowsOnClear = keepRowsOnClear;
             watched._onQuery = onQuery;
             return new LiteDatabase(engine, mapper);
+        }
+
+        /// <summary>The open database itself, watched from here on. Collections taken from it before are not.</summary>
+        public static void Around(LiteDatabase open, Action<string, string?> called)
+        {
+            var field = typeof(LiteDatabase).GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var engine = Create<ILiteEngine, WatchedStore>();
+            ((WatchedStore)(object)engine)._inner = (ILiteEngine)field.GetValue(open)!;
+            ((WatchedStore)(object)engine)._called = called;
+            field.SetValue(open, engine);
         }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)

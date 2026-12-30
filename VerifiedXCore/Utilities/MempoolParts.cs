@@ -45,6 +45,9 @@ namespace VerifiedXCore.Utilities
             private readonly List<Row>?[] _goFirst = new List<Row>?[2];
             /// <summary>What each sender has waiting of the kind; null until it is first asked.</summary>
             private Dictionary<string, long[]>? _loads;
+            /// <summary>The most rows followed one by one as one enters or as others leave: more than one sender may have waiting. For more it is quicker to put all in order again.</summary>
+            private const int MostFollowed = 200;
+            private int _followed;
 
             public int Count => _arrived.Count;
 
@@ -79,6 +82,7 @@ namespace VerifiedXCore.Utilities
                 var at = _arrived.Count; // the latest: only one of this node's own counts as earlier than others
                 while (at > 0 && Came(_arrived[at - 1], row) > 0) at--;
                 _arrived.Insert(at, row);
+                _followed = 0;
                 Follow(row, entered: true);
             }
 
@@ -87,9 +91,20 @@ namespace VerifiedXCore.Utilities
                 bool Leaves(Row row) => row.Tx.Hash != null && hashes.Contains(row.Tx.Hash);
                 var left = _arrived.FindAll(Leaves);
                 if (left.Count > 0) _arrived.RemoveAll(Leaves);
-                foreach (var row in left) TakeOut(row);
+                _followed = 0;
+                foreach (var row in left)
+                    if (Follows()) TakeOut(row);
                 foreach (var row in left) Follow(row, entered: false);
                 return left;
+            }
+
+            /// <summary>Whether one more row is followed. Past <see cref="MostFollowed"/> the loads and the orders are dropped, and worked out again when next asked.</summary>
+            private bool Follows()
+            {
+                if (_loads == null) return false;
+                if (++_followed <= MostFollowed) return true;
+                (_loads, _goFirst[Places], _goFirst[Bytes]) = (null, null, null);
+                return false;
             }
 
             /// <summary>Works out again what the sender of a row that entered or left has waiting, and moves those of its rows that this changes.</summary>
@@ -110,6 +125,7 @@ namespace VerifiedXCore.Utilities
                     var isNew = entered && ReferenceEquals(row, changed);
                     if (isNew || load[Places] != row.Load[Places] || load[Bytes] != row.Load[Bytes])
                     {
+                        if (!Follows()) return;
                         if (!isNew) TakeOut(row);
                         row.Load = load;
                         PutIn(row);
@@ -177,10 +193,14 @@ namespace VerifiedXCore.Utilities
         /// <summary>Below zero when <paramref name="a"/> came before <paramref name="b"/>; by their row ids, given as they were put in the pool, where the times say nothing.</summary>
         private static int Came(Row a, Row b) => a.ArrivedAt.CompareTo(b.ArrivedAt) is var order && order != 0 ? order : Comparer<LiteDB.ObjectId>.Default.Compare(a.Tx.Id, b.Tx.Id);
 
-        /// <summary>The part a transaction waits in. Payments are told by their type alone.</summary>
-        internal static Lane PartOf(Transaction tx) => tx.TransactionType switch
+        /// <summary>
+        /// The part a transaction waits in. A payment that reads a contract waits among the contract calls, where a block takes it from too
+        /// (<see cref="Data.CandidateFacts.PaymentReads"/>). One whose text this node has not read yet, as after a restart, counts as an ordinary one until it has.
+        /// </summary>
+        /// <param name="facts">What was read of its text, for one that does not wait yet; of one that waits the pool holds them.</param>
+        internal static Lane PartOf(Transaction tx, Data.CandidateFacts? facts = null) => tx.TransactionType switch
         {
-            TransactionType.TX => Lane.Payments,
+            TransactionType.TX => (facts ?? Data.CandidateFacts.AsLastRead(tx)) is { PaymentReads: true } ? Lane.Rest : Lane.Payments,
             // A withdrawal from its request on, and a validator's exit, beside what a block takes first and what a deadline ends.
             TransactionType.VBTC_V2_WITHDRAWAL_REQUEST or TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE or TransactionType.VBTC_V2_COIN_PIN
                 or TransactionType.VBTC_V2_VALIDATOR_EXIT => Lane.Priority,
@@ -192,10 +212,11 @@ namespace VerifiedXCore.Utilities
         /// <param name="bytes">Its size as the pool measures it, with those that enter with it.</param>
         /// <param name="arrivedAt">When it came, if it waits.</param>
         /// <param name="places">How many enter: more than one for a sender's transfers that are taken together.</param>
-        internal static Row RowOf(Transaction tx, long bytes, DateTime arrivedAt = default, int places = 1) => new()
+        /// <param name="facts">What was read of its text, if it asks for room.</param>
+        internal static Row RowOf(Transaction tx, long bytes, DateTime arrivedAt = default, int places = 1, Data.CandidateFacts? facts = null) => new()
         {
             Tx = new Transaction { Id = tx.Id, Hash = tx.Hash, FromAddress = tx.FromAddress, TransactionType = tx.TransactionType },
-            Part = PartOf(tx),
+            Part = PartOf(tx, facts),
             Kind = (tx.TransactionType, tx.TransactionType != TransactionType.RESERVE ? "" : MempoolSizeUtility.IsRecover(tx) ? "Recover()" : MempoolEvictionUtility.IsDeadlineBound(tx) ? "CallBack()" : ""),
             Rating = tx.TransactionRating ?? TransactionRating.F,
             Sender = LedgerIntegrityRules.ProposalCutSender(tx),

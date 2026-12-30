@@ -325,6 +325,7 @@ namespace VerifiedXCore.Utilities
 
                 // 7) In-memory tip + queue cleanup, then flush everything.
                 BlockRollbackUtility.RefreshInMemoryTip(targetHeight);
+                BlockApplyRecord.TakenBackTo(targetHeight);
                 await DbContext.CheckPoint();
 
                 // A slot holds the attestation and bond tables as they were when it was taken. One taken from a state

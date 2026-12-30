@@ -74,7 +74,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="replacing">Entries the transaction takes the place of once it is in (a reserve's Recover() it outranks,
         /// OutrankedWaitingRecovers): their room counts as free for it, and they are among the entries removed after the insert.</param>
         /// <param name="beside">Transactions that enter with it (<see cref="TryAdmitTransfersTogether"/>): there is room for all of them, or it is not admitted.</param>
-        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null, List<Transaction>? beside = null)
+        /// <param name="facts">What was read of its text before the lock was taken (<see cref="FactsToKeep"/>), if the pool holds nothing of it.</param>
+        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null, List<Transaction>? beside = null, Data.CandidateFacts? facts = null)
         {
             var none = new List<Transaction>();
             var feeValidation = ValidateMinimumFee(tx);
@@ -82,7 +83,7 @@ namespace VerifiedXCore.Utilities
                 return (false, feeValidation.reason, none);
 
             var stats = GetAdmissionStats();
-            var (besideCount, besideBytes) = (beside?.Count ?? 0, beside?.Sum(SizeOf) ?? 0L);
+            var (besideCount, besideBytes) = (beside?.Count ?? 0, beside?.Sum(CalculateTransactionSize) ?? 0L); // measured only: they do not wait yet
             var canAdd = CanAddToMempool(tx, stats.count + besideCount, stats.sizeBytes + besideBytes);
             if (canAdd.canAdd)
                 return (true, canAdd.reason, none);
@@ -93,7 +94,7 @@ namespace VerifiedXCore.Utilities
                     return (true, withTheirRoom.reason, replacing);
             }
 
-            var asks = MempoolParts.RowOf(tx, CalculateTransactionSize(tx) + besideBytes, places: 1 + besideCount);
+            var asks = MempoolParts.RowOf(tx, CalculateTransactionSize(tx) + besideBytes, places: 1 + besideCount, facts: facts);
             var victims = PartsNow(stats).MakeRoom(asks, stats, (Globals.MaxMempoolEntries, Globals.MaxMempoolSizeBytes));
             return victims == null ? (false, canAdd.reason, none) : (true, string.Empty, victims);
         }
@@ -116,10 +117,9 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>Takes into the kept pool that <paramref name="entered"/> now wait and <paramref name="gone"/> no longer do.</summary>
-        /// <param name="entered">Those just put in the pool, under <see cref="AdmitLock"/>.</param>
+        /// <param name="entered">Those just put in the pool, under <see cref="AdmitLock"/>, their bytes counted (<see cref="CountBytes"/>).</param>
         /// <param name="gone">Those just taken out for them.</param>
-        /// <param name="counted">Whether their bytes are in the byte total already (<see cref="NoteInserted(Transaction)"/>); this node's own are at its next recount.</param>
-        internal static void KeepInStep(IReadOnlyCollection<Transaction> entered, IReadOnlyCollection<Transaction> gone, bool counted = true)
+        internal static void KeepInStep(IReadOnlyCollection<Transaction> entered, IReadOnlyCollection<Transaction> gone)
         {
             if (_kept is not { } kept) return;
             _kept = null; // also when what follows fails: it is read again
@@ -133,11 +133,10 @@ namespace VerifiedXCore.Utilities
                 }
             foreach (var tx in entered)
             {
-                // One not counted yet is measured without noting its size: taken out before the recount, it must take nothing off the total.
-                var row = counted ? WaitingRow(tx) : MempoolParts.RowOf(tx, CalculateTransactionSize(tx));
+                var row = WaitingRow(tx);
                 kept.Parts.Enter(row);
                 places++;
-                if (counted) bytes += row.Takes[1];
+                bytes += row.Takes[1];
                 if (!string.IsNullOrEmpty(tx.FromAddress)) arrivals++; // as NoteArrival counts it
             }
             _kept = kept with { Pool = (places, bytes, arrivals) };
@@ -162,9 +161,7 @@ namespace VerifiedXCore.Utilities
 
         private static void Evict(List<Transaction> victims)
         {
-            if (victims.Count == 0) return;
-            ExecuteEviction(TransactionData.GetPool(), victims, out var freed);
-            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            if (victims.Count > 0) ExecuteEviction(TransactionData.GetPool(), victims);
         }
 
         /// <summary>
@@ -438,7 +435,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // A waiting Recover() this one outranks makes room for it: it stays until this one is in, then goes.
-                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool));
+                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool), facts: facts);
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
@@ -524,7 +521,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList());
+                var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList(), facts: factsOf.GetValueOrDefault(entering[^1]));
                 reason = plan.reason;
                 if (!plan.admit) return false;
                 foreach (var tx in entering) tx.Id = LiteDB.ObjectId.Empty;
@@ -657,8 +654,7 @@ namespace VerifiedXCore.Utilities
                 .ToList();
             if (replaced.Count == 0)
                 return;
-            ExecuteEviction(mempool, replaced, out var freed);
-            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            ExecuteEviction(mempool, replaced);
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
@@ -682,6 +678,34 @@ namespace VerifiedXCore.Utilities
                     _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
                 }
             }
+        }
+
+        /// <summary>
+        /// Those that left the pool by another way than <see cref="NoteRemoved"/> (a block took them, for one), whose bytes are still in the
+        /// total: taken off it before it is next asked. Noted here and not taken off at once, since a recount holds the total's lock while it
+        /// reads the whole pool, and a block does not wait for that. Only those the total counts, each once, so never more than the pool had,
+        /// and those that leave during a recount, which may have read them and not measured them yet.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> LeftUncounted = new(StringComparer.Ordinal);
+
+        private static volatile bool _recounting;
+
+        /// <summary>Notes that the transaction with <paramref name="hash"/> was removed from the pool. Waits for no lock.</summary>
+        internal static void NoteLeft(string? hash)
+        {
+            // The recount is asked about first: once it is over, every row it counted has its size.
+            if (!string.IsNullOrEmpty(hash) && (_recounting || SizeByHash.ContainsKey(hash))) LeftUncounted[hash] = 0;
+        }
+
+        /// <summary>Tests only: runs in a recount once it has read the pool, before it measures what it read.</summary>
+        internal static Action? RecountReadForTests;
+
+        /// <summary>Takes the bytes of those that left (<see cref="NoteLeft"/>) off the total. Under <see cref="AdmissionStatsLock"/>.</summary>
+        private static void TakeOffThoseThatLeft()
+        {
+            foreach (var hash in LeftUncounted.Keys)
+                if (LeftUncounted.TryRemove(hash, out _) && SizeByHash.TryRemove(hash, out var size))
+                    _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - size);
         }
 
         /// <summary>Test seam: runs in NoteRemoved between taking a row's size entry and taking its size off the total.</summary>
@@ -729,11 +753,21 @@ namespace VerifiedXCore.Utilities
         internal static void NoteInserted(Transaction tx, Data.CandidateFacts? readAhead)
         {
             NoteArrival(tx);
-            lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
+            CountBytes(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
             Data.CandidateFacts.Keep(tx, readAhead); // what the producer reads of its text, read once, with what the pool's passes ask of it
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx); // and what the look-ups for copies ask of it
+        }
+
+        /// <summary>Counts a transaction just put in the pool toward its byte total, whoever sent it: what takes it out takes its bytes off again.</summary>
+        internal static void CountBytes(Transaction tx)
+        {
+            lock (AdmissionStatsLock)
+            {
+                TakeOffThoseThatLeft(); // it may be one of them, back again
+                _cachedSizeBytes += SizeOf(tx);
+            }
         }
 
         private static readonly object AdmissionStatsLock = new();
@@ -758,8 +792,8 @@ namespace VerifiedXCore.Utilities
 
         /// <summary>
         /// The pool's entry count and byte size for an admission decision. The count is read from the index. The byte
-        /// total is recounted at most every <see cref="AdmissionSizeCacheTtl"/>; in between, admissions add to it and
-        /// evictions subtract from it, so it never reads lower than what this check let in.
+        /// total is recounted at most every <see cref="AdmissionSizeCacheTtl"/>; in between, what enters the
+        /// pool is added to it and what leaves is taken off, so it never reads lower than what this check let in.
         /// </summary>
         public static (int count, long sizeBytes) GetAdmissionStats()
         {
@@ -769,16 +803,23 @@ namespace VerifiedXCore.Utilities
             {
                 if (DateTime.UtcNow - _cachedSizeAtUtc >= AdmissionSizeCacheTtl)
                 {
-                    var rows = mempool.FindAll().ToList();
-                    var live = new HashSet<string>(rows.Where(t => t.Hash != null).Select(t => t.Hash), StringComparer.Ordinal);
-                    foreach (var gone in SizeByHash.Keys.Where(h => !live.Contains(h)).ToList())
-                        SizeByHash.TryRemove(gone, out _);
-                    foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
-                        ArrivedAtUtc.TryRemove(gone, out _);
-                    Data.CandidateFacts.KeepOnly(live);
-                    _cachedSizeBytes = rows.Sum(SizeOf);
-                    _cachedSizeAtUtc = DateTime.UtcNow;
+                    _recounting = true;
+                    try
+                    {
+                        var rows = mempool.FindAll().ToList();
+                        RecountReadForTests?.Invoke();
+                        var live = new HashSet<string>(rows.Where(t => t.Hash != null).Select(t => t.Hash), StringComparer.Ordinal);
+                        foreach (var gone in SizeByHash.Keys.Where(h => !live.Contains(h)).ToList())
+                            SizeByHash.TryRemove(gone, out _);
+                        foreach (var gone in ArrivedAtUtc.Keys.Where(h => !live.Contains(h)).ToList())
+                            ArrivedAtUtc.TryRemove(gone, out _);
+                        Data.CandidateFacts.KeepOnly(live);
+                        _cachedSizeBytes = rows.Sum(SizeOf);
+                        _cachedSizeAtUtc = DateTime.UtcNow;
+                    }
+                    finally { _recounting = false; }
                 }
+                TakeOffThoseThatLeft(); // after a recount too: those that left while it read the pool
                 return (count, _cachedSizeBytes);
             }
         }
@@ -856,49 +897,43 @@ namespace VerifiedXCore.Utilities
         /// left (-1: no limit), each part giving what it has above its share of that (<see cref="MempoolParts"/>). Returns the hashes that were evicted.
         /// </summary>
         public static List<string> EvictLowestPriority(int targetCount = -1, long targetSize = -1) =>
-            ExecuteEviction(TransactionData.GetPool(), ReadParts().Excess((targetCount < 0 ? long.MaxValue : targetCount, targetSize < 0 ? long.MaxValue : targetSize)), out _);
+            ExecuteEviction(TransactionData.GetPool(), ReadParts().Excess((targetCount < 0 ? long.MaxValue : targetCount, targetSize < 0 ? long.MaxValue : targetSize)));
 
-        /// <summary>Removes <paramref name="victims"/> from the pool and returns the hashes actually removed.</summary>
-        private static List<string> ExecuteEviction(LiteDB.ILiteCollection<Transaction> mempool, List<Transaction> victims, out long freedBytes)
+        /// <summary>
+        /// Removes <paramref name="victims"/> from the pool, all in one write, takes their bytes off its total and returns their hashes; none when
+        /// nothing was removed. One arrival can take several hundred out: a write for each held up every other arrival for as long.
+        /// </summary>
+        private static List<string> ExecuteEviction(LiteDB.ILiteCollection<Transaction> mempool, List<Transaction> victims)
         {
-            freedBytes = 0;
-            var evictedHashes = new List<string>();
-            var evictedSenders = new List<string?>();
-            long evictedSize = 0;
-            int evictedCount = 0;
+            if (victims.Count == 0 || mempool.DeleteManySafe(DbQuery.In("Hash", victims.Select(x => new LiteDB.BsonValue(x.Hash)))) == 0)
+                return new List<string>(); // none removed: none counted or reported as evicted
 
+            long freed = 0;
+            lock (AdmissionStatsLock) // with no recount under way, as in NoteRemoved: nothing is taken off twice
+            {
+                foreach (var tx in victims)
+                    if (tx.Hash != null && SizeByHash.TryRemove(tx.Hash, out var size)) freed += size;
+                _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            }
             foreach (var tx in victims)
             {
-                // Evict this transaction
                 try
                 {
-                    if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0)
-                        continue; // not removed: neither counted nor reported as evicted
                     Data.CandidateFacts.Forget(tx.Hash); // its facts and its waiting mark go with it
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
-                    evictedSenders.Add(tx.FromAddress);
-                    evictedHashes.Add(tx.Hash);
-                    evictedSize += SizeOf(tx);
-                    evictedCount++;
-                    if (tx.Hash != null)
-                    {
-                        SizeByHash.TryRemove(tx.Hash, out _);
-                        ArrivedAtUtc.TryRemove(tx.Hash, out _);
-                    }
+                    if (tx.Hash != null) ArrivedAtUtc.TryRemove(tx.Hash, out _);
                 }
                 catch (Exception ex)
                 {
-                    ErrorLogUtility.LogError($"Failed to evict transaction {tx.Hash}: {ex.Message}", 
+                    ErrorLogUtility.LogError($"Evicted transaction {tx.Hash}. What follows failed: {ex.Message}",
                         "MempoolEvictionUtility.EvictLowestPriority");
                 }
             }
+            LogEvicted(victims.Count, freed);
 
-            if (evictedCount > 0) LogEvicted(evictedCount, evictedSize);
-
-            freedBytes = evictedSize;
             // A reserve of this wallet among the senders: its balances worked out again, once each (TransactionData.ReconcileReserveWallet).
-            if (evictedSenders.Count > 0) TransactionData.ReconcileReserveWallets(evictedSenders).GetAwaiter().GetResult();
-            return evictedHashes;
+            TransactionData.ReconcileReserveWallets(victims.Select(x => x.FromAddress).ToList<string?>()).GetAwaiter().GetResult();
+            return victims.Select(x => x.Hash).ToList();
         }
 
         private static int _evictedSinceLogged;

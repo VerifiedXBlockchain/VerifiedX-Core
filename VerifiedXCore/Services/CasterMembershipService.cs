@@ -400,6 +400,12 @@ namespace VerifiedXCore.Services
         {
             if (request?.Candidate == null)
                 return null;
+            // Whoever asks chose the texts, and every node would keep them: none is signed that no proposer writes.
+            if (MembershipRecordForm.LongText(request.Candidate) is { } tooLong)
+            {
+                CasterLogUtility.Log($"MEMBERSHIP: REFUSED to sign seq {request.Candidate.RecordSeq}: {tooLong}.", "MEMBERSHIP");
+                return null;
+            }
             // An election or rotation is never signed here (the electorate signs it, VreeService), and every one was refused
             // below. From the V2 height it is refused first: its text is built only from a record known to be in its grammar.
             if (ElectionTextV2.AppliesTo(request.Candidate))

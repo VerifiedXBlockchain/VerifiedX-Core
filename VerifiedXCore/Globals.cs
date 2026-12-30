@@ -1893,6 +1893,15 @@ namespace VerifiedXCore
         public static long BlockWriteLimitHeight = long.MaxValue;
         public const long BlockWriteLimitTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the records of a block's membership run hold nothing beside what they need
+        /// (Services.MembershipRecordForm.RunRefusal): each signature entry is a valid one by somebody who may sign that record, once
+        /// each, no signed text is longer than MembershipRecordForm.MaxTextChars, and the record a chain starts from, whose hash is
+        /// pinned, has no signatures. The block's hash covers a run's signatures, so whatever a producer adds to them stays with every
+        /// node. Every node of a network has it before the height. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long MembershipRunFormHeight = long.MaxValue;
+        public const long MembershipRunFormTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height the row of each vault key recorded (a creation, a re-key, a key made on another branch) keeps whether its
         /// vault is an S3C vault (Bitcoin.Attestation.VaultDepositScriptRow.S3C), as the apply that records it reads the vault, and the
         /// keys' health count takes the class from there instead of reading each vault's contract (and, after a start, running its

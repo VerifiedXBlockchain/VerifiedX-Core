@@ -190,6 +190,7 @@ namespace VerifiedXCore
             Globals.ContractTextReadCountHeight = Globals.IsTestNet ? Globals.ContractTextReadCountTestnetHeight : Globals.ContractTextReadCountHeight;
             Globals.CoinsInValueOrderHeight = Globals.IsTestNet ? Globals.CoinsInValueOrderTestnetHeight : Globals.CoinsInValueOrderHeight;
             Globals.BlockWriteLimitHeight = Globals.IsTestNet ? Globals.BlockWriteLimitTestnetHeight : Globals.BlockWriteLimitHeight;
+            Globals.MembershipRunFormHeight = Globals.IsTestNet ? Globals.MembershipRunFormTestnetHeight : Globals.MembershipRunFormHeight;
             Globals.KeyClassRecordedHeight = Globals.IsTestNet ? Globals.KeyClassRecordedTestnetHeight : Globals.KeyClassRecordedHeight;
             Globals.MarkedReportCountsOnHeight = Globals.IsTestNet ? Globals.MarkedReportCountsOnTestnetHeight : Globals.MarkedReportCountsOnHeight;
             Globals.SeatReturnsUnpacedHeight = Globals.IsTestNet ? Globals.SeatReturnsUnpacedTestnetHeight : Globals.SeatReturnsUnpacedHeight;
@@ -634,6 +635,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetBlockWriteLimitHeight = 259_300;
         /// <summary>
+        /// Marigold's height for the form of the records in a membership run (Globals.MembershipRunFormHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetMembershipRunFormHeight = 259_300;
+        /// <summary>
         /// Marigold's height for vault key rows keeping their vault's class (Globals.KeyClassRecordedHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -889,6 +895,7 @@ namespace VerifiedXCore
             Globals.SignedPaymentSettlesHeight = CustomTestNetSignedPaymentSettlesHeight;
             Globals.FinalityVotersRenewedHeight = CustomTestNetFinalityVotersRenewedHeight;
             Globals.BlockWriteLimitHeight = CustomTestNetBlockWriteLimitHeight;
+            Globals.MembershipRunFormHeight = CustomTestNetMembershipRunFormHeight;
             Globals.KeyClassRecordedHeight = CustomTestNetKeyClassRecordedHeight;
             Globals.SignedExitPaymentSettlesHeight = CustomTestNetSignedExitPaymentSettlesHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;

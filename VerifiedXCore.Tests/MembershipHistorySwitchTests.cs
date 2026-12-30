@@ -207,6 +207,31 @@ namespace VerifiedXCore.Tests
             Assert.Equal(next.Select(r => r.RecordHash), HeldHashes());
         }
 
+        /// <summary>The peers' history holds a record with a text longer than any proposer writes. It is taken with the rest, up to the length a peer reads.</summary>
+        [Theory]
+        [InlineData(300, true)]
+        [InlineData(4_096, true)]
+        [InlineData(4_097, false)]
+        public async Task APeersHistory_WithALongTextInIt_IsTaken(int chars, bool taken)
+        {
+            var genesis = Genesis(1_000);
+            var ours = Chain(genesis, 1_100);
+            var theirs = Chain(genesis, 1_150);
+            var longer = Reset(theirs[^1], 1_250);
+            longer.ChangedAddress = new string('x', chars);
+            longer.RecordHash = CasterMembershipStore.ComputeRecordHash(longer);
+            theirs.Add(Signed(longer));
+            theirs.Add(Reset(longer, 1_350));
+            Hold(ours);
+
+            Assert.Equal(taken ? 4 : null, MembershipHistorySwitch.VerifiedPrefix(theirs, 5_000, out var why)?.Count);
+            if (!taken) Assert.Contains("holds a text of more than", why);
+
+            await PullAt(0, All(theirs));
+            await PullAt(300, All(theirs));
+            Assert.Equal((taken ? theirs : ours).Select(r => r.RecordHash), HeldHashes());
+        }
+
         [Fact]
         public async Task PeersThatAreOnlyBehind_OnTheSameHistory_ChangeNothing()
         {
