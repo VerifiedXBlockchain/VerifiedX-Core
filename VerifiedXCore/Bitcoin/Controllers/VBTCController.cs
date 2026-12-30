@@ -5098,8 +5098,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                     if (scStateTrei != null && !string.IsNullOrWhiteSpace(scStateTrei.ContractData))
                     {
-                        var scMainFallback = SmartContractMain.ReadStored(scStateTrei);
-                        var tknzFallback = scMainFallback?.Features?
+                        var tknzFallback = Services.VBTCChainView.KeptDetails(scStateTrei) ?? SmartContractMain.ReadStored(scStateTrei)?.Features?
                             .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                             .Select(x => x.FeatureFeatures)
                             .FirstOrDefault() as TokenizationV2Feature;
