@@ -33,6 +33,7 @@ namespace VerifiedXCore.Services
             var rows = ReserveTransactions.GetReserveTransactionsDb();
             if (rows == null) return true;
             var before = block.Timestamp;
+            var handovers = new List<ReserveTransactions>();
             if (block.Height >= Globals.SignedReserveWaitHeight)
             {
                 if (!ReserveTransactions.AnyDue(rows, before)) return true;
@@ -43,8 +44,11 @@ namespace VerifiedXCore.Services
                     StateTreiStatusService.SetIncompleteApply($"What settles after block {block.Height} could not be read on this node: {ex.Message}");
                     return false;
                 }
+                // A vault that a recovery hands over waits for its coins, not for a time: it goes by the block's date, as below the height.
+                handovers = ReserveTransactions.HandoversDue(rows, block.Timestamp);
             }
             var due = ReserveTransactions.DueRows(rows, before);
+            due.AddRange(handovers.Where(row => row.ConfirmTimestamp >= before));
             if (due.Count == 0) return true;
             beforeFirst?.Invoke(block);
             return await StateData.UpdateTreiFromReserve(due, block);

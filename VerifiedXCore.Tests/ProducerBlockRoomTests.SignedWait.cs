@@ -16,7 +16,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// From Globals.SignedReserveWaitHeight a reserve's payment is its payee's once it settles, not once its time has come: until then blocks, pools, proposals and the raw route take
-    /// the CallBack() that takes it back, and a Recover() takes it back too. No checkpoint is signed in these tests, so nothing settles from the height.
+    /// the CallBack() that takes it back, and a Recover() takes it back too. No checkpoint is signed in these tests, so no payment settles from the height.
     /// </summary>
     public partial class ProducerBlockRoomTests
     {
@@ -93,19 +93,22 @@ namespace VerifiedXCore.Tests
             var r = AReserve();
             var payment = await Due(r, 900M);
             Assert.True(StateData.PathAuditRulesAtTime(Now - 3_600));
-            // A vault that an earlier recovery hands over later is no payment, and stays.
+            // A vault that an earlier recovery hands over later is no payment: it goes to the recovery address, and the reserve cannot call it back.
             var handover = StateData.HandoverHash + "1";
             if (rule)
             {
                 Globals.SignedReserveWaitHeight = Tip + 1;
                 ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(new ReserveTransactions { Id = Guid.NewGuid(), FromAddress = r.Address, ToAddress = r.Recovery.Address, Hash = handover, Height = 1,
-                    ConfirmTimestamp = Now - 3_600, TransactionType = TransactionType.NFT_TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending });
+                    ConfirmTimestamp = Now - 3_600, TransactionType = TransactionType.SC_TX, Data = "[{\"Function\":\"Transfer()\",\"ContractUID\":\"" + new string('a', 32) + ":1\"}]", ReserveTransactionStatus = ReserveTransactionStatus.Pending });
+                var call = CallsBack(r, new Transaction { Hash = handover });
+                foreach (var inABlock in new[] { true, false })
+                    Assert.Equal((false, "A call-back names a transaction hash in hex."), await TransactionValidatorService.VerifyTX(call, false, inABlock, false, null, false, inABlock ? Tip + 1 : null, inABlock ? Now : null));
             }
             var recovery = Recover(r);
             Assert.True(await ChainTakes(recovery));
             for (var i = 0; i < 3; i++) Assert.True(await ChainTakes());
             Assert.Equal(rule ? ReserveTransactionStatus.Recovered : ReserveTransactionStatus.Confirmed, StatusOf(payment.Hash));
-            if (rule) Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(handover));
+            if (rule) Assert.Equal(ReserveTransactionStatus.Confirmed, StatusOf(handover));
             Assert.Equal((rule ? 1000M : 100M) - payment.Fee - recovery.Fee, StateOf(r.Recovery.Address).Balance);
             Assert.Equal(rule ? 0M : 900M, StateData.GetSpecificAccountStateTrei(payment.ToAddress)?.Balance ?? 0M);
         });
