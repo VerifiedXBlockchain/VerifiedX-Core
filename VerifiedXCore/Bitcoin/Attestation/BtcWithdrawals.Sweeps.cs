@@ -379,7 +379,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         continue;
                     }
                     first ??= BtcAttestStore.FirstScriptRowForVault(scUID, db)?.ScriptHex;
-                    free.AddRange(BtcAttestStore.FreeCoinsWorth(scUID, script, script == first, 115L * SweepFeeRate / 2 + 1, db));
+                    free.AddRange(BtcAttestStore.FreeForSweep(scUID, script, script == first, db));
                 }
             }
             var freedOfSweeps = all?.SweptAmong(free.Select(c => c.Outpoint)) ?? new HashSet<string>();
