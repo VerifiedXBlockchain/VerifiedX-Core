@@ -8,6 +8,49 @@ namespace VerifiedXCore.Tests
 {
     public partial class BtcAttest19_EscapeTests
     {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARewindThatFreesASweepsInput_DoesNotChargeItTwice(bool noted)
+        {
+            using var heights = new FixedRowHeights();
+            await Start();
+            var vault = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+            var script = BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex;
+            FixedOnOneCoinEach(vault, 1, false, "payment", sats: 6_400);
+            FixedOnOneCoinEach(vault, 1, true, "swept", noted, sats: 6_400);
+            var sweep = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Single(r => r.IsSweep);
+            var input = sweep.Pins.Single().Inputs.Single();
+            SeedCoins(vault, null, 3, _ => 6_400, tag: "early");
+            SeedCoins(vault, script, BtcCanonicalWithdrawal.MaxInputs - 4, _ => 6_400, tag: "named");
+            ReplaceTheKey(vault);
+            long Check()
+            {
+                var fees = BtcWithdrawals.ReadSweepFeesAhead(vault, null, Tip, useTotals: false);
+                Assert.Equal(fees, BtcWithdrawals.ReadSweepFeesAhead(vault, null, Tip));
+                return fees;
+            }
+            var expected = Check();
+            var spent = BtcAttestStore.Coin(input)!;
+            spent.Status = VaultCoinStatus.Spent;
+            spent.PinnedToRef = null;
+            spent.SpentInHeight = 4_001;
+            spent.SpentByTxid = new string('a', 64);
+            BtcAttestStore.SaveCoin(spent, BtcAttestStore.Coin(input));
+            Assert.Equal(expected, Check());
+
+            BtcWithdrawals.OnRewind(4_000, new VerifiedXCore.Models.Transaction { Hash = new string('b', 64) }, Tip);
+            Assert.Equal(VaultCoinStatus.Unspent, BtcAttestStore.Coin(input)!.Status);
+            Assert.Equal(expected, Check());
+            var key = BtcAttestStore.ScriptRow(script)!;
+            key.StrandedSinceVfxHeight = Tip;
+            BtcAttestStore.SaveScript(key);
+            Assert.True(Check() < expected);
+            key.StrandedSinceVfxHeight = 0;
+            BtcAttestStore.SaveScript(key);
+            Assert.Equal(expected, Check());
+        }
+
         [Fact]
         public async Task FreeSweepGroupsAreWalkedOncePerSet_AndPricedAtTheCurrentCeiling()
         {

@@ -343,6 +343,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static bool WorthItsInput(long sats, long feeRate) => sats * 2 > 115L * feeRate;
 
         private static long _sweepWalks;
+        internal static void NoteSweepWalk() => Interlocked.Increment(ref _sweepWalks);
         internal static long SweepWalksForTests => Interlocked.Read(ref _sweepWalks);
 
         /// <summary>
@@ -353,7 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static IEnumerable<(int Inputs, long Sats)> MovableSweeps(IEnumerable<long> values, long feeRate)
         {
-            Interlocked.Increment(ref _sweepWalks);
+            NoteSweepWalk();
             var worth = values.Where(v => WorthItsInput(v, feeRate)).OrderByDescending(v => v).ToList();
             for (var i = 0; i < worth.Count; i += MaxInputs)
             {

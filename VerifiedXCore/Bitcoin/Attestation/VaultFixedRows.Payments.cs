@@ -24,38 +24,66 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (BtcCanonicalWithdrawal.WorthItsInput(sats, BtcWithdrawals.SweepFeeRate)) _sats.Add(sats);
             }
 
+            // FreeCoinsWorth already gives the largest first.
+            internal void AppendSorted(long sats) => _sats.Add(Total + sats);
+
             internal void Finish()
             {
                 _sats.Sort(1, Count, Comparer<long>.Create((a, b) => b.CompareTo(a)));
                 for (var i = 1; i <= Count; i++) _sats[i] += _sats[i - 1];
             }
 
-            // As in MovableSweeps, each transaction takes the largest remaining inputs. Only the other
-            // coins (free or without notes) need sorting. Take a whole range of noted coins at once.
-            internal IEnumerable<(int Inputs, long Sats)> Sweeps(List<long>? other)
+            private long Value(int i) => _sats[i] - _sats[i - 1];
+
+            // Split a group between two descending ranges. Take another from this one while its
+            // next value beats the smallest one taken from the second. Equal values give the same sum.
+            private int FromFirst(int start, ByKey second, int at, int take)
+            {
+                int low = Math.Max(0, take - (second.Count - at)), high = Math.Min(take, Count - start);
+                while (low < high)
+                {
+                    int mid = (low + high) / 2;
+                    if (Value(start + mid + 1) > second.Value(at + take - mid)) low = mid + 1;
+                    else high = mid;
+                }
+                return low;
+            }
+
+            // As in MovableSweeps, take the largest remaining inputs. When both free and noted
+            // coins have sums, use both ranges. Only the loose values need sorting.
+            internal IEnumerable<(int Inputs, long Sats)> Sweeps(List<long>? other, ByKey? second = null)
             {
                 other?.Sort();
-                int start = 0, left = other?.Count ?? 0;
-                while (start < Count || left > 0)
+                int start = 0, at = 0, left = other?.Count ?? 0;
+                int remaining = Count + (second?.Count ?? 0);
+                while (remaining + left > 0)
                 {
-                    var inputs = Math.Min(BtcCanonicalWithdrawal.MaxInputs, Count - start + left);
-                    var end = start + Math.Min(inputs, Count - start);
+                    var inputs = Math.Min(BtcCanonicalWithdrawal.MaxInputs, remaining + left);
+                    var take = Math.Min(inputs, remaining);
+                    var first = second == null ? take : FromFirst(start, second, at, take);
+                    int end = start + first, stop = at + take - first;
                     long sats = 0;
                     for (var n = 0; n < inputs && left > 0; n++)
                     {
                         var next = other![left - 1];
-                        if (end - start == inputs - n)
+                        if (end - start + stop - at == inputs - n)
                         {
-                            if (next <= _sats[end] - _sats[end - 1]) break;
-                            end--;
+                            // The group is full. A larger loose coin displaces its smallest input.
+                            var here = stop == at || end > start && Value(end) <= second!.Value(stop);
+                            if (next <= (here ? Value(end) : second!.Value(stop))) break;
+                            if (here) end--;
+                            else stop--;
                         }
                         sats += next;
                         left--;
                     }
                     sats += _sats[end] - _sats[start];
+                    if (stop > at) sats += second!._sats[stop] - second._sats[at];
                     if (BtcCanonicalWithdrawal.VSize(inputs) * BtcWithdrawals.SweepFeeRate > sats - BtcCanonicalWithdrawal.DustSats) yield break;
                     yield return (inputs, sats);
+                    remaining -= end - start + stop - at;
                     start = end;
+                    at = stop;
                 }
             }
         }

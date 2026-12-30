@@ -328,6 +328,7 @@ namespace VerifiedXCore.Tests
                     }
                     var (summedAll, each) = (Read(true), Read(false));
                     Assert.Equal(each, summedAll);
+                    Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(uid, null, Tip + 60, useTotals: false), each.Item1);
                     fees.Add(each.Item1);
                 }
                 Assert.True(shared > 20 && freed > 20 && taken > 100 && fees.Count > 30, $"{shared} coins shared, {freed} freed, {taken} times some to take, {fees.Count} figures");

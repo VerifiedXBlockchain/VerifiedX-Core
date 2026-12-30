@@ -113,19 +113,63 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // KeyCoins is rebuilt on open. The mark changes in the coin's transaction, including a
         // pin or release, so a reader beside a writer and a rollback both see their own set.
         private static long _nextFreeMark;
-        internal sealed record FreeSet(long Named, long Early, IReadOnlyList<VaultCoinRow> Coins)
+        private static long _freeCoinsVisited;
+        internal static long FreeCoinsVisitedForTests => Interlocked.Read(ref _freeCoinsVisited);
+
+        internal sealed class FreeSet
         {
-            // Only the groups are fixed by these coins. A bridge lock can still change their fee ceiling.
-            internal readonly Lazy<(int Inputs, long Sats)[]> Sweeps = new(() =>
-                BtcCanonicalWithdrawal.MovableSweeps(Coins.Select(c => c.ValueSats), BtcWithdrawals.SweepFeeRate).ToArray());
+            internal readonly long Named, Early;
+            private readonly IReadOnlyList<VaultCoinRow> _coins;
+            private readonly HashSet<VaultFixedRows.PackedCoin> _outpoints;
+            private readonly HashSet<string>? _other;
+            private volatile WeakReference<VaultFixedRows>? _disjoint;
+            internal readonly VaultFixedRows.ByKey Values = new();
+            internal int Count => _coins.Count;
+
+            internal FreeSet(long named, long early, IReadOnlyList<VaultCoinRow> coins)
+            {
+                (Named, Early, _coins) = (named, early, coins);
+                _outpoints = new(coins.Count);
+                BtcCanonicalWithdrawal.NoteSweepWalk();
+                foreach (var coin in Coins)
+                {
+                    Values.AppendSorted(coin.ValueSats);
+                    if (VaultFixedRows.PackedCoin.TryPack(coin.Outpoint, out var packed)) _outpoints.Add(packed);
+                    else (_other ??= new(StringComparer.Ordinal)).Add(coin.Outpoint);
+                }
+            }
+
+            // Both building the sums and the fallback walk take every coin in the list.
+            internal IReadOnlyList<VaultCoinRow> Coins
+            {
+                get
+                {
+                    Interlocked.Add(ref _freeCoinsVisited, Count);
+                    return _coins;
+                }
+            }
+
+            internal bool Overlaps(HashSet<string> fixedFor, VaultFixedRows? rows)
+            {
+                foreach (var point in fixedFor)
+                    if (VaultFixedRows.PackedCoin.TryPack(point, out var packed) ? _outpoints.Contains(packed) : _other?.Contains(point) == true) return true;
+                // Both sets are immutable once handed out. Check the summed sweeps just once
+                // for this pair, without keeping the fixed rows alive after the next write.
+                if (rows == null || rows.SweptKeys.Count == 0) return false;
+                if (_disjoint?.TryGetTarget(out var prior) == true && ReferenceEquals(prior, rows)) return false;
+                if (rows.SweepsAny(_outpoints)) return true;
+                _disjoint = new(rows);
+                return false;
+            }
         }
+
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
             VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, string Script, bool First), FreeSet>> _freeSets = new();
 
         internal static FreeSet FreeForSweep(string vault, string script, bool first, LiteDatabase? db)
         {
             var d = db ?? Db;
-            var cache = _freeSets.GetValue(d, _ => new(4_096, 262_144, entry => Math.Min(entry.Coins.Count, 262_144)));
+            var cache = _freeSets.GetValue(d, _ => new(4_096, 262_144, entry => Math.Min(entry.Count, 262_144)));
             var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
             long Mark(string? of) => rows.FindById(KeyCoinId(vault, of))?.FreeMark ?? 0;
             var named = Mark(script);

@@ -14,18 +14,26 @@ namespace VerifiedXCore.Tests
         public void NotedCoinsAndFreeCoinsGiveTheSameSweepsAsOneSortedList()
         {
             var random = new Random(712);
+            var additions = new Random(1294);
             const long rate = BtcWithdrawals.SweepFeeRate;
             for (int i = 0; i < 250; i++)
             {
-                long Value() => random.Next(3) == 0 ? 580 : random.Next(100, 50_000);
-                var noted = Enumerable.Range(0, random.Next(201)).Select(_ => Value()).ToList();
-                var other = Enumerable.Range(0, random.Next(151)).Select(_ => Value())
+                long Value(Random source) => source.Next(3) == 0 ? 580 : source.Next(100, 50_000);
+                var noted = Enumerable.Range(0, random.Next(201)).Select(_ => Value(random)).ToList();
+                var other = Enumerable.Range(0, random.Next(151)).Select(_ => Value(random))
                     .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).ToList();
                 var key = new VaultFixedRows.ByKey();
                 foreach (var sats in noted) key.Add(false, sats);
                 key.Finish();
                 var expected = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other), rate).ToArray();
                 Assert.Equal(expected, key.Sweeps(other).ToArray());
+
+                var free = new VaultFixedRows.ByKey();
+                var coins = Enumerable.Range(0, additions.Next(201)).Select(_ => Value(additions))
+                    .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).OrderByDescending(s => s).ToArray();
+                foreach (var sats in coins) free.AppendSorted(sats);
+                var together = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other).Concat(coins), rate);
+                Assert.Equal(together.ToArray(), free.Sweeps(other, key).ToArray());
             }
         }
 

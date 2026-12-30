@@ -85,6 +85,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return swept;
         }
 
+        // Test the sweeps against the free set without going through the free coins again.
+        internal bool SweepsAny(HashSet<PackedCoin> free)
+        {
+            if (_sweptKeys.Count == 0) return false;
+            for (int i = 0; i < Count; i++)
+                if (_rows[i].Summed)
+                    foreach (var coin in _rows[i].PackedCoins)
+                        if (free.Contains(coin)) return true;
+            return false;
+        }
+
         /// <summary>The row of this reference; null when it is not among them.</summary>
         public FixedWithdrawal? Find(string? reference) => reference != null && PlaceOf(reference) is >= 0 and var at ? _rows[at].Open() : null;
 

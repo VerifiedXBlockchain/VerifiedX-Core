@@ -380,12 +380,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     first ??= BtcAttestStore.FirstScriptRowForVault(scUID, db)?.ScriptHex;
                     var set = BtcAttestStore.FreeForSweep(scUID, script, script == first, db);
-                    // Payments can add coins to a group and a fixed sweep can exclude a freed input.
-                    // Only reuse the groups when the free coins alone decide them.
-                    if (held == null && noted == null && sweeping.Count == 0 && KeyOfScript(script) is { } row &&
-                        row.ScriptHex == script && Moves(row) && (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0)
+                    // Merge the free and payment values before cutting groups. A rewind can put
+                    // a sweep input back among the free coins. Only then must it be taken out.
+                    if (KeyOfScript(script) is { } row && row.ScriptHex == script && Moves(row) &&
+                        (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0 && !set.Overlaps(fixedFor, all))
                     {
-                        foreach (var (inputs, sats) in set.Sweeps.Value) fees += SweepFee(script, inputs, sats);
+                        foreach (var (inputs, sats) in set.Values.Sweeps(held, noted)) fees += SweepFee(script, inputs, sats);
+                        heldByKey.Remove(script);
+                        toMove.Remove(script);
                     }
                     else free.AddRange(set.Coins);
                 }
