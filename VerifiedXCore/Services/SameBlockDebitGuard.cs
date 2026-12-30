@@ -1026,6 +1026,8 @@ namespace VerifiedXCore.Services
 
         private static (bool Ok, string Reason) AgainstPending(Transaction tx, IEnumerable<Transaction> pendingFromSameSender, Func<Transaction, Transaction?>? whole)
         {
+            // The waiting sends and this one see the same vault figures as other admissions at this tip.
+            using var figures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: true);
             var debits = JudgedDebits(tx, blockHeight: null); // admission: judged at the tip + 1
             if (debits.Count == 0)
                 return (true, "");
