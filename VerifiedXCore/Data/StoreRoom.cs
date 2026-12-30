@@ -740,6 +740,9 @@ namespace VerifiedXCore.Data
         private readonly object _heldReadGate = new();
         private int _heldReads;
 
+        /// <summary>Whether a read begun with <see cref="BeginHeldRead"/> is open on this store now.</summary>
+        internal bool HasHeldRead { get { lock (_heldReadGate) return _heldReads > 0; } }
+
         /// <summary>
         /// Begins a read on this thread that stays open across queries, each collection read as it was when first touched
         /// (StateSnapshotService). Until <see cref="EndHeldRead"/>, a checkpoint of the store moves its log only when no read is

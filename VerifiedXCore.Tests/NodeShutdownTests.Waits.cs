@@ -150,6 +150,49 @@ namespace VerifiedXCore.Tests
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException) { return false; } // cut off
         });
 
+        /// <summary>
+        /// A snapshot holds a read of a store open while it copies it (StateSnapshotService). The checkpoint before a 150th block does
+        /// not wait for that read with the block lock held: the block is taken at once, and what the store committed is on disk.
+        /// </summary>
+        [Fact]
+        public async Task TheCheckpointBeforeA150thBlock_DoesNotWaitForASnapshotsHeldRead_AndTheCommitIsOnDisk()
+        {
+            await Start();
+            await Apply(149);
+            var rows = DbContext.DB_Peers.GetCollection("snapshot_read");
+            rows.Insert(new BsonDocument { ["_id"] = 1 });
+            using var release = new ManualResetEventSlim();
+            using var holding = new ManualResetEventSlim();
+            var snapshot = Task.Factory.StartNew(() =>
+            {
+                Assert.True(StoreRoom.BeginHeldRead(DbContext.DB_Peers));
+                try
+                {
+                    Assert.Equal(1, DbContext.DB_Peers.GetCollection("snapshot_read").Count());
+                    holding.Set();
+                    Assert.True(release.Wait(90_000));
+                }
+                finally { StoreRoom.EndHeldRead(DbContext.DB_Peers); }
+            }, TaskCreationOptions.LongRunning);
+            try
+            {
+                Assert.True(holding.Wait(10_000));
+                rows.Insert(new BsonDocument { ["_id"] = 2 });                                  // committed while the read is held
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"{clock.Elapsed}");     // not the minute a reader is waited for
+                Assert.Equal(150, Tip);
+                var files = CopyOfTheFiles();
+                try { Assert.Equal(2, FromFiles(files, DbContext.RSRV_DB_PEERS_NAME, db => db.GetCollection("snapshot_read").Count())); }
+                finally { System.IO.Directory.Delete(files, true); }
+            }
+            finally
+            {
+                release.Set();
+                await snapshot;
+            }
+        }
+
         [Fact]
         public async Task TheCheckpointBeforeA150thBlock_StillRuns_AndTheBlockIsTaken()
         {

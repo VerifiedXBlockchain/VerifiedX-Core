@@ -868,6 +868,12 @@ namespace VerifiedXCore.Data
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 while (!Services.NodeShutdown.Stopping)
                 {
+                    // A snapshot's held read is not waited for: the store's commits are put on disk in its log, and its log is moved if it can be now.
+                    if (StoreRoom.EngineAtExit(db) is StoreRoom { HasHeldRead: true })
+                    {
+                        try { db.Checkpoint(); } catch (Exception) { }
+                        break;
+                    }
                     try { if (StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(db))) break; }
                     catch (Exception) { break; } // as the checkpoint before: the next one, or the next start, moves it
                     if (clock.Elapsed >= CheckPointBeforeBlockWait) break;
