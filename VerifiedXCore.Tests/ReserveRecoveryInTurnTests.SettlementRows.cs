@@ -14,6 +14,31 @@ namespace VerifiedXCore.Tests
     public partial class ReserveRecoveryInTurnTests
     {
         [Theory]
+        [InlineData(0)]
+        [InlineData(36)]
+        [InlineData(37)]
+        public void Settlement_ATurnWithoutRoomComesFirstInTheNextBlock(int ahead)
+        {
+            var tokens = Enumerable.Range(0, 1000).Select(i => TokenAccount.CreateTokenAccount(Uid(i), "Name", "TICK", 1M, 2, 1000)).ToList();
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = Payee, StateRoot = "", TokenAccounts = tokens });
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            var older = Enumerable.Range(0, 3_000).Select(i => Unpaid(i, "xRBXfirst")).ToList();
+            foreach (var row in older) row.ToAddress = Else;
+            rows.InsertBulk(older);
+            rows.InsertBulk(Enumerable.Range(0, ahead).Select(i => Unpaid(10_000 + i, $"xRBXnext{i:D8}", 2, TransactionType.NFT_TX)));
+            var send = Unpaid(900_000, "xRBXzzzz", 2);
+            rows.Insert(send);
+            var world = new WorldTrei();
+            var first = ReserveSettlement.ForBlock(rows, 3, world);
+            if (ahead == 0) Assert.Contains(first, r => r.Hash == send.Hash);
+            else
+            {
+                Assert.DoesNotContain(first, r => r.Hash == send.Hash);
+                Assert.Contains(ReserveSettlement.ForBlock(rows, 3, world), r => r.Hash == send.Hash);
+            }
+        }
+
+        [Theory]
         [InlineData(1000, 0)]
         [InlineData(0, 1000)]
         [InlineData(1000, 1000)]

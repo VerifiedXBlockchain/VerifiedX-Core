@@ -136,17 +136,24 @@ namespace VerifiedXCore.Tests
             finally { StateData.SettleRowForTests = null; }
         }
 
-        [Fact]
-        public void Settlement_OnlyDueReservesTakeTurns()
+        [Theory]
+        [InlineData(1, 1)]
+        [InlineData(4, 4)]
+        public void Settlement_OnlyDueReservesTakeTurns(int each, int last)
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb()!;
             rows.InsertBulk(Enumerable.Range(0, 2 * ReserveSettlement.Units).Select(i => Unpaid(i, Reserve)));
-            rows.InsertBulk(Enumerable.Range(0, 5000).Select(i => Unpaid(10_000 + i, $"xRBXidle{i:D8}", 3)));
-            var due = Unpaid(20_000, "xRBXzzzz", 2);
+            rows.InsertBulk(Enumerable.Range(0, 5000 * each).Select(i => Unpaid(10_000 + i, $"xRBXidle{i / each:D8}", 3)));
+            var due = Unpaid(40_000, "xRBXzzzz", 2);
             rows.Insert(due);
-            var selected = ReserveSettlement.ForBlock(rows, 3, new WorldTrei());
-            Assert.Contains(selected, r => r.Hash == due.Hash);
-            Assert.All(selected, r => Assert.True(r.ConfirmTimestamp < 3));
+            var world = new WorldTrei();
+            for (var block = 1; block <= last; block++)
+            {
+                var selected = ReserveSettlement.ForBlock(rows, 3, world);
+                Assert.All(selected, r => Assert.True(r.ConfirmTimestamp < 3));
+                if (selected.Any(r => r.Hash == due.Hash)) return;
+            }
+            Assert.True(false, $"The due sender should have had a turn by block {last}.");
         }
     }
 }

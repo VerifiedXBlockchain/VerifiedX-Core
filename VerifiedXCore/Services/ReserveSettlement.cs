@@ -93,12 +93,15 @@ namespace VerifiedXCore.Services
             var chosen = new List<ReserveTransactions>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             long room = Units;
-            void Take(IEnumerable<ReserveTransactions> candidates, int leave)
+            void Take(IEnumerable<ReserveTransactions> candidates, int leave, bool firstTurn = false)
             {
                 foreach (var row in candidates)
                 {
                     if (seen.Contains(row.Hash)) continue;
-                    if (chosen.Count > 0 && Cost(row) > room - leave) break;
+                    // A turn passed over for its price is first next time. Give that first send all the
+                    // remaining room if necessary, including the share normally left for handovers.
+                    if (chosen.Count > 0 && Cost(row) > room - (firstTurn ? 0 : leave)) break;
+                    firstTurn = false;
                     chosen.Add(row);
                     seen.Add(row.Hash);
                     room -= Cost(row);
@@ -107,7 +110,7 @@ namespace VerifiedXCore.Services
 
             Take(oldest, Units / 2);
             if (room <= 0) return chosen;
-            Take(ReserveTurns(rows, before, world), Units / 4);
+            Take(ReserveTurns(rows, before, world), Units / 4, firstTurn: true);
             // A recovery can claim a waiting row, and a change of hands can wait for a deposit to mature.
             // In either case keep advancing through the rest, even if the oldest page never changes.
             if (ReserveRecovery.AnyOpen() || oldest.Any(r => r.TransactionType != TransactionType.TX && r.TransactionType != TransactionType.VBTC_V2_TRANSFER))
@@ -149,13 +152,19 @@ namespace VerifiedXCore.Services
                     var last = head["sender"].AsString + "|g";
                     if (order.Compare(last, world.AfterReserve ?? "0") <= 0) continue;
                     if (wrapped && order.Compare(last, start) > 0) yield break;
-                    world.AfterReserve = last;
                     senders++;
-                    if (head["due"].AsInt64 >= before) continue;
-                    yield return rows.FindById(head["id"]) ?? throw new IOException("Missing delayed reserve send.");
-                    if (--turns == 0) yield break;
+                    if (head["due"].AsInt64 < before)
+                    {
+                        // Take stops enumerating when the row does not fit. Move the position only
+                        // when it asks for the next row, so that a refused turn is still due.
+                        yield return rows.FindById(head["id"]) ?? throw new IOException("Missing delayed reserve send.");
+                        turns--;
+                    }
+                    world.AfterReserve = last;
+                    if (turns == 0) yield break;
                 }
-                page = senders * 2 < heads.Count ? 1 : Math.Min(page * 2, 128);
+                // Keep growing the page past short runs of the same sender. For a long run seek past it.
+                page = senders * 8 < heads.Count ? 1 : Math.Min(page * 2, 128);
             }
         }
     }
