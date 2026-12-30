@@ -258,7 +258,7 @@ namespace VerifiedXCore.Tests
                 if (!index) Assert.True(store.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).DropIndex(BtcAttestStore.CoinTurnIndexName));
                 BtcAttestStore.SaveWithdrawals(Held(), store);
                 orders.Add(string.Join(" ", BtcAttestStore.FirstHeldRowsByVault(500, store).Select(r => r.SmartContractUID)));
-                List<string> From(int? vault, int most, string request = "r2") => BtcAttestStore.CoinTurns(vault is { } v ? BtcAttestStore.OrderTagOf(round[v]) : null, most, 3, r => r.RequestHash == request, store)
+                List<string> From(int? vault, int most, string request = "r2") => BtcAttestStore.CoinTurns(false, vault is { } v ? BtcAttestStore.OrderTagOf(round[v]) : null, most, 3, r => r.RequestHash == request, store)
                     .Select(t => t.Row!.SmartContractUID).ToList();
                 if (!index)
                 {
@@ -270,9 +270,73 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(round.Skip(400).Concat(round.Take(300)), From(399, 500));
                 Assert.Equal(round, From(599, 700, "r0"));
                 Assert.Equal(round.Skip(8).Concat(round.Take(8)), From(7, 700));
-                Assert.All(BtcAttestStore.CoinTurns(null, 9, 2, r => r.RequestHash == "r0", store), t => Assert.Null(t.Row)); // the third, and two are looked at
+                Assert.All(BtcAttestStore.CoinTurns(false, null, 9, 2, r => r.RequestHash == "r0", store), t => Assert.Null(t.Row)); // the third, and two are looked at
             }
             Assert.True(orders.Count > 1); // the stores do keep the ids in different orders
+        }
+
+        /// <summary>The requests' round and the exits' are looked up apart, each from its own place on, also when a vault has rows in both.</summary>
+        [Fact]
+        public async Task TheRoundOfTheExits_IsApartFromTheRequests()
+        {
+            await Start();
+            await BeforeARetry(20);
+            var ids = InTheRound(Enumerable.Range(0, 30).Select(n => $"{n:x}a:{1 + n}"));
+            BtcAttestStore.SaveWithdrawals(ids.SelectMany((v, n) => new[] { n % 3 != 0 ? HeldForItsTurn(v, "request", Tip) : null, n % 3 != 1 ? AsAnExit(HeldForItsTurn(v, "exit", Tip)) : null })
+                .Where(r => r != null).Select(r => r!).ToList(), null);
+            List<string> From(bool exits, int? vault) => BtcAttestStore.CoinTurns(exits, vault is { } v ? BtcAttestStore.OrderTagOf(ids[v]) : null, 100, 3, r => true, null)
+                .Select(t => $"{(t.Row!.IsBridgeExit ? "exit" : "request")} {t.Row.SmartContractUID}").ToList();
+            List<string> Rows(string kind, int without) => ids.Where((_, n) => n % 3 != without).Select(v => $"{kind} {v}").ToList();
+
+            Assert.Equal(Rows("request", 0), From(false, null));
+            Assert.Equal(Rows("exit", 1), From(true, null));
+            Assert.Equal(Rows("request", 0).Skip(10).Concat(Rows("request", 0).Take(10)), From(false, 14));
+            Assert.Equal(Rows("exit", 1).Skip(10).Concat(Rows("exit", 1).Take(10)), From(true, 14));
+        }
+
+        /// <summary>The row as the one part of an exit of its own, large enough to bear the doublings of its rate.</summary>
+        private static VaultWithdrawalRow AsAnExit(VaultWithdrawalRow row)
+        {
+            (row.IsBridgeExit, row.RequestHash, row.AmountSats) = (true, row.Ref, 40_000);
+            return row;
+        }
+
+        /// <summary>
+        /// Twelve vaults, each of which takes a block's allowance alone, hold exits, or requests, and one vault more a row of the other kind: it has its turn
+        /// within two blocks, whether the page has all the held rows or the round goes by the vaults.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(false, 1)]
+        [InlineData(true, 60)]
+        [InlineData(false, 60)]
+        public async Task ManyVaultsWithExits_DoNotKeepARequestFromItsTurn_NorManyWithRequestsAnExit(bool exitsWait, int each)
+        {
+            const int spent = 800;
+            using var rules = new RulesOfCoinsThatWait();
+            try
+            {
+                await Start();
+                var vaults = new List<string>();
+                for (var v = 0; v < 13; v++) vaults.Add(await VaultThatSpent(spent, 60, 100_000));
+                vaults = InTheRound(vaults); // the one with the other kind is the last in the round
+                await BeforeARetry(20);
+                var rows = vaults.Take(12).SelectMany(v => Enumerable.Range(0, each).Select(n => HeldForItsTurn(v, $"{n}", Tip - 5))).ToList();
+                if (exitsWait) rows.ForEach(r => AsAnExit(r));
+                var own = HeldForItsTurn(vaults[^1], "own", Tip);
+                rows.Add(exitsWait ? own : AsAnExit(own));
+                BtcAttestStore.SaveWithdrawals(rows, null);
+                BtcWithdrawals.PinCoinReadBudgetForTests = TurnsBudget;
+
+                for (var i = 0; i < 2; i++)
+                {
+                    await Apply(Tip + 1);
+                    Assert.Equal(1 + spent, BtcWithdrawals.CoinWaitsReadForTests);
+                }
+
+                Assert.Equal(VaultWithdrawalState.Pinned, BtcAttestStore.Withdrawal(own.Ref)!.State);
+            }
+            finally { BtcWithdrawals.PinCoinReadBudgetForTests = null; }
         }
 
         private static List<string> InTheRound(IEnumerable<string> vaults) => vaults.OrderBy(BtcAttestStore.OrderTagOf, StringComparer.Ordinal).ToList();

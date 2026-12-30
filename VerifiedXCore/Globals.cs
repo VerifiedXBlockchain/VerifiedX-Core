@@ -2056,7 +2056,7 @@ namespace VerifiedXCore
         /// From this height (with WithdrawalMatchBudgetHeight) what a block's withdrawals read to tell how long their vaults' coins wait is
         /// counted: once a block for each vault, one for the vault and one for each coin it spent in the Bitcoin blocks that can still hold
         /// one back. For a vault that spent few it counts for the block's budget; the others share an allowance of their own, and those it has no
-        /// room for take turns in the next blocks, the longest held first (BtcWithdrawals.CoinReadsAllowance). The held row a block's start
+        /// room for take turns in the next blocks, requests and exits in a round each (BtcWithdrawals.CoinReadsAllowance). The held row a block's start
         /// draws is tried whatever the start has counted before it, and the retry of all waiting rows holds those it has no room to try
         /// for their turn, so it always comes to its end (BtcWithdrawals.HoldForItsTurn). Before it only the coins looked at counted, whatever their vault had
         /// spent. Unset (long.MaxValue) on mainnet and testnet.
