@@ -1598,6 +1598,17 @@ namespace VerifiedXCore
         public static long SignedExitPaymentSettlesHeight = long.MaxValue;
         public const long SignedExitPaymentSettlesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a bridge exit whose Base burn is consumed (Bitcoin showed a part of it paid, though a reorganisation
+        /// later dropped that payment) is never failed when its window ends: its burn can be neither exited again nor refunded as a
+        /// whole, so its open parts are refunded to the burner by rule instead (BtcWithdrawals.RefundUnpaidExitParts), each once and
+        /// only once its voiding spend is buried, as for a part of an exit with another part paid. An exit recorded without a burner
+        /// keeps waiting. No earlier than ExitPartRefundHeight, ExitPartUnpaidRefundHeight and ExitPartTakeoverHeight, the rules that
+        /// refund such parts and hold a reopened one until its voiding spend is buried.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long ConsumedBurnExitRefundHeight = long.MaxValue;
+        public const long ConsumedBurnExitRefundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.
