@@ -462,7 +462,9 @@ namespace VerifiedXCore.Utilities
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(tx),
                     () => Evict(plan.victims),
                     () => KeepInStep(new[] { tx }, plan.victims),
-                    () => GiveWayToRecover(tx, mempool));
+                    () => VerifiedXCore.Services.ReserveCallsLeftOut.Arrived(tx, mempool), // before what it takes the place of is gone
+                    () => GiveWayToRecover(tx, mempool),
+                    () => GiveWayToCallBack(tx, mempool));
                 return true;
             }
         }
@@ -584,10 +586,11 @@ namespace VerifiedXCore.Utilities
         /// Why <paramref name="tx"/>, another transaction of a reserve, may not join its reserve's Recover() already waiting in
         /// <paramref name="mempool"/>, or null. A block carries a Recover() as its reserve's only transaction. Asked under
         /// <see cref="AdmitLock"/> right before the insert, from <see cref="WaitingRecovers"/>: no waiting transaction is read.
+        /// A CallBack() may join it, as it may stay beside one that comes after it (<see cref="GiveWayToRecover"/>): kept out until the Recover() has lapsed, it would be missing in the next block.
         /// </summary>
         internal static string? WaitingRecoverRefusal(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
         {
-            if (string.IsNullOrEmpty(tx.FromAddress))
+            if (string.IsNullOrEmpty(tx.FromAddress) || MempoolSizeUtility.ReserveCallOf(tx) == "CallBack()")
                 return null;
             if (!VerifiedXCore.Services.SameBlockDebitGuard.IsReserveRecover(tx))
                 // One past its time is mined no more, and keeps nothing out.
@@ -658,6 +661,14 @@ namespace VerifiedXCore.Utilities
                 return;
             ExecuteEviction(mempool, replaced);
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
+        }
+
+        /// <summary>Removes the CallBack()s whose place <paramref name="tx"/>, just put in <paramref name="mempool"/>, took (TransactionRatingService.OthersCallingBack): one of a payment waits. Called under <see cref="AdmitLock"/>.</summary>
+        internal static void GiveWayToCallBack(Transaction tx, LiteDB.ILiteCollection<Transaction> mempool)
+        {
+            if (MempoolSizeUtility.ReserveCallOf(tx) != "CallBack()") return;
+            if (VerifiedXCore.Services.TransactionRatingService.OthersCallingBack(tx, mempool) is { Count: > 0 } replaced)
+                ExecuteEviction(mempool, replaced);
         }
 
         /// <summary>

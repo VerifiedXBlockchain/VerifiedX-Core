@@ -715,7 +715,7 @@ namespace VerifiedXCore.Data
 
 		public static string GetHumanAddress(string pubKeyHash)
         {
-			byte[] PubKey = HexToByte(pubKeyHash);
+			byte[] PubKey = KeyBytes(pubKeyHash);
 			byte[] PubKeySha = Sha256(PubKey);
 			byte[] PubKeyShaRIPE = RipeMD160(PubKeySha);
 			byte[] PreHashWNetwork = AppendReserveBlockNetwork(PubKeyShaRIPE, Globals.AddressPrefix);//This will create Address starting with 'R'
@@ -724,6 +724,22 @@ namespace VerifiedXCore.Data
 			byte[] Address = ConcatAddress(PreHashWNetwork, PublicHashHash);
 			return Base58Encode(Address); //Returns human readable address starting with an 'R'
         }
+
+        /// <summary>
+        /// A public key as the draw reads it: the bytes GetHumanAddress makes the address from (it takes capitals and blanks
+        /// too), in small letters. A block's draw answer is judged by the key that signed it, written the same way
+        /// (BlockVersionUtility.Version4Rules). A text that is no key comes back as it is: it draws for nobody.
+        /// </summary>
+        public static string KeyInSmallLetters(string publicKey)
+        {
+            if (publicKey == null || publicKey.Length > 2 * 65)
+                return publicKey;
+            try { return ByteToHex(KeyBytes(publicKey)); }
+            catch (Exception) { return publicKey; }
+        }
+
+        /// <summary>The bytes of a public key, read one way for its address and for its draw.</summary>
+        private static byte[] KeyBytes(string publicKey) => HexToByte(publicKey);
 
         public static string ByteToHex(byte[] pubkey)
         {

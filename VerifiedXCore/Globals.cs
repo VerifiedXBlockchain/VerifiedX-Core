@@ -1952,7 +1952,8 @@ namespace VerifiedXCore
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
-        /// the validators no longer acknowledge it, or that makes blocks far too slowly or dates them far back (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// the validators no longer acknowledge it, that keeps a reserve account's CallBack() or Recover() out of them (ReserveCallsLeftOut, from <see cref="DrawByKeyHeight"/>),
+        /// or that makes blocks far too slowly or dates them far back (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
@@ -2004,6 +2005,15 @@ namespace VerifiedXCore
         /// </summary>
         public static long CallBackCostHeight = long.MaxValue;
         public const long CallBackCostTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the draw of block makers goes by a validator's key and not by how it is written (ProofUtility.ComputeVrf): before, a key registered in
+        /// capitals was drawn otherwise than the same key in small letters. No block means anything else: its draw answer has always been judged by the key that signed it, in small letters. But casters on different
+        /// builds would name different makers for a height where such a key comes first, and could agree on none until they are: every caster needs the build before the height.
+        /// The electors hold a reserve's call that blocks leave out against a committee from here on too (ReserveCallsLeftOut), as each goes by that draw.
+        /// Unset (long.MaxValue) on every network.
+        /// </summary>
+        public static long DrawByKeyHeight = long.MaxValue;
+        public const long DrawByKeyTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
         /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered

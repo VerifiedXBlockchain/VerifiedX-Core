@@ -36,6 +36,7 @@ namespace VerifiedXCore.Tests
              Globals.VbtcV1RetirementHeight, Globals.ContractBlockReadBudgetHeight, Globals.ContractReadLimitsHeight, Globals.ContractRunLimitsHeight,
              Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight, Globals.ReserveRecoverRulesHeight, Globals.TypeDefinedFieldsHeight,
              Globals.TokenMintRulesHeight, Globals.OneMovePerContractHeight);
+        private readonly long _priorDrawByKey = Globals.DrawByKeyHeight;
         /// <summary>The three heights TokenEntryRules() sets.</summary>
         private readonly (long, long, long) _priorTokenEntry = (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight);
 
@@ -44,7 +45,7 @@ namespace VerifiedXCore.Tests
 
         public ProducerBlockRoomTests()
         {
-            Globals.ReserveRecoverRulesHeight = 1;
+            Globals.ReserveRecoverRulesHeight = Globals.DrawByKeyHeight = 1;
             ContractAdmissionReads.Forget();
             LedgerIntegrityRules.ForgetStoredFeatureReads();
             MempoolEvictionUtility.InvalidateAdmissionStats();
@@ -57,6 +58,7 @@ namespace VerifiedXCore.Tests
              Globals.RewriteRuleTypesHeight, Globals.RoyaltyRewriteRulesHeight, Globals.ReserveRecoverRulesHeight, Globals.TypeDefinedFieldsHeight,
              Globals.TokenMintRulesHeight, Globals.OneMovePerContractHeight) = _prior;
             (Globals.CsReportV3RulesHeight, Globals.TokenEntryBoundHeight, Globals.RecoveryTokensNamedHeight) = _priorTokenEntry;
+            Globals.DrawByKeyHeight = _priorDrawByKey;
             ContractAdmissionReads.Forget();
             LedgerIntegrityRules.ForgetStoredFeatureReads();
             MempoolEvictionUtility.InvalidateAdmissionStats();
@@ -130,9 +132,7 @@ namespace VerifiedXCore.Tests
                 FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
                 Data = code != null
                     ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = sigTime, Data = code, Pad = new string('p', pad) })
-                    : pad == 0
-                        ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = sigTime })
-                        : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = sigTime, Pad = new string('p', pad) }),
+                    : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = sigTime })[..^1] + new string(' ', pad) + "}",
             }, r.Vault, timestamp), size);
         }
 
@@ -1312,7 +1312,7 @@ namespace VerifiedXCore.Tests
             // Over the most a Recover() naming 200 ids carries, and within the most any transaction's Data may hold, so that it
             // is the Recover()'s own cap that refuses it.
             var most = SameBlockDebitGuard.MostRecoverChars + 2 * RecoveryTokens.MaxNames * (RecoveryTokens.MaxIdLength + 4);
-            var larger = Of(AReserve(), pad: most + 100 - largest.Data.Length - ",\"Pad\":\"\"".Length);
+            var larger = Of(AReserve(), pad: most + 100 - largest.Data.Length);
             Assert.True(largest.Data.Length > 25_000);
             Assert.InRange(larger.Data.Length, most + 1, most + 200);
             Assert.True(larger.Data.Length < 30_720, $"{larger.Data.Length}: within the general limit");
@@ -1401,7 +1401,7 @@ namespace VerifiedXCore.Tests
             Enumerable.Range(0, RecoveryTokens.MaxNames).Select(LongestId), Enumerable.Range(RecoveryTokens.MaxNames, RecoveryTokens.MaxNames).Select(LongestId));
         private static string LongestId(int i) => i.ToString("x4") + new string('a', RecoveryTokens.MaxIdLength - 4);
 
-        /// <summary>The largest Recover() an honest wallet writes (<see cref="LargestNamed"/>), signed at <paramref name="signedAt"/>; with <paramref name="pad"/> an extra field.</summary>
+        /// <summary>The largest Recover() an honest wallet writes (<see cref="LargestNamed"/>), signed at <paramref name="signedAt"/>; with <paramref name="pad"/> spaces in it.</summary>
         private static Transaction LargestHonestRecover(Reserve r, long signedAt, int pad = 0)
         {
             var named = LargestNamed;
@@ -1409,9 +1409,7 @@ namespace VerifiedXCore.Tests
             return Sign(new Transaction
             {
                 FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
-                Data = pad > 0
-                    ? JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = signedAt, Tokens = new { named.Take, named.Leave }, Pad = new string('p', pad) })
-                    : JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = signedAt, Tokens = new { named.Take, named.Leave } }),
+                Data = JsonConvert.SerializeObject(new { Function = "Recover()", RecoveryAddress = r.Recovery.Address, RecoverySigScript = sig, SignatureTime = signedAt, Tokens = new { named.Take, named.Leave } })[..^1] + new string(' ', pad) + "}",
             }, r.Vault);
         }
 

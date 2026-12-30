@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore;
 using VerifiedXCore.Bitcoin.Models;
@@ -18,7 +19,7 @@ namespace VerifiedXCore.Tests
     {
         private const long SeedHeight = 100_000;
         private const string PublicKey = "04aabbcc";
-        private readonly long _priorSeedHeight = Globals.VrfSeedHeight;
+        private readonly long _priorSeedHeight = Globals.VrfSeedHeight, _priorDrawByKey = Globals.DrawByKeyHeight;
         private readonly Func<long, string?> _priorHashAt = VrfSeed.BlockHashAt;
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Dictionary<long, string> _hashes = new();
@@ -32,7 +33,7 @@ namespace VerifiedXCore.Tests
 
         public void Dispose()
         {
-            Globals.VrfSeedHeight = _priorSeedHeight;
+            (Globals.VrfSeedHeight, Globals.DrawByKeyHeight) = (_priorSeedHeight, _priorDrawByKey);
             VrfSeed.BlockHashAt = _priorHashAt;
             VrfSeed.ActiveAt = _priorActiveAt;
             VrfSeed.ClearCacheForTests();
@@ -100,6 +101,34 @@ namespace VerifiedXCore.Tests
             var below = ProofUtility.ComputeVrf(PublicKey, SeedHeight - 1, "parent");
             Assert.True(await ProofUtility.VerifyProofAsync(PublicKey, SeedHeight - 1, "parent", below.ProofHash));
             Assert.False(await ProofUtility.VerifyProofAsync(PublicKey, SeedHeight - 1, "another-parent", below.ProofHash));
+        }
+
+        /// <summary>
+        /// From DrawByKeyHeight a key has one draw, however it is written: in capitals, or with a blank for a leading zero, which its address allows too. A seat can try spellings and is drawn no more often.
+        /// Below the height each spelling is another draw, as before. What a block's own answer has to be is the same on both sides, by a node of either build.
+        /// </summary>
+        [Fact]
+        public async Task OneKeyIsOneDraw_HoweverItIsWritten_FromTheHeight()
+        {
+            var key = "04" + Convert.ToHexString(Enumerable.Range(0, 64).Select(i => (byte)(i * 7 + 3)).ToArray()).ToLowerInvariant();
+            var address = VerifiedXCore.Data.AccountData.GetHumanAddress(key);
+            var (mixed, blank) = (new string(key.Select((c, i) => i % 3 == 0 ? char.ToUpperInvariant(c) : c).ToArray()), " 4" + key[2..]);
+            var spellings = new[] { "04" + key[2..].ToUpperInvariant(), mixed, blank };
+            Globals.DrawByKeyHeight = SeedHeight + 100;
+            foreach (var h in new[] { SeedHeight + 99, SeedHeight + 100 })
+            {
+                var draw = ProofUtility.ComputeVrf(key, h, "parent");
+                Assert.True(await ProofUtility.VerifyProofAsync(key, h, "parent", draw.ProofHash)); // as BlockVersionUtility.Version4Rules asks it, by the key that signed the block
+                foreach (var spelled in spellings)
+                {
+                    Assert.Equal(address, VerifiedXCore.Data.AccountData.GetHumanAddress(spelled));
+                    var its = ProofUtility.ComputeVrf(spelled, h, "parent");
+                    Assert.Equal(h >= Globals.DrawByKeyHeight, its == draw);
+                    Assert.Equal(h >= Globals.DrawByKeyHeight, await ProofUtility.VerifyProofAsync(key, h, "parent", its.ProofHash));
+                    Assert.True(ProofUtility.VerifyProofBinding(new VerifiedXCore.Models.Proof { Address = address, PublicKey = spelled, BlockHeight = h, PreviousBlockHash = "parent", VRFNumber = its.VrfNumber, ProofHash = its.ProofHash }));
+                }
+            }
+            Assert.NotEqual("", ProofUtility.ComputeVrf("no key", SeedHeight + 100, "parent").ProofHash); // it throws nothing
         }
 
         [Fact]

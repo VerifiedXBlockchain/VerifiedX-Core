@@ -354,7 +354,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A wallet that no order reached asks for one while blocks come slowly, though finality goes on, and gets it. It goes on asking when the
-        /// committee is on time again, as one that knows of the order would be, for as long as an order may be ahead of it.
+        /// committee is on time again, as one that knows of the order would be, for as long as an order may be ahead of it. Else it asks only every two minutes.
         /// </summary>
         [Fact]
         public async Task ANodeWithoutAnOrder_AsksWhileBlocksComeSlowly_AndAWhileAfter()
@@ -362,10 +362,18 @@ namespace VerifiedXCore.Tests
             await NetworkThatEndsTerms();
             VreeService.LocalKey = () => ("", null, "");                                           // a wallet
             Globals.ValidatorAddress = "";
-            async Task<bool> Asks() => (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+            var last = 0L;
+            async Task<bool> Asks()
+            {
+                var asks = (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+                if (asks) last = _seconds;
+                return asks;
+            }
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             await RunCommittee(740, _ => _seats, Honest, due: due);
             Waited(Each(12));
+            await Asks();
+            _seconds += TermEndService.QuietPullSeconds - 1;
             Assert.False(await Asks());                                                            // on time: nothing to ask for
             await RunCommittee(762, _ => _seats, Honest, due: due, seconds: _ => 80);
             Assert.True(await Asks());
@@ -376,7 +384,7 @@ namespace VerifiedXCore.Tests
                 Assert.Null(Finality.CommitteeStopsFinality(tip));
                 if (tip % 3 != 0) continue;                                                        // it asks at most every half minute
                 if (TermEnd.LastBlocksTook(tip) > TermEnd.SlowSeconds / 2) slow = tip;
-                Assert.Equal((tip, tip <= TermEnd.EndsAtFor(slow)), (tip, await Asks()));
+                Assert.Equal((tip, tip <= TermEnd.EndsAtFor(slow) || _seconds - last >= TermEndService.QuietPullSeconds), (tip, await Asks()));
             }
             Assert.InRange(slow, 765, 790);
         }
