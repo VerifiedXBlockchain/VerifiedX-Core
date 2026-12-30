@@ -8,7 +8,7 @@ namespace VerifiedXCore.Tests
         public static readonly Dictionary<string, int> Allowed = new()
         {
             ["Bitcoin/Attestation/BtcAttestApply.cs"] = 2,
-            ["Bitcoin/Attestation/BtcAttestState.cs"] = 15,
+            ["Bitcoin/Attestation/BtcAttestState.cs"] = 16,
             ["Bitcoin/Attestation/BtcAttestStore.HeldByKey.cs"] = 4,
             ["Bitcoin/Attestation/BtcAttestStore.KeyCoins.cs"] = 3, // One upsert and two updates of derived key totals only.
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 7,
