@@ -868,10 +868,16 @@ namespace VerifiedXCore.Data
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 while (!Services.NodeShutdown.Stopping)
                 {
-                    // A snapshot's held read is not waited for: the store's commits are put on disk in its log, and its log is moved if it can be now.
-                    if (StoreRoom.EngineAtExit(db) is StoreRoom { HasHeldRead: true })
+                    // A snapshot's held read is not waited for: the store's commits are put on disk in its log, and its log is moved if it
+                    // can be now. Never the store's own checkpoint, which waits for every reader once the held read has ended.
+                    if (StoreRoom.EngineAtExit(db) is StoreRoom { HasHeldRead: true } room)
                     {
-                        try { db.Checkpoint(); } catch (Exception) { }
+                        try
+                        {
+                            db.WaitForLog();
+                            StoreRoom.MoveLogIfIdle(room);
+                        }
+                        catch (Exception) { } // as the checkpoint before: the next one, or the next start, moves it
                         break;
                     }
                     try { if (StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(db))) break; }
