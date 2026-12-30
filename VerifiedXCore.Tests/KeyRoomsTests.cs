@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
-using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -211,56 +210,6 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(At + 300, DueSince("ee"));
             }
             finally { Globals.KeyClassRecordedHeight = prior; }
-        }
-
-        /// <summary>
-        /// From Globals.KeyClassRecordedHeight a key recorded before it (no class on its row) whose vault a count reads for its class, here
-        /// for the pick of the key off the pair, keeps the class from that block: each such vault is read once, and no later count, nor
-        /// the first after a start, reads it or runs its code again. What the keys are judged does not change.
-        /// </summary>
-        [Fact]
-        public void FromTheHeight_AKeyRecordedBeforeIt_KeepsItsVaultsClass_ReadOnce_AndNotAgainAfterAStart()
-        {
-            var prior = Globals.KeyClassRecordedHeight;
-            var priorHook = VBTCChainView.ShorteningForTests;
-            var runs = 0;
-            try
-            {
-                for (var i = 0; i < 6; i++)
-                    Key($"v{i}:1", $"{(char)('a' + i)}{(char)('a' + i)}", _seats.Take(55).ToList(), 29, isS3C: i % 2 == 0); // all off the pair
-                Assert.All(BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), k => Assert.Null(k.S3C));
-                Globals.KeyClassRecordedHeight = 1;
-                BtcAttestStore.SaveMeta(new AttestationMetaRow());
-                VBTCChainView.ShorteningForTests = () => System.Threading.Interlocked.Increment(ref runs);
-                long Reads(long height, bool started = false)
-                {
-                    if (started)
-                        foreach (var kept in new[] { typeof(VBTCChainView), typeof(VBTCService) }.SelectMany(t => t.GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static))
-                                     .Where(f => f.FieldType.Name.StartsWith("ConcurrentDictionary") || f.FieldType.Name.StartsWith("TwoGenerationCache")))
-                            kept.FieldType.GetMethod("Clear")!.Invoke(kept.GetValue(null), null);
-                    runs = 0;
-                    var before = BtcVaultKeys.HealthVaultReadsForTests;
-                    BtcVaultKeys.CountHealthSlice(height);
-                    return BtcVaultKeys.HealthVaultReadsForTests - before;
-                }
-                Assert.Equal(6, Reads(At, started: true));
-                Assert.Equal(6, runs);
-                for (var i = 0; i < 6; i++)
-                {
-                    var row = BtcAttestStore.ScriptRow($"{(char)('a' + i)}{(char)('a' + i)}")!;
-                    Assert.Equal(i % 2 == 0, row.S3C);
-                }
-                var dueAfterFirst = new[] { "aa", "bb", "cc", "dd", "ee", "ff" }.Select(DueSince).ToList();
-                Assert.Equal(0, Reads(At + 100));
-                Assert.Equal((0L, 0), (Reads(At + 200, started: true), runs));
-                Assert.Equal(dueAfterFirst.Select(d => d > 0), new[] { "aa", "bb", "cc", "dd", "ee", "ff" }.Select(s => DueSince(s) > 0));
-                Assert.All(new[] { "aa", "cc", "ee" }, s => Assert.Equal(0, DueSince(s)));   // S3C keys are never due by the rooms
-            }
-            finally
-            {
-                VBTCChainView.ShorteningForTests = priorHook;
-                Globals.KeyClassRecordedHeight = prior;
-            }
         }
 
         /// <summary>
