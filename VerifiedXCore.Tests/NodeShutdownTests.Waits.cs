@@ -5,6 +5,16 @@ using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore.Data;
 using VerifiedXCore.Services;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Newtonsoft.Json;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using VerifiedXCore.Models;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -20,10 +30,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The checkpoint before every 150th block holds the block lock while it waits for a reader of a store to leave, with nothing
-        /// of the block written. An exit then does not wait for it: the shutdown is marked clean, and the block is not taken.
+        /// of the block written. An exit then does not wait for it: the shutdown is marked clean, and the block is not taken. Also when
+        /// the block came by a request the exit waits for (a caster's catch-up push), and another request waits for the lock behind it.
         /// </summary>
-        [Fact]
-        public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock(bool byRequest)
         {
             await Start();
             await Apply(149);
@@ -42,13 +55,20 @@ namespace VerifiedXCore.Tests
                 reading.SetResult(true);
                 Assert.True(release.Wait(60_000));
             }, TaskCreationOptions.LongRunning);
-            Task<bool>? applying = null;
+            Task<bool>? applying = null, behind = null;
             try
             {
                 await Task.WhenAny(reading.Task, reader).WaitAsync(TimeSpan.FromSeconds(10));
                 if (reader.IsCompleted) await reader;
-                applying = Task.Run(() => BlockValidatorService.ValidateBlock(Relayed(block), false));
+                using var host = byRequest ? CasterHost() : null;
+                applying = byRequest ? CatchUp(host!, block) : Task.Run(() => BlockValidatorService.ValidateBlock(Relayed(block), false));
                 Assert.True(await UntilAsync(() => BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0));
+                behind = byRequest ? CatchUp(host!, block) : null;   // waits for the lock
+                if (byRequest)
+                {
+                    await UntilAsync(() => RequestGate.CountUnderWay == 0, 3_000);              // both are under way, and wait for the block lock
+                    Assert.False(behind!.IsCompleted);
+                }
                 Assert.NotSame(applying, await Task.WhenAny(applying, Task.Delay(500)));   // in its checkpoint, waiting for the reader
 
                 NodeShutdown.Limit = TimeSpan.FromSeconds(3);
@@ -64,7 +84,67 @@ namespace VerifiedXCore.Tests
             Assert.Null(BlockchainData.GetBlockByHeight(150));
             Assert.Equal(0M, ReceivedIn(_filesAtTheEnd));
             Assert.Equal(0, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);   // the exit's, to the end of the process
+            if (behind != null)
+            {
+                Assert.False(behind.IsCompleted);                                           // it would wait to the end of the process
+                NodeShutdown.ResetForTests();                                               // here it is let go
+                await behind.WaitAsync(TimeSpan.FromSeconds(60));
+            }
         }
+
+        /// <summary>The host a caster pushes its catch-up blocks to (the validator API), its caller taken from a header.</summary>
+        private TestServer CasterHost()
+        {
+            Globals.BlockCasters = new() { new Peers { PeerIP = CasterIp, ValidatorAddress = Producer.Address } };
+            return new TestServer(new WebHostBuilder().ConfigureServices(s => s.AddSingleton<IStartupFilter>(new CallerFromHeader())).UseStartup<StartupP2PCaster>());
+        }
+
+        private const string CasterIp = "198.51.100.9";
+
+        private sealed class CallerFromHeader : IStartupFilter
+        {
+            public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+            {
+                app.Use(async (HttpContext context, Func<Task> run) =>
+                {
+                    if (context.Request.Headers.TryGetValue("From-Address", out var from)) context.Connection.RemoteIpAddress = IPAddress.Parse(from);
+                    await run();
+                });
+                next(app);
+            };
+        }
+
+        /// <summary>The block as a caster sends it from its store, with the fields the route's model asks for.</summary>
+        private static Models.Block AsStored(Models.Block block)
+        {
+            var copy = Relayed(block);
+            copy.StateRoot ??= "root";
+            copy.AdjudicatorSignature ??= "none";
+            foreach (var tx in copy.Transactions)
+            {
+                tx.Id ??= LiteDB.ObjectId.NewObjectId();
+                tx.Signature ??= "COINBASE_TX";
+            }
+            return copy;
+        }
+
+        /// <summary>Whether the pushed block was accepted.</summary>
+        private static Task<bool> CatchUp(TestServer host, Models.Block block) => Task.Run(async () =>
+        {
+            using var client = host.CreateClient();
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/valapi/Validator/ReceiveCatchUpBlock")
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(AsStored(block)), System.Text.Encoding.UTF8, "application/json"),
+            };
+            request.Headers.Add("From-Address", CasterIp);
+            try
+            {
+                using var answer = await client.SendAsync(request);
+                var said = await answer.Content.ReadAsStringAsync();
+                return answer.IsSuccessStatusCode && said.Contains("accepted");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException) { return false; } // cut off
+        });
 
         [Fact]
         public async Task TheCheckpointBeforeA150thBlock_StillRuns_AndTheBlockIsTaken()

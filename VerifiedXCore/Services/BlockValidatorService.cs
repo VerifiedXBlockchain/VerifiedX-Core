@@ -994,7 +994,9 @@ namespace VerifiedXCore.Services
                 return false; // Silent drop — recovery is in rollback phase, not download phase
             }
 
-            await ValidateBlockSemaphore.WaitAsync();
+            // A request that brings the block is not waited for by an exit while it waits for the lock or holds it in the checkpoint
+            // before a block: the exit waits for the lock itself, and takes it over from that checkpoint.
+            using (RequestGate.AsideWhile()) await ValidateBlockSemaphore.WaitAsync();
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
             // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
             ConsensusCertificateVerifier.KeepReadFields(block);
@@ -1044,7 +1046,7 @@ namespace VerifiedXCore.Services
                 if (block?.Height % 150 == 0)
                 {
                     lock (CheckpointBeforeBlock) _inCheckpointBeforeBlock = true;
-                    try { await DbContext.CheckPoint(); }
+                    try { using (RequestGate.AsideWhile()) await DbContext.CheckPoint(); }
                     finally { lock (CheckpointBeforeBlock) (_inCheckpointBeforeBlock, lockKeptForExit) = (false, _lockKeptForExit); }
                     if (lockKeptForExit) return false; // the exit holds the lock from here on, and nothing of this block is written
                 }
