@@ -844,7 +844,7 @@ namespace VerifiedXCore.Tests
             await Apply(Tip + BtcAttestRules.HeldForBookingBlocks + 2);
 
             string State() => string.Join("\n", BtcAttestStore.Db.GetCollectionNames().Where(n => n != KeptFixedRows.Marks).OrderBy(n => n, StringComparer.Ordinal)
-                    .SelectMany(n => BtcAttestStore.Db.GetCollection(n).FindAll().Select(d => $"{n} {LiteDB.JsonSerializer.Serialize(d)}").OrderBy(d => d, StringComparer.Ordinal)))
+                    .SelectMany(n => BtcAttestStore.Db.GetCollection(n).FindAll().Select(d => $"{n} {AttestStateComparison.Serialize(n, d)}").OrderBy(d => d, StringComparer.Ordinal)))
                 + "\n" + string.Join("\n", StateData.GetAccountStateTrei().FindAll().OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => JsonConvert.SerializeObject(new { a.Key, a.Balance, a.Nonce })))
                 + "\n" + JsonConvert.SerializeObject(SmartContractStateTrei.GetSmartContractState(vault.Uid));
             var (without, blocks) = (State(), AppliedBlocks.Skip(from).ToList());
