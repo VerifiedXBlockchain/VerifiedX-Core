@@ -986,7 +986,8 @@ namespace VerifiedXCore.Data
         /// for the larger of two shares: of the reads, by the units admission counted, and of the readers' half of the rest
         /// lane's room, by its bytes), the best paid first. In the order of their timestamps, which their
         /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
-        /// has not counted (it restarted) comes after those, and one of a sender whose refused transactions have used a quarter
+        /// has not counted (it restarted) comes after those, by its text's length in place of the units,
+        /// and one of a sender whose refused transactions have used a quarter
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
         /// A sender's later transactions stay behind its earlier ones, whatever their type (a Recover(), a heartbeat or a
         /// validator registration that may read code is among them, MempoolSizeUtility.BlockCut). Whether one may read code is
@@ -1005,10 +1006,11 @@ namespace VerifiedXCore.Data
                 if (CandidateFacts.Of(tx).ProposalReadsCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
-                    // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.
+                    // One whose units this node has not counted (it restarted) by the larger of its text's length, a character as two
+                    // bytes, and its bytes, for the fee, best paid first: one with hardly any text pays for the room it takes.
                     price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units
                         ? Math.Min(Math.Max(units, CandidateFacts.Of(tx).Bytes * unitsPerByte) / (double)Math.Max(tx.Fee, 0.000001M), unknown)
-                        : unknown + Math.Min(CandidateFacts.Of(tx).DataChars / (double)Math.Max(tx.Fee, 0.000001M), unknown);
+                        : unknown + Math.Min(Math.Max(2L * CandidateFacts.Of(tx).DataChars, CandidateFacts.Of(tx).Bytes) / (double)Math.Max(tx.Fee, 0.000001M), unknown);
                     if (VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) >= VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4) price += last;
                 }
                 price = Math.Max(price, senders.GetValueOrDefault(sender));
@@ -1484,7 +1486,10 @@ namespace VerifiedXCore.Data
             // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
             // sender waiting, and, if it is larger than a quarter of the lane's part, only in blocks of even height: in a block
             // of odd height the lane's others keep half their part, and the readers that pay more for their share than the one
-            // at the first place half of theirs. In a block of even height those larger than a quarter of the part come
+            // at the first place half of theirs. One larger than that which holds more besides its contract's code than any other
+            // transaction holds in all is not offered here: only that code lets one be so large (LedgerIntegrityRules.MaxTxSizeBytes),
+            // and Data its call does not use would take the lane's part from the others for the smallest fee.
+            // In a block of even height those larger than a quarter of the part come
             // before all others, by the fee among themselves: the readers' half never holds one larger than half the part, nor a
             // smaller one of them beside a few that pay more for their share; and a small one that pays more has that half in
             // the next block. So rows that read no code do not keep out one that does
@@ -1516,7 +1521,7 @@ namespace VerifiedXCore.Data
                         && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
                         && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
-                        && (proposedHeight % 2 == 0 || !LargerThanAQuarter(t)))
+                        && (!LargerThanAQuarter(t) || proposedHeight % 2 == 0 && cut.SizeOf(t) - facts.CodeChars <= LedgerIntegrityRules.DefaultMaxTxSizeBytes))
                     .OrderByDescending(LargerThanAQuarter).ThenByDescending(t => t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
@@ -2433,6 +2438,15 @@ namespace VerifiedXCore.Data
                                         // invalid: it stays in the pool and is asked about again for the next block. The
                                         // 60-minute timestamp rule removes it if the answer never comes.
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
+                                    }
+                                    else if (!txVerify.Item1 && TransactionValidatorService.IsNonceRefusal(txVerify.Item2)
+                                        && tx.Nonce > (StateData.GetSpecificAccountStateTrei(tx.FromAddress)?.Nonce ?? 0))
+                                    {
+                                        // Later than the nonce its sender's state expects, which is all the check knows: not invalid, it waits
+                                        // for its sender's earlier ones, those this proposal took among them. The 60-minute timestamp rule
+                                        // removes it if they never come.
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
+                                        waitsBesideOthers.Add(tx.Hash);
                                     }
                                     else
                                     {

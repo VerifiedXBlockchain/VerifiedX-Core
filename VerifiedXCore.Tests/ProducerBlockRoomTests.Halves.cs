@@ -244,6 +244,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same sales and ten mints at five times the smallest fee right after a restart, when this node has counted no row's
+        /// reads: the sales, with hardly any Data, still pay for their room, and the mints are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task AfterARestart_SalesThatReadNothing_DoNotGoBeforeMintsThatPayMoreForTheirShare()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                var others = new HashSet<string>();
+                await PeersTopUp(others, 270, 1_100, "reserve");
+                long bytes = 0;
+                while (bytes < RestPart / 2 + 20_000) { var sale = AnEmptySale(1M); Assert.True(await PeerTakes(sale)); bytes += PooledBytes(sale); }
+                var mints = Enumerable.Range(0, 10).Select(_ => AMintAt(5M)).ToList();
+                foreach (var m in mints) Assert.True(await PeerTakes(m));
+                VerifiedXCore.Trillium.ContractAdmissionReads.Forget();
+                CandidateFacts.ForgetAllForTests();
+                Assert.Null(VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(mints[0].Hash));
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(mints, m => Assert.Contains(m.Hash, chosen));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// Readers at the smallest fee, mints small and heavy or sales that read nothing, more in every block than their half holds,
         /// beside withdrawals and rows that read no code: the readers take no more than their half and the corner a payment of
         /// 27,000 bytes leaves of the shared room, and the withdrawals, held to neither half, keep a turn for each of the others'
@@ -452,11 +481,12 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Waiting: twenty small mints and a heavy one at twenty times the smallest fee, and a vault creation of about 200 KB that
-        /// pays more than any move does. In every block comes one Transfer() of a stored vault at the smallest fee, its Data padded
-        /// to half the part in blocks of odd height and to nearly all of it in blocks of even height, beside the crowd: it pays
-        /// more in all than each mint and less for its share. The mints are in at once, and the creation in the first block of
-        /// even height.
+        /// Waiting: twenty small mints and a heavy one at twenty times the smallest fee, and a vault creation of about 200 KB. In
+        /// every block comes one Transfer() of a stored vault at the smallest fee, its Data padded to half the part in blocks of
+        /// odd height and to nearly all of it in blocks of even height, beside the crowd: it pays more in all than each mint and
+        /// less for its share, and in blocks of even height more in all than the creation. The mints are in at once, and the
+        /// creation in the first block of even height; in the next one, with no large reader but the padded call, the rows that
+        /// read no code have their half.
         /// </summary>
         [Fact]
         public async Task OneLargeContractCallInEveryBlock_AtTheSmallestFee_DoesNotKeepBetterPaidOnesOut()
@@ -480,24 +510,64 @@ namespace VerifiedXCore.Tests
                     return Padded((int)(bytes - PooledBytes(Padded(0)) - 8));
                 }
                 var mints = Enumerable.Range(0, 20).Select(_ => AMintAt(20M)).Append(AHeavyMintAt(20M)).ToList();
-                var creation = AVaultCreation(440, 1.5M);
+                var creation = AVaultCreation(440, 1.1M);
                 foreach (var t in mints.Append(creation)) Assert.True(await PeerTakes(t));
                 var others = new HashSet<string>();
                 await PeersTopUp(others, 270, 1_100, "reserve");
 
-                var blocks = await Blocks(2, async i =>
+                var blocks = await Blocks(4, async i =>
                 {
                     await PeersTopUp(others, 270, 1_100, "reserve");
                     var even = (Tip + 1) % 2 == 0;
                     var move = Move(TokenUid(4200 + i), even ? 255 * 1024 : RestPart / 2);
                     Assert.InRange(PooledBytes(move), (even ? 255 * 1024 : RestPart / 2) - 64, even ? 255 * 1024 : RestPart / 2);
-                    Assert.True(move.Fee > mints.Max(m => m.Fee) && move.Fee < creation.Fee, $"{mints.Max(m => m.Fee)} {move.Fee} {creation.Fee}");
+                    Assert.True(move.Fee > mints.Max(m => m.Fee) && move.Fee > creation.Fee == even, $"{mints.Max(m => m.Fee)} {move.Fee} {creation.Fee}");
                     Assert.True(await PeerTakes(move), "a padded move is taken");
                 });
 
                 var first = blocks[0].Select(t => t.Hash).ToHashSet();
                 Assert.All(mints, m => Assert.Contains(m.Hash, first));
                 Assert.Contains(blocks[1], t => t.Hash == creation.Hash);
+                Assert.True(blocks[3].Where(t => others.Contains(t.Hash)).Sum(PooledBytes) > RestPart / 2 - 1_024);
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// The owner's Transfer() of a stored vault with 440 key holders carries the vault's code, about 200 KB, and nothing else to
+        /// speak of: beside the crowd, and beside a small sale in every block that pays more, it is in within two blocks.
+        /// </summary>
+        [Fact]
+        public async Task ALargeVaultsTransfer_IsInWithinTwoBlocks()
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var owner = Funded();
+                var (_, vault, code, _) = SmartContractDeployBinding.ReadPayload(AVaultCreation(440, 1M, owner).Data);
+                SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = vault, OwnerAddress = owner.Address, MinterAddress = owner.Address, ContractData = code });
+                var transfer = Sign(new Transaction
+                {
+                    FromAddress = owner.Address, ToAddress = AKey().Address, Amount = 0.0M, Nonce = 0, TransactionType = TransactionType.TKNZ_TX,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = vault, Data = code, Locators = "NA", MD5List = "NA" } }),
+                }, owner, Now - 20);
+                Assert.InRange(PooledBytes(transfer), RestPart / 2, RestPart);
+                Assert.True(await PeerTakes(transfer));
+                var others = new HashSet<string>();
+
+                var blocks = await Blocks(2, async _ =>
+                {
+                    await PeersTopUp(others, 270, 1_100, "reserve");
+                    var sale = AnEmptySale(1_000M);
+                    Assert.True(sale.Fee > transfer.Fee);
+                    Assert.True(await PeerTakes(sale));
+                });
+
+                Assert.Contains(blocks.SelectMany(b => b), t => t.Hash == transfer.Hash);
             }
             finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
         }
@@ -649,7 +719,8 @@ namespace VerifiedXCore.Tests
         /// With nonces enforced the pool takes only the next of a sender's transactions. One sender's transfer of a token that twenty
         /// others also move, its mint at fifty times the smallest fee and a row that reads no code, sent one after another or waiting
         /// together since before that rule, beside more mints at five times that fee than the part holds: the proposal checks none
-        /// before an earlier one, a peer takes and applies every block, and all three are applied within five.
+        /// before an earlier one, a peer takes and applies every block, and all three are applied within five. Those that waited
+        /// together keep waiting while the earlier ones go in.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -694,6 +765,7 @@ namespace VerifiedXCore.Tests
                     if (own.Count > 0) Assert.NotEmpty(offered);
                     if (own.Count > 0) Assert.Equal(rows[next++].Hash, Assert.Single(own).Hash);
                     Assert.Equal(next, StateData.GetSpecificAccountStateTrei(sender.Address)!.Nonce);
+                    if (waitedTogether) Assert.All(rows.Skip(next), t => Assert.True(InPool(t), $"nonce {t.Nonce} waits after {next} were applied"));
                 }
                 Assert.Equal(rows.Length, next);
                 Assert.NotNull(SmartContractStateTrei.GetSmartContractState(uid));
