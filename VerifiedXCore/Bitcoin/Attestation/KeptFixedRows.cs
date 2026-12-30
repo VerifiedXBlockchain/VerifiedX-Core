@@ -95,7 +95,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// Before a row is written: its vault is not kept until it is (<see cref="Written"/>). Gives what was kept, to be changed with the row.
+        /// Keep serving the old mark until the new one is written. A read in between must not populate an empty entry.
         /// </summary>
         internal static Change Writing(VaultWithdrawalRow row, LiteDatabase? db)
         {
@@ -105,12 +105,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
             lock (Gate)
             {
                 _changing[key] = _changing.GetValueOrDefault(key) + 1;
-                Remove(key, out var kept);
+                _byVault.TryGetValue(key, out var kept);
                 return new Change(key, kept, _forgotten);
             }
         }
 
         internal readonly record struct Change(string? Key, object? Kept, long Forgotten);
+
+        // A partial write can leave the old mark on a new row. No entry is safe until the figures are rebuilt.
+        internal static void Failed(Change change)
+        {
+            if (change.Key == null) return;
+            lock (Gate) Remove(change.Key, out _);
+        }
+
+        private static bool End(string key)
+        {
+            if (_changing.GetValueOrDefault(key) is > 1 and var others)
+            {
+                _changing[key] = others - 1;
+                return false;
+            }
+            return _changing.Remove(key);
+        }
 
         /// <summary>
         /// Once a row and its figures are: the vault's next mark, and the row as it is now among those kept. Nothing here changes for one that is
@@ -122,25 +139,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var store = db ?? BtcAttestStore.Db;
             var kept = (Entry?)change.Kept;
             var isFixed = row.State == VaultWithdrawalState.Pinned;
-            var changed = isFixed || wasFixed;
+            if (!isFixed && !wasFixed)
+            {
+                lock (Gate) End(change.Key);
+                return;
+            }
             // What was kept is of the rows this thread sees when it is under the mark this thread sees.
             if (kept != null && kept.Mark != MarkOf(store, row.SmartContractUID)) kept = null;
-            var mark = changed ? NextMark(store, row.SmartContractUID) : kept?.Mark ?? 0;
+            var mark = NextMark(store, row.SmartContractUID);
             // Read back, so that what is kept of it is what any later read gives.
             var now = isFixed && kept != null ? FixedWithdrawal.InShortOf(row.Ref, store) : null;
             if (isFixed && now == null) kept = null;
             lock (Gate)
             {
-                if (_changing.GetValueOrDefault(change.Key) is > 1 and var others) _changing[change.Key] = others - 1;
-                else _changing.Remove(change.Key);
-                if (kept == null || change.Forgotten != _forgotten || _changing.ContainsKey(change.Key)) return;
-                if (changed)
-                {
-                    if (kept.HandedOut) (kept.Rows, kept.HandedOut) = (kept.Rows.Copy(), false);
-                    kept.Rows.Set(row.Ref, now);
-                }
+                if (change.Forgotten != _forgotten) return;
+                Remove(change.Key, out var previous); // account for its old size before changing it
+                if (!End(change.Key) || kept == null || previous != kept) return;
+                if (kept.HandedOut) (kept.Rows, kept.HandedOut) = (kept.Rows.Copy(), false);
+                kept.Rows.Set(row.Ref, now);
                 kept.Mark = mark;
                 Keep(change.Key, kept);
+            }
+        }
+
+        // A rollback can undo the new marks too. Do not clear a failed write's guard.
+        internal static void RolledBack()
+        {
+            lock (Gate)
+            {
+                _forgotten++;
+                _byVault.Clear();
+                _bytes = 0;
             }
         }
 

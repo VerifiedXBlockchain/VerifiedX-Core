@@ -1043,6 +1043,7 @@ namespace VerifiedXCore.Services
             if (DbContext.DB_Snapshot == null) return false;
             try
             {
+                VerifiedXCore.Bitcoin.Attestation.FixedFigures.NoteAllWorkedOut(false);
                 if (!CopySlotToLive(slotId)) return false;
                 VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DbContext.DB_BtcAttest); // kept beside the rows, in no slot
                 return true;

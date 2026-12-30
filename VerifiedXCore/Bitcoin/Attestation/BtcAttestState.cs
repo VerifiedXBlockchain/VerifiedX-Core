@@ -1593,9 +1593,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             var stillWaits = reasonOnly && row.State == VaultWithdrawalState.Waiting; // nothing is kept in short of a waiting row
             var ofVault = stillWaits ? default : KeptFixedRows.Writing(row, db);
-            var inStep = !stillWaits && FixedFigures.RowChanges(row.Ref);
-            col.Upsert(row);
-            if (!stillWaits) KeptFixedRows.Written(ofVault, row, wasFixed: FixedFigures.RowWritten(row, inStep, db), db);
+            try
+            {
+                var inStep = !stillWaits && FixedFigures.RowChanges(row.Ref);
+                col.Upsert(row);
+                if (!stillWaits) KeptFixedRows.Written(ofVault, row, wasFixed: FixedFigures.RowWritten(row, inStep, db), db);
+            }
+            catch
+            {
+                KeptFixedRows.Failed(ofVault);
+                throw;
+            }
             VaultClaims.OnWithdrawalSaved(before, row);
             BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
             var ended = Interlocked.Increment(ref _payoutWrites);
@@ -1622,7 +1630,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             catch
             {
-                if (began) store.Rollback();
+                if (began)
+                {
+                    try { store.Rollback(); }
+                    finally { KeptFixedRows.RolledBack(); }
+                }
                 throw;
             }
             if (!began) return;

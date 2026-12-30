@@ -140,6 +140,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _sweepFeesAtCeiling += sign * Math.Max(opened.Says.NewestFeeSats, BtcWithdrawals.SweepFeeAtCeiling(opened.NewestCoins.Count, opened.Says.CoinSats!.Sum()));
             var key = opened.Says.CoinsKeyScriptHex!;
             var left = _sweptKeys.GetValueOrDefault(key) + sign;
+            if (left == 0 || left == 1 && sign == 1) Bytes += sign * (96L + 2L * key.Length);
             if (left == 0) _sweptKeys.Remove(key);
             else _sweptKeys[key] = left;
         }

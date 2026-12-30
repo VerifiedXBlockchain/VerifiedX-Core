@@ -594,7 +594,7 @@ namespace VerifiedXCore.Data
             //DB_Settings.Rollback();
             DB_Reserve.Rollback();
             DB_Privacy.Rollback();
-            DB_BtcAttest.Rollback();
+            if (DB_BtcAttest.Rollback()) VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.RolledBack();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
             VerifiedXCore.Bitcoin.Attestation.GiveBackLocks.Forget(); // and locks, exits and their parts
             VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
