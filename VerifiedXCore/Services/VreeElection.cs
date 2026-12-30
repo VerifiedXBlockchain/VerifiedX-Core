@@ -1555,6 +1555,13 @@ namespace VerifiedXCore.Services
             public long At { get; set; }
             /// <summary>The block's own time.</summary>
             public long? Made { get; set; }
+            /// <summary>
+            /// Set when the tip moved back down to this block (<see cref="TipMovedBackTo"/>): when the last block came of the branch then left. <see cref="At"/> is when this node first
+            /// took this one, and not when the wait for the block after it began.
+            /// </summary>
+            public long? LeftBranchAt { get; set; }
+            /// <summary>The longest this node waited for a block of the branches it left above this one.</summary>
+            public long LongestWaitThere { get; set; }
         }
 
         private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
@@ -1603,9 +1610,7 @@ namespace VerifiedXCore.Services
         internal static void StartedUnsure() => _startedUnsure = true;
 
         /// <summary>
-        /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the
-        /// blocks from it up are gone. The tip's own is of when it was first taken, before the branch now left; a restart's
-        /// are of a chain this process did not follow.
+        /// The times of the blocks from <paramref name="height"/> up are gone: all of them when the node starts (0), as they are of a chain this process did not follow.
         /// </summary>
         internal static void ForgetArrivalsFrom(long height)
         {
@@ -1613,20 +1618,52 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks from {height} came: {ex.Message}", "VreeElection.ForgetArrivalsFrom()"); }
         }
 
-        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
+        /// <summary>
+        /// The tip moved down to <paramref name="height"/> (a rollback or restore): the times of the blocks above it are gone. Its own is of when it was first taken, before
+        /// the branch now left, so no wait is read from it any more (<see cref="ArrivalAt"/>, <see cref="WaitedFor"/>). How long before that it was dated is as true as it was
+        /// (<see cref="DatedBackBy"/>), and so is that this node took blocks since, of the branch now left (<see cref="FollowedFor"/>).
+        /// </summary>
+        internal static void TipMovedBackTo(long height)
+        {
+            BlockArrival? tip = null;
+            using (NodeStateFaultException.ReadingOwnRecord())
+            {
+                try
+                {
+                    var noted = Arrivals()?.Find(DbQuery.GTE("_id", height)).OrderBy(a => a.Id).ToList();
+                    if (noted?.FirstOrDefault() is { } first && first.Id == height)
+                    {
+                        first.LongestWaitThere = noted.Zip(noted.Skip(1), (one, next) => next.At - TookBlocksUntil(one)).Concat(noted.Select(a => a.LongestWaitThere)).Max();
+                        first.LeftBranchAt = TookBlocksUntil(noted[^1]);
+                        tip = first;
+                    }
+                }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Reading when the blocks from {height} came: {ex.Message}", "VreeElection.TipMovedBackTo()"); }
+            }
+            ForgetArrivalsFrom(height);
+            if (tip == null) return;
+            try { Arrivals()?.Upsert(tip); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Noting that the tip moved back to {height}: {ex.Message}", "VreeElection.TipMovedBackTo()"); }
+        }
+
+        /// <summary>From when this node waited for the block after this one: since it took it, or since the last block came of a branch it left above it.</summary>
+        private static long TookBlocksUntil(BlockArrival block) => block.LeftBranchAt ?? block.At;
+
+        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it and its tip did not move back down to it since.</summary>
         internal static long? ArrivalAt(long height)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
-            try { return Arrivals()?.FindById(height)?.At; }
+            try { return Arrivals()?.FindById(height) is { LeftBranchAt: null } noted ? noted.At : null; }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
         }
 
         /// <summary>
         /// How long this node waited for the blocks after <paramref name="from"/> up to <paramref name="to"/>, by its own clock and with no one wait counted
-        /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included.
+        /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included, or when its
+        /// tip moved back down to one of them: a node that takes its tip back and again while the chain stands would count one stop twice.
         /// </summary>
         internal static long? WaitedFor(long from, long to, long most) =>
-            NotedFor(from, to) is { } noted ? noted.Zip(noted.Skip(1), (one, next) => Math.Clamp(next.At - one.At, 0, most)).Sum() : null;
+            NotedFor(from, to) is { } noted && noted.All(a => a.LeftBranchAt == null) ? noted.Zip(noted.Skip(1), (one, next) => Math.Clamp(next.At - one.At, 0, most)).Sum() : null;
 
         /// <summary>
         /// How many seconds before this node took it, by its own clock, each of the blocks from <paramref name="from"/> to <paramref name="to"/> was dated, at the
@@ -1637,7 +1674,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Whether this node followed the chain through the last <paramref name="seconds"/> seconds before the block at <paramref name="to"/> came: it noted when blocks came
-        /// for as long, and never waited <paramref name="most"/> seconds or more for the next one.
+        /// for as long, and never waited <paramref name="most"/> seconds or more for the next one. The blocks of a branch it left since count as taken, unless it took
+        /// all of those seconds until the next block of its chain came: that one may have been made as long before.
         /// </summary>
         internal static bool FollowedFor(long to, long seconds, long most)
         {
@@ -1650,7 +1688,7 @@ namespace VerifiedXCore.Services
                     foreach (var one in arrivals.Find(DbQuery.Between("_id", top - 199, top)).OrderByDescending(a => a.Id))
                     {
                         last ??= one.At;
-                        if (next - one.At >= most) return false;
+                        if (next - TookBlocksUntil(one) >= most || one.LongestWaitThere >= most || next - one.At >= seconds) return false;
                         if (last - one.At >= seconds) return true;
                         next = one.At;
                     }

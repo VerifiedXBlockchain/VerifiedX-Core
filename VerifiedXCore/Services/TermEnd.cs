@@ -153,7 +153,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether this node may still be taking blocks that were made while it was cut off: in the hour before the tip came it waited for one of them for twice as long
         /// as the committee's word can put an election off, or noted nothing for as long. No committee keeps the chain standing for that, except in the hour a term has for
-        /// maintenance; and one that dates its blocks an hour back has made blocks for longer than that hour.
+        /// maintenance; and one that dates its blocks an hour back has made blocks for longer than that hour. The blocks of a branch this
+        /// node left since count as taken.
         /// </summary>
         private static bool CatchesUp(long tip) => !VreeElection.FollowedFor(tip, DatedBackSeconds, 2 * SlowestWaitSeconds);
 

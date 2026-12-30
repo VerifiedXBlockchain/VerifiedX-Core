@@ -130,6 +130,102 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The electors get a second block at one height after another, each go back one block for it, and take it. When the block came that they went back to is no longer
+        /// noted, but how far back it was dated is, so they sign as they would have. One dated right among the last 25 still speaks for the committee, also when they went back to it.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 0, true)]
+        [InlineData(24, 0, true)]
+        [InlineData(1, 750, false)]
+        public async Task AnElectorThatWentBackABlock_KeepsHowFarBackItsBlocksWereDated(int every, long datedRight, bool signs)
+        {
+            await NetworkThatEndsTerms();
+            FollowedTo(Globals.LastBlock.Height, _seconds);
+            var due = new List<(FinalityVotePool.Received Vote, long At)>();
+            Task To(long height, bool again = false) => RunCommittee(height, _ => again ? _seats.Take(0) : _seats, Honest, due: due, back: h => h == datedRight ? 0 : 21 * 3_600);
+            await To(Opens(75) - TermEnd.SlowBlocks);
+            for (var height = Globals.LastBlock.Height + 1; height <= Opens(75); height++)
+            {
+                var second = (Opens(75) - height) % every == 0;
+                if (second) await TakeSnapshot();
+                await To(height);
+                if (!second) continue;
+                Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                Assert.Equal((height - 1, null, null), (Globals.LastBlock.Height, VreeElection.ArrivalAt(height - 1), VreeElection.ArrivalAt(height)));
+                await To(height, again: true);                                                     // the votes were given with the first
+                Assert.NotNull(VreeElection.ArrivalAt(height));
+            }
+            Assert.Null(TermEnd.LastBlocksTook(Opens(75)));
+            await WithPeers(() => { Assert.Equal(signs ? "signed" : NoProof, Answer()); return Task.CompletedTask; });
+        }
+
+        /// <summary>
+        /// The same through the whole hour before, in which an elector must have followed the chain: it did. It says nothing once it forgot all, as at its start.
+        /// </summary>
+        [Fact]
+        public async Task ANodeThatWentBackABlockAgainAndAgain_StillFollowedTheChain()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Honest);
+            var tip = Globals.LastBlock.Height;
+            var at = 5_000_000L;
+            for (var height = tip - 330; height <= tip; height++)
+            {
+                VreeElection.NoteArrival(height, at += 6, at - 21 * 3_600);
+                VreeElection.TipMovedBackTo(height - 1);
+                VreeElection.NoteArrival(height, at += 6, at - 21 * 3_600);
+            }
+            await WithPeers(() =>
+            {
+                Assert.Equal("signed", Answer());
+                VreeElection.ForgetArrivalsFrom(0);
+                Assert.Equal(NoProof, Answer());
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// An elector was on another branch for a while, went back to where it began, and took the blocks beside it. What it waited for there counts as on its own chain: it followed
+        /// the chain unless one wait was of twenty minutes or more, or the branch took it the whole hour.
+        /// </summary>
+        [Fact]
+        public async Task AnElectorThatLeftABranch_FollowedTheChainMeanwhile()
+        {
+            await NetworkThatEndsTerms();
+            await RunCommittee(Opens(75), _ => _seats, Honest);
+            var (tip, to) = (Globals.LastBlock.Height, Globals.LastBlock.Height - 60);
+            // It waited so long for each block of the branches that it left, one branch after the other, and then for the first of its chain.
+            async Task<string> Left(long then, params long[][] branches)
+            {
+                VreeElection.ForgetArrivalsFrom(0);
+                FollowedTo(to, 5_000_000);
+                var at = 5_000_000L;
+                foreach (var waits in branches)
+                {
+                    for (var i = 0; i < waits.Length; i++) VreeElection.NoteArrival(to + 1 + i, at += waits[i], at - 21 * 3_600);
+                    VreeElection.TipMovedBackTo(to);
+                }
+                at += then - 12;
+                for (var height = to + 1; height <= tip; height++) VreeElection.NoteArrival(height, at += 12, at - 21 * 3_600);
+                var answer = "";
+                await WithPeers(() => { answer = Answer(); return Task.CompletedTask; });
+                return answer;
+            }
+            Assert.Equal("signed", await Left(20, Each(250, 5)));
+            Assert.Equal("signed", await Left(299, Each(299, ForkChoiceUtility.MAX_REORG_DEPTH)));
+            Assert.Equal("signed", await Left(20, Each(250, 5), Each(250, 5)));
+            Assert.Equal(NoProof, await Left(20, Each(299, 12)));                                  // an hour
+            Assert.Equal(NoProof, await Left(20, Each(299, 6), Each(299, 6)));
+            Assert.Equal("signed", await Left(1_199, Each(1_199, 1)));
+            Assert.Equal(NoProof, await Left(1_200, Each(12, 1)));
+            foreach (var cut in new[] { new long[] { 1_200, 1 }, new long[] { 1, 1_200, 1 } })
+            {
+                Assert.Equal(NoProof, await Left(1, cut));                                         // nothing reached it meanwhile
+                Assert.Equal(NoProof, await Left(1, cut, Each(12, 1)));                            // and it still knows that when it goes back again
+            }
+        }
+
+        /// <summary>
         /// Electors that were cut off for two hours take the blocks of an honest committee, a tenth of a second each, long after they were made. Their peers were cut off with
         /// them and are no further, so by those they are not behind. None signs: not while they catch up, and not in the hour after, when they take the blocks on time.
         /// </summary>
