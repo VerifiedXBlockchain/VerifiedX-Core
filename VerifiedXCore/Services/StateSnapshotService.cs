@@ -873,6 +873,8 @@ namespace VerifiedXCore.Services
             /// <summary>0 while the reads are being opened, 1 once the roll has them, 2 when it was given up before that.</summary>
             public int Handover;
             public Task Copy = Task.CompletedTask;
+            /// <summary>Copying with no read held: each page of rows is read on its own (<see cref="ChangedRowsInPages"/>).</summary>
+            public bool CatchingUp;
 
             public bool Stopped => Store != null && (StopAsked || Generation != Volatile.Read(ref _stateGeneration)
                 || !ReferenceEquals(Store, DbContext.DB_Snapshot) || DbBackgroundWork.CloseRequested);
@@ -894,7 +896,7 @@ namespace VerifiedXCore.Services
         /// <summary>Whether the roll under way was told to stop (tests).</summary>
         internal static bool RollStopAskedForTests => _roll?.StopAsked == true;
 
-        /// <summary>Test seam: runs on a roll's thread with "opening" and "opened", then each collection's tag once it is copied, then "marking".</summary>
+        /// <summary>Test seam: runs on a roll's thread with "opening" and "opened", then each collection's tag once it is copied, then "marking"; or "catching up".</summary>
         internal static Action<string>? RollStepForTests;
 
         /// <summary>A copy on a thread of its own, not one of the pool's: a block waits for a roll to begin, so it must not queue behind other work.</summary>
@@ -957,9 +959,16 @@ namespace VerifiedXCore.Services
                 if (Interlocked.CompareExchange(ref roll.Handover, 1, 0) != 0) return false;
                 opened.Set();
                 RollStepForTests?.Invoke("opened");
-                CopySlot(roll, held);
+                var exact = roll.FullCopy || RowsToCopyAtMost(roll, HeldReadRows);
+                if (exact) CopySlot(roll, held);
+                else
+                {
+                    foreach (var db in held) StoreRoom.EndHeldRead(db);
+                    held.Clear();
+                    CatchUp(roll);
+                }
                 if (DbContext.DB_vBTC is { } vaults) KeepVaultRecordsSmall(vaults); // with every read ended, as its writes would join one
-                return true;
+                return exact;
             }
             catch (OperationCanceledException)
             {
@@ -983,6 +992,64 @@ namespace VerifiedXCore.Services
                 _rollHere = null;
                 if (entered) DbBackgroundWork.Leave();
             }
+        }
+
+        /// <summary>
+        /// The most rows a roll copies while its reads are held: past it, the reads are ended and the slot is caught up in short pages
+        /// instead (<see cref="CatchUp"/>). A held read keeps its stores' logs from moving, so it lasts only for so much. (Tests lower it.)
+        /// </summary>
+        internal static int HeldReadRows = 20_000;
+
+        /// <summary>
+        /// Whether at most <paramref name="limit"/> rows of the stamped collections changed since the slot's height; counted no further.
+        /// The collections copied whole are copied from the held read whatever their size: the slot must hold them as they stood.
+        /// </summary>
+        private static bool RowsToCopyAtMost(SlotRoll roll, int limit)
+        {
+            var left = limit;
+            foreach (var spec in Specs.Where(x => x.DiffTracked))
+            {
+                if (spec.SourceDb() is not { } db) continue;
+                left -= db.GetCollection(spec.SourceColl).Query().Where(DbQuery.GT("LastModifiedHeight", roll.SinceHeight)).Limit(left + 1).ToEnumerable().Count();
+                if (left < 0) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Too many rows changed since the slot's height for one held read: the stamped collections' changed rows are copied into the slot
+        /// a page at a time, each page read on its own, and the slot is left to be finished as a retaken one from this roll's block
+        /// (<see cref="FinishRebuild"/>): every row written after it carries a later stamp, so that cycle copies it again from its own
+        /// reads. When a slot is being retaken already, this one is left as it was.
+        /// </summary>
+        private static void CatchUp(SlotRoll roll)
+        {
+            var slot = roll.Slot;
+            StopIfAsked();
+            RollStepForTests?.Invoke("catching up");
+            if (_rebuild != null)
+            {
+                LogUtility.Log($"[Snapshot] Slot {slot.SlotId} was not rolled to height {roll.Height}: more than {HeldReadRows} rows changed, and another slot is being retaken.", "StateSnapshotService");
+                return;
+            }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
+            roll.CatchingUp = true;
+            foreach (var spec in Specs.Where(x => x.DiffTracked))
+            {
+                StopIfAsked();
+                DiffCopy(spec, slot.SlotId, roll.SinceHeight);
+            }
+            lock (Marking)
+            {
+                StopIfAsked();
+                _rebuild = new SlotRebuild
+                {
+                    SlotId = slot.SlotId, BaseHeight = roll.Height, Generation = roll.Generation, Store = roll.Store!,
+                    WithdrawalRebuildsBefore = roll.WithdrawalRebuildsBefore, Copy = Task.FromResult(true),
+                };
+            }
+            LogUtility.Log($"[Snapshot] Slot {slot.SlotId}: more than {HeldReadRows} rows changed since {roll.SinceHeight}; caught up in pages in {sw.ElapsedMilliseconds} ms, finished from {roll.Height} by a later cycle.", "StateSnapshotService");
         }
 
         /// <summary>On a roll's thread: stops it once the state was replaced, or it was asked to stop. Its slot is left unusable.</summary>
@@ -1072,6 +1139,21 @@ namespace VerifiedXCore.Services
 
         // ── Copy primitives (raw BSON so schema changes never break the snapshot layer) ──────
 
+        /// <summary>The rows stamped above <paramref name="sinceHeight"/>, from pages of the whole collection in the order of their ids, each page read on its own.</summary>
+        private static IEnumerable<BsonDocument> ChangedRowsInPages(ILiteCollection<BsonDocument> source, long sinceHeight)
+        {
+            BsonValue? after = null;
+            while (true)
+            {
+                StopIfAsked();
+                var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
+                if (page.Count == 0) yield break;
+                after = page[^1]["_id"];
+                foreach (var doc in page)
+                    if (doc["LastModifiedHeight"].CompareTo(new BsonValue(sinceHeight)) > 0) yield return doc;
+            }
+        }
+
         private static void KeepVaultRecordsSmall(LiteDatabase sourceDb)
         {
             if (_smallVaultRecords == sourceDb) return;
@@ -1139,7 +1221,7 @@ namespace VerifiedXCore.Services
                     dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
             }
 
-            foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
+            foreach (var doc in _rollHere is { CatchingUp: true } ? ChangedRowsInPages(source, sinceHeight) : source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
             {
                 StopIfAsked();
                 dest.Upsert(doc);

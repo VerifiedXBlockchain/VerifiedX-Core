@@ -392,6 +392,56 @@ namespace VerifiedXCore.Tests
             finally { StateSnapshotService.HandOverMs = prior; }
         }
 
+        /// <summary>
+        /// More rows changed since the slot's height than one held read copies: the reads are ended, the changed rows are caught up a page
+        /// at a time with no read held, and the slot is finished exactly by a later cycle from the block it was caught up at.
+        /// </summary>
+        [Fact]
+        public async Task MoreChangedRowsThanOneHeldReadTakes_AreCaughtUpWithNoReadHeld_AndTheSlotIsFinishedExactlyLater()
+        {
+            var prior = StateSnapshotService.HeldReadRows;
+            try
+            {
+                await Synced(async () =>
+                {
+                    await SlotsAt40To60();
+                    StateSnapshotService.HeldReadRows = 100;
+                    var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                    for (var i = 0; i < 1_200; i++) SeedAccount("many-" + i, i, stamp: 65); // more than two pages
+                    bool? readHeld = null;
+                    StateSnapshotService.RollStepForTests = step =>
+                    {
+                        if (step == "catching up") readHeld = !StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(_live));
+                    };
+                    await BlockAtCadence(70);
+                    Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    StateSnapshotService.RollStepForTests = null;
+                    Assert.False(readHeld); // the store's log moved: no read of the roll's was open
+                    Assert.Equal(SnapshotSlotStatus.Updating, Slot(slotId).Status);
+                    Assert.NotNull(StateSnapshotService.RebuildCopy);
+                    Assert.Equal(1_199m, SlotBalance(slotId, "many-1199"));
+
+                    SeedAccount("many-0", 1_000m, stamp: 75);
+                    SeedAccount("late", 1m, stamp: 75);
+                    TokenVotes().Insert(TokenVote("vote-at-75"));
+                    await BlockAtCadence(80); // few rows since 70: finished from the held read
+                    var atBlock = LiveState();
+                    await RollDone();
+                    Assert.Equal(SnapshotSlotStatus.Valid, Slot(slotId).Status);
+                    Assert.Equal(80, Slot(slotId).Height);
+                    foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                        _live.GetCollection(coll).DeleteAll();
+                    Assert.True(StateSnapshotService.RestoreSlotToLive(slotId));
+                    Assert.Equal(atBlock, LiveState());
+                });
+            }
+            finally
+            {
+                StateSnapshotService.HeldReadRows = prior;
+                StateSnapshotService.RollStepForTests = null;
+            }
+        }
+
         private sealed class ManifestById : IEqualityComparer<SnapshotManifest?>
         {
             public bool Equals(SnapshotManifest? x, SnapshotManifest? y) => x?.SlotId == y?.SlotId;
