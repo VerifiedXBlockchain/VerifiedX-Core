@@ -450,6 +450,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Shared across vaults and reports. A stale candidate or one already held also costs a read.
             public int ReportExitReads;
             public bool ReportExitsDeferred;
+            /// <summary>From Globals.WithdrawalWorkInTurnsHeight: what closing withdrawals whose coins were spent has counted this block (<see cref="CloseTurnUnits"/>).</summary>
+            public long CloseTurnsUsed;
+            /// <summary>And how many withdrawals its reports have held for a booking at once (<see cref="MostHeldAtOnce"/>).</summary>
+            public int HeldAtOnce;
+            /// <summary>From Globals.WithdrawalWorkInTurnsHeight: of how many held already the block's payments have lengthened the wait.</summary>
+            public int HeldOn;
             /// <summary>
             /// From Globals.WithdrawalMatchBudgetHeight: whether each vault asked about has a row the budget held back in an earlier block
             /// (<see cref="IsHeldVault"/>, once a block), and what the matching of such vaults has counted for the block's budget together.

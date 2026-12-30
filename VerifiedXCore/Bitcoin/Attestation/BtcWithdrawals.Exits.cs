@@ -1004,6 +1004,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var exit = VBTCBridgeBtcExitState.GetByBurnHash(row.ExitBurnHash ?? "");
             if (exit == null || !IsPartOf(row, exit)) return;
             var parts = BtcAttestStore.ExitParts(row.RequestHash, row.RequestVfxHeight, db);
+            _closingWork += parts.Count;
             var others = parts.Where(p => p.Ref != row.Ref).ToList();
             // A part whose destination is an address of its own vault can never be paid (it is not fixed again, and its
             // transaction would only pay the vault): from WithdrawalOwnScriptAttributionHeight it is not reopened. It stays
@@ -1052,6 +1053,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var feeLeft = feeBooked ? row.OwnVaultFeeSats : 0;
             var givenBack = new List<PoolUnlockAllocation>();
             var drawn = DrawnOnVaults(exit, vfxHeight); // also for the parts closed with it below
+            _closingWork += drawn.Sum(onVault => onVault.Count());
             foreach (var allocation in LessSharesGivenBack(drawn[row.SmartContractUID], new[] { row }))
             {
                 var given = allocation;
@@ -1066,6 +1068,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 givenBack.Add(given);
             }
             GiveBackVoided(givenBack, vfxHeight, why, exit, new[] { row }, drawn);
+            _closingWork += PinCoinWriteCharge * givenBack.Count;
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
             var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
             // From Globals.BridgeBurnOutcomeHeight a part that pays its own vault is refunded, and its exit kept paying, also with
