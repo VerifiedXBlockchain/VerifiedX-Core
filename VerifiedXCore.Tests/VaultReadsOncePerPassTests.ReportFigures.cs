@@ -102,6 +102,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(kept, fresh);
                 // The first coin saves the new payment. The next coin rebuilds once, carrying the odd step.
                 Assert.Equal((2 * steps, 0L, steps), (kept.Steps, kept.Payments, kept.Units));
+                var rollback = await FigureReport(10, 0, true, active: true, cold: false, misses: misses, rollback: true);
+                Assert.Equal(kept, rollback);
                 var rebuilt = await FigureReport(10, 0, true, active: true, cold: false, misses: misses, rebuild: true);
                 Assert.Equal(kept.Rows, rebuilt.Rows);
                 Assert.Equal((3 * steps, 0L, 3 * steps / 2), (rebuilt.Steps, rebuilt.Payments, rebuilt.Units));
@@ -246,12 +248,15 @@ namespace VerifiedXCore.Tests
             Assert.Equal(held, BtcWithdrawals.AwaitedPayments(uid, Tip + 1, null).Count);
             var payment = Pay(inputs.Select(OutPointOf), (Destination, 10_000L), (Elsewhere(), coins * 20_000L - 15_000));
             var clock = Stopwatch.StartNew();
-            int reads = 0;
+            bool changed = false;
             if (cold) KeptPaymentsCache.ForgetAll();
-            BtcWithdrawals.ReportHoldsForTests = _ =>
+            BtcWithdrawals.ReportHoldsForTests = count =>
             {
                 if (cold) KeptPaymentsCache.ForgetAll();
-                if (++reads != 4) return;
+                // The first payment is already saved and its assignment rebuilt. Change
+                // the versions once, as the fifth coin adds a hold to that live assignment.
+                if (changed || count != held + misses + 5) return;
+                changed = true;
                 if (rollback) MoveRollbackCounters();
                 if (rebuild) BtcAttestStore.SavePayment(BookingPayment(uid, 9000, 9000, Tip, (BookingAddress(79), 20_000)));
             };
@@ -267,7 +272,7 @@ namespace VerifiedXCore.Tests
                 BtcWithdrawals.PinBudgetStartsUsedForTests = startUsed;
             }
             clock.Stop();
-            if (rollback || rebuild) Assert.True(reads >= 4);
+            if (rollback || rebuild) Assert.True(changed);
             if (secondRequest != null)
             {
                 Assert.Equal(tip + 1, Tip);
