@@ -2016,9 +2016,9 @@ namespace VerifiedXCore
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) what a block's withdrawals read to tell how long
-        /// their vaults' coins wait counts for the block's budget: once a block for each Bitcoin transaction that made one of them, one for
-        /// the transaction and one for each coin it spent (BtcWithdrawals.ReadingHowLongCoinsWait). Before it only the coins looked at counted, whatever
-        /// their transactions had spent. Unset (long.MaxValue) on mainnet and testnet.
+        /// their vaults' coins wait counts for the block's budget: once a block for each vault, one for the vault and one for each coin it
+        /// spent in the Bitcoin blocks that can still hold one back (BtcWithdrawals.ReadingHowLongCoinsWait). Before it only the coins looked
+        /// at counted, whatever their vault had spent. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long CoinWaitsCountedHeight = long.MaxValue;
         public const long CoinWaitsCountedTestnetHeight = long.MaxValue;

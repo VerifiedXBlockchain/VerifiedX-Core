@@ -11,7 +11,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// How long a vault's coins wait before its owner can spend them (BtcDepositMaturity.Reading): a coin a vault made waits for every coin
-    /// its transaction spent, and those for the coins theirs spent. Each transaction's coins are read once for all the coins that ask.
+    /// its transaction spent, and those for the coins theirs spent. What a vault spent is read once for all of its coins that ask.
     /// </summary>
     [Collection("DbContextSequential")]
     public class CoinWaitsTests : IDisposable
@@ -68,7 +68,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Payments drawn at random: over several vaults at once, of change made earlier or in the same block, beside deposits of every
         /// depth and coins credited before there was a wait. Each coin waits as long as the rule says, whichever is asked first and
-        /// whether one reading serves all or each has its own, and a reading reads each payment's coins at most once.
+        /// whether one reading serves all or each has its own, and a reading reads each vault's coins at most once. Asked only whether it
+        /// can be spent at a height, a reading leaves out what no longer holds anything back then, and answers the same.
         /// </summary>
         [Theory]
         [InlineData(long.MaxValue)]
@@ -76,7 +77,7 @@ namespace VerifiedXCore.Tests
         public void EachCoinWaitsAsLongAsTheCoinsItsPaymentSpent_ReadOnceForAll(long depositsWaitToo)
         {
             Globals.VaultMadeWithinInputsHeight = depositsWaitToo;
-            var waitedForInputs = 0;
+            var (waitedForInputs, leftOut) = (0, 0);
             for (var seed = 0; seed < 12; seed++)
             {
                 var rnd = new Random(seed);
@@ -102,7 +103,8 @@ namespace VerifiedXCore.Tests
                 Save(coins);
                 var spentBy = coins.Where(c => c.SpentByTxid != null).ToLookup(c => c.SpentByTxid!, StringComparer.Ordinal);
                 var read = new List<string>();
-                var shared = new BtcDepositMaturity.Reading(null, (txid, count) => { read.Add(txid); Assert.Equal(spentBy[txid].Count(), count); });
+                var shared = new BtcDepositMaturity.Reading(null, (vault, count) => { read.Add(vault); Assert.Equal(coins.Count(c => c.SpentByTxid != null && c.SmartContractUID == vault), count); });
+                var atHeights = new BtcDepositMaturity.Reading(null, (vault, count) => leftOut += count < coins.Count(c => c.SpentByTxid != null && c.SmartContractUID == vault) ? 1 : 0);
                 foreach (var coin in coins.OrderBy(_ => rnd.Next()))
                 {
                     var expected = ByTheRule(coin, spentBy);
@@ -110,11 +112,17 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(expected, shared.SpendableFrom(coin));
                     Assert.Equal(expected, BtcDepositMaturity.SpendableFrom(coin));
                     foreach (var at in new[] { expected - 1, expected, coin.CreatedInHeight + BtcAttestRules.Depth, coin.CreatedInHeight + BtcDepositMaturity.MostRequired })
-                        Assert.Equal(coin.CreditedAtVfxHeight == 0 || at >= expected, shared.Mature(coin, new AttestationMetaRow { EventsThroughHeight = at - BtcAttestRules.Depth }));
+                    {
+                        var meta = new AttestationMetaRow { EventsThroughHeight = at - BtcAttestRules.Depth };
+                        Assert.Equal(coin.CreditedAtVfxHeight == 0 || at >= expected, shared.Mature(coin, meta));
+                        if (seed < 2) Assert.Equal(coin.CreditedAtVfxHeight == 0 || at >= expected, BtcDepositMaturity.Mature(coin, meta));
+                        Assert.Equal(coin.CreditedAtVfxHeight == 0 || at >= expected, atHeights.Mature(coin, meta));
+                    }
                 }
                 Assert.Equal(read.Count, read.Distinct(StringComparer.Ordinal).Count());
             }
             Assert.True(waitedForInputs > 100, $"{waitedForInputs} coins waited for what their payment spent");
+            Assert.True(leftOut > 0, "nothing was left out");
         }
 
         /// <summary>Change spent on many times over within the blocks that count is followed back without a call inside a call for each time.</summary>

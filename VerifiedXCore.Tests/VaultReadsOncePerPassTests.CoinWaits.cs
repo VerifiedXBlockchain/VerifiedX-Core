@@ -84,7 +84,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The largest coins of a vault were made by one payment of many coins, and the smallest coin that covers a request by another. The one
-        /// request reads both, each more than half of the block's budget: the other half stays for the next vault's request all the same.
+        /// request reads what both spent, each more than half of the block's budget: the other half stays for the next vault's request all the same.
         /// </summary>
         [Fact]
         public async Task ARequestThatReadsWhatTwoPaymentsSpent_LeavesTheOtherVaultsHalfOfTheBudget()
@@ -107,7 +107,7 @@ namespace VerifiedXCore.Tests
 
                 await Apply(Next(retry: false), first, second);
 
-                Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, 2 * (1 + CoinsSpent), 2 * CoinsSpent + 10);
+                Assert.InRange(BtcWithdrawals.CoinWaitsReadForTests, 1 + 2 * CoinsSpent, 2 * CoinsSpent + 10);
                 Assert.Equal((VaultWithdrawalState.Pinned, VaultWithdrawalState.Pinned), (Row(first, many.Uid).State, Row(second, other.Uid).State));
             }
             finally

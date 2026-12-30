@@ -9,7 +9,7 @@ using VfxTx = VerifiedXCore.Models.Transaction;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// A coin a vault made waits for every coin its payment spent. What tells that is read once a block for each payment, however many
+    /// A coin a vault made waits for every coin its payment spent. What tells that is read once a block for each vault, however many
     /// requests ask, and from CoinWaitsCountedHeight it counts for the block's budget. Through the node's own block apply.
     /// </summary>
     public partial class BtcAttest19_EscapeTests
@@ -95,12 +95,12 @@ namespace VerifiedXCore.Tests
                 }
                 SeedChange(large.Uid, 5, 300, 12);
                 SeedCoins(other.Uid, BtcAttestStore.ScriptRowForVault(other.Uid)!.ScriptHex, 20, _ => 20_000);
-                BtcWithdrawals.PinCoinReadBudgetForTests = 1_500;                                              // the five payments' coins are 1,505
+                BtcWithdrawals.PinCoinReadBudgetForTests = 1_500;                                              // the five payments' coins and their vault are 1,501
                 VfxTx Ask(string uid) => Request(uid, 0.0001M, feeRate: 10);
                 var (own, another) = (Enumerable.Range(0, 3).Select(_ => Ask(large.Uid)).ToList(), Ask(other.Uid));
                 await Apply(Tip + 1, own.Append(another).ToArray());
-                Assert.Equal(1_505, BtcWithdrawals.CoinWaitsReadForTests);
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > 1_505);
+                Assert.Equal(1_501, BtcWithdrawals.CoinWaitsReadForTests);
+                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > 1_501);
                 int Fixed() => own.Count(r => Row(r, large.Uid).State == VaultWithdrawalState.Pinned);
                 Assert.Equal((3, VaultWithdrawalState.Pinned), (Fixed(), Row(another, other.Uid).State));
 

@@ -101,19 +101,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What has been read to tell how long coins wait: each block's credits, and for each transaction how long the coins it spent
         /// wait. A coin a vault made waits for every coin its transaction spent, and those for the coins theirs spent: the outputs of one
         /// transaction share that answer, and so do the coins of a search and the searches of a block. Kept as long as no coin is written
-        /// but to hold or free it (<see cref="BtcAttestStore.CoinsVersion"/>), which changes none of it.
+        /// but to hold or free it (<see cref="BtcAttestStore.CoinsVersion"/>), which changes none of it. Whether a coin can be spent now is
+        /// told by the payments of the last <see cref="MostRequired"/> Bitcoin blocks: what was made before them holds nothing back any
+        /// more, however long the vault has been paying from its own change. What the vault spent in those is read at once: asked for one
+        /// payment at a time, thousands of them one after another took many times as long.
         /// </summary>
         internal sealed class Reading
         {
             private readonly LiteDatabase? _db;
-            /// <summary>Told of each transaction whose spent coins are read, with how many it spent.</summary>
+            /// <summary>Told of each vault whose spent coins are read, with how many there were.</summary>
             private readonly Action<string, int>? _noteRead;
             private readonly Dictionary<long, long> _credits = new();
             /// <summary>For the coins of a vault a transaction spent in a block: from when the last of them can be spent.</summary>
             private readonly Dictionary<SpentCoins, long> _spendableFrom = new();
-            /// <summary>The coins read of a transaction whose answer nobody has asked for yet (it can spend several vaults').</summary>
+            /// <summary>The coins read of a transaction whose answer nobody has asked for yet.</summary>
             private readonly Dictionary<SpentCoins, List<Spent>> _unasked = new();
+            /// <summary>The vaults whose spent coins are read.</summary>
             private readonly HashSet<string> _read = new(StringComparer.Ordinal);
+            /// <summary>What can be spent from this Bitcoin height on, or sooner, is left out: the lowest anyone has asked for.</summary>
+            private long _leftOutFrom = long.MaxValue;
 
             public Reading(LiteDatabase? db, Action<string, int>? noteRead = null) { _db = db; _noteRead = noteRead; }
 
@@ -132,9 +138,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary><see cref="BtcDepositMaturity.SpendableFrom"/>.</summary>
-            public long SpendableFrom(VaultCoinRow coin)
+            public long SpendableFrom(VaultCoinRow coin) => SpendableFrom(coin, 0);
+
+            /// <summary>The same when that is past <paramref name="now"/>; otherwise a height no later than <paramref name="now"/>.</summary>
+            private long SpendableFrom(VaultCoinRow coin, long now)
             {
                 if (coin.CreditedAtVfxHeight == 0) return 0;
+                if (now < _leftOutFrom)
+                {
+                    // What was left out for a later height can count for this one.
+                    if (_read.Count > 0) { _spendableFrom.Clear(); _unasked.Clear(); _read.Clear(); }
+                    _leftOutFrom = now;
+                }
                 var own = Own(coin);
                 return WaitsFor(coin) is { } inputs ? Math.Max(own, SpendableFrom(inputs)) : own;
             }
@@ -146,7 +161,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
                 // No coin waits past its own block plus MostRequired, so an older one is, whatever its transaction spent; one still too
                 // young for its own sake is not. Neither is read further.
-                return now >= coin.CreatedInHeight + MostRequired || now >= Own(coin) && now >= SpendableFrom(coin);
+                return now >= coin.CreatedInHeight + MostRequired || now >= Own(coin) && now >= SpendableFrom(coin, now);
             }
 
             private long Own(VaultCoinRow coin) => coin.CreatedInHeight + RequiredDepth(coin, _db, _credits);
@@ -196,20 +211,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>
             /// The coins of a vault that a transaction spent, all spent in the block it is in, less those no coin of that block can wait
             /// for: none waits past its own block plus MostRequired, so one whose block is that far below what every coin made here
-            /// waits for anyway adds nothing, and the walk back through earlier change stops there. Read through the index on the spending
-            /// transaction: only that transaction's inputs, not every coin any vault spent in the block.
+            /// waits for anyway, or below the height asked about, adds nothing, and the walk back through earlier change stops there. The
+            /// first of a vault reads all the coins it spent since then, through their index (a coin is spent no sooner than it is made).
             /// </summary>
             private List<Spent> CoinsOf(SpentCoins of)
             {
-                if (!_read.Contains(of.Txid))
+                if (!_read.Contains(of.Vault))
                 {
-                    var spent = Coins(_db).Find(c => c.SpentByTxid == of.Txid).Where(c => c.SpentByTxid == of.Txid).ToList();
-                    foreach (var group in spent.GroupBy(c => new SpentCoins(of.Txid, c.SmartContractUID, c.SpentInHeight)))
+                    var spent = BtcAttestStore.CoinsOfVaultSpentAbove(of.Vault, Math.Max(0, _leftOutFrom - MostRequired), _db);
+                    foreach (var group in spent.GroupBy(c => new SpentCoins(c.SpentByTxid!, c.SmartContractUID, c.SpentInHeight)))
                         _unasked[group.Key] = group
-                            .Where(c => c.CreditedAtVfxHeight != 0 && c.CreatedInHeight + MostRequired > group.Key.Height + BtcAttestRules.Depth)
+                            .Where(c => c.CreditedAtVfxHeight != 0 && c.CreatedInHeight + MostRequired > Math.Max(group.Key.Height + BtcAttestRules.Depth, _leftOutFrom))
                             .Select(c => new Spent(c.CreatedInHeight, Own(c), WaitsFor(c))).ToList();
-                    _read.Add(of.Txid);
-                    _noteRead?.Invoke(of.Txid, spent.Count);
+                    _read.Add(of.Vault);
+                    _noteRead?.Invoke(of.Vault, spent.Count);
                 }
                 return _unasked.TryGetValue(of, out var coins) ? coins : new List<Spent>();
             }
@@ -223,7 +238,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static long YoungSats(string? scUID, LiteDatabase? db = null) =>
             string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("young", scUID, 0, db, () => ReadYoungSats(scUID, db), // once per vault in an operation,
-                () => BtcAttestStore.HeldCoinsVersion);                    // a block's pins do not read it again
+                ofCoins: true);                                            // a block's pins and transfers do not read it again
 
         private static long ReadYoungSats(string scUID, LiteDatabase? db)
         {

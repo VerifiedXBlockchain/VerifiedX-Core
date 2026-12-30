@@ -972,9 +972,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
-        /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's young sats
-        /// (BtcDepositMaturity.YoungSats) are kept under it: kept under every write, a block's pins read them again for each
-        /// withdrawal the block fixed, every coin of the vault's recent ones each time. Every other write moves it.
+        /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's backing
+        /// (BtcVaultKeys.BackingSats) is kept under it: kept under every write, a block's pins read it again for each
+        /// withdrawal the block fixed. Every other write moves it.
         /// Node-local; never stored.
         /// </summary>
         public static long HeldCoinsVersion => Interlocked.Read(ref _heldCoinsVersion);
@@ -983,8 +983,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Moves with <see cref="HeldCoinsVersion"/>, except for the writes that say nothing of a coin, a key or Bitcoin's height: a
         /// vault's ledger entries, its totals other than what its coins move, its kept payments, and a spent coin of which only the
-        /// holders changed (a withdrawal settled by the payment that spent it). How long coins wait (BtcDepositMaturity) is kept under
-        /// it: kept under the others, a block read the same coins again after each transfer and each withdrawal it fixed or settled.
+        /// holders changed (a withdrawal settled by the payment that spent it). How long coins wait (BtcDepositMaturity), and a vault's
+        /// young sats with it, are kept under it: kept under the others, a block read the same coins again after each transfer and each
+        /// withdrawal it fixed or settled, and a node after each block with a transfer of any vault.
         /// Node-local; never stored.
         /// </summary>
         public static long CoinsVersion => Interlocked.Read(ref _coinsVersion);
