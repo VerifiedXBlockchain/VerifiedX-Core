@@ -181,6 +181,42 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault creation of a quarter to half the part at fifty times the smallest fee, and in every block a new one at that
+        /// fee, beside the same crowd: of about a quarter of the part or less in blocks of odd height, where it takes the first
+        /// place, and of about 200 KB in blocks of even height. There the first place goes by the fee among all readers larger
+        /// than a quarter of the part, so the better paid creation is in within two blocks.
+        /// </summary>
+        [Theory]
+        [InlineData(180, 125)] // about 83 KB, and about 57 KB in blocks of odd height
+        [InlineData(270, 20)] // about 124 KB, and about 10 KB
+        public async Task ACreationOfAQuarterToHalfThePart_BesideCheapCreationsInEveryBlock_IsInWithinTwoBlocks(int holders, int oddHolders)
+        {
+            var priorSize = Globals.VbtcVaultTxSizeHeight;
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                var creation = AVaultCreation(holders, 50M);
+                Assert.InRange(PooledBytes(creation), RestPart / 4 + 1, RestPart / 2);
+                Assert.True(await PeerTakes(creation));
+                var others = new HashSet<string>();
+
+                var blocks = await Blocks(2, async _ =>
+                {
+                    await PeersTopUp(others, 270, 1_100, "reserve");
+                    var cheap = AVaultCreation((Tip + 1) % 2 == 0 ? 440 : oddHolders, 1M);
+                    Assert.True(cheap.Fee < creation.Fee / 10);
+                    Assert.True(await PeerTakes(cheap));
+                });
+
+                Assert.Contains(blocks.SelectMany(b => b), t => t.Hash == creation.Hash);
+            }
+            finally { Globals.VbtcVaultTxSizeHeight = priorSize; RestoreLanes(); }
+        }
+
+        /// <summary>
         /// More sales that read nothing, at the smallest fee, than the readers' half holds, older than ten mints that pay twice
         /// the smallest fee: a reader is placed by the larger of its share of the reads and of the room, so the sales pay for
         /// their room and the mints, which pay more for theirs, are in the first block.
@@ -509,6 +545,44 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Sixteen senders' small mint at fifty times the smallest fee, then a heavy one of each at the smallest, beside more mints
+        /// at five times that fee than the part holds. The lane is taken a contract at a time, so a later mint can stand before
+        /// the earlier one there: each earlier one is placed by its own price, and all are in the first block.
+        /// </summary>
+        [Fact]
+        public async Task ASendersEarlierMint_IsPlacedByItsOwnPrice_NotByItsLaterOnes()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                await PeersTopUp(new HashSet<string>(), 270, 1_100, "reserve");
+                for (long bytes = 0; bytes < 300 * 1024;) { var t = AMintAt(5M, Now - 60); Assert.True(await PeerTakes(t)); bytes += PooledBytes(t); }
+                var earlier = new List<Transaction>();
+                for (var i = 0; i < 16; i++)
+                {
+                    var by = Funded();
+                    Transaction Mint(long nonce, bool heavy, decimal times)
+                    {
+                        var uid = NewContractUid();
+                        return SignAtFee(new Transaction { FromAddress = by.Address, ToAddress = by.Address, Amount = 0.0M, Nonce = nonce, TransactionType = TransactionType.NFT_MINT,
+                            Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = heavy ? HeavyBody(uid, by.Address, 1, 0) : VbtcTestContracts.BuildContractData(uid, by.Address, null, name: "Plain"), MD5List = "NA" } }) }, by, times, Now - 30 + nonce);
+                    }
+                    var (first, second) = (Mint(0, false, 50M), Mint(1, true, 1M));
+                    Assert.True(await PeerTakes(first));
+                    Assert.True(await PeerTakes(second));
+                    earlier.Add(first);
+                }
+
+                var chosen = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(earlier, t => Assert.Contains(t.Hash, chosen));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// Withdrawals and rows that read no code, more than the part holds: one small sale that waits beside them takes its own
         /// place and no more. The withdrawals use neither half up, so the others have the places they have without the sale.
         /// </summary>
@@ -617,6 +691,7 @@ namespace VerifiedXCore.Tests
                     var own = (await CraftAndRelay()).Transactions.Where(t => t.FromAddress == sender.Address).ToList();
 
                     Assert.Equal(Enumerable.Range(next, offered.Count).Select(n => (long)n), offered);
+                    if (own.Count > 0) Assert.NotEmpty(offered);
                     if (own.Count > 0) Assert.Equal(rows[next++].Hash, Assert.Single(own).Hash);
                     Assert.Equal(next, StateData.GetSpecificAccountStateTrei(sender.Address)!.Nonce);
                 }

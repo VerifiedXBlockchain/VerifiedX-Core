@@ -1045,7 +1045,11 @@ namespace VerifiedXCore.Data
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             foreach (var (sender, rows) in senders.Where(s => s.Value.Count > 1).ToList())
                 senders[sender] = new Queue<Transaction>(MempoolSizeUtility.WithMovesInOrder(rows.OrderBy(t => t.Nonce).ToList(), height));
-            var priced = BestPaidReadsFirst(readers);
+            // A sender's readers in their order at the places they have among the readers: the lane is taken a contract at a time,
+            // and an earlier one that stood behind a later one there was placed by the later one's price.
+            var isReader = new HashSet<Transaction>(readers, ReferenceEqualityComparer.Instance);
+            var ownReaders = senders.Where(s => s.Value.Count > 1).ToDictionary(s => s.Key, s => new Queue<Transaction>(s.Value.Where(isReader.Contains)), StringComparer.Ordinal);
+            var priced = BestPaidReadsFirst(readers.Select(tx => SenderOf(tx) is { } sender && ownReaders.TryGetValue(sender, out var own) ? own.Dequeue() : tx).ToList());
             var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
             var waiting = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
 
@@ -1480,9 +1484,10 @@ namespace VerifiedXCore.Data
             // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
             // sender waiting, and, if it is larger than a quarter of the lane's part, only in blocks of even height: in a block
             // of odd height the lane's others keep half their part, and the readers that pay more for their share than the one
-            // at the first place half of theirs. In a block of even height those larger than half the part come
-            // before all others, by the fee among themselves: the readers' half never holds them, and a small one that pays
-            // more has that half. So rows that read no code do not keep out one that does
+            // at the first place half of theirs. In a block of even height those larger than a quarter of the part come
+            // before all others, by the fee among themselves: the readers' half never holds one larger than half the part, nor a
+            // smaller one of them beside a few that pay more for their share; and a small one that pays more has that half in
+            // the next block. So rows that read no code do not keep out one that does
             // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
             // goes to the next, until one is taken or a quarter of the lane's time is used; one the closing passes leave out
             // after it took the place is marked too.
@@ -1491,7 +1496,7 @@ namespace VerifiedXCore.Data
             var firstPlaceDone = false;
             Transaction? atFirstPlace = null; // the reader offered at the first place now: half the part does not hold it
             var restPart = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
-            bool LargerThanHalf(Transaction t) => cut.SizeOf(t) > restPart / 2;
+            bool LargerThanAQuarter(Transaction t) => cut.SizeOf(t) > restPart / 4;
             // Each sender's lowest nonce that waits now, in any lane.
             void LowestWaiting(Dictionary<string, long> nonces)
             {
@@ -1511,8 +1516,8 @@ namespace VerifiedXCore.Data
                         && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
                         && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
                         && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
-                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= restPart / 4))
-                    .OrderByDescending(LargerThanHalf).ThenByDescending(t => t.Fee).ToList();
+                        && (proposedHeight % 2 == 0 || !LargerThanAQuarter(t)))
+                    .OrderByDescending(LargerThanAQuarter).ThenByDescending(t => t.Fee).ToList();
                 budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
                 return first;
             }
@@ -1588,7 +1593,9 @@ namespace VerifiedXCore.Data
             // what all lanes left) and each fits the room. Each is offered once. With halves (the rest lane's own part), what fits
             // no more in half the part's room, full checks and time beside its own kind waits for the pass after it: the readers
             // are one kind, the others the other. Withdrawals are held to neither half and use neither up: they keep their turns
-            // in the whole part. A row waits for that pass too while an earlier one of its sender waits, in whichever lane: a
+            // in the whole part, so beside many of them the readers have less than half of it (the others, first in the lane's
+            // order, fill theirs), and still a turn for each withdrawal.
+            // A row waits for that pass too while an earlier one of its sender waits, in whichever lane: a
             // kind's half may have room for a sender's second transaction when the first has found none.
             IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart, bool halves = false)
             {
