@@ -11,6 +11,66 @@ namespace VerifiedXCore.Tests
 {
     public partial class VaultReadsOncePerPassTests
     {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheCoinsOfEachKey_ARewindReopensAPaymentAndOrphansItsOtherInputHeldByASweep(bool orphanFirst)
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
+            const string vault = "rewound", request = "payment", sweep = "sweep:rewound";
+            var script = OutputKey(1);
+            var payment = 3.ToString("x64");
+            var spent = BtcAttestStore.OutpointKey((orphanFirst ? 2 : 1).ToString("x64"), 0);
+            var swept = BtcAttestStore.OutpointKey((orphanFirst ? 1 : 2).ToString("x64"), 0);
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow
+            {
+                SmartContractUID = vault, ScriptHex = script, Generation = 1, RetiredAtVfxHeight = Tip
+            });
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow
+            {
+                SmartContractUID = vault, ScriptHex = OutputKey(2), Generation = 2
+            });
+
+            // Only the older input was spent. While the withdrawal waited for a booking,
+            // the younger input was released and then pinned for a sweep.
+            BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+            {
+                SmartContractUID = vault, Ref = request, RequestVfxHeight = Tip, State = VaultWithdrawalState.Held,
+                HeldForTxid = payment, HeldUntilVfxHeight = Tip + 100, AmountSats = 90_000, DestinationScriptHex = OutputKey(3),
+                Pins = new() { new() { Txid = 4.ToString("x64"), Inputs = new() { spent, swept }, PinnedAtVfxHeight = Tip } }
+            });
+            BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+            {
+                SmartContractUID = vault, Ref = sweep, State = VaultWithdrawalState.Pinned, IsSweep = true,
+                SweepFromScriptHex = script, DestinationScriptHex = OutputKey(2), AmountSats = 60_000,
+                Pins = new() { new() { Txid = 5.ToString("x64"), Inputs = new() { swept }, PinnedAtVfxHeight = Tip } }
+            });
+            BtcAttestStore.SaveCoin(new VaultCoinRow
+            {
+                SmartContractUID = vault, ScriptHex = script, Outpoint = spent, ValueSats = 60_000, CreatedInHeight = 1,
+                Status = VaultCoinStatus.Spent, PinnedToRef = request, SpentInHeight = 120, SpentByTxid = payment
+            }, null);
+            BtcAttestStore.SaveCoin(new VaultCoinRow
+            {
+                SmartContractUID = vault, ScriptHex = script, Outpoint = swept, ValueSats = 60_000, CreatedInHeight = 100,
+                Status = VaultCoinStatus.Pinned, PinnedToRef = sweep
+            }, null);
+            Assert.Empty(BtcAttestStore.CoinsByKey(vault));
+
+            BtcWithdrawals.OnRewind(90, new VerifiedXCore.Models.Transaction { Hash = 6.ToString("x64") }, Tip);
+            Assert.Equal(VaultWithdrawalState.Pinned, BtcAttestStore.Withdrawal(request)!.State);
+            var restored = BtcAttestStore.Coin(spent)!;
+            Assert.Equal(VaultCoinStatus.Pinned, restored.Status);
+            Assert.Equal(request, Assert.Single(BtcWithdrawals.RefsOn(restored)));
+            var orphan = BtcAttestStore.Coin(swept)!;
+            Assert.Equal(VaultCoinStatus.Orphaned, orphan.Status);
+            Assert.Equal(new[] { sweep, request }, BtcWithdrawals.RefsOn(orphan));
+            Assert.Equal(1L, Assert.Single(BtcAttestStore.CoinsByKey(vault)).HeldCount);
+            BtcAttestStore.RebuildKeyCoins();
+            Assert.Equal(1L, Assert.Single(BtcAttestStore.CoinsByKey(vault)).HeldCount);
+        }
+
         [Fact]
         public async Task TheCoinsOfEachKey_GiveOneSweepPlaceToBothPartsOfTheFirstKeyAndSkipEmptyVaults()
         {

@@ -130,12 +130,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             foreach (var row in completed.Values)
                 Unsettle(row, bitcoinHeight, rewind, db);
+            Dictionary<string, VaultCoinRow>? beforeReopening = null;
             if (held.Count > 0)
             {
+                beforeReopening = new(StringComparer.Ordinal);
                 var byOutpoint = touched.ToDictionary(c => c.Outpoint, StringComparer.Ordinal);
                 var unspent = touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight).Select(c => c.Outpoint).ToHashSet(StringComparer.Ordinal);
                 foreach (var row in held.Values)
-                    ReopenHeld(row, byOutpoint, unspent, bitcoinHeight, db);
+                    ReopenHeld(row, byOutpoint, beforeReopening, unspent, bitcoinHeight, db);
             }
 
             ReviveVoidedExitParts(touched, bitcoinHeight, db);
@@ -171,7 +173,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (next.Status == coin.Status && next.PinnedToRef == coin.PinnedToRef && next.SpentByTxid == coin.SpentByTxid && next.SpentInHeight == coin.SpentInHeight
                     && RefsOn(next).SequenceEqual(RefsOn(coin), StringComparer.Ordinal))
                     continue;
-                BtcAttestStore.SaveCoin(next, coin, db);
+                BtcAttestStore.SaveCoin(next, beforeReopening?.GetValueOrDefault(coin.Outpoint) ?? coin, db);
                 vaults.Add(coin.SmartContractUID);
             }
 
