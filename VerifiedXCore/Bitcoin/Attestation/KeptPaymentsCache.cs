@@ -1106,7 +1106,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 inputs = new List<string>(packedInputs.Length / 36);
                 for (var i = 0; i < packedInputs.Length; i += 36)
-                    inputs.Add(Hex(packedInputs.AsSpan(i, 32)) + ":" + BitConverter.ToUInt32(packedInputs, i + 32).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    inputs.Add(OutpointOf(packedInputs.AsSpan(i, 36)));
             }
             else inputs = payment.OddInputs!.ToList();
             return new VaultPaymentRow
@@ -1119,7 +1119,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>Lower-case hex of whole bytes (what a script is written as), which packs and comes back the same.</summary>
-        private static bool IsHex(string? text)
+        internal static bool IsHex(string? text)
         {
             if (text == null || text.Length % 2 != 0) return false;
             foreach (var c in text) if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f')) return false;
@@ -1128,7 +1128,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static int Nibble(char c) => c <= '9' ? c - '0' : c - 'a' + 10;
 
-        private static string Hex(ReadOnlySpan<byte> bytes)
+        internal static string Hex(ReadOnlySpan<byte> bytes)
         {
             const string digits = "0123456789abcdef";
             Span<char> chars = bytes.Length <= 256 ? stackalloc char[bytes.Length * 2] : new char[bytes.Length * 2];
@@ -1137,7 +1137,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>A coin "txid:output" of 64 lower-case hex digits and an output number written plainly, packed in 36 bytes.</summary>
-        private static bool TryPackOutpoint(string outpoint, Span<byte> into)
+        internal static bool TryPackOutpoint(string outpoint, Span<byte> into)
         {
             if (outpoint.Length < 66 || outpoint[64] != ':' || !IsHex(outpoint[..64])) return false;
             var number = outpoint[65..];
@@ -1147,6 +1147,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BitConverter.TryWriteBytes(into[32..], vout);
             return true;
         }
+
+        /// <summary>What <see cref="TryPackOutpoint"/> packed.</summary>
+        internal static string OutpointOf(ReadOnlySpan<byte> packed) =>
+            Hex(packed[..32]) + ":" + BitConverter.ToUInt32(packed[32..]).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         /// <summary>
         /// What a packed payment takes besides its outputs, as the runtime holds it: the object and its strings, and its coins.

@@ -52,7 +52,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <inheritdoc cref="VaultWithdrawalRow.CoinSats"/>
         public string? CoinsKeyScriptHex { get; set; }
 
+        /// <summary>
+        /// An exit part or sweep whose next raise by rule its own figures allow: by the block its newest transaction was fixed in, exit parts and sweeps
+        /// apart. Null for every other row, and for one that can bear no more: those stay fixed and are not looked at again.
+        /// </summary>
+        public string? RaiseOrder { get; set; }
+
+        internal static string? RaiseOrderOf(FixedWithdrawal row) => BtcWithdrawals.RuleMayRaise(row) ? RaiseOrderAt(row.IsSweep, row.Says.NewestAt) : null;
+        internal static string RaiseOrderAt(bool isSweep, long newestAt) => (isSweep ? "S" : "E") + Math.Max(0, newestAt).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+
         internal static FixedFigures Of(VaultWithdrawalRow row)
+        {
+            var figures = OfItsTransactions(row);
+            figures.RaiseOrder = RaiseOrderOf(FixedWithdrawal.InShort(row, figures));
+            return figures;
+        }
+
+        private static FixedFigures OfItsTransactions(VaultWithdrawalRow row)
         {
             var newest = row.Pins.LastOrDefault(p => !p.Dead);
             var coins = row.LiveCoins();
@@ -93,15 +109,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool RowChanges(string reference) => Behind.TryAdd(reference, true);
 
         /// <summary>Once it is: writes what is kept of it, nothing when it is not fixed on coins. <paramref name="inStep"/>: what <see cref="RowChanges"/> gave.</summary>
-        internal static void RowWritten(VaultWithdrawalRow row, bool inStep, LiteDatabase? db)
+        /// <returns>Whether anything was kept of a row that is not fixed any more.</returns>
+        internal static bool RowWritten(VaultWithdrawalRow row, bool inStep, LiteDatabase? db)
         {
             FailBetweenForTests?.Invoke();
+            var ended = false;
             if (row.State == VaultWithdrawalState.Pinned) Kept(db).Upsert(Of(row));
-            else Kept(db).Delete(row.Ref);
+            else ended = Kept(db).Delete(row.Ref);
             if (inStep) Behind.TryRemove(row.Ref, out _);
+            return ended;
         }
 
         internal static Action? FailBetweenForTests;
+
+        /// <summary>Whether the figures of the fixed rows were all worked out at the start: false after <see cref="WorkOutAll"/> failed, until the next one.</summary>
+        internal static bool AllWorkedOut => _allWorkedOut;
+        /// <summary>The rows whose figures are not read (<see cref="Behind"/>).</summary>
+        internal static ICollection<string> NotRead => Behind.Keys;
+        private static volatile bool _allWorkedOut;
+        /// <summary>Whether they are from now on. Nothing is kept of the vaults' rows (<see cref="KeptFixedRows"/>) while they are not.</summary>
+        internal static void NoteAllWorkedOut(bool allAre)
+        {
+            _allWorkedOut = allAre;
+            KeptFixedRows.Forget();
+        }
 
         /// <summary>Those kept of these withdrawals, by reference.</summary>
         internal static Dictionary<string, FixedFigures> KeptOf(IEnumerable<string> references, LiteDatabase db)
@@ -119,6 +150,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void WorkOutAll(LiteDatabase db)
         {
+            NoteAllWorkedOut(false);
             db.GetCollection(Collection).DeleteAll();
             try
             {
@@ -127,6 +159,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var some in pinned.Chunk(100))
                     Kept(db).InsertBulk(db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Find(DbQuery.In("_id", some))
                         .Where(r => r.State == VaultWithdrawalState.Pinned).Select(Of).ToList());
+                NoteAllWorkedOut(true);
             }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"The figures of the fixed withdrawals could not be worked out; their rows are read whole: {ex.Message}", "FixedFigures.WorkOutAll()"); }
         }
@@ -151,7 +184,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static FixedWithdrawal Of(VaultWithdrawalRow row) => InShort(row, FixedFigures.Of(row)) with { _whole = row };
 
         /// <summary>From a row, or what was read of it (<see cref="ReadOfARow"/>), and its figures.</summary>
-        private static FixedWithdrawal InShort(VaultWithdrawalRow row, FixedFigures says) =>
+        internal static FixedWithdrawal InShort(VaultWithdrawalRow row, FixedFigures says) =>
             new(row.Ref, row.SmartContractUID, row.IsBridgeExit, row.IsSweep, row.DestinationScriptHex, BtcWithdrawals.PayableSats(row), row.MinPayoutShareSats, says);
 
         /// <summary>The row itself, with its transactions: read when first asked for, and kept.</summary>
@@ -178,9 +211,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 vault => !string.IsNullOrEmpty(vault) && collation.Compare(vault, scUID) == 0);
         }
 
+        /// <summary>One of them by its reference, read as <see cref="OfVault"/> reads it; null when it is not fixed on coins.</summary>
+        internal static FixedWithdrawal? InShortOf(string reference, LiteDatabase db) =>
+            Read(db, new[] { DbQuery.EQ("_id", reference) }, _ => true).SingleOrDefault(r => r.Ref == reference);
+
         /// <summary>The exit parts and sweeps of every vault, through <see cref="RaisedByRuleIndexExpression"/>. In no particular order.</summary>
         public static List<FixedWithdrawal> RaisedByRule(LiteDatabase? db = null) =>
             Read(db ?? BtcAttestStore.Db, new[] { DbQuery.EQ(RaisedByRuleIndexExpression, 1) }, _ => true).Where(w => w.IsBridgeExit || w.IsSweep).ToList();
+
+        /// <summary>
+        /// Those of them whose newest transaction has been out for as long as the rule gives it at this block, and that it may raise once more
+        /// as far as their figures tell; and any whose figures are not read. All of them while the figures were not worked out.
+        /// </summary>
+        internal static List<FixedWithdrawal> DueForRaise(long vfxHeight, LiteDatabase? db)
+        {
+            if (!FixedFigures.AllWorkedOut) return RaisedByRule(db);
+            var d = db ?? BtcAttestStore.Db;
+            var due = FixedFigures.NotRead.Select(r => new BsonValue(r)).ToList();
+            foreach (var (isSweep, after) in new[] { (false, (long)BtcAttestRules.StuckPinBlocks), (true, BtcWithdrawals.SweepStuckBlocks) })
+                if (vfxHeight >= after)
+                    due.AddRange(d.GetCollection(FixedFigures.Collection).Query()
+                        .Where(DbQuery.Between(nameof(FixedFigures.RaiseOrder), FixedFigures.RaiseOrderAt(isSweep, 0), FixedFigures.RaiseOrderAt(isSweep, vfxHeight - after)))
+                        .Select("{ Ref: $._id }").ToEnumerable().Select(r => r["Ref"]));
+            return due.Chunk(500).SelectMany(some => Read(d, new[] { DbQuery.In("_id", some) }, _ => true)).Where(w => w.IsBridgeExit || w.IsSweep).DistinctBy(w => w.Ref).ToList();
+        }
 
         /// <summary>What <see cref="Read"/> asks of a row: all of it stands before the row's transactions, which are then not read.</summary>
         internal static readonly string[] ReadOfARow =

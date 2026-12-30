@@ -645,6 +645,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static void EnsureIndexes(LiteDatabase db)
         {
             KeptPaymentsCache.ForgetAll(); // a store opened: nothing kept of one before it is used for it
+            KeptFixedRows.Forget();
             db.GetCollection<AttestedHeaderRow>(Headers).EnsureIndex(x => x.LastModifiedHeight);
             var scripts = db.GetCollection<VaultDepositScriptRow>(Scripts);
             scripts.EnsureIndex(x => x.SmartContractUID);
@@ -725,6 +726,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The fixed exit parts and sweeps: those whose fee is raised by rule are found without every other fixed row.
             try { withdrawals.EnsureIndex(FixedWithdrawal.RaisedByRuleIndexName, FixedWithdrawal.RaisedByRuleIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal raised-by-rule index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // And those of them the rule may still raise, by when.
+            try { db.GetCollection<FixedFigures>(FixedFigures.Collection).EnsureIndex(f => f.RaiseOrder); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal raise order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The rows still waiting, the oldest first: a block's start reads as many past their window as it closes, not all there are.
             try { withdrawals.EnsureIndex(WaitingSinceIndexName, WaitingSinceIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal waiting-since index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1476,9 +1480,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             var before = VaultFigures.Built(db) ? col.FindById(row.Ref) : null; // what it claimed, for the holder count (VaultClaims)
             var stillWaits = reasonOnly && row.State == VaultWithdrawalState.Waiting; // nothing is kept in short of a waiting row
+            var ofVault = stillWaits ? default : KeptFixedRows.Writing(row, db);
             var inStep = !stillWaits && FixedFigures.RowChanges(row.Ref);
             col.Upsert(row);
-            if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
+            if (!stillWaits) KeptFixedRows.Written(ofVault, row, wasFixed: FixedFigures.RowWritten(row, inStep, db), db);
             VaultClaims.OnWithdrawalSaved(before, row);
             BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
             var ended = Interlocked.Increment(ref _payoutWrites);
@@ -2476,10 +2481,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 foreach (var name in AllCollections) clear(name);
                 clear(FixedFigures.Collection);
+                clear(KeptFixedRows.Marks);
                 clearCheckpoint();
                 clear(KeyCoins);
             }
-            finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
+            finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); KeptFixedRows.Forget(); }
         }
     }
 }

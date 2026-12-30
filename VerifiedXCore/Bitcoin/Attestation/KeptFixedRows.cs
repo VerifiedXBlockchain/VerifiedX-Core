@@ -1,0 +1,205 @@
+using LiteDB;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    /// <summary>
+    /// Each vault's fixed withdrawals (<see cref="VaultFixedRows"/>), kept in memory from one block to the next. A block's start, an owner's
+    /// figure, a waiting request and a sweep plan each need something of all of them, and each read every one from the store. Node-local and
+    /// time only: what is kept is what a read gives, in the same order, and what the budget counts for a read (BtcWithdrawals.ChargeTakeableRead)
+    /// is the same whether it is read or kept.
+    /// </summary>
+    /// <remarks>
+    /// The rows' one writer (<see cref="BtcAttestStore.SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?)"/>) changes them here and writes a
+    /// mark of the vault beside the rows (<see cref="Marks"/>), another one at every write, never used before. Whoever asks reads the mark
+    /// from the store first and takes what is kept only under that mark. So a write that is taken back takes its mark with it, and another
+    /// thread that does not see a transaction's writes yet does not see its mark either: both read the rows again. A row whose write did not
+    /// end (<see cref="FixedFigures.RowChanges"/>) leaves its vault unkept until the next start. A wipe, a restore and a start, which
+    /// write rows without their writer, let go of everything (<see cref="Forget"/>). All kept take at most <see cref="MaxBytes"/>; a vault is
+    /// let go for another only when no block has asked for it lately, so that vaults that do not fit together do not push each other out in turn, each
+    /// read again every time: the rest are then read when asked for, as all were before.
+    /// </remarks>
+    internal static class KeptFixedRows
+    {
+        /// <summary>
+        /// By vault (one entry for every spelling the store takes for one): the mark its fixed rows were last written under. In no snapshot
+        /// slot and no state commitment, like <see cref="FixedFigures"/>.
+        /// </summary>
+        internal const string Marks = "btc_vault_fixed_marks";
+
+        public const long MaxBytes = 128L << 20;
+        /// <summary>Tests only: a smaller limit than <see cref="MaxBytes"/>.</summary>
+        internal static long? MaxBytesForTests;
+        private static long Limit => MaxBytesForTests ?? MaxBytes;
+        /// <summary>A vault asked for within this many blocks is not let go for another: two rounds of the retries that come every so many.</summary>
+        private const long KeptForBlocks = 2 * BtcAttestRules.TakeRetryBlocks;
+        private const long EntryBytes = 1_024;
+
+        private sealed class Entry
+        {
+            public long Mark;
+            public VaultFixedRows Rows = null!;
+            /// <summary>Somebody reads these: the next write changes a copy.</summary>
+            public bool HandedOut;
+            public long UsedAt;
+            public long Bytes => EntryBytes + Rows.Bytes;
+        }
+
+        private static readonly object Gate = new();
+        private static readonly Dictionary<string, Entry> _byVault = new(StringComparer.Ordinal);
+        /// <summary>The vaults with a row being written, and those one was not written to its end of: how many each.</summary>
+        private static readonly Dictionary<string, int> _changing = new(StringComparer.Ordinal);
+        private static long _bytes;
+        /// <summary>Moves on when everything is let go: a read that began before is not kept.</summary>
+        private static long _forgotten;
+
+        /// <summary>Tests only: every call reads the store.</summary>
+        internal static bool OffForTests;
+        /// <summary>Tests only: every answer from memory is compared with the store's.</summary>
+        internal static bool CheckForTests;
+        /// <summary>Vaults read from the store (tests).</summary>
+        internal static long StoreReadsForTests => Interlocked.Read(ref _storeReads);
+        private static long _storeReads;
+        internal static long BytesForTests { get { lock (Gate) return _bytes; } }
+
+        /// <summary>The vault's fixed rows as the store has them for this thread now.</summary>
+        public static VaultFixedRows Of(string scUID, LiteDatabase? db = null)
+        {
+            var store = db ?? BtcAttestStore.Db;
+            if (OffForTests || !FixedFigures.AllWorkedOut || store == null || string.IsNullOrEmpty(scUID)) return FromStore(scUID, store);
+            var key = KeyOf(store, scUID);
+            var mark = MarkOf(store, scUID);
+            long forgotten;
+            lock (Gate)
+            {
+                forgotten = _forgotten;
+                if (_byVault.TryGetValue(key, out var kept) && kept.Mark == mark)
+                {
+                    (kept.HandedOut, kept.UsedAt) = (true, Now);
+                    if (!CheckForTests) return kept.Rows;
+                }
+                else kept = null;
+                if (kept != null) Check(kept.Rows, FromStore(scUID, store), scUID);
+                if (kept != null) return kept.Rows;
+            }
+            var rows = FromStore(scUID, store);
+            if (MarkOf(store, scUID) != mark) return rows; // written while they were read
+            lock (Gate)
+                if (forgotten == _forgotten && !_changing.ContainsKey(key)) Keep(key, new Entry { Mark = mark, Rows = rows, HandedOut = true, UsedAt = Now });
+            return rows;
+        }
+
+        private static VaultFixedRows FromStore(string scUID, LiteDatabase? store)
+        {
+            Interlocked.Increment(ref _storeReads);
+            return VaultFixedRows.Of(FixedWithdrawal.OfVault(scUID, store));
+        }
+
+        /// <summary>
+        /// Before a row is written: its vault is not kept until it is (<see cref="Written"/>). Gives what was kept, to be changed with the row.
+        /// </summary>
+        internal static Change Writing(VaultWithdrawalRow row, LiteDatabase? db)
+        {
+            var store = db ?? BtcAttestStore.Db;
+            if (store == null || string.IsNullOrEmpty(row.SmartContractUID)) return default;
+            var key = KeyOf(store, row.SmartContractUID);
+            lock (Gate)
+            {
+                _changing[key] = _changing.GetValueOrDefault(key) + 1;
+                Remove(key, out var kept);
+                return new Change(key, kept, _forgotten);
+            }
+        }
+
+        internal readonly record struct Change(string? Key, object? Kept, long Forgotten);
+
+        /// <summary>
+        /// Once a row and its figures are: the vault's next mark, and the row as it is now among those kept. Nothing here changes for one that is
+        /// not fixed on coins and was not before (<paramref name="wasFixed"/>).
+        /// </summary>
+        internal static void Written(Change change, VaultWithdrawalRow row, bool wasFixed, LiteDatabase? db)
+        {
+            if (change.Key == null) return;
+            var store = db ?? BtcAttestStore.Db;
+            var kept = (Entry?)change.Kept;
+            var isFixed = row.State == VaultWithdrawalState.Pinned;
+            var changed = isFixed || wasFixed;
+            // What was kept is of the rows this thread sees when it is under the mark this thread sees.
+            if (kept != null && kept.Mark != MarkOf(store, row.SmartContractUID)) kept = null;
+            var mark = changed ? NextMark(store, row.SmartContractUID) : kept?.Mark ?? 0;
+            // Read back, so that what is kept of it is what any later read gives.
+            var now = isFixed && kept != null ? FixedWithdrawal.InShortOf(row.Ref, store) : null;
+            if (isFixed && now == null) kept = null;
+            lock (Gate)
+            {
+                if (_changing.GetValueOrDefault(change.Key) is > 1 and var others) _changing[change.Key] = others - 1;
+                else _changing.Remove(change.Key);
+                if (kept == null || change.Forgotten != _forgotten || _changing.ContainsKey(change.Key)) return;
+                if (changed)
+                {
+                    if (kept.HandedOut) (kept.Rows, kept.HandedOut) = (kept.Rows.Copy(), false);
+                    kept.Rows.Set(row.Ref, now);
+                }
+                kept.Mark = mark;
+                Keep(change.Key, kept);
+            }
+        }
+
+        /// <summary>Everything kept is let go, and nothing being read now is kept: the rows were written without their writer, or are another store's.</summary>
+        internal static void Forget()
+        {
+            lock (Gate)
+            {
+                _forgotten++;
+                _byVault.Clear();
+                _changing.Clear();
+                _bytes = 0;
+            }
+        }
+
+        // Called under Gate, as the two below.
+        private static void Keep(string key, Entry entry)
+        {
+            Remove(key, out _);
+            var needed = entry.Bytes;
+            if (needed > Limit) return;
+            if (_bytes + needed > Limit)
+                foreach (var idle in _byVault.Where(e => e.Value.UsedAt < Now - KeptForBlocks).OrderBy(e => e.Value.UsedAt).Select(e => e.Key).ToList())
+                {
+                    Remove(idle, out _);
+                    if (_bytes + needed <= Limit) break;
+                }
+            if (_bytes + needed > Limit) return;
+            _byVault[key] = entry;
+            _bytes += needed;
+        }
+
+        private static void Remove(string key, out Entry? was)
+        {
+            if (_byVault.Remove(key, out was)) _bytes -= was.Bytes;
+        }
+
+        private static long Now => Globals.LastBlock?.Height ?? 0;
+
+        private static string KeyOf(LiteDatabase store, string scUID) => BtcAttestStore.StoreKey(store) + "|" + BtcAttestStore.VaultKey(store, scUID);
+
+        private static long MarkOf(LiteDatabase store, string scUID) =>
+            store.GetCollection(Marks).FindById(BtcAttestStore.VaultKey(store, scUID)) is { } mark ? mark["Mark"].AsInt64 : 0;
+
+        private static long NextMark(LiteDatabase store, string scUID)
+        {
+            var mark = Random.Shared.NextInt64(1, long.MaxValue);
+            store.GetCollection(Marks).Upsert(new BsonDocument { ["_id"] = BtcAttestStore.VaultKey(store, scUID), ["Mark"] = mark });
+            return mark;
+        }
+
+        private static void Check(VaultFixedRows kept, VaultFixedRows read, string scUID)
+        {
+            static string Text(VaultFixedRows rows) => Newtonsoft.Json.JsonConvert.SerializeObject(new
+            {
+                rows.Count, rows.Transactions, rows.CoinsNamed, rows.Bytes, Fees = rows.SweepFees(false), AtCeiling = rows.SweepFees(true), Keys = rows.SweptKeys.OrderBy(k => k, StringComparer.Ordinal), All = rows.All(),
+            });
+            var (a, b) = (Text(kept), Text(read));
+            if (a != b) throw new InvalidOperationException($"The fixed rows kept of {scUID} are not the store's.\nkept: {a}\nread: {b}");
+        }
+    }
+}

@@ -41,7 +41,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public HeldCoins? Held;
             // Source rows only. After another vault settles, rebuild the choices and
             // charge them as a fresh read, including any pin made since the last read.
-            public List<FixedWithdrawal>? Pinned;
+            public VaultFixedRows? Pinned;
+            /// <summary>The references of the rows fixed since those were read.</summary>
+            public List<string>? PinnedSince;
             /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
             public bool TakeableKeptAcrossFix;
             /// <summary>The vault's key scripts, as a set (<see cref="OwnScriptsOf"/>).</summary>
@@ -1167,7 +1169,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (reads.Pinned == null || reads.TakeableHeight != vfxHeight)
                 {
                     PinnedSetReads++;
-                    reads.Pinned = FixedWithdrawal.OfVault(scUID, db);
+                    (reads.Pinned, reads.PinnedSince) = (KeptFixedRows.Of(scUID, db), null);
+                }
+                if (reads.PinnedSince != null)
+                {
+                    reads.Pinned = reads.Pinned.Copy();
+                    foreach (var reference in reads.PinnedSince) reads.Pinned.Set(reference, FixedWithdrawal.InShortOf(reference, db ?? BtcAttestStore.Db));
+                    reads.PinnedSince = null;
                 }
                 reads.Held = ReadHeldCoins(scUID, vfxHeight, db, reads.Pinned);
                 reads.TakeableHeight = vfxHeight;
@@ -1242,9 +1250,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // ReadHeldCoins orders rows by reference before using their coins.
                     if (!KeepAcrossWritesOffForTests && old.Pinned != null)
                     {
-                        reads.Pinned = old.Pinned;
+                        (reads.Pinned, reads.PinnedSince) = (old.Pinned, old.PinnedSince);
                         if ((db ?? BtcAttestStore.Db).Collation.Compare(vault, row.SmartContractUID) == 0)
-                            reads.Pinned.Add(FixedWithdrawal.Of(row));
+                            (reads.PinnedSince ??= new()).Add(row.Ref);
                     }
                     // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
                     // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
@@ -1335,7 +1343,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, CurrentKey = old.CurrentKey, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null,
+                    Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null, PinnedSince = coinsOf == null && !IsTouched(vault) ? old.PinnedSince : null,
                     TakeableHeight = old.TakeableHeight,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };

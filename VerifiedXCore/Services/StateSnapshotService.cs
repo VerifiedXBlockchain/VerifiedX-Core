@@ -1049,6 +1049,7 @@ namespace VerifiedXCore.Services
             }
             finally
             {
+                VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.Forget(); // the rows changed even if the copy did not end
                 try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildKeyCoins(); }
                 finally
                 {
