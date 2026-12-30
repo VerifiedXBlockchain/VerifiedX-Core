@@ -100,7 +100,7 @@ namespace VerifiedXCore.Tests
             before = BtcCanonicalWithdrawal.SweepWalksForTests;
             Assert.Equal(after, Fees(true));
             Assert.Equal(after, Fees(true));
-            Assert.Equal(1, BtcCanonicalWithdrawal.SweepWalksForTests - before);
+            Assert.Equal(before, BtcCanonicalWithdrawal.SweepWalksForTests);
             Assert.Equal(after, Check());
 
             var coin = BtcAttestStore.Coin($"{999:x64}:0")!;
@@ -163,24 +163,25 @@ namespace VerifiedXCore.Tests
             var before = Check(2 * n + 1);
             BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = $"{999:x64}:0", SmartContractUID = "other", ScriptHex = first,
                 Status = VaultCoinStatus.Unspent, ValueSats = 5000, CreatedInHeight = 1 }, null);
-            // The unrelated coin shares the script, so a cold range also visits it before filtering by vault.
+            // Pin, undo and release all keep their own view. A rebuild still starts cold.
             Assert.Equal(before, Check(0));
             Assert.True(db.BeginTrans());
             try
             {
                 BtcAttestStore.SaveCoinHolders(new[] { Pin(early) });
-                Assert.NotEqual(before, Check(n + 1));
+                Assert.NotEqual(before, Check(0));
                 Check(0);
             }
             finally { Assert.True(db.Rollback()); }
-            Assert.Equal(before, Check(n + 2));
+            Assert.Equal(before, Check(0));
             BtcAttestStore.SaveCoinHolders(new[] { Pin(named) });
-            Check(n + 1);
+            Check(0);
             BtcAttestStore.SaveCoinHolders(new[] { (named, BtcAttestStore.Coin(named.Outpoint)!), Pin(other) });
-            Check(n + 1);
+            Check(0);
             BtcAttestStore.SaveCoin(other, BtcAttestStore.Coin(other.Outpoint));
-            Assert.Equal(before, Check(n + 2));
+            Assert.Equal(before, Check(0));
             BtcAttestStore.RebuildKeyCoins();
+            // The unrelated coin shares the script, so a cold range visits it too.
             Assert.Equal(before, Check(2 * n + 2));
         }
     }

@@ -10,13 +10,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal readonly List<int> Other = new();
         }
 
-        internal sealed class ByKey
+        internal sealed partial class ByKey
         {
             // Prefix sums of the largest inputs first. Their differences give the individual values too.
             private readonly List<long> _sats = new() { 0 };
             internal bool Exit { get; private set; }
-            internal int Count => _sats.Count - 1;
-            internal long Total => _sats[^1];
+            internal int Count => _parts is { Count: > 0 } ? _parts[^1].End : _sats.Count - 1;
+            internal long Total => _parts is { Count: > 0 } ? _parts[^1].Total : _sats[^1];
 
             internal void Add(bool exit, long sats)
             {
@@ -24,16 +24,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (BtcCanonicalWithdrawal.WorthItsInput(sats, BtcWithdrawals.SweepFeeRate)) _sats.Add(sats);
             }
 
-            // FreeCoinsWorth already gives the largest first.
-            internal void AppendSorted(long sats) => _sats.Add(Total + sats);
-
             internal void Finish()
             {
                 _sats.Sort(1, Count, Comparer<long>.Create((a, b) => b.CompareTo(a)));
                 for (var i = 1; i <= Count; i++) _sats[i] += _sats[i - 1];
             }
 
-            private long Value(int i) => _sats[i] - _sats[i - 1];
+            private long Value(int i) => Prefix(i) - Prefix(i - 1);
 
             // Split a group between two descending ranges. Take another from this one while its
             // next value beats the smallest one taken from the second. Equal values give the same sum.
@@ -77,8 +74,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         sats += next;
                         left--;
                     }
-                    sats += _sats[end] - _sats[start];
-                    if (stop > at) sats += second!._sats[stop] - second._sats[at];
+                    sats += Prefix(end) - Prefix(start);
+                    if (stop > at) sats += second!.Prefix(stop) - second.Prefix(at);
                     if (BtcCanonicalWithdrawal.VSize(inputs) * BtcWithdrawals.SweepFeeRate > sats - BtcCanonicalWithdrawal.DustSats) yield break;
                     yield return (inputs, sats);
                     remaining -= end - start + stop - at;

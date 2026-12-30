@@ -86,13 +86,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         // Test the sweeps against the free set without going through the free coins again.
-        internal bool SweepsAny(HashSet<PackedCoin> free)
+        internal bool SweepsAny(Func<PackedCoin, bool> free)
         {
             if (_sweptKeys.Count == 0) return false;
             for (int i = 0; i < Count; i++)
                 if (_rows[i].Summed)
                     foreach (var coin in _rows[i].PackedCoins)
-                        if (free.Contains(coin)) return true;
+                        if (free(coin)) return true;
             return false;
         }
 
