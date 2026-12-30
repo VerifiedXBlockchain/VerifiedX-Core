@@ -1902,6 +1902,21 @@ namespace VerifiedXCore
         public static long MembershipRunFormHeight = long.MaxValue;
         public const long MembershipRunFormTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the row of each vault key recorded (a creation, a re-key, a key made on another branch) keeps whether its
+        /// vault is an S3C vault (Bitcoin.Attestation.VaultDepositScriptRow.S3C), as the apply that records it reads the vault, and the
+        /// keys' health count takes the class from there instead of reading each vault's contract (and, after a start, running its
+        /// code). The class is the vault's as recorded: its code cannot change once made, and a read that fails on one node no longer
+        /// changes what that node counts. A row recorded before
+        /// the height has none, and its vault is read as before. And from it the count goes through at most
+        /// Bitcoin.Attestation.BtcVaultKeys.HealthRowsPerBlock key rows a block (BtcVaultKeys.CountHealthSlice): begun in a block that
+        /// counted every key before, it goes on in the blocks after until it has counted every row, its place kept in the state; a
+        /// key is written, due or stranded, in the block that counts it. Below it a block counted every key ever recorded. Every node
+        /// of a network has it before the height: the rows it records and the place are committed. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it.
+        /// </summary>
+        public static long KeyClassRecordedHeight = long.MaxValue;
+        public const long KeyClassRecordedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -1976,7 +1991,8 @@ namespace VerifiedXCore
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
         /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
         /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
+        /// holder that is no seat, and an S3C key's, counts as before. A new voting topic is counted against the seats in force
+        /// from this height too (StateData.NormalizeNewTopic). No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
