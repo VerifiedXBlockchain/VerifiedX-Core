@@ -118,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// At a block's start, before the other held rows: the turns of the vaults whose rows wait for coin reads, one row of each, while the
         /// block has room (<see cref="CoinReadsAllowance"/>). The first has its turn whatever the block's start has counted; the next ones until
-        /// their tries have counted half of what is left for the held rows (<see cref="HeldRowsUntil"/>), so the others keep the rest. The vault of the longest held row is first, so a vault is reached once those that waited before it
+        /// their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vault of the longest held row is first, so a vault is reached once those that waited before it
         /// have been: a request made anew goes behind all that wait. In every fourth block the order is drawn by vault instead: one vault
         /// with very many old rows would otherwise be first for as long as they last. While a vault still waits for its turn no new request
         /// of such a vault is read in the block. Returns whether a held row is still to wait: its vault had no turn and is not read.
@@ -132,7 +132,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var extra = partial ? BtcAttestStore.FirstHeldRowsByVault(HeldDrawVaultLimit + 1, db).ToList() : new();
             var waiting = inTurn.Concat(extra.Count <= HeldDrawVaultLimit ? extra : new()).DistinctBy(r => r.Ref, StringComparer.Ordinal)
                 .Where(r => r.WaitsForCoinReads == true && !done.Contains(r.Ref) && r.State == VaultWithdrawalState.Waiting && r.CancelRequestedAtVfxHeight == null).ToList();
-            var until = (start.StartWork + HeldRowsUntil(start)) / 2;
+            var until = (start.StartWork + StartShareNow) / 2;
             var left = false;
             foreach (var held in vfxHeight % 4 == 3 ? HeldInTurnByVault(waiting, vfxHeight) : LongestHeldFirst(waiting))
             {

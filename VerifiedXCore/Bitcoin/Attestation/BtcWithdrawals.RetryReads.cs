@@ -473,8 +473,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Only for the one draw before older rows can use up the room for a wider window. From Globals.CoinWaitsCountedHeight also for the
             // first turn of those waiting for coin reads.
             public bool Drawn;
-            /// <summary>From Globals.CoinWaitsCountedHeight, while the held rows are tried: what <see cref="StartWork"/> may come to at least (<see cref="HeldRowsUntil"/>).</summary>
-            public long HeldUntil;
             // A payment written later in the block can change even a negative answer.
             public Dictionary<string, (long Version, long Restore, bool Any)>? PaymentWindows;
             /// <summary>What the passes that count read of how long coins wait, and what the block's other searches (its sweeps') did.</summary>
@@ -541,13 +539,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int StartShare = PinCoinReadBudget / 2;
         private static long StartShareNow => (PinCoinReadBudgetForTests ?? PinCoinReadBudget) / 2;
-
-        /// <summary>
-        /// What the block's start may have counted when a held row's try begins: its half, and from Globals.CoinWaitsCountedHeight an eighth of the
-        /// block's budget for the held rows whatever the steps before them have counted. A retry pass of costly rows and a large vault's part
-        /// could otherwise take the whole half in every block, and no held row would be tried for as long as they do.
-        /// </summary>
-        private static long HeldRowsUntil(PinBudget budget) => Math.Max(StartShareNow, budget.HeldUntil);
 
         /// <summary>Tests only: what the block's start counted of the work for rows of earlier blocks (<see cref="StartShare"/>).</summary>
         internal static long StartWorkUsedForTests => (_pinBudget ?? _blockPins)?.StartWork ?? 0;
@@ -686,7 +677,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool HeldVaultsSpent(string? scUID, long vfxHeight, LiteDatabase? db)
         {
             if (_pinBudget is not { HeldVaults: not null } budget || budget.Height != vfxHeight || !ReferenceEquals(budget.Db, db)
-                || string.IsNullOrEmpty(scUID) || budget.Drawn || budget.StartWork < HeldRowsUntil(budget) || !IsHeldVault(scUID)) return false;
+                || string.IsNullOrEmpty(scUID) || budget.Drawn || budget.StartWork < StartShareNow || !IsHeldVault(scUID)) return false;
             return HasPaymentInWindow(scUID, vfxHeight, db);
         }
 
@@ -996,12 +987,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         }
                     }
                 var start = MatchBudgeted(vfxHeight, db) ? _pinBudget : null;
-                Func<VaultWithdrawalRow, bool>? turns = null;
-                if (start != null && vfxHeight >= Globals.CoinWaitsCountedHeight)
-                {
-                    start.HeldUntil = start.StartWork + StartShareNow / 4;
-                    turns = TurnsForCoinReads(inTurn, done, partial, vfxHeight, db);
-                }
+                var turns = start != null && vfxHeight >= Globals.CoinWaitsCountedHeight ? TurnsForCoinReads(inTurn, done, partial, vfxHeight, db) : null;
                 var (first, order) = start == null
                     ? (null, inTurn.AsEnumerable())
                     : DrawHeldTry(inTurn, done, partial, vfxHeight, db, turns);
@@ -1010,8 +996,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (done.Contains(held.Ref)) continue;
                     EnterIfUnmarked(held, vfxHeight, db);
                     if (turns?.Invoke(held) == true) continue; // no turn for its vault yet: it holds up nobody behind it
-                    // The drawn row has its try whatever the block's start has counted before it.
-                    if (start != null && start.StartWork >= HeldRowsUntil(start) && (turns == null || held != first)) continue;
+                    // From Globals.CoinWaitsCountedHeight the drawn row has its try whatever the block's start has counted before it.
+                    if (start != null && start.StartWork >= StartShareNow && (turns == null || held != first)) continue;
                     BeginRowReads();
                     if (!held.IsBridgeExit && PinBudgetSpent(vfxHeight, db))
                     {
@@ -1023,7 +1009,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     TryHeld(held, held == first, start, vfxHeight, db);
                 }
-                if (start != null) start.HeldUntil = 0;
             }
         }
 
