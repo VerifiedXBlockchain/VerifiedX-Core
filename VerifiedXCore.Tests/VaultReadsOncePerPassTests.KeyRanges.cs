@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task AStrandedBalance_ReadsOnlyTheStrandedKeys_AndFollowsChangesOfStatus()
+        public async Task AStrandedBalance_ReadsNoKeys_AndFollowsChangesOfStatus()
         {
             await Start();
             using var write = StateWriteContext.WritingAt(Tip);
@@ -141,7 +141,7 @@ namespace VerifiedXCore.Tests
             Mark(7, 2);
             counts.Reset();
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid));
-            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(0, counts.Queries(BtcAttestStore.Scripts));
             Assert.Equal(0, counts.Queries(BtcAttestStore.Coins));
             Assert.Equal(100, VaultKeyCheckReads.Rows(uid).Count);
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid, store));

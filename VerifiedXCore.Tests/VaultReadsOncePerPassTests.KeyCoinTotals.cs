@@ -183,6 +183,8 @@ namespace VerifiedXCore.Tests
                         expected.Add((key.ScriptHex, key.Generation, key.RetiredAtVfxHeight > 0, key.StrandedSinceVfxHeight > 0,
                             key.RekeyDueSinceVfxHeight > 0, free.Count, free.Sum(c => c.ValueSats), held));
                 }
+                var stranded = scripts.Where(k => k.StrandedSinceVfxHeight > 0).ToList();
+                Assert.Equal(BtcAttestStore.StrandedAmount(vault, stranded, false, db), BtcVaultKeys.StrandedSats(vault, db));
                 var actual = BtcAttestStore.CoinsByKey(vault, db)
                     .Select(k => (k.ScriptHex, k.Generation, k.Retired, k.Stranded, k.Due, k.FreeCount, k.FreeSats, k.HeldCount)).ToList();
                 Assert.Equal(expected, actual);

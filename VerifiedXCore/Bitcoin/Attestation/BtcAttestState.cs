@@ -946,8 +946,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 WithKeyCoins(store, () =>
                 {
-                    store.GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row);
+                    var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
+                    var prior = scripts.FindById(row.ScriptHex);
+                    scripts.Upsert(row);
                     RefreshKeyCoins(store, row);
+                    RefreshStranded(store, row, prior);
                 });
             }
             finally { NoteScriptsWritten(row.SmartContractUID, db); }

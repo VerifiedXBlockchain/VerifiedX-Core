@@ -949,8 +949,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long StrandedSats(string? scUID, bool unbacked, LiteDatabase? db)
         {
             if (string.IsNullOrEmpty(scUID)) return 0;
-            var stranded = StrandedKeys(scUID, db);
-            return stranded.Count == 0 ? 0 : BtcAttestStore.StrandedAmount(scUID, stranded, unbacked, db);
+            return BtcAttestStore.StrandedAmount(scUID, unbacked, db);
         }
 
         /// <summary>
