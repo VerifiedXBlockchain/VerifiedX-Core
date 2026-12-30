@@ -114,6 +114,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// proof names it) and for a key recorded before the height; a null is not written to the row.
         /// </summary>
         public string? PublicKeyPackageHash { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.KeyClassRecordedHeight"/>: whether the key's vault is an S3C vault, as the apply that recorded the key
+        /// read the vault. The keys' health count takes it from here (BtcVaultKeys.HealthCount). Null for a
+        /// key recorded before the height, whose vault is read; a null is not written to the row.
+        /// </summary>
+        public bool? S3C { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -291,9 +297,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
+        /// <summary>
+        /// From Globals.KeyClassRecordedHeight: where the count of the vault keys' holders has got to (BtcVaultKeys.CountHealthSlice).
+        /// Null until the first block that counts any; rolled back with the state.
+        /// </summary>
+        public HealthPass? Health { get; set; }
         /// <summary>From Globals.SweepsInTurnHeight, the unfinished round, if any.</summary>
         public SweepPass? Sweeps { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>
+    /// A count of every vault key's holders, from Globals.KeyClassRecordedHeight: begun in a block that counts the keys
+    /// (BtcVaultKeys.IsHealthCheckBlock) when none is under way, and gone through in key script order, at most
+    /// BtcVaultKeys.HealthRowsPerBlock keys a block, each written in the block that counts it.
+    /// </summary>
+    public sealed class HealthPass
+    {
+        /// <summary>The block the count under way began in; 0 when none is.</summary>
+        public long Since { get; set; }
+        /// <summary>The script of the last key counted in it; null before its first.</summary>
+        public string? After { get; set; }
+        /// <summary>The last block whose start counted keys.</summary>
+        public long At { get; set; }
+        /// <summary>The key off the pair this count makes due (BtcVaultKeys.SeatRooms.StaggerPick), as the count before it found it.</summary>
+        public string? Pick { get; set; }
+        /// <summary>What this count has found so far for the next one's pick: a key off the pair still due within its budget ...</summary>
+        public bool PickHeld { get; set; }
+        /// <summary>... and otherwise the key off the pair not yet due with the least room (then by script), and that room.</summary>
+        public string? PickBest { get; set; }
+        public int PickBestRoom { get; set; }
     }
 
     /// <summary>A vault can disappear from the key totals before its next turn. Only its own round can resume here.</summary>
