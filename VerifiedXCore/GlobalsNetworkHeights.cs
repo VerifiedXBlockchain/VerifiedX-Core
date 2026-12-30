@@ -202,6 +202,7 @@ namespace VerifiedXCore
             Globals.RecoveryOverflowStaysHeight = Globals.IsTestNet ? Globals.RecoveryOverflowStaysTestnetHeight : Globals.RecoveryOverflowStaysHeight;
             Globals.RecoverySameAccountHeight = Globals.IsTestNet ? Globals.RecoverySameAccountTestnetHeight : Globals.RecoverySameAccountHeight;
             Globals.CallBackCostHeight = Globals.IsTestNet ? Globals.CallBackCostTestnetHeight : Globals.CallBackCostHeight;
+            Globals.DrawByKeyHeight = Globals.IsTestNet ? Globals.DrawByKeyTestnetHeight : Globals.DrawByKeyHeight;
             Globals.SignedReserveWaitHeight = Globals.IsTestNet ? Globals.SignedReserveWaitTestnetHeight : Globals.SignedReserveWaitHeight;
             Globals.BtcEventProofHeight = Globals.IsTestNet ? Globals.BtcEventProofTestnetHeight : Globals.BtcEventProofHeight;
             Globals.CheckpointFoldHeight = Globals.IsTestNet ? Globals.CheckpointFoldTestnetHeight : Globals.CheckpointFoldHeight;
@@ -663,6 +664,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetCallBackCostHeight = 259_300;
         /// <summary>
+        /// Marigold's height for the draw of block makers by their keys (Globals.DrawByKeyHeight): unset. Every caster there needs the build before it, so
+        /// it is set, ahead of the tip, on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetDrawByKeyHeight = long.MaxValue;
+        /// <summary>
         /// Marigold's height for reserve payments that wait between signed checkpoints (Globals.SignedReserveWaitHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -929,6 +935,7 @@ namespace VerifiedXCore
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoverySameAccountHeight = CustomTestNetRecoverySameAccountHeight;
             Globals.CallBackCostHeight = CustomTestNetCallBackCostHeight;
+            Globals.DrawByKeyHeight = CustomTestNetDrawByKeyHeight;
             Globals.SignedReserveWaitHeight = CustomTestNetSignedReserveWaitHeight;
             Globals.BtcEventProofHeight = CustomTestNetReportV4RulesHeight;
             Globals.CheckpointFoldHeight = CustomTestNetReportV4RulesHeight;

@@ -278,6 +278,146 @@ namespace VerifiedXCore.Tests
             Assert.InRange(kept.Count(payments.Contains), 2_000, 2_300);
         }
 
+        /// <summary>A Recover() is good for ten minutes, a CallBack() for an hour: hundreds of these, each of a payment to an account of many tokens, hold back no Recover() for even a block, one of a reserve with as many tokens either.</summary>
+        [Fact]
+        public void APoolFullOfCallBacks_HoldsBackNoRecovery()
+        {
+            foreach (var key in new[] { "full", "xRBXowner" }) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000), RecoveryAccount = "Rowner" });
+            ReserveTransactions.GetReserveTransactionsDb()!.InsertBulk(Enumerable.Range(0, 400).Select(i => new ReserveTransactions
+            {
+                Hash = "payment" + i, FromAddress = "xRBXc" + i, ToAddress = "full", TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, Height = 1,
+            }));
+            var calls = Enumerable.Range(0, 400).Select(i => Tx(TransactionType.RESERVE, "xRBXc" + i, new { Function = "CallBack()", Hash = "payment" + i }, to: "Reserve_Base")).ToList();
+            var flood = Enumerable.Range(0, 400).Select(s => Vaults("flood" + s, 25)).ToList();
+            var recovery = Recovery("xRBXowner");
+            for (var height = Gate; height < Gate + 20; height++)
+            {
+                var block = BlockWriteLimit.Within(calls.Concat(flood).Append(recovery).ToList(), height);
+                Assert.Contains(recovery, block);
+                Assert.InRange(block.Count(calls.Contains), 50, 399);
+            }
+        }
+
+        /// <summary>
+        /// Of a hundred reserves waits a call each as dear as they get, all of one kind, in a pool full of dear calls: a call of the other kind, the dearest too, is in every second block at least, and as dear as most are, in every one.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true, 10)]
+        [InlineData(true, false, 20)]
+        [InlineData(false, true, 10)]
+        [InlineData(false, false, 20)]
+        public void NeitherKindOfAReservesCalls_HoldsUpTheOther(bool recover, bool dearest, int least)
+        {
+            foreach (var key in Enumerable.Range(0, 100).Select(i => "xRBXc" + i).Append("xRBXowner"))
+                StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000, new string('n', dearest ? 700 : 1)), RecoveryAccount = "full" });
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = "full", Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000, new string('n', dearest ? 700 : 1)) });
+            SmartContractStateTrei.GetSCST()!.InsertSafe(new SmartContractStateTrei { SmartContractUID = "large:1", MinterAddress = "m", OwnerAddress = "o", ContractData = new string('c', dearest ? 14_000_000 : 3_000_000) });
+            Transaction Back(string reserve)
+            {
+                ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(new ReserveTransactions
+                {
+                    Hash = "of" + reserve, FromAddress = reserve, ToAddress = "R", TransactionType = TransactionType.NFT_TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, Height = 1,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "large:1", ToAddress = "R" } }),
+                });
+                return Tx(TransactionType.RESERVE, reserve, new { Function = "CallBack()", Hash = "of" + reserve }, to: "Reserve_Base");
+            }
+            var others = Enumerable.Range(0, 100).Select(i => recover ? Back("xRBXc" + i) : Recovery("xRBXc" + i)).ToList();
+            var owners = recover ? Recovery("xRBXowner") : Back("xRBXowner");
+            var flood = Enumerable.Range(0, 400).Select(s => Vaults("flood" + s, 25)).ToList();
+            var pool = others.Append(owners).Concat(flood).Append(LargestReport()).ToList();              // half of a block is left for them all
+            Assert.Equal((UnitsOf(others[0]), UnitsOf(owners), dearest), (UnitsOf(others[0]), UnitsOf(owners), UnitsOf(others[0], owners) > BlockWriteLimit.KeptForReserveCalls)); // the two do not fit together
+            var with = Enumerable.Range(0, 20).Count(i => BlockWriteLimit.WithinPool(pool, Gate + i).Contains(owners));
+            Assert.InRange(with, least, 20);
+        }
+
+        /// <summary>
+        /// What was sent before a reserve's calls, by the reserve itself, by others and by validators before their signs of life, has no part of the room kept for the calls: the owner's
+        /// Recover() is in every block, and without one its first CallBack().
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void WhatWasSentBefore_HoldsUpNoCallOfAReserve(bool recover)
+        {
+            var keys = Enumerable.Range(0, 40).Select(i => "xRBXc" + i).Concat(Enumerable.Range(0, 40).Select(i => "validator" + i)).Append("xRBXowner").Append("full");
+            foreach (var key in keys) StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = key, Balance = 1M, Nonce = 0, TokenAccounts = Tokens(1_000), RecoveryAccount = "full" });
+            ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(new ReserveTransactions { Hash = "payment", FromAddress = "xRBXowner", ToAddress = "full", TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, Height = 1 });
+            Transaction Back(string reserve, long nonce) => Tx(TransactionType.RESERVE, reserve, new { Function = "CallBack()", Hash = "payment" }, nonce, "Reserve_Base");
+            List<Transaction> After(string sender, Transaction last) => Enumerable.Range(0, 2).Select(n => Tx(TransactionType.TX, sender, nonce: n, to: "full")).Append(last).ToList();
+            var others = Enumerable.Range(0, 40).SelectMany(i => After("validator" + i, Tx(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, "validator" + i, nonce: 2))).ToList();
+            others.AddRange(Enumerable.Range(0, 3).SelectMany(i => After("xRBXc" + i, Back("xRBXc" + i, 2))));                          // their own calls have a turn each
+            var own = Enumerable.Range(0, 200).Select(n => Back("xRBXowner", 2 + n)).ToList();
+            var pool = others.Concat(After("xRBXowner", own[0])).Concat(own.Skip(1)).Concat(Enumerable.Range(0, 400).Select(s => Vaults("flood" + s, 25))).ToList();
+            var first = recover ? Tx(TransactionType.RESERVE, "xRBXowner", Recovery("xRBXowner").Data, 500, "Reserve_Base") : own[0];
+            if (recover) pool.Add(first);
+            for (var height = Gate; height < Gate + 20; height++)
+            {
+                Assert.Contains(first, BlockWriteLimit.WithinPool(pool, height));
+                Assert.Contains(first, BlockWriteLimit.Within(pool.OrderBy(t => t.Nonce).ToList(), height));
+            }
+        }
+
+        /// <summary>
+        /// A validator that finds a reserve's call left out of a block says whether it had room (ReserveCallsLeftOut.HadRoom), and an honest producer is never charged: whatever
+        /// waits beside the call, whoever's turn is drawn first, and whatever the owner's own others cost, a block it is not in was too full by that count. And one without the like is not too full.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public void ACallThatAProducerHadNoRoomFor_WasNotLeftOut(bool recover, bool dearOnesOfItsOwn)
+        {
+            var rng = new Random(1_189);
+            var (accounts, contracts, pending) = (new List<AccountStateTrei>(), new List<SmartContractStateTrei>(), new List<ReserveTransactions>());
+            string Account(int tokens, string prefix = "R", string? recovery = null, string name = "T")
+            {
+                accounts.Add(new AccountStateTrei { Key = prefix + "acct" + accounts.Count, Balance = 100M, StateRoot = "r", RecoveryAccount = recovery, TokenAccounts = Tokens(tokens, name) });
+                return accounts[^1].Key;
+            }
+            var payees = new[] { Account(0), Account(300), Account(1_000), Account(1_000, name: new string('n', 700)) };
+            var large = new SmartContractStateTrei { SmartContractUID = "large:1", MinterAddress = "m", OwnerAddress = "o", ContractData = new string('c', 15_000_000) };
+            if (dearOnesOfItsOwn) contracts.Add(large);
+            Transaction Back(string reserve, long nonce, bool ofTheLarge = false)
+            {
+                var hash = "payment" + pending.Count;
+                pending.Add(new ReserveTransactions { Hash = hash, FromAddress = reserve, ToAddress = payees[rng.Next(payees.Length)], TransactionType = ofTheLarge ? TransactionType.NFT_TX : TransactionType.TX,
+                    Data = ofTheLarge ? JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = "large:1", ToAddress = "R" } }) : null, ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = 1, UnlockTime = 1, Timestamp = 1, Height = 1 });
+                return Tx(TransactionType.RESERVE, reserve, new { Function = "CallBack()", Hash = hash }, nonce, "Reserve_Base");
+            }
+            var owner = Account(rng.Next(2) * 1_000, "xRBX", Account(0));
+            var own = !recover && dearOnesOfItsOwn ? new[] { Back(owner, 0, ofTheLarge: true) } : Array.Empty<Transaction>();
+            var call = recover ? Recovery(owner) : Back(owner, own.Length);
+            var shared = Account(0);
+            var others = Enumerable.Range(0, 60).Select(i => Account(rng.Next(3) * 500, "xRBX", i % 2 == 0 ? shared : Account(1_000)))
+                .Select((r, i) => recover && i < 40 || i % 5 == 0 ? Recovery(r) : Back(r, 0)).ToList();
+            StateData.GetAccountStateTrei().InsertBulk(accounts);
+            SmartContractStateTrei.GetSCST()!.InsertBulk(contracts);
+            ReserveTransactions.GetReserveTransactionsDb()!.InsertBulk(pending);
+            Assert.All(own, dear => Assert.InRange(UnitsOf(dear), BlockWriteLimit.UnitsOfASmallCall, BlockWriteLimit.MostOfACallBack));
+            Assert.All(others.Append(call).Where(t => t.Data.Contains("Recover()")), r => Assert.InRange(UnitsOf(r), 5, BlockWriteLimit.MostOfARecover));
+            var full = Account(1_000);
+            StateData.GetAccountStateTrei().InsertSafe(accounts[^1]);
+            var flood = Enumerable.Range(0, 400).Select(s => Vaults("flood" + s, 25))                 // and nothing is left of the block beside
+                .Concat(others.Take(20).Select(t => t.FromAddress).Concat(Enumerable.Range(0, 20).Select(i => "validator" + i)).SelectMany(s => new[] { Tx(TransactionType.TX, s, nonce: -2, to: full), Tx(TransactionType.TX, s, nonce: -1, to: full) }))
+                .Concat(Enumerable.Range(0, 20).Select(i => Tx(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, "validator" + i))).ToList();
+            var report = LargestReport();
+
+            var (without, spared) = (0, 0);
+            const int Heights = 60;
+            for (var height = Gate; height < Gate + Heights; height++)
+            {
+                var beside = others.OrderBy(_ => rng.Next()).Take(rng.Next(dearOnesOfItsOwn ? 6 : others.Count + 1)).ToList();
+                var block = BlockWriteLimit.Within(own.Append(call).Concat(beside).Concat(flood).Append(report).OrderBy(t => t.Nonce).ToList(), height);
+                Assert.False(BlockWriteLimit.Over(block, height));
+                var hadRoom = ReserveCallsLeftOut.HadRoom(call, ReserveCallsLeftOut.TakenUp(block.Where(t => t.TransactionType == TransactionType.RESERVE).ToList(), height));
+                if (!block.Contains(call)) { without++; Assert.False(hadRoom, $"{beside.Count} beside it"); }
+                else if (hadRoom) spared++;
+            }
+            Assert.InRange(without, 5, Heights - 5);
+            Assert.InRange(spared, dearOnesOfItsOwn ? 0 : 1, Heights);                                 // the dear one carried says that there was no room for more
+            Assert.True(ReserveCallsLeftOut.HadRoom(call, ReserveCallsLeftOut.TakenUp(new List<Transaction>(), Gate)));
+        }
+
         /// <summary>Recoveries to one address, whose row takes the tokens of each and is written whole each time: every one counts for what those before it left there, to the most an account holds.</summary>
         [Fact]
         public void RecoveriesToOneAddress_CountForItsRowAsItGrows()

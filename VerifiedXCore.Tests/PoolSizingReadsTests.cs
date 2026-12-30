@@ -244,7 +244,7 @@ namespace VerifiedXCore.Tests
         public void ARecoverAndACallBack_AreToldAsTheirOwnRulesReadThem(string? data, bool recover, bool deadline)
         {
             var tx = Tx(0, TransactionType.RESERVE, data!);
-            Assert.Equal(recover, MempoolSizeUtility.InPriorityLane(tx));
+            Assert.Equal(deadline, MempoolSizeUtility.InPriorityLane(tx));
             Assert.Equal(recover, SameBlockDebitGuard.IsReserveRecover(tx));
             Assert.Equal(deadline, MempoolEvictionUtility.IsDeadlineBound(tx));
             tx.TransactionType = TransactionType.TX; // no other transaction is a reserve's call, whatever it carries

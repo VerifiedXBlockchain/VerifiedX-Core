@@ -40,7 +40,7 @@ namespace VerifiedXCore.Tests
                 new MembershipChain.ChainRow { Id = Start, BlockHash = Hex(Start), IsRun = true, Records = new List<CasterMembershipRecord> { office } });
             (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = (Start, office.RecordHash);
             MembershipChain.ResetForTests();
-            Globals.EarlyTermEndHeight = ruleFrom;
+            (Globals.EarlyTermEndHeight, Globals.DrawByKeyHeight) = (ruleFrom, 1);
             TermEnd.Seconds = () => _seconds;
             await Apply(Globals.LastBlock.Height + 1, _seats.Select((s, i) => Life(s, ip: AddressOf(i))).ToArray());
             Assert.Equal(office.RecordHash, MembershipChain.RecordFor(Globals.LastBlock.Height + 1)?.RecordHash);
@@ -150,8 +150,8 @@ namespace VerifiedXCore.Tests
             };
         }
 
-        /// <summary>The next block as its producer serves it, certified by three of <paramref name="committee"/>.</summary>
-        private Block RealBlock(List<Seat> committee, CasterMembershipRecord? record = null, long? made = null)
+        /// <summary>The next block as its producer serves it, with these transactions, certified by three of <paramref name="committee"/>.</summary>
+        private Block RealBlock(List<Seat> committee, CasterMembershipRecord? record = null, long? made = null, params Transaction[] carried)
         {
             if (record == null && made == null) TipMade(12);
             var (height, prev) = (Globals.LastBlock.Height + 1, Globals.LastBlock.Hash);
@@ -160,8 +160,8 @@ namespace VerifiedXCore.Tests
             reward.Build();
             var block = new Block
             {
-                Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = made ?? TimeUtil.GetTime(), NumOfTx = 1, Validator = producer.Address,
-                ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash, ChainRefId = BlockchainData.ChainRef, Transactions = new List<Transaction> { reward },
+                Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = made ?? TimeUtil.GetTime(), NumOfTx = 1 + carried.Length, Validator = producer.Address,
+                ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash, ChainRefId = BlockchainData.ChainRef, Transactions = carried.Prepend(reward).ToList(),
             };
             block.MerkleRoot = block.MerkleRootOf();
             block.Hash = block.GetBlockHash();
