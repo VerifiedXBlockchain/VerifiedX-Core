@@ -22,6 +22,8 @@ namespace VerifiedXCore.Tests
         private readonly ConcurrentDictionary<string, long> _documents = new(StringComparer.Ordinal);
         private long _withTransactions;
         private long _keyPaymentQueries;
+        private long _allScripts;
+        public long AllScriptReads => Interlocked.Read(ref _allScripts);
         private long _keyLinksWritten;
         internal Action? CoinRead, BeforeCommit;
         public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
@@ -71,6 +73,7 @@ namespace VerifiedXCore.Tests
             Interlocked.Exchange(ref _overlaps, 0);
             LastKeyLinkEnd = null;
             _scriptReads.Clear();
+            Interlocked.Exchange(ref _allScripts, 0);
             _queries.Clear();
             _documents.Clear();
             _alone.Clear();
@@ -111,6 +114,8 @@ namespace VerifiedXCore.Tests
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
                     if (collection == BtcAttestStore.Coins) _counts.CoinRead?.Invoke();
+                    if (collection == BtcAttestStore.Scripts && args[1] is LiteDB.Query scripts && !scripts.Where.Any())
+                        Interlocked.Increment(ref _counts._allScripts);
                     if (Interlocked.Increment(ref _counts._openReaders) > 1) Interlocked.Increment(ref _counts._overlaps);
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
                     if (collection == BtcAttestStore.PaymentKeyScripts && args[1] is LiteDB.Query query)

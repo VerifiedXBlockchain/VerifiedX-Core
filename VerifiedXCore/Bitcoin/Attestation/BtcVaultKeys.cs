@@ -398,10 +398,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // sweep not yet spent, or a payment made to its address since) went on backing the vault's vBTC after too few of
             // its holders were left to move them. The mark does not depend on the coins, so a payment to an emptied key is
             // left out from the block it is credited in.
-            if (vfxHeight < Globals.RetiredKeyHealthHeight) return;
-            foreach (var key in Counted((db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
-                         .Find(x => x.RetiredAtVfxHeight > 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList()))
-                judge.Retired(key);
+            if (vfxHeight >= Globals.RetiredKeyHealthHeight)
+                foreach (var key in Counted((db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
+                             .Find(x => x.RetiredAtVfxHeight > 0).OrderBy(x => x.ScriptHex, StringComparer.Ordinal).ToList()))
+                    judge.Retired(key);
+            judge.SaveChanges();
         }
 
         private static List<VaultDepositScriptRow> Counted(List<VaultDepositScriptRow> rows)
@@ -499,6 +500,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (key.RetiredAtVfxHeight == 0) judge.Current(key);
                 else if (vfxHeight >= Globals.RetiredKeyHealthHeight) judge.Retired(key);
             }
+            judge.SaveChanges();
             // What the next count picks, from these keys as this block left them: one it made due holds the pick back.
             if (judge.Rooms is { } rooms)
                 foreach (var key in rows.Where(k => k.RetiredAtVfxHeight == 0)) Seen(pass, key, rooms, judge.Count, vfxHeight);
@@ -553,7 +555,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private List<string> EligibleNow() => _eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, _height,
                 () => VerifiedXCore.Services.ValidatorBond.CeremonyEligibleBefore(VBTCValidatorRegistry.GetActiveValidatorsAt(_height - 1), _height, _db)));
 
-            /// <summary>Counts a current key, marks it due or not, and writes it when that changes.</summary>
+            // A count changes no holder list or creation or retirement height. Finish all exited holders'
+            // bond checks before a save invalidates the index that answers FirstBlockNotListing.
+            private readonly List<(VaultDepositScriptRow Key, string? Message)> _changes = new();
+
+            public void SaveChanges()
+            {
+                foreach (var (key, message) in _changes)
+                {
+                    BtcAttestStore.SaveScript(key, _db);
+                    if (message != null) SCLogUtility.Log(message, "BtcVaultKeys.CheckHealth()");
+                }
+            }
+
+            /// <summary>Counts a current key, marks it due or not, and queues it for saving when that changes.</summary>
             public void Current(VaultDepositScriptRow key)
             {
                 var (vfxHeight, count, rooms, leaving) = (_height, Count, Rooms, Count.Leaving);
@@ -586,12 +601,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else if (key.RekeyDueSinceVfxHeight == 0 && vfxHeight >= Globals.ReplacedKeyCoinsHeight) key.EligibleWhenDue = EligibleNow();
                 key.RekeyDueSinceVfxHeight = dueSince;
                 key.RekeyDueSinceTimestamp = dueTime;
-                BtcAttestStore.SaveScript(key, _db);
-                if (due)
-                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due.", "BtcVaultKeys.CheckHealth()");
+                _changes.Add((key, due ? $"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its key (generation {key.Generation}) still count; {threshold} sign. A new key is due." : null));
             }
 
-            /// <summary>Counts a retired key, marks it stranded or not, and writes it when that changes.</summary>
+            /// <summary>Counts a retired key, marks it stranded or not, and queues it for saving when that changes.</summary>
             public void Retired(VaultDepositScriptRow key)
             {
                 var holders = HoldersOf(key, Count);
@@ -604,9 +617,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 key.HealthyHolders = healthy;
                 key.HealthCheckedAtVfxHeight = _height;
                 key.StrandedSinceVfxHeight = since;
-                BtcAttestStore.SaveScript(key, _db);
-                if (stranded)
-                    SCLogUtility.Log($"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC.", "BtcVaultKeys.CheckHealth()");
+                _changes.Add((key, stranded ? $"Vault {key.SmartContractUID}: {healthy} of the {holders.Count} holders of its retired key (generation {key.Generation}) still count; {threshold} sign. Coins under it no longer back the vault's vBTC." : null));
             }
         }
 
