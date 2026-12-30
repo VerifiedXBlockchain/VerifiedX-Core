@@ -174,7 +174,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task Settlement_TheBlockTimeMarginIsKept_AndACalledBackRowNeverPays()
+        public async Task Settlement_TheMarginCannotRecallWhatWasDueInTheParent()
         {
             Globals.ReserveSettlementHeight = Rule;
             await Delayed(ReserveSettlement.Units + 2);
@@ -187,15 +187,15 @@ namespace VerifiedXCore.Tests
             Assert.True(ClockRules.CallBackPassed(first.ConfirmTimestamp, first.ConfirmTimestamp + LedgerIntegrityRules.BlockTimeMarginSeconds, 0));
             await Mine(Tx(TransactionType.RESERVE, Reserve, "Reserve_Base", 0, new { Function = "CallBack()", first.Hash }));
             Assert.Empty(WaitingAtTip());
-            Assert.Equal(ReserveTransactionStatus.CalledBack, ReserveTransactions.GetTransactions(first.Hash)!.ReserveTransactionStatus);
+            Assert.Equal(ReserveTransactionStatus.Confirmed, ReserveTransactions.GetTransactions(first.Hash)!.ReserveTransactionStatus);
             Assert.Equal(ReserveTransactionStatus.Confirmed, ReserveTransactions.GetTransactions(pending[1].Hash)!.ReserveTransactionStatus);
-            Assert.Equal((ReserveSettlement.Units + 1) * 0.1M, Row(Payee)!.Balance);
+            Assert.Equal((ReserveSettlement.Units + 2) * 0.1M, Row(Payee)!.Balance);
             Assert.Equal(0, Row(Payee)!.LockedBalance);
             Assert.Equal(0, Row(Reserve)!.LockedBalance);
         }
 
         [Fact]
-        public async Task Settlement_ARecoveryTakesTheUnmovedVaultBalanceAndLeavesAnExpiredPaymentToItsPayee()
+        public async Task Settlement_ARecoveryLeavesBothKindsOfPaymentToTheirPayee()
         {
             Globals.ReserveSettlementHeight = Rule;
             Holding(Reserve, Recovery, 0, 0, 0, 1);
@@ -218,8 +218,8 @@ namespace VerifiedXCore.Tests
             await MineToTheEnd();
             Assert.Empty(WaitingAtTip());
             Assert.Equal(0, ReserveTransactions.GetPendingVBTCTransferTotal(Reserve, uid));
-            Assert.Equal(0.5M, Balance(Recovery));
-            Assert.Equal(0M, Balance(Payee));
+            Assert.Equal(0.4M, Balance(Recovery));
+            Assert.Equal(0.1M, Balance(Payee));
             Assert.Equal(payments.Count * 0.1M, Row(Payee)!.Balance);
         }
 

@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class ReserveRecoveryInTurnTests
+    {
+        [Fact]
+        public async Task Settlement_TheLocksRemainUntilEachPaymentGoesOut()
+        {
+            Globals.ReserveSettlementHeight = Rule;
+            await Delayed(ReserveSettlement.Units * 4 + 3);
+            await Mine();
+            await Mine(Recover(Reserve, Recovery));
+            await Mine();
+            Assert.Empty(AllOpen());
+            Assert.NotEmpty(WaitingAtTip());
+            Assert.Equal(WaitingAtTip().Sum(x => x.Amount), Row(Reserve)!.LockedBalance);
+            Assert.Equal(Row(Reserve)!.LockedBalance, Row(Payee)!.LockedBalance);
+            await Mine();
+            await Mine();
+            Assert.Empty(WaitingAtTip());
+            Assert.Equal((ReserveSettlement.Units * 4 + 3) * 0.1M, Row(Payee)!.Balance);
+            Assert.Equal(0, Row(Reserve)!.LockedBalance);
+        }
+
+        [Fact]
+        public async Task Settlement_RecoveryWaitsForADueContractAndVaultBeforeMovingTheRest()
+        {
+            Globals.ReserveSettlementHeight = Rule;
+            _seed = () => Holding(Reserve, Recovery, 0, 1, 0, 1);
+            _seed();
+            await MineTo(Sends - 1);
+            var due = TimeOf(Recovers) - 2;
+            var payments = Enumerable.Range(0, 3 * ReserveSettlement.Units)
+                .Select(_ => Tx(TransactionType.TX, Reserve, Else, 0.01M, unlock: due - 1)).ToList();
+            var uid = Uid((int)Vaults);
+            var contract = Uid((int)Contracts);
+            var send = Tx(TransactionType.VBTC_V2_TRANSFER, Reserve, Payee, 0M,
+                new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = Reserve, ToAddress = Payee, Amount = 0.1M }, due);
+            var nft = Tx(TransactionType.NFT_TX, Reserve, Payee, 0M,
+                new[] { new { Function = "Transfer()", ContractUID = contract, ToAddress = Payee } }, due);
+            await Mine(payments.Append(send).Append(nft).ToArray());
+            await MineTo(Recovers);
+            await Mine(Recover(Reserve, Recovery));
+            var mid = Globals.LastBlock;
+            StateTreiStatusService.SetSynced(mid.Height);
+            await StateSnapshotService.UpdateCycleAsync(mid.Height, mid.Hash);
+            await Mine();
+            Assert.NotEmpty(AllOpen());
+            await MineToTheEnd();
+            var tip = Globals.LastBlock;
+            decimal Balance(string who) => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(uid), who);
+            void Paid()
+            {
+                Assert.Equal(ReserveTransactionStatus.Confirmed, ReserveTransactions.GetTransactions(send.Hash)!.ReserveTransactionStatus);
+                Assert.Equal(ReserveTransactionStatus.Confirmed, ReserveTransactions.GetTransactions(nft.Hash)!.ReserveTransactionStatus);
+                Assert.Equal(Payee, SmartContractStateTrei.GetSmartContractState(contract).OwnerAddress);
+                Assert.Equal(0.1M, Balance(Payee));
+                Assert.Equal(0.4M, Balance(Recovery));
+            }
+            Paid();
+            Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(tip.Height), await Log());
+            Paid();
+            BlockRollbackUtility.StateWipedForTests = () => { Assert.Null(WorldTrei.GetWorldTreiRecord()); _seed(); };
+            Assert.True(await BlockRollbackUtility.ResetTreis());
+            Paid();
+        }
+
+        [Fact]
+        public void Settlement_OnlyDueReservesTakeTurns()
+        {
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            rows.InsertBulk(Enumerable.Range(0, 2 * ReserveSettlement.Units).Select(i => Unpaid(i, Reserve)));
+            rows.InsertBulk(Enumerable.Range(0, 5000).Select(i => Unpaid(10_000 + i, $"xRBXidle{i:D8}", 3)));
+            var due = Unpaid(20_000, "xRBXzzzz", 2);
+            rows.Insert(due);
+            var selected = ReserveSettlement.ForBlock(rows, 3, new WorldTrei());
+            Assert.Contains(selected, r => r.Hash == due.Hash);
+            Assert.All(selected, r => Assert.True(r.ConfirmTimestamp < 3));
+        }
+    }
+}
