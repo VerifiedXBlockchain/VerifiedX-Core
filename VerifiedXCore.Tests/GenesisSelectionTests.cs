@@ -1,0 +1,219 @@
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    [Collection("DbContextSequential")]
+    public class GenesisSelectionTests : IDisposable
+    {
+        private readonly string _root = Path.Combine(Path.GetTempPath(), $"genesis_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
+        private readonly string? _path = Globals.CustomPath;
+        private readonly string _expected = Globals.ExpectedGenesisHash;
+        private readonly string _chain = BlockchainData.ChainRef;
+        private readonly Block _tip = Globals.LastBlock;
+        private readonly long _applied = StateData.StateAppliedThrough;
+        private readonly bool _synced = Globals.IsChainSynced;
+        private bool _open;
+
+        public GenesisSelectionTests()
+        {
+            Directory.CreateDirectory(_root);
+            Globals.CustomPath = _root;
+            Globals.ExpectedGenesisHash = "";
+            Globals.LastBlock = new Block { Height = -1 };
+            StartupService.SetBlockchainChainRef();
+            Open();
+        }
+
+        private void Open()
+        {
+            DbContext.Initialize();
+            _open = true;
+        }
+
+        private void Close()
+        {
+            if (_open) DbContext.CloseDB();
+            _open = false;
+        }
+
+        public void Dispose()
+        {
+            Close();
+            BlockchainData.ChainRef = _chain;
+            Globals.ExpectedGenesisHash = _expected;
+            Globals.CustomPath = _path;
+            Globals.LastBlock = _tip;
+            Globals.IsChainSynced = _synced;
+            StateData.NoteStateAppliedThrough(_applied);
+            Directory.Delete(_root, recursive: true);
+        }
+
+        private static Block Genesis()
+        {
+            var payment = new Transaction
+            {
+                Amount = 10.0M, FromAddress = "rbx_genesis_transaction", ToAddress = "first account",
+                Signature = "COINBASE_TX", Timestamp = 1643932800, TransactionType = TransactionType.TX
+            };
+            payment.Build();
+            return BlockData.CreateGenesisBlock(new[] { payment });
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OnlyTheSelectedFirstBlockReachesTheStoreAndState(bool download)
+        {
+            var right = Genesis();
+            var wrong = Genesis();
+            wrong.Timestamp++;
+            wrong.Hash = wrong.GetBlockHash();
+            Globals.ExpectedGenesisHash = right.Hash;
+            Assert.False(await BlockValidatorService.ValidateBlockForTask(wrong, false, blockDownloads: download));
+            Assert.False(await BlockValidatorService.ValidateBlock(wrong, false, blockDownloads: download));
+            Assert.Null(BlockchainData.GetBlockByHeight(0));
+            Assert.Empty(StateData.GetAccountStateTrei().FindAll());
+            Assert.Equal(-1, Globals.LastBlock.Height);
+            Assert.True(await BlockValidatorService.ValidateBlock(right, false, blockDownloads: download));
+            Assert.Equal(right.Hash, BlockchainData.GetBlockHashByHeight(0));
+            Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+        }
+
+        [Fact]
+        public void SelectionFiltersBeforeTakingTheLowestHash_AndGossipChecksTheSameBlock()
+        {
+            var a = Genesis();
+            var b = Genesis();
+            b.Timestamp++;
+            b.Hash = b.GetBlockHash();
+            var (right, wrong) = string.CompareOrdinal(a.Hash, b.Hash) > 0 ? (a, b) : (b, a);
+            Assert.Same(wrong, BlockDownloadService.SelectCanonicalBlock(new() { (wrong, "a") }));
+            Globals.ExpectedGenesisHash = right.Hash;
+            Assert.Null(BlockDownloadService.SelectCanonicalBlock(new() { (wrong, "a") }));
+            Assert.Same(right, BlockDownloadService.SelectCanonicalBlock(new() { (wrong, "a"), (right, "b") }));
+            Assert.False(BlockStaging.PassesGossipPreChecks(wrong, out var reason));
+            Assert.Contains("genesis", reason);
+        }
+
+        [Theory]
+        [InlineData("header")]
+        [InlineData("transaction")]
+        [InlineData("root")]
+        public async Task TheCarriedHashAloneDoesNotIdentifyTheBlock(string change)
+        {
+            var block = Genesis();
+            Globals.ExpectedGenesisHash = block.Hash;
+            if (change == "header") block.Timestamp++;
+            if (change == "transaction") block.Transactions[0].Amount++;
+            if (change == "root") block.MerkleRoot = new string('a', 64);
+            Assert.Null(BlockDownloadService.SelectCanonicalBlock(new() { (block, "a") }));
+            Assert.False(BlockStaging.Stage(block, "source"));
+            Assert.False(BlockStaging.TryStageGossip(block, "source"));
+            Assert.False(await BlockValidatorService.ValidateBlock(block, false));
+            await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => BlockchainData.AddBlock(block));
+            await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => StateData.CreateGenesisWorldTrei(block));
+            Assert.False(await StateData.UpdateTreis(block));
+            Assert.Empty(StateData.GetAccountStateTrei().FindAll());
+        }
+
+        [Fact]
+        public async Task LocalCreationRefusesBeforeChangingEvenThePool()
+        {
+            var payment = Genesis().Transactions[0];
+            TransactionData.GetPool().Insert(payment);
+            Globals.ExpectedGenesisHash = new string('0', 64);
+            await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => BlockchainData.InitializeChain());
+            Assert.Equal(payment.Hash, Assert.Single(TransactionData.GetPool().FindAll()).Hash);
+            Assert.Null(BlockchainData.GetBlockByHeight(0));
+            Assert.Empty(StateData.GetAccountStateTrei().FindAll());
+        }
+
+        [Theory]
+        [InlineData("missing")]
+        [InlineData("different")]
+        [InlineData("header")]
+        [InlineData("reference")]
+        public void AStoreFromAnotherChainOrMissingBlockZero_StopsAndCanStillBeOpened(string reason)
+        {
+            var stored = Genesis();
+            if (reason == "missing") stored.Height = 1;
+            if (reason == "header") stored.Timestamp++;
+            if (reason == "reference")
+            {
+                stored.ChainRefId = "other chain";
+                stored.Hash = stored.GetBlockHash();
+            }
+            BlockchainData.GetBlocks().Insert(stored);
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "held", Balance = 42M });
+            Close();
+            Globals.ExpectedGenesisHash = reason == "different" ? new string('d', 64) : stored.Hash;
+            var error = Assert.ThrowsAny<InvalidOperationException>(Open);
+            Assert.Contains("block 0", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(Globals.ExpectedGenesisHash, error.Message);
+            Globals.ExpectedGenesisHash = reason == "different" ? stored.Hash : "";
+            Open();
+            Assert.Equal(stored.Hash, BlockchainData.GetBlockHashByHeight(stored.Height));
+            Assert.Equal(42M, StateData.GetSpecificAccountStateTrei("held")?.Balance);
+        }
+
+        [Fact]
+        public void AnEmptyStoreMayStartAndWaitForTheSelectedBlock()
+        {
+            Close();
+            Globals.ExpectedGenesisHash = new string('c', 64);
+            Open();
+            Assert.Null(BlockchainData.GetBlockByHeight(0));
+        }
+
+        [Fact]
+        public async Task ASlotCanRestoreOnlyOnTheSelectedChain_WithItsAnchor()
+        {
+            var block = Genesis();
+            Globals.ExpectedGenesisHash = block.Hash;
+            BlockchainData.GetBlocks().Insert(block);
+            Globals.LastBlock = new Block { Height = 40, Hash = new string('b', 64), Transactions = Array.Empty<Transaction>() };
+            BlockchainData.GetBlocks().Insert(Globals.LastBlock);
+            Globals.IsChainSynced = true;
+            StateTreiStatusService.SetSynced(40);
+            var accounts = StateData.GetAccountStateTrei();
+            accounts.Insert(new AccountStateTrei { Key = "in slot", Balance = 12M });
+            await StateSnapshotService.UpdateCycleAsync(40, Globals.LastBlock.Hash);
+            var slot = StateSnapshotService.PickVerifiedSlotForRestore(40);
+            Assert.NotNull(slot);
+            accounts.DeleteMany(a => a.Key == "in slot");
+            Globals.ExpectedGenesisHash = new string('c', 64);
+            Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(40));
+            Assert.False(StateSnapshotService.RestoreSlotToLive(slot!.SlotId));
+            Assert.Null(StateData.GetSpecificAccountStateTrei("in slot"));
+
+            Globals.ExpectedGenesisHash = block.Hash;
+            Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+            Assert.Equal(12M, StateData.GetSpecificAccountStateTrei("in slot")?.Balance);
+            slot.BlockHash = null;
+            SnapshotManifest.GetManifest()!.Upsert(slot);
+            Assert.False(StateSnapshotService.VerifySlotAnchor(slot));
+            Assert.False(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+            Globals.ExpectedGenesisHash = "";
+            Assert.True(StateSnapshotService.VerifySlotAnchor(slot));
+        }
+
+        [Fact]
+        public async Task TheWrongChainCannotReplaceLiveStateFromASlotOrThroughReplay()
+        {
+            BlockchainData.GetBlocks().Insert(Genesis());
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "held", Balance = 42M });
+            Globals.ExpectedGenesisHash = new string('c', 64);
+            Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(0));
+            Assert.False(StateSnapshotService.RestoreSlotToLive(0));
+            Assert.False(await BlockRollbackUtility.ResetTreis());
+            Assert.Equal(42M, StateData.GetSpecificAccountStateTrei("held")?.Balance);
+        }
+    }
+}

@@ -226,6 +226,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+            Globals.ExpectedGenesisHash = Globals.IsTestNet ? Globals.TestnetGenesisHash : Globals.MainnetGenesisHash;
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
@@ -895,6 +896,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpectedGenesisHash = Globals.CustomTestNetGenesisHash;
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
             Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;

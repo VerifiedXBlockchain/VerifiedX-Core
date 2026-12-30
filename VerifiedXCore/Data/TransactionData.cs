@@ -25,36 +25,39 @@ namespace VerifiedXCore.Data
             {
                 var trxPool = TransactionData.GetPool();
                 await trxPool.DeleteAllSafeAsync();
-                var timeStamp = TimeUtil.GetTime();
-
-                var balanceSheet = GenesisBalanceUtility.GenesisBalances();
-                foreach(var item in balanceSheet)
-                {
-                    var addr = item.Key;
-                    var balance = item.Value;
-                    var gTrx = new Transaction
-                    {
-                        Amount = balance,
-                        Height = 0,
-                        FromAddress = "rbx_genesis_transaction",
-                        ToAddress = addr,
-                        Fee = 0,
-                        Hash = "", //this will be built down below. showing just to make this clear.
-                        Timestamp = timeStamp,
-                        Signature = "COINBASE_TX",
-                        TransactionType = TransactionType.TX,
-                        Nonce = 0
-                    };
-
-                    gTrx.Build();
-
-                    AddToPool(gTrx);
-
-                }
-
+                foreach (var payment in GenesisPayments())
+                    await AddToPool(payment);
             }
-
         }
+
+        internal static IEnumerable<Transaction> GenesisPayments()
+        {
+            var timeStamp = TimeUtil.GetTime();
+
+            var balanceSheet = GenesisBalanceUtility.GenesisBalances();
+            foreach (var item in balanceSheet)
+            {
+                var addr = item.Key;
+                var balance = item.Value;
+                var gTrx = new Transaction
+                {
+                    Amount = balance,
+                    Height = 0,
+                    FromAddress = "rbx_genesis_transaction",
+                    ToAddress = addr,
+                    Fee = 0,
+                    Hash = "", //this will be built down below. showing just to make this clear.
+                    Timestamp = timeStamp,
+                    Signature = "COINBASE_TX",
+                    TransactionType = TransactionType.TX,
+                    Nonce = 0
+                };
+
+                gTrx.Build();
+                yield return gTrx;
+            }
+        }
+
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);

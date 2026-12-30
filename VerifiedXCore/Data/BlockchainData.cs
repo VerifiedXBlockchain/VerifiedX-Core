@@ -34,22 +34,25 @@ namespace VerifiedXCore.Data
             
             if (blocks.FindOne(x => true) == null)
             {
-                var genesisTime = DateTime.UtcNow;
+                var trxPool = TransactionData.GetPool();
+                Block? block = null;
+                if (GenesisRules.Selected)
+                {
+                    // Decide before even clearing the pool. Keep this very block, including its timestamp.
+                    var payments = TransactionData.GenesisTransactionsCreated ? trxPool.FindAll() : TransactionData.GenesisPayments();
+                    block = BlockData.CreateGenesisBlock(payments.ToList());
+                    GenesisRules.RequireMatch(block);
+                }
 
                 DbContext.BeginTrans();
-                TransactionData.CreateGenesisTransction();
+                if (block == null)
+                {
+                    await TransactionData.CreateGenesisTransction();
+                    block = BlockData.CreateGenesisBlock(trxPool.FindAll().ToList());
+                }
 
-                //Get all transaction in pool. This can be used to create multiple accounts to receive funds at start of chain
-                var trxPool = TransactionData.GetPool();
-                var transactions = trxPool.FindAll().ToList();
-
-                var block = BlockData.CreateGenesisBlock(transactions);
-
-                // add the genesis block to our new blockchain
-                AddBlock(block);
-
-                //Updates state trei
-                StateData.CreateGenesisWorldTrei(block);
+                await AddBlock(block);
+                await StateData.CreateGenesisWorldTrei(block);
 
                 // clear mempool
                 await trxPool.DeleteAllSafeAsync();
@@ -882,6 +885,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task AddBlock(Block block, bool notifyCLI = false)
         {
+            GenesisRules.RequireMatch(block);
             while(Globals.TreisUpdating)
             {
                 await Task.Delay(200);

@@ -23,6 +23,7 @@ namespace VerifiedXCore.Data
         
         public static async Task CreateGenesisWorldTrei(Block block)
         {
+            Services.GenesisRules.RequireMatch(block);
             var trxList = block.Transactions.ToList();
             var accStTrei = new List<AccountStateTrei>();
 
@@ -496,6 +497,7 @@ namespace VerifiedXCore.Data
 
         public static async Task<bool> UpdateTreis(Block block)
         {
+            if (Services.GenesisRules.Refusal(block) != null) return false;
             using var spelling = Services.SignatureSpelling.Judging(block.Height); // a signature read while applying is judged at the block's height
             // A block is applied with no read budget of an API request this work may have been started from: every node reads
             // its contract bodies alike (a transaction's own judgment opens its own).

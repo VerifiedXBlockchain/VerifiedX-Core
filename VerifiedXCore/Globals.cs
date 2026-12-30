@@ -2237,6 +2237,13 @@ namespace VerifiedXCore
         /// <summary>The lowest Base block a burn may be in to be attested (and paid) from <see cref="BaseBurnFloorHeight"/>.</summary>
         public static long BaseBurnFloorBlock = 0;
         public const long BaseBurnFloorTestnetBlock = 0;
+
+        // Set each hash only when that network has chosen its block zero. An empty value leaves genesis selection open.
+        public const string MainnetGenesisHash = "";
+        public const string TestnetGenesisHash = "";
+        public const string CustomTestNetGenesisHash = "";
+        public static string ExpectedGenesisHash = MainnetGenesisHash;
+
         /// <summary>
         /// From this height, on a chain that ships its membership anchor record in the release
         /// (<see cref="MembershipAnchorRecordJson"/>), a block at or past <see cref="MembershipChainHeight"/> follows the anchor
