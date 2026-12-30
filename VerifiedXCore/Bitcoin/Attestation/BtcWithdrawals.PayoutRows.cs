@@ -13,13 +13,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         ///
         /// <para>What is kept is what a read now would give. <see cref="BtcAttestStore.PayoutWrites"/> moves before and after every write of
         /// a withdrawal row or a kept payment, after every write of a vault's key, and with every rollback, wipe and restore. The
-        /// operation's own writes are taken over as they are saved, in between (<see cref="NoteSaved(ValueTuple{long, long}, LiteDatabase, IReadOnlyCollection{VaultWithdrawalRow})"/>);
+        /// operation's own writes, and every one a block's apply makes, are taken over as they are saved, in between
+        /// (<see cref="NoteSaved(ValueTuple{long, long}, LiteDatabase, IReadOnlyCollection{VaultWithdrawalRow})"/>);
         /// after any other everything is read again. Nothing kept is ever charged for less: the block's budget counts what the
         /// rows hold, not what was read (<see cref="AwaitedRead"/>).</para>
         ///
         /// <para>A step of a block's apply keeps them with the block's budget (<see cref="ApplyingPins"/>), where no reader on another thread
-        /// reaches, not one the step started either. Elsewhere such a reader may share the operation's: whoever comes while another
-        /// thread is at them reads for itself (<see cref="Enter"/>).</para>
+        /// reaches, not one the step started either, until the block's apply ends. Elsewhere such a reader may share the operation's: whoever
+        /// comes while another thread is at them reads for itself (<see cref="Enter"/>). Admissions share one another's
+        /// (<see cref="VaultFigureReads.PayoutRows"/>): a booking that is only sent to a node costs it no reading of its own.</para>
         ///
         /// <para>What the held rows wait for changes with nearly every booking. What that is worked out from does not, and is kept with them (<see cref="HeldMatch"/>).</para>
         ///
@@ -27,16 +29,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal sealed class PayoutRows
         {
-            /// <summary>The most rows kept of all vaults together before what other vaults keep is let go. A vault is kept whole.</summary>
-            internal static int MostKept = 50_000;
+            /// <summary>
+            /// The most kept of all vaults together, in kilobytes at about one a row, before the vaults least recently asked for are let go. A
+            /// vault is kept whole: a block with bookings on several in turn would read one that is let go again for each.
+            /// </summary>
+            internal static int MostKept = 100_000;
 
-            private long _seen = -1, _commits, _height;
+            private long _seen = -1, _commits, _height, _asked;
             private LiteDatabase? _store;
             private int _kept;
             private readonly Dictionary<string, OfVault> _vaults = new(StringComparer.Ordinal); // by VaultKeyOf
 
             internal sealed class OfVault
             {
+                public string Key = "";
+                public long Asked;
                 public SortedDictionary<string, VaultWithdrawalRow>? Held;
                 /// <summary><see cref="Held"/> as last asked for; null once it changed.</summary>
                 public VaultWithdrawalRow[]? HeldNow;
@@ -48,12 +55,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 /// </summary>
                 public readonly Dictionary<string, AwaitedRead> Awaited = new(StringComparer.Ordinal);
                 public readonly Dictionary<string, AtAddress> Open = new(StringComparer.Ordinal); // by OpenPayoutKeyOf
+                /// <summary>Whether <see cref="Open"/> has every open row of the vault: nothing is open at any other address.</summary>
+                public bool OpenWhole;
+                /// <summary>The addresses looked up on their own, and how many before all open rows are read, if there are no more than those cost.</summary>
+                public int LookUps, WholeAfter = LookUpsBeforeWhole;
                 public readonly Dictionary<string, (AtAddress At, OpenRow Row)> ByRef = new(StringComparer.Ordinal);
                 /// <summary>The held ones of <see cref="Open"/> by the payment they are held for: it is read once for all of them.</summary>
                 public readonly Dictionary<string, HashSet<OpenRow>> ByPayment = new(StringComparer.Ordinal);
-                /// <summary>What <see cref="Awaited"/> is worked out from (<see cref="HeldMatch"/>), for the <see cref="Held"/> there are; and the units its payments are counted as.</summary>
+                /// <summary>What <see cref="Awaited"/> is worked out from (<see cref="HeldMatch"/>), for the <see cref="Held"/> there are.</summary>
                 public HeldMatch? Match;
-                public int MatchUnits;
                 public int Kept;
             }
 
@@ -147,16 +157,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (kept.Match is { } match && ReferenceEquals(match.Set, set) && match.OwnScripts.SetEquals(ownScripts)) return match;
                 DropMatch(kept);
-                (kept.Match, kept.MatchUnits) = (new HeldMatch(held, set, ownScripts, _height), SizeOf(set));
-                Count(kept, kept.MatchUnits);
+                kept.Match = new HeldMatch(held, set, ownScripts, _height);
+                Count(kept, kept.Match.Units);
                 return kept.Match;
             }
 
             private void DropMatch(OfVault kept)
             {
-                if (kept.Match == null) return;
-                Count(kept, -kept.MatchUnits);
-                (kept.Match, kept.MatchUnits) = (null, 0);
+                if (kept.Match is not { } match) return;
+                kept.Match = null;
+                Count(kept, -match.Units);
             }
 
             private OfVault? Of(string vault, long vfxHeight, LiteDatabase? db)
@@ -171,7 +181,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 if (string.IsNullOrEmpty(vault)) return null; // no vault: nothing to keep it under
                 var key = VaultKeyOf(store, vault);
-                if (!_vaults.TryGetValue(key, out var kept)) _vaults[key] = kept = new OfVault();
+                if (!_vaults.TryGetValue(key, out var kept)) _vaults[key] = kept = new OfVault { Key = key };
+                kept.Asked = ++_asked;
                 return kept;
             }
 
@@ -181,14 +192,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (_seen, _kept) = (-1, 0);
             }
 
-            private void Count(OfVault vault, int rows)
+            private void Count(OfVault vault, int units)
             {
-                vault.Kept += rows;
-                _kept += rows;
-                if (rows <= 0 || _kept <= MostKept || _kept == vault.Kept) return;
-                foreach (var (key, _) in _vaults.Where(v => !ReferenceEquals(v.Value, vault)).ToList()) _vaults.Remove(key);
-                _kept = vault.Kept;
+                if (!_vaults.TryGetValue(vault.Key, out var now) || !ReferenceEquals(now, vault)) return; // let go meanwhile
+                vault.Kept += units;
+                _kept += units;
+                while (units > 0 && _kept > MostKept && _vaults.Count > 1)
+                {
+                    var least = _vaults.Values.Where(v => !ReferenceEquals(v, vault)).MinBy(v => v.Asked)!;
+                    _vaults.Remove(least.Key);
+                    _kept -= least.Kept;
+                }
             }
+
+            /// <summary>The block's apply ended (StateData.UpdateTreis): what it kept, and what admissions keep between them, is let go.</summary>
+            internal static void BlockEnded()
+            {
+                if (_blockPins?.Payouts is { } kept && kept.Enter())
+                    try { kept.Forget(); }
+                    finally { kept.Leave(); }
+                VaultFigureReads.ForgetAdmissionRows();
+            }
+
+            /// <summary>Tests only: how much is kept.</summary>
+            internal int KeptForTests => _kept;
+            internal static PayoutRows? OfBlockForTests => _blockPins?.Payouts;
 
             // ── What held withdrawals wait for ────────────────────────────────────────────────────────────
 
@@ -268,18 +296,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private static readonly HashSet<string> NoScripts = new();
 
+            // An address costs about as much to look up as this many rows to read. A payment may pay thousands nothing is open at, and each
+            // booking others: after some look-ups all of the vault's open rows are read, unless they are more than those cost, and then
+            // again after twice as many. So neither ever costs much more than the other would have.
+            private const int RowsPerLookUp = 32;
+            internal static int LookUpsBeforeWhole = 16;
+            private static readonly AtAddress NothingOpen = new() { ReadTo = long.MaxValue };
+
             private AtAddress At(OfVault kept, string vault, string key, long most, LiteDatabase? db)
             {
-                if (!kept.Open.TryGetValue(key, out var at))
-                {
-                    kept.Open[key] = at = new AtAddress();
-                    Count(kept, 1); // an address nothing is open at is kept too
-                }
-                if (at.ReadTo >= most) return at;
-                var includeHeld = _height >= Globals.SignedPaymentSettlesHeight;
-                foreach (var row in BtcAttestStore.OpenPayoutsAt(vault, key, at.ReadTo, most, includeHeld, db)) Put(kept, at, WithoutTransactions(row));
+                if (kept.Open.TryGetValue(key, out var at) && at.ReadTo >= most) return at;
+                if (!kept.OpenWhole && ++kept.LookUps > kept.WholeAfter) ReadWhole(kept, vault, db);
+                if (kept.OpenWhole) return kept.Open.GetValueOrDefault(key) ?? NothingOpen;
+                at = OpenAt(kept, key); // one nothing is open at is kept too
+                foreach (var row in BtcAttestStore.OpenPayoutsAt(vault, key, at.ReadTo, most, _height >= Globals.SignedPaymentSettlesHeight, db)) Put(kept, at, WithoutTransactions(row));
                 at.ReadTo = most;
                 return at;
+            }
+
+            private AtAddress OpenAt(OfVault kept, string key)
+            {
+                if (kept.Open.TryGetValue(key, out var at)) return at;
+                kept.Open[key] = at = new AtAddress { ReadTo = kept.OpenWhole ? long.MaxValue : -1 };
+                Count(kept, 1);
+                return at;
+            }
+
+            private void ReadWhole(OfVault kept, string vault, LiteDatabase? db)
+            {
+                kept.WholeAfter = 2 * kept.LookUps;
+                var includeHeld = _height >= Globals.SignedPaymentSettlesHeight;
+                // Those held for a booking are kept already, as a rule.
+                if (BtcAttestStore.OpenPayoutsOf(vault, includeHeld && kept.Held == null, RowsPerLookUp * kept.LookUps, WithoutTransactions, db) is not { } rows) return;
+                if (includeHeld && kept.Held != null) rows.AddRange(kept.Held.Values.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex)));
+                kept.OpenWhole = true;
+                foreach (var row in rows)
+                    if (!kept.ByRef.ContainsKey(row.Ref)) Put(kept, OpenAt(kept, BtcAttestStore.OpenPayoutKeyOf(row.DestinationScriptHex)), row);
+                foreach (var (key, at) in kept.Open.ToList())
+                {
+                    at.ReadTo = long.MaxValue;
+                    if (at.OldestFirst.Count > 0) continue;
+                    kept.Open.Remove(key);
+                    Count(kept, -1);
+                }
             }
 
             private void Put(OfVault kept, AtAddress at, VaultWithdrawalRow row)
@@ -327,10 +386,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>This flow saved a key of the vault.</summary>
             public static void NoteKeySaved(long written, LiteDatabase store, string vault) => Note(kept => kept.KeySaved((written, written), store, vault));
 
+            // The block's follow every write, also of a step that counts nothing against the block's budget (a request's own row, a new key):
+            // the chain's state has one writer at a time (StateWriteContext), so while a block is applied it is its apply that writes.
             // Not followed, by the writer's own or by one another thread is at, all of it is read again when next asked for.
             private static void Note(Action<PayoutRows> note)
             {
-                foreach (var kept in new[] { _pinBudget?.Payouts, VaultFigureReads.PayoutRows })
+                var (block, step, operation) = (_blockPins?.Payouts, _pinBudget?.Payouts, VaultFigureReads.PayoutRows);
+                foreach (var kept in new[] { block, ReferenceEquals(step, block) ? null : step, operation })
                     if (kept != null && kept.Enter())
                         try { note(kept); }
                         finally { kept.Leave(); }
@@ -362,9 +424,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (held) kept.Awaited.Clear();
                     }
                     TakeOut(kept, row.Ref);
-                    if (!string.IsNullOrEmpty(row.DestinationScriptHex) && BtcAttestStore.IsOpenPayout(row.State, _height >= Globals.SignedPaymentSettlesHeight)
-                        && kept.Open.TryGetValue(BtcAttestStore.OpenPayoutKeyOf(row.DestinationScriptHex), out var at) && row.MinPayoutShareSats <= at.ReadTo)
-                        Put(kept, at, WithoutTransactions(row));
+                    if (string.IsNullOrEmpty(row.DestinationScriptHex) || !BtcAttestStore.IsOpenPayout(row.State, _height >= Globals.SignedPaymentSettlesHeight)) continue;
+                    var key = BtcAttestStore.OpenPayoutKeyOf(row.DestinationScriptHex);
+                    if (kept.OpenWhole || kept.Open.TryGetValue(key, out var at) && row.MinPayoutShareSats <= at.ReadTo) Put(kept, OpenAt(kept, key), WithoutTransactions(row));
                 }
             }
 

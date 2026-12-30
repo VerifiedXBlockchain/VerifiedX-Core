@@ -42,7 +42,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool PaidWhateverItsFee(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, ref long? leftTheVault,
             HashSet<string>? own = null)
         {
-            if (!CouldPay(row, payment.Outputs)) return false;
+            if (payment.Outputs == null || !PaymentOutputs.Of(payment.Outputs, payment.InputSats).CouldPay(row)) return false; // not output by output for each row
             leftTheVault ??= CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db);
             figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = Math.Max(row.ShortfallShareSats, ShareLeftUnpaid(row, figure.Value, leftTheVault.Value)); // ShareOfVouched

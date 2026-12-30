@@ -52,8 +52,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return new Closer(outer);
         }
 
-        /// <summary>The withdrawal rows this flow's scope keeps for judging payments (<see cref="BtcWithdrawals.PayoutRows"/>); null outside one.</summary>
-        internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value?.PayoutRows;
+        private static volatile BtcWithdrawals.PayoutRows _admissionRows = new();
+
+        /// <summary>
+        /// The withdrawal rows this flow's scope keeps for judging payments (<see cref="BtcWithdrawals.PayoutRows"/>); null outside one. An
+        /// admission's are those of the admissions before it, as long as nothing was written: they are never a block's.
+        /// </summary>
+        internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value is not { } scope ? null : scope.Admission ? _admissionRows : scope.PayoutRows;
+
+        /// <summary>What admissions keep between them is let go; one that is at them now ends with what it has.</summary>
+        internal static void ForgetAdmissionRows() => _admissionRows = new();
 
         /// <summary>Whether this flow's scope is one transaction's admission alone, which other threads may write beside.</summary>
         internal static bool InAdmission => _scope.Value?.Admission == true;

@@ -65,26 +65,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 for (var i = 0; i < open.Length; i++)
                 {
                     if (!open[i]) continue;
-                    var (from, to, left) = match.PaymentAt(i);
                     string? chosen = null;
                     HeldMatch.AtAddress? source = null;
-                    for (var at = from; at < to; at++)
+                    foreach (var (rows, outputs) in match.PaysAt(i))
                     {
-                        var pays = match.PaysAt(at);
-                        if (pays.Rows.Remaining == 0) continue;
-                        var room = RowsLeft(pays.Rows.Remaining, allowance, work);
-                        var (reference, tried) = PaymentIndexOffForTests ? pays.Rows.FirstByTryingEach(match, i, chosen, room, ref AssignmentSteps)
-                            : pays.Rows.First(match.Outputs(pays.From, pays.To), chosen, room, ref AssignmentSteps);
+                        if (rows.Remaining == 0) continue;
+                        var room = RowsLeft(rows.Remaining, allowance, work);
+                        var (reference, tried) = PaymentIndexOffForTests ? rows.FirstByTryingEach(match, i, chosen, room, ref AssignmentSteps)
+                            : rows.First(outputs, chosen, room, ref AssignmentSteps);
                         Work += Math.Min(tried, room + 1L);
                         if (tried > room) return false;
-                        if (reference != null) (chosen, source) = (reference, pays.Rows);
+                        if (reference != null) (chosen, source) = (reference, rows);
                     }
                     if (chosen == null) continue;
                     source!.Take(chosen);
                     var txid = match.Set.Payments[match.Order[i]].Txid;
                     assigned?.Invoke(match.Order[i], chosen);
                     BookingChosenForTests?.Invoke(chosen, txid);
-                    Payments.Add(txid, left);
+                    Payments.Add(txid, match.LeftWith(i));
                 }
                 return true;
             }

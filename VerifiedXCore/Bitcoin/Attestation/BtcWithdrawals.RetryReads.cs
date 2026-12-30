@@ -1398,6 +1398,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool CouldPay(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs) =>
             outputs != null && !string.IsNullOrEmpty(row.DestinationScriptHex)
-            && outputs.Any(o => string.Equals(o.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) && o.Sats >= BtcCanonicalWithdrawal.DustSats);
+            && outputs.Any(o => ++OutputsLookedAtForTests > 0 && string.Equals(o.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) && o.Sats >= BtcCanonicalWithdrawal.DustSats);
     }
 }

@@ -20,14 +20,14 @@ namespace VerifiedXCore.Tests
         {
             private readonly (long, long, long, long, long) _prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight);
-            private readonly int _mostKept = BtcWithdrawals.PayoutRows.MostKept;
+            private readonly (int, int) _rows = (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole);
             public BookingHeights() => (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1, 1, 1, 1);
             public void Dispose()
             {
                 (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                     Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = _prior;
-                BtcWithdrawals.PayoutRows.MostKept = _mostKept;
+                (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = _rows;
                 VaultFigureReads.OffForTests = false;
             }
         }
@@ -174,21 +174,23 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Rows, payments and keys are written in any order while one operation goes on, by it, by another flow or taken back, and after every
         /// write whom each payment is owed to, with what share, and what the held rows wait for, with what it is charged, are as a node that
-        /// keeps nothing works them out: in a check, and in a step of a block's apply. With room for a few rows only as well.
+        /// keeps nothing works them out: in a check, and in a step of a block's apply. With room for a few rows only as well, and with
+        /// addresses looked up one by one or all the vault's open rows read after the first of them.
         /// </summary>
         [Theory]
-        [InlineData(1, 50_000, false)]
-        [InlineData(2, 50_000, true)]
-        [InlineData(3, 50_000, true)]
-        [InlineData(5, 4, false)]
-        [InlineData(6, 4, true)]
-        public async Task PayoutRows_AreAsReadNowAfterEveryWrite(int seed, int mostKept, bool applying)
+        [InlineData(1, 50_000, false, 16)]
+        [InlineData(2, 50_000, true, 1)]
+        [InlineData(3, 50_000, true, 16)]
+        [InlineData(4, 50_000, false, 1)]
+        [InlineData(5, 4, false, 1)]
+        [InlineData(6, 4, true, 16)]
+        public async Task PayoutRows_AreAsReadNowAfterEveryWrite(int seed, int mostKept, bool applying, int lookUpsBeforeWhole)
         {
             using var heights = new BookingHeights();
             var limits = BudgetHeights();
             await Start();
             BudgetFrom(true);
-            BtcWithdrawals.PayoutRows.MostKept = mostKept;
+            (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = (mostKept, lookUpsBeforeWhole);
             var draw = new Random(seed);
             T One<T>(params T[] of) => of[draw.Next(of.Length)];
             var vault = await CreateVault(Tip + 1, keyHolders: Signers);
@@ -499,13 +501,15 @@ namespace VerifiedXCore.Tests
                             BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, script, 15_000, 1.ToString("x64")));
                             BtcAttestStore.SavePayment(BookingPayment(uid, 5_000 + n, 100, Tip, (script, 14_000 + n % 3)));
                         }
-                    var txs = books.Concat(Enumerable.Range(0, each).Select(_ => Request(uid, 20_000, 2))).Concat(waiting.Where(r => Row(r, uid).State is VaultWithdrawalState.Waiting).Select(r => CancelOf(uid, r.Hash))).ToArray();
+                    // In turn: a request saves its own row and counts nothing against the block's budget.
+                    var cancels = waiting.Where(r => Row(r, uid).State is VaultWithdrawalState.Waiting).Select(r => CancelOf(uid, r.Hash)).ToArray();
+                    var txs = Enumerable.Range(0, each).SelectMany(i => new[] { books[i], Request(uid, 20_000, 2) }.Concat(cancels.Skip(i).Take(1))).ToArray();
                     KeptPaymentsCache.ForgetAll();
                     using var counts = CountedAttestStore.Install();
-                    var unpacked = BtcWithdrawals.HeldMatch.PaymentsUnpackedForTests;
+                    var unpacked = BtcWithdrawals.HeldMatch.PaymentsPreparedForTests;
                     await JudgedThenApplied(Next(retry: false), txs);
                     // Whole reads of the held ones, and of the payments there are.
-                    return (counts.Documents(BtcAttestStore.Withdrawals) / held, (BtcWithdrawals.HeldMatch.PaymentsUnpackedForTests - unpacked) / held);
+                    return (counts.Documents(BtcAttestStore.Withdrawals) / held, (BtcWithdrawals.HeldMatch.PaymentsPreparedForTests - unpacked) / held);
                 }
                 var one = await With(1);
                 var many = await With(8);

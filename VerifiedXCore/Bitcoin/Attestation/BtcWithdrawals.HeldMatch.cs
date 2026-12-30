@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace VerifiedXCore.Bitcoin.Attestation
 {
     public static partial class BtcWithdrawals
@@ -8,16 +6,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What the match of a vault's held withdrawals to the kept payments they wait for (<see cref="AwaitedRead"/>) is made from, worked
         /// out once: the rows of each address by the amounts they accept, and the payments to those addresses in their order, each with what it
         /// pays there. A claimed payment can change every assignment after it, so the match is made again after each booking of a block, but not
-        /// what it is made from: a hundred bookings unpacked every kept payment and sorted every held row a hundred times.
+        /// what it is made from: a hundred bookings unpacked every kept payment and sorted every held row a hundred times. What payments pay is
+        /// read from their index by address (<see cref="KeptPaymentsCache.PaidTo"/>), so none is unpacked, however many outputs it has.
         ///
         /// <para>It gives what trying the rows one after the other gives, and counts the rows such a walk would have tried.</para>
         /// </summary>
         /// <remarks>For one thread at a time. A row that is no longer held is taken out (<see cref="Remove"/>); after any other change a new one is made.</remarks>
         internal sealed class HeldMatch
         {
-            private static long _paymentsUnpacked;
-            /// <summary>Tests only: how many payments were unpacked for a match.</summary>
-            internal static long PaymentsUnpackedForTests => Interlocked.Read(ref _paymentsUnpacked);
+            private static long _paymentsPrepared;
+            /// <summary>Tests only: how many payments were looked up for a match.</summary>
+            internal static long PaymentsPreparedForTests => Interlocked.Read(ref _paymentsPrepared);
 
             /// <summary>The held rows at one address, by reference.</summary>
             internal sealed class AtAddress
@@ -103,7 +102,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return (null, tried);
                 }
 
-                private static bool Accepts(VaultWithdrawalRow row, ReadOnlySpan<(long Amount, long Sats)> outputs)
+                /// <summary>Whether one of the outputs to the row's destination pays it (<see cref="PaidOutput"/> for a booking), given that the destination is not the vault's own.</summary>
+                internal static bool Accepts(VaultWithdrawalRow row, ReadOnlySpan<(long Amount, long Sats)> outputs)
                 {
                     if (row.IsSweep) return false; // paid by none
                     long lowest = PayableSats(row) - BtcCanonicalWithdrawal.DustSats, highest = OwedSats(row);
@@ -139,26 +139,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            /// <summary>One payment: of <see cref="_pays"/> and what left the vault with it. Read when it is first looked at.</summary>
-            private record struct Payer(bool Known, int From, int To, long LeftTheVault);
-
             public readonly KeptPaymentsCache.KeptSet Set;
             public readonly HashSet<string> OwnScripts;
             private readonly Dictionary<string, AtAddress> _byScript;
             /// <summary>The payments to a held row's address, claimed and dropped ones too, by Bitcoin height and transaction: where each is in the set.</summary>
             public readonly int[] Order;
-            private readonly Payer[] _payers;
-            private readonly List<(AtAddress Rows, int From, int To)> _pays = new(); // of _outputs, in the order of the payment's outputs
-            private readonly List<(long Amount, long Sats)> _outputs = new();
+            private readonly (int From, int To)[] _payers; // of _pays
+            private readonly (AtAddress Rows, (long Amount, long Sats)[] Outputs)[] _pays; // each payment's, in the order of its outputs
+            private readonly KeptPaymentsCache.PaidToOwn _own;
 
-            public HeldMatch(IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts, long height)
+            /// <summary>The kilobytes it takes, about, with the payments it is made from.</summary>
+            public int Units => _units ??= (int)Math.Min(int.MaxValue / 4, (KeptPaymentsCache.BytesOf(Set) + 200L * _held + _pays.Sum(p => 100L + 16L * p.Outputs.Length)) / 1024);
+            private int? _units;
+            private readonly int _held;
+
+            public HeldMatch(IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts, long height, KeptPaymentsCache.PaidToOwn? own = null)
             {
-                (Set, OwnScripts) = (set, ownScripts);
+                (Set, OwnScripts, _own, _held) = (set, ownScripts, own ?? new KeptPaymentsCache.PaidToOwn(ownScripts), held.Count);
                 _byScript = held.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex))
                     .OrderBy(r => r.Ref, StringComparer.Ordinal).GroupBy(r => r.DestinationScriptHex!, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Key, g => new AtAddress(g.ToList(), ownScripts, height), StringComparer.OrdinalIgnoreCase);
-                Order = KeptPaymentsCache.PayersInOrder(set, _byScript.Keys).ToArray();
-                _payers = new Payer[Order.Length];
+                var pays = new List<(int At, int First, AtAddress Rows, (long Amount, long Sats)[] Outputs)>();
+                foreach (var (script, rows) in _byScript)
+                    foreach (var (at, first, outputs) in KeptPaymentsCache.PaidTo(set, script)) pays.Add((at, first, rows, outputs));
+                Order = KeptPaymentsCache.InOrder(set, pays.Select(p => p.At).ToHashSet());
+                var ofPayment = pays.ToLookup(p => p.At);
+                _payers = new (int, int)[Order.Length];
+                _pays = new (AtAddress, (long, long)[])[pays.Count];
+                for (int i = 0, n = 0; i < Order.Length; i++)
+                {
+                    var from = n;
+                    foreach (var paid in ofPayment[Order[i]].OrderBy(p => p.First)) _pays[n++] = (paid.Rows, paid.Outputs);
+                    _payers[i] = (from, n);
+                }
+                Interlocked.Add(ref _paymentsPrepared, Order.Length);
             }
 
             /// <summary>Begins a match: every row is there to be paid again. Which of <see cref="Order"/> are neither claimed nor dropped now.</summary>
@@ -168,31 +182,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return KeptPaymentsCache.OpenAmong(Set, Order);
             }
 
-            /// <summary>The addresses payment <paramref name="i"/> of <see cref="Order"/> pays, in the order of its outputs, and what left the vault with it.</summary>
-            public (int From, int To, long LeftTheVault) PaymentAt(int i)
-            {
-                if (!_payers[i].Known) _payers[i] = Read(KeptPaymentsCache.ForBooking(Set, Order[i]));
-                var known = _payers[i];
-                return (known.From, known.To, known.LeftTheVault);
-            }
+            /// <summary>What payment <paramref name="i"/> of <see cref="Order"/> pays the rows' addresses, in the order of its outputs.</summary>
+            public ReadOnlySpan<(AtAddress Rows, (long Amount, long Sats)[] Outputs)> PaysAt(int i) => _pays.AsSpan(_payers[i].From, _payers[i].To - _payers[i].From);
 
-            public (AtAddress Rows, int From, int To) PaysAt(int at) => _pays[at];
-            public ReadOnlySpan<(long Amount, long Sats)> Outputs(int from, int to) => CollectionsMarshal.AsSpan(_outputs)[from..to];
-
-            private Payer Read(VaultPaymentRow payment)
-            {
-                Interlocked.Increment(ref _paymentsUnpacked);
-                var from = _pays.Count;
-                var outputs = PaymentOutputs.Of(payment.Outputs, payment.InputSats);
-                foreach (var script in outputs.Destinations)
-                {
-                    if (!_byScript.TryGetValue(script, out var rows)) continue;
-                    var start = _outputs.Count;
-                    foreach (var (amount, index) in outputs.AmountsTo(script)) _outputs.Add((amount, payment.Outputs[index].Sats));
-                    _pays.Add((rows, start, _outputs.Count));
-                }
-                return new Payer(true, from, _pays.Count, LeftTheVault(payment.SmartContractUID, payment.InputSats, payment.Outputs, null, OwnScripts));
-            }
+            /// <summary>What left the vault with payment <paramref name="i"/> of <see cref="Order"/>.</summary>
+            public long LeftWith(int i) => _own.LeftTheVault(Set, Order[i]);
 
             /// <summary>The row is no longer held.</summary>
             public void Remove(VaultWithdrawalRow row)
