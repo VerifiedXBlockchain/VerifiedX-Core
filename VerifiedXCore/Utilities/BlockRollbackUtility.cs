@@ -449,6 +449,8 @@ namespace VerifiedXCore.Utilities
                 RefreshInMemoryTip(targetHeight);
                 if (Globals.LastBlock.Height != targetHeight)
                     throw new InvalidOperationException($"Could not load the rollback target {targetHeight}.");
+                // The state names the block it is of again: with a removed one named, that block stored again would read as applied (BlockApplyRecord.Of).
+                WorldTrei.UpdateWorldTrei(Globals.LastBlock);
                 BlockApplyRecord.DoneThrough(targetHeight); // before the stop is lifted
                 if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false, preserveSyncTime: true);
 

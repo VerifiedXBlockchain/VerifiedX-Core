@@ -257,6 +257,37 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
         }
 
+        /// <summary>A block a rollback removed is taken again, and the node stops before it is applied: the start applies it, as any other.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task ABlockTakenAgainAfterARollback_AndNotAppliedYet_IsAppliedAtTheStart(int removed)
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[2], NewKey().Address, 0.25M, 102)));
+            var blocks = new List<VfxBlock>();
+            for (var i = 0; i < removed; i++)
+            {
+                blocks.Add(Made(Signed(Casters[i], NewKey().Address, 0.25M, 103 + i)));
+                await Take(blocks[^1]);
+            }
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(removed));
+            Assert.Equal(102, Tip);
+
+            foreach (var block in blocks.SkipLast(1)) await Take(block);
+            BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == 102 + removed && s == BlockApplyRecord.Step.Applying) KeepFiles(); };
+            await Take(blocks[^1]);
+            var rows = Rows();
+            await StartAgain();
+
+            Assert.Equal(102 + removed, Tip);
+            AssertSame(rows, Rows());
+            Assert.Equal(Tip, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+        }
+
         /// <summary>
         /// The files copied for other nodes ("snapshot") leave the settings out, which hold how the last run ended. Those of a run that was cut
         /// off are not copied; those of one that ended in order are, and a node started from them holds the same state.
