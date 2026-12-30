@@ -298,11 +298,8 @@ namespace VerifiedXCore.Tests
                 // A slot from an earlier version can still have just the primary index.
                 var oldest = slots.Single(slot => slot.Height == 40).SlotId;
                 Assert.True(Contracts(oldest).DropIndex("SmartContractUID"));
-                var accounts = _snap.GetCollection($"s{oldest}_astate");
-                Assert.True(accounts.DropIndex("Key"));
                 StateSnapshotService.EnsureDeletionIndexes(_snap);
                 AssertContractLookup(oldest);
-                Assert.Equal("Key", accounts.Query().Where(DbQuery.EQ("$.Key", "alice")).GetPlan()["index"]["name"].AsString);
                 using (StateWriteContext.WritingAt(65))
                 {
                     SmartContractStateTrei.DeleteSmartContract(NewContract("sc:gone"));

@@ -878,6 +878,8 @@ namespace VerifiedXCore.Services
 
         private static void EnsureDeletionIndex(SnapColl spec, ILiteCollection<BsonDocument> dest)
         {
+            // Accounts never record deletions, so indexing their keys only slows snapshot writes.
+            if (spec.Tag == "astate") return;
             // Bridge exits already use the primary index.
             if (spec.TombstoneTag != null && spec.KeyField != null && spec.KeyField != "_id")
                 dest.EnsureIndex(spec.KeyField, "$." + spec.KeyField);

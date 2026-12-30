@@ -31,7 +31,7 @@ namespace VerifiedXCore.Tests
             protected override object? Invoke(MethodInfo? method, object?[]? args)
             {
                 if (method!.Name == nameof(ILiteEngine.Checkpoint) && CheckpointError != null) throw CheckpointError;
-                if (method.Name == nameof(ILiteEngine.EnsureIndex) && args![0] is "s1_astate" && IndexError != null) throw IndexError;
+                if (method.Name == nameof(ILiteEngine.EnsureIndex) && args![0] is "s1_scstate" && IndexError != null) throw IndexError;
                 return method.Invoke(Store, BindingFlags.DoNotWrapExceptions, null, args, null);
             }
         }
@@ -46,17 +46,16 @@ namespace VerifiedXCore.Tests
             var fault = (OpeningFault)(object)engine;
             fault.Store = DbContext.OpenEngine(path, reportedHeadForTests: header ? 0 : 2);
             using var db = new LiteDatabase(engine);
-            db.GetCollection("s1_astate").Insert(new BsonDocument { ["_id"] = 1, ["Key"] = "kept" });
+            db.GetCollection("s1_scstate").Insert(new BsonDocument { ["_id"] = 1, ["SmartContractUID"] = "kept" });
             // Substitute the allocation error of an old free list that names the
             // header or a page containing rows. Leave the stored pages intact.
             fault.IndexError = header ? new InvalidDataException("header on free list") : new InvalidCastException("occupied page on free list");
             StateSnapshotService.EnsureDeletionIndexes(db);
-            var warning = Assert.Single((await StartupErrors()).Where(line => line.Contains("s1_astate")));
+            var warning = Assert.Single((await StartupErrors()).Where(line => line.Contains("s1_scstate")));
             Assert.Contains("snapshot store holds copies only", warning);
             Assert.Contains(fault.IndexError.Message, warning);
-            Assert.Equal("kept", db.GetCollection("s1_astate").FindById(1)["Key"].AsString);
-            Assert.Equal("SmartContractUID", db.GetCollection("s1_scstate").Query().Where(DbQuery.EQ("$.SmartContractUID", "c")).GetPlan()["index"]["name"].AsString);
-            Assert.Equal("Key", db.GetCollection("s2_astate").Query().Where(DbQuery.EQ("$.Key", "a")).GetPlan()["index"]["name"].AsString);
+            Assert.Equal("kept", db.GetCollection("s1_scstate").FindById(1)["SmartContractUID"].AsString);
+            Assert.Equal("SmartContractUID", db.GetCollection("s2_scstate").Query().Where(DbQuery.EQ("$.SmartContractUID", "c")).GetPlan()["index"]["name"].AsString);
         }
 
         [Fact]

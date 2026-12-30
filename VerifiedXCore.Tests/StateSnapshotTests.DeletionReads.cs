@@ -43,7 +43,6 @@ namespace VerifiedXCore.Tests
                 if (method.Name != nameof(ILiteEngine.DeleteMany) || args![0] is not string table
                     || args[1] is not BsonExpression predicate) return Run();
                 var expected = table.EndsWith("_scstate", StringComparison.Ordinal) ? "SmartContractUID"
-                    : table.EndsWith("_astate", StringComparison.Ordinal) ? "Key"
                     : table.EndsWith("_bridgeexits", StringComparison.Ordinal) ? "_id" : null;
                 if (expected == null) return Run();
 
@@ -63,6 +62,45 @@ namespace VerifiedXCore.Tests
                 Rows += deleted;
                 return deleted;
             }
+        }
+
+        [Fact]
+        public async Task SlotIndexes_OnlyContractsNeedADeletionIndex_AndNewAccountsRollForward()
+        {
+            await WithBlockStore(async () =>
+            {
+                SeedAccount("original", 42m, stamp: 35);
+                foreach (var height in new long[] { 40, 50, 60 }) await AnchoredCycle(height);
+                var slot = StateSnapshotService.GetSlots().Single(s => s.Height == 40).SlotId;
+                var table = $"s{slot}_astate";
+                void CheckIndexes()
+                {
+                    AssertContractLookup(slot);
+                    var indexes = _snap.GetCollection("$indexes").Find(DbQuery.EQ("collection", table));
+                    Assert.Equal("_id", Assert.Single(indexes)["name"].AsString);
+                }
+
+                CheckIndexes(); // Whole copy.
+                Assert.True(_snap.GetCollection($"s{slot}_scstate").DropIndex("SmartContractUID"));
+                StateSnapshotService.EnsureDeletionIndexes(_snap);
+                CheckIndexes(); // Startup on an existing slot.
+
+                var accounts = Accounts();
+                accounts.Insert(Enumerable.Range(1, 1800).Select(i =>
+                {
+                    var row = NewAccount($"account-{i}", i);
+                    row.LastModifiedHeight = 65;
+                    return row;
+                }));
+                await AnchoredCycle(70);
+                var rolled = StateSnapshotService.GetSlots().Single(s => s.SlotId == slot);
+                Assert.Equal(70, rolled.Height);
+                Assert.Equal(SnapshotSlotStatus.Valid, rolled.Status);
+                CheckIndexes();
+                var live = _live.GetCollection(DbContext.RSRV_ASTATE_TREI).FindAll().Select(row => row.ToString()).ToArray();
+                Assert.Equal(1801, live.Length);
+                Assert.Equal(live, _snap.GetCollection(table).FindAll().Select(row => row.ToString()));
+            });
         }
 
         [Fact]
@@ -92,13 +130,14 @@ namespace VerifiedXCore.Tests
                     WriteAt(65, () =>
                     {
                         Assert.Equal(1, Accounts().DeleteMany(a => a.Key == "alice"));
+                        // A supplied account deletion still applies even though the node never records one.
                         StateTombstone.Record(StateTombstone.COLL_ASTATE, "alice");
                         Assert.True(VBTCBridgeBtcExitState.DeleteFailedRecord(burn));
                     });
                     await AnchoredCycle(70);
                     Assert.Equal(slot, StateSnapshotService.GetSlots().Single(s => s.Height == 70).SlotId);
-                    Assert.Equal(2, reads.Seeks);
-                    Assert.Equal(2, reads.Rows);
+                    Assert.Equal(1, reads.Seeks); // Only the exit has an indexed deletion.
+                    Assert.Equal(1, reads.Rows);
                     Assert.Empty(accounts.FindAll());
                     Assert.Null(exits.FindById(burn));
                 });
@@ -127,7 +166,7 @@ namespace VerifiedXCore.Tests
                     await StateSnapshotService.UpdateAnchorCycleAsync(1000, "canon-1000", slot);
                     Assert.Equal(10_000, store.GetCollection($"s{slot}_scstate").Count());
                     var calls = reads.DeletionIndexCalls;
-                    Assert.Equal(2, calls);
+                    Assert.Equal(1, calls);
 
                     for (int i = 1; i <= 1000; i++)
                     {
