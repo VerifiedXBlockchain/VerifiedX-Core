@@ -62,7 +62,10 @@ namespace VerifiedXCore.Tests
                 reads.Reset();
                 Assert.Equal(long.MaxValue, BtcWithdrawals.LowestRateWaitedFor(vault, rows, Base + 3));
                 Assert.Equal(noted ? 0L : count, reads.Documents(BtcAttestStore.Coins));
-                if (noted) Assert.Equal(0, reads.Queries(BtcAttestStore.Coins));
+                Assert.Equal(noted ? 0 : count == 1 ? 1 : 5, reads.Queries(BtcAttestStore.Coins));
+                // One lookup for the current key, one for the first key, and one for
+                // the repeated upper-case script, independent of the number of groups.
+                Assert.InRange(reads.Queries(BtcAttestStore.Scripts), 1, 4);
                 reads.Reset();
                 Assert.Equal(0, BtcWithdrawals.KeptForTakeoverUntil(waiting, rows, Base + 3));
                 Assert.Equal(noted ? 0L : count, reads.Documents(BtcAttestStore.Coins));
@@ -163,6 +166,33 @@ namespace VerifiedXCore.Tests
             Assert.Contains(noted, p => p.Says.CoinsKeyScriptHex == current && p.NewestCoins.Count == 0);
             Assert.Contains(noted, p => p.Says.CoinsKeyScriptHex == null && p.Coins.Count == 2);
             Compare();
+
+            // Force the boundary after each possible row in a run of misses. The sorted
+            // inputs are stable for ties. A hit before a later fee or deadline wins.
+            var originals = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned);
+            foreach (var row in originals)
+                if (random.Next(2) == 0) row.CoinSats = null;
+            var waiting = WaitingFor(vault);
+            var height = Base + 150;
+            bool Matches(VaultWithdrawalRow row) => KeptUntilKeyFirst(waiting, new[] { row }, height) >= height;
+            var hits = originals.Where(Matches).ToList();
+            var misses = originals.Except(hits).ToList();
+            foreach (var row in originals)
+                foreach (var pin in row.Pins)
+                {
+                    pin.FeeRate = hits.Contains(row) ? 2 : 1;
+                    pin.PinnedAtVfxHeight = hits.Contains(row) ? Base : Base + 1;
+                }
+            Assert.NotEmpty(misses);
+            Assert.NotEmpty(hits);
+            for (int cut = 0; cut <= 33; cut++)
+            {
+                var ordered = misses.OrderBy(_ => random.Next()).Take(cut).Append(hits[random.Next(hits.Count)]).ToList();
+                Assert.Equal(cut + 1, ordered.Count);
+                var rows = ordered.Select(FixedWithdrawal.Of).ToList();
+                Assert.Equal(2, BtcWithdrawals.LowestRateWaitedFor(vault, rows, height));
+                Assert.Equal(KeptUntilKeyFirst(waiting, ordered, height), BtcWithdrawals.KeptForTakeoverUntil(waiting, rows, height));
+            }
         }
     }
 }

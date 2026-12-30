@@ -472,19 +472,71 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static IEnumerable<(FixedWithdrawal Row, long Pays, long Until)> UnderCurrentKey(string scUID, IEnumerable<(FixedWithdrawal Row, long Pays, long Until)> pins)
         {
             var current = BtcAttestStore.ScriptRowForVault(scUID);
-            if (current?.ScriptHex == null) return pins;
-            return pins.Where(p =>
+            if (current?.ScriptHex == null)
             {
-                var row = p.Row;
+                foreach (var pin in pins) yield return pin;
+                yield break;
+            }
+
+            // Try the first row alone. Only a long run of replaced keys needs larger reads.
+            var keys = new Dictionary<string, string?>(StringComparer.Ordinal);
+            using var rest = pins.GetEnumerator();
+            var group = new List<(FixedWithdrawal Row, long Pays, long Until, string? Key)>();
+            var firstCoins = new List<string>();
+            for (int size = 1; ; size = size == 1 ? 32 : Math.Min(size * 2, 1_000))
+            {
+                group.Clear();
+                firstCoins.Clear();
+                while (group.Count < size && rest.MoveNext())
+                {
+                    var (row, pays, until) = rest.Current;
+                    if (row.NewestCoins.Count == 0) continue;
+                    var key = NotedKey(row);
+                    if (size == 1 && key == null && row.NewestCoins.Count > 1)
+                    {
+                        if (BtcVaultKeys.CoinsUnderCurrentKey(row.NewestCoins, current))
+                        {
+                            yield return (row, pays, until);
+                            yield break;
+                        }
+                        size = 32;
+                        continue;
+                    }
+                    group.Add((row, pays, until, key));
+                    if (key == null) firstCoins.Add(row.NewestCoins[0]);
+                    else if (key == current.ScriptHex) break; // nothing later can be first
+                }
+                if (group.Count == 0) yield break;
+                var coins = firstCoins.Count == 0 ? null : BtcAttestStore.CoinsAt(firstCoins);
+                foreach (var (row, pays, until, key) in group)
+                {
+                    if (key != null)
+                    {
+                        if (key != current.ScriptHex) continue;
+                    }
+                    else
+                    {
+                        var newest = row.NewestCoins;
+                        if (string.IsNullOrEmpty(newest[0]) || !coins!.TryGetValue(newest[0], out var first)) continue;
+                        // Same shortcut for the current script as ReadKeyOfCoins. A scriptless
+                        // coin needs the vault's first key, even if another vault shares this read.
+                        if (!(first.ScriptHex is { Length: > 0 } script && script.ToLowerInvariant() == current.ScriptHex)
+                            && KeyScriptOf(first, keys, null) != current.ScriptHex) continue;
+                        if (newest.Count > 1 && !BtcVaultKeys.CoinsUnderCurrentKey(newest, current)) continue;
+                    }
+                    yield return (row, pays, until);
+                    yield break;
+                }
+            }
+
+            static string? NotedKey(FixedWithdrawal row)
+            {
+                // NoteCoins records zero for a missing coin even if it can name a key.
                 var live = row.Coins.Count;
-                // NoteCoins can name a key even when an input was missing. It records zero for
-                // that coin. The note and the lookup both use the script from the stored key row.
-                if (live != 0 && row.NewestCoins.Count != 0 && row.Says.CoinsKeyScriptHex is { } key
-                    && row.Says.CoinSats is { } sats && sats.Count == live && row.Says.CoinHeights?.Count == live
-                    && !sats.Exists(s => s == 0))
-                    return string.Equals(key, current.ScriptHex, StringComparison.Ordinal);
-                return BtcVaultKeys.CoinsUnderCurrentKey(row.NewestCoins, current);
-            });
+                return live != 0 && row.Says.CoinSats is { } sats && sats.Count == live
+                    && row.Says.CoinHeights?.Count == live && !sats.Exists(s => s == 0)
+                    ? row.Says.CoinsKeyScriptHex : null;
+            }
         }
 
         /// <summary>
