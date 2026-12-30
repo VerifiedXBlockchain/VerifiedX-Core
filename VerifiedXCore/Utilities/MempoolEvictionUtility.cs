@@ -116,10 +116,9 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>Takes into the kept pool that <paramref name="entered"/> now wait and <paramref name="gone"/> no longer do.</summary>
-        /// <param name="entered">Those just put in the pool, under <see cref="AdmitLock"/>.</param>
+        /// <param name="entered">Those just put in the pool, under <see cref="AdmitLock"/>, their bytes counted (<see cref="CountBytes"/>).</param>
         /// <param name="gone">Those just taken out for them.</param>
-        /// <param name="counted">Whether their bytes are in the byte total already (<see cref="NoteInserted(Transaction)"/>); this node's own are at its next recount.</param>
-        internal static void KeepInStep(IReadOnlyCollection<Transaction> entered, IReadOnlyCollection<Transaction> gone, bool counted = true)
+        internal static void KeepInStep(IReadOnlyCollection<Transaction> entered, IReadOnlyCollection<Transaction> gone)
         {
             if (_kept is not { } kept) return;
             _kept = null; // also when what follows fails: it is read again
@@ -133,11 +132,10 @@ namespace VerifiedXCore.Utilities
                 }
             foreach (var tx in entered)
             {
-                // One not counted yet is measured without noting its size: taken out before the recount, it must take nothing off the total.
-                var row = counted ? WaitingRow(tx) : MempoolParts.RowOf(tx, CalculateTransactionSize(tx));
+                var row = WaitingRow(tx);
                 kept.Parts.Enter(row);
                 places++;
-                if (counted) bytes += row.Takes[1];
+                bytes += row.Takes[1];
                 if (!string.IsNullOrEmpty(tx.FromAddress)) arrivals++; // as NoteArrival counts it
             }
             _kept = kept with { Pool = (places, bytes, arrivals) };
@@ -729,11 +727,17 @@ namespace VerifiedXCore.Utilities
         internal static void NoteInserted(Transaction tx, Data.CandidateFacts? readAhead)
         {
             NoteArrival(tx);
-            lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
+            CountBytes(tx);
             if (!string.IsNullOrEmpty(tx.Hash))
                 ArrivedAtUtc[tx.Hash] = DateTime.UtcNow;
             Data.CandidateFacts.Keep(tx, readAhead); // what the producer reads of its text, read once, with what the pool's passes ask of it
             VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(tx); // and what the look-ups for copies ask of it
+        }
+
+        /// <summary>Counts a transaction just put in the pool toward its byte total, whoever sent it: what takes it out takes its bytes off again.</summary>
+        internal static void CountBytes(Transaction tx)
+        {
+            lock (AdmissionStatsLock) _cachedSizeBytes += SizeOf(tx);
         }
 
         private static readonly object AdmissionStatsLock = new();

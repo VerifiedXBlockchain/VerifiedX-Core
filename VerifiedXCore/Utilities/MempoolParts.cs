@@ -45,6 +45,9 @@ namespace VerifiedXCore.Utilities
             private readonly List<Row>?[] _goFirst = new List<Row>?[2];
             /// <summary>What each sender has waiting of the kind; null until it is first asked.</summary>
             private Dictionary<string, long[]>? _loads;
+            /// <summary>The most rows followed one by one as one enters or as others leave: more than one sender may have waiting. For more it is quicker to put all in order again.</summary>
+            private const int MostFollowed = 200;
+            private int _followed;
 
             public int Count => _arrived.Count;
 
@@ -79,6 +82,7 @@ namespace VerifiedXCore.Utilities
                 var at = _arrived.Count; // the latest: only one of this node's own counts as earlier than others
                 while (at > 0 && Came(_arrived[at - 1], row) > 0) at--;
                 _arrived.Insert(at, row);
+                _followed = 0;
                 Follow(row, entered: true);
             }
 
@@ -87,9 +91,20 @@ namespace VerifiedXCore.Utilities
                 bool Leaves(Row row) => row.Tx.Hash != null && hashes.Contains(row.Tx.Hash);
                 var left = _arrived.FindAll(Leaves);
                 if (left.Count > 0) _arrived.RemoveAll(Leaves);
-                foreach (var row in left) TakeOut(row);
+                _followed = 0;
+                foreach (var row in left)
+                    if (Follows()) TakeOut(row);
                 foreach (var row in left) Follow(row, entered: false);
                 return left;
+            }
+
+            /// <summary>Whether one more row is followed. Past <see cref="MostFollowed"/> the loads and the orders are dropped, and worked out again when next asked.</summary>
+            private bool Follows()
+            {
+                if (_loads == null) return false;
+                if (++_followed <= MostFollowed) return true;
+                (_loads, _goFirst[Places], _goFirst[Bytes]) = (null, null, null);
+                return false;
             }
 
             /// <summary>Works out again what the sender of a row that entered or left has waiting, and moves those of its rows that this changes.</summary>
@@ -110,6 +125,7 @@ namespace VerifiedXCore.Utilities
                     var isNew = entered && ReferenceEquals(row, changed);
                     if (isNew || load[Places] != row.Load[Places] || load[Bytes] != row.Load[Bytes])
                     {
+                        if (!Follows()) return;
                         if (!isNew) TakeOut(row);
                         row.Load = load;
                         PutIn(row);

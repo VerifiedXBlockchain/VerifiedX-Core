@@ -423,6 +423,55 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A payment of this node's own is in the pool's byte total as soon as it waits, and out of it once another takes its place, or it leaves: not
+        /// from the next recount on, before which it was taken off without having been counted. The pool is not read again for it.
+        /// </summary>
+        [Fact]
+        public async Task ThisNodesOwnPayment_IsInTheByteTotalFromTheStart_AndLeavesItAsItWas()
+        {
+            FillPool(TransactionRating.A);
+            var pool = TransactionData.GetPool();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            try
+            {
+                Transaction Payment(string hash, TransactionRating rating, int bytes) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = TransactionType.TX, TransactionRating = rating, Data = new string('d', bytes) };
+                void IsExact() => Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+                Assert.Equal(3, pool.DeleteManySafe(x => x.Hash == "full0" || x.Hash == "full1" || x.Hash == "full2"));
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                IsExact();
+                Assert.True(await TransactionData.AddToPool(Payment("own", TransactionRating.F, 20_000)));
+                IsExact();
+                foreach (var (hash, rating) in new[] { ("low", TransactionRating.D), ("fills", TransactionRating.A) }) Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment(hash, rating, 10), pool));
+                Assert.Equal(new[] { "own" }, MempoolEvictionUtility.ChosenForTests(Payment("next", TransactionRating.A, 10)));
+                var reads = MempoolEvictionUtility.WholePoolReadsForTests;
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("evicts", TransactionRating.A, 10), pool));
+                Assert.False(pool.Exists(x => x.Hash == "own"));
+                IsExact();
+
+                // Into a pool that is kept and has no room, and out of it for the one after it, which needs two places.
+                Assert.True(await TransactionData.AddToPool(Payment("own2", TransactionRating.F, 20_000)));
+                IsExact();
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("evicts2", TransactionRating.A, 10), pool));
+                Assert.False(pool.Exists(x => x.Hash == "own2" || x.Hash == "low"));
+                IsExact();
+                Assert.Equal(reads, MempoolEvictionUtility.WholePoolReadsForTests);
+
+                // And as a block takes it.
+                var own = Payment("own3", TransactionRating.A, 5_000);
+                Assert.True(await TransactionData.AddToPool(own));
+                Assert.Equal(1, pool.DeleteManySafe(x => x.Hash == "own3"));
+                MempoolEvictionUtility.NoteRemoved(own);
+                IsExact();
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         /// <summary>A full pool makes room from its own rows: that the vBTC store can not be read keeps no payment out.</summary>
         [Fact]
         public void AFullPool_MakesRoomForAPayment_WhileTheVbtcStoreCanNotBeRead()

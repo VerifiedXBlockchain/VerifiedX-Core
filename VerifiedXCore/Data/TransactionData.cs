@@ -529,8 +529,9 @@ namespace VerifiedXCore.Data
                     return false;
                 MempoolEvictionUtility.OnceItWaits(transaction,
                     () => MempoolEvictionUtility.NoteArrival(transaction),
+                    () => MempoolEvictionUtility.CountBytes(transaction),
                     () => CandidateFacts.Keep(transaction, facts),
-                    () => MempoolEvictionUtility.KeepInStep(new[] { transaction }, Array.Empty<Transaction>(), counted: false),
+                    () => MempoolEvictionUtility.KeepInStep(new[] { transaction }, Array.Empty<Transaction>()),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(transaction),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction),
