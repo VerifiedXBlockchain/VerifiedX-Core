@@ -481,6 +481,48 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Twenty holders' transfers, each of its own token, beside more mints at 1.2 times the smallest fee than their half holds and a
+        /// full payments lane: the ten whose owners chose twice the smallest fee are in the first block, and of
+        /// the ten at the smallest fee some still wait.
+        /// </summary>
+        [Fact]
+        public async Task TokenTransfersWhoseOwnersChoseAHigherFee_GoBeforeMintsThatPayLess()
+        {
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Transaction TransferAt(int i, bool chosen)
+                {
+                    var token = TokenUid(600 + i);
+                    Token(token);
+                    var by = Holder(token);
+                    var tx = Transfer(by, token, AKey().Address, Now - 100 + i);
+                    var smallest = tx.Fee;
+                    (tx.Fee, tx.Hash, tx.Signature) = (0, null!, null!); // as the wallet has it when it works out the fee
+                    tx.Fee = FeeCalcService.CalculateTXFee(tx, chosen ? smallest * 2 : null, out var refusal);
+                    Assert.Null(refusal);
+                    Assert.Equal(chosen ? smallest * 2 : smallest, tx.Fee);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, by.Priv, by.Pub);
+                    return tx;
+                }
+                var smallestFee = Enumerable.Range(0, 10).Select(i => TransferAt(i, false)).ToList();
+                var chosenFee = Enumerable.Range(10, 10).Select(i => TransferAt(i, true)).ToList();
+                foreach (var t in smallestFee.Concat(chosenFee)) Assert.True(await PeerTakes(t));
+                await PeersTopUp(new HashSet<string>(), 0, 1_100, "reserve");
+                for (long bytes = 0; bytes < 300 * 1024;) { var m = AMintAt(1.2M); Assert.True(await PeerTakes(m)); bytes += PooledBytes(m); }
+
+                var taken = (await Proposed()).Select(t => t.Hash).ToHashSet();
+
+                Assert.All(chosenFee, t => Assert.Contains(t.Hash, taken));
+                Assert.Contains(smallestFee, t => !taken.Contains(t.Hash));
+            }
+            finally { RestoreLanes(); }
+        }
+
+        /// <summary>
         /// Waiting: twenty small mints and a heavy one at twenty times the smallest fee, and a vault creation of about 200 KB. In
         /// every block comes one Transfer() of a stored vault at the smallest fee, its Data padded to half the part in blocks of
         /// odd height and to nearly all of it in blocks of even height, beside the crowd: it pays more in all than each mint and
