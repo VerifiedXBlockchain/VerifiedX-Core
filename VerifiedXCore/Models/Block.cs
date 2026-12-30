@@ -231,7 +231,8 @@ namespace VerifiedXCore.Models
 		/// <summary>
 		/// Before a block is stored: each text its hash does not cover and no rule reads is set to what a producer puts there,
 		/// so the store keeps none of a longer one a copy carried. The state root is the block's own; no rule reads the
-		/// adjudicator signature from version 4; the VRF fields are the block's from Globals.VrfMixHeight and empty below it; a
+		/// adjudicator signature from version 4; the producer's signature is in its one spelling, and the certificate names this
+		/// block; the VRF fields are the block's from Globals.VrfMixHeight and empty below it; a
 		/// reward or genesis transaction is not signed, and holds no signature or the fixed text it was built with.
 		/// </summary>
 		public void SetTextsOutsideTheHash()
@@ -239,6 +240,9 @@ namespace VerifiedXCore.Models
 			SetOwnStateRoot();
 			if (Version >= 4) AdjudicatorSignature = null!;
 			if (!BlockVrf.Active(Height)) { VrfProof = null; VrfMix = null; }
+			if (!string.IsNullOrEmpty(ValidatorSignature)) ValidatorSignature = SignatureSpelling.NodeForm(ValidatorSignature);
+			if (ConsensusCertificate is { } certificate)
+				(certificate.BlockHash, certificate.WinnerAddress, certificate.PrevHash) = (Hash, Validator, PrevHash);
 			foreach (var tx in Transactions)
 			{
 				if ((LedgerIntegrityRules.IsCoinbase(tx) || tx.FromAddress == "rbx_genesis_transaction") && tx.Signature != "COINBASE_TX")

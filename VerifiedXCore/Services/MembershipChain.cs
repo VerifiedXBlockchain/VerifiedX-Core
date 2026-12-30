@@ -394,6 +394,7 @@ namespace VerifiedXCore.Services
                 if (CasterMembershipStore.FieldHoldingTheSeparator(anchor) is { } f) return $"the anchor's {f} holds the payload separator";
                 if (CasterMembershipStore.ComputeRecordHash(anchor) != anchor.RecordHash) return "the anchor's fields do not hash to its record hash";
                 if (anchor.Casters == null || anchor.Casters.Count == 0) return "the anchor has no casters";
+                if (block.Height >= Globals.MembershipRunFormHeight && anchor.Signatures is { Count: > 0 }) return "the anchor carries signatures, and nothing reads them";
                 prev = anchor;
                 from = 1;
             }
@@ -411,6 +412,7 @@ namespace VerifiedXCore.Services
                     if (r.RecordSeq != prev.RecordSeq + 1 || !string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase))
                         return $"seq {r.RecordSeq} does not extend the chain's record seq {prev.RecordSeq}";
                     if (PreChainReplacementRefusal(r, prev, block.Height, BySeq) is { } notKept) return $"seq {r.RecordSeq}: {notKept}";
+                    if (FormRefusal(r, prev) is { } form) return form;
                     chained.Add(r);
                     prev = r;
                     continue;
@@ -424,10 +426,14 @@ namespace VerifiedXCore.Services
                     return $"seq {r.RecordSeq} took effect at {r.EffectiveFromHeight}; a block carries it at most {CarryWindowBlocks} blocks later";
                 if (!CasterMembershipStore.ValidateSuccessor(prev, r, out var why, bySeq: BySeq, atHeight: block.Height - 1))
                     return $"seq {r.RecordSeq}: {why}";
+                if (FormRefusal(r, prev) is { } notItsForm) return notItsForm;
                 chained.Add(r);
                 prev = r;
             }
             return null;
+
+            string? FormRefusal(CasterMembershipRecord r, CasterMembershipRecord before) => block.Height < Globals.MembershipRunFormHeight ? null
+                : MembershipRecordForm.RunRefusal(r, MembershipRecordForm.SignersOf(r, before)) is { } refusal ? $"seq {r.RecordSeq}: {refusal}" : null;
         }
 
         /// <summary>
@@ -501,7 +507,7 @@ namespace VerifiedXCore.Services
                     prev = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => string.Equals(r.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
                         ?? ShippedAnchor(); // the copy the release ships, for a node that never received it
                     if (prev == null) return; // this node does not hold the anchor: another producer starts the chain
-                    run.Add(prev);
+                    run.Add(block.Height >= Globals.MembershipRunFormHeight ? MembershipRecordForm.Unsigned(prev) : prev);
                     block.MembershipRun = run;
                     if (RunRefusal(block) != null) { block.MembershipRun = null; return; }
                 }
@@ -510,7 +516,7 @@ namespace VerifiedXCore.Services
                 var cap = head == null ? MaxActivationRunRecords : MaxRunRecords;
                 while (run.Count < cap && CasterMembershipStore.GetBySeq(prev.RecordSeq + 1) is { } next)
                 {
-                    run.Add(next);
+                    run.Add(MembershipRecordForm.Stored(next, MembershipRecordForm.SignersOf(next, prev))); // also one an earlier build stored
                     block.MembershipRun = run;
                     if (RunRefusal(block) != null) { run.RemoveAt(run.Count - 1); break; }
                     prev = next;

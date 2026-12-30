@@ -69,17 +69,45 @@ namespace VerifiedXCore.Services
         /// <see cref="Globals.ReleaseProofHeight"/> it may without a proof (the fallback, spec 6). From it, the signer must be a
         /// member of the record and every block it names must be proven by the first <see cref="Judges.MaxProofItems"/>
         /// witnesses of the proof as a certificate keeps it (<see cref="ConsensusCertificateVerifier.KeptWitnesses"/>).
+        /// <paramref name="verified"/>: the witnesses' signatures this or an earlier read checked, for a caller that reads them again.
         /// </summary>
-        public static bool Check(AttestationV2Fields t, string signer, IEnumerable<AttestationWitness>? proof, Judges? judges)
+        public static bool Check(AttestationV2Fields t, string signer, IEnumerable<AttestationWitness>? proof, Judges? judges,
+            Dictionary<(string, string, string), bool>? verified = null)
         {
             if (t == null) return false;
             if (t.GaveUp.Count == 0) return true;
             if (t.Committee == AttestationV2.None) return false;
             if (t.Height < Globals.ReleaseProofHeight) return true;
             if (judges == null || string.IsNullOrEmpty(signer) || !judges.Record.Contains(signer)) return false;
-            var read = ConsensusCertificateVerifier.KeptWitnesses(proof).Take(judges.MaxProofItems).ToList();
-            var verified = new Dictionary<(string, string, string), bool>();
+            var read = Read(proof, judges);
+            verified ??= new Dictionary<(string, string, string), bool>();
             return t.GaveUp.All(entry => CheckEntry(t.Chain, t.Height, signer, entry, read, judges, verified));
+        }
+
+        private static List<AttestationWitness> Read(IEnumerable<AttestationWitness>? proof, Judges judges) =>
+            ConsensusCertificateVerifier.KeptWitnesses(proof).Take(judges.MaxProofItems).ToList();
+
+        /// <summary>
+        /// The witnesses of <paramref name="proof"/> that a stored certificate keeps beside the text <paramref name="t"/>: of those
+        /// <see cref="Check"/> reads, one of each other member of the record for each block the text names (<see cref="Against"/>), none
+        /// twice. Members the certificate does not count are among them: a node that has not applied such a member's exit or slash yet
+        /// counts its text and needs one more. So whatever members a node with this record counts, the text counts with these exactly
+        /// when it counts with the whole proof; and they are never more than Check reads. Null when a block is not proven here: the
+        /// text does not count.
+        /// </summary>
+        internal static List<AttestationWitness>? Proving(AttestationV2Fields t, string signer, IEnumerable<AttestationWitness>? proof, Judges judges,
+            Dictionary<(string, string, string), bool> verified)
+        {
+            var read = Read(proof, judges);
+            var everyMember = judges with { Countable = judges.Record };
+            var proving = new List<AttestationWitness>();
+            var taken = new HashSet<(string, string, string)>();
+            foreach (var entry in t.GaveUp)
+            {
+                if (!CheckEntry(t.Chain, t.Height, signer, entry, read, judges, verified)) return null;
+                proving.AddRange(Against(t.Chain, t.Height, signer, entry, read, everyMember, verified).Where(w => taken.Add((w.CasterAddress, w.Text, w.Signature))));
+            }
+            return proving;
         }
 
         /// <summary>
@@ -115,17 +143,24 @@ namespace VerifiedXCore.Services
         public static List<AttestationWitness>? Select(string chain, long height, string signer, GaveUpEntry entry, IEnumerable<AttestationWitness> candidates, Judges judges)
         {
             var need = judges.Required - judges.Uncountable;
-            var chosen = new List<AttestationWitness>();
+            var chosen = Against(chain, height, signer, entry, candidates, judges, new Dictionary<(string, string, string), bool>()).Take(Math.Max(0, need)).ToList();
+            return chosen.Count >= need ? chosen : null;
+        }
+
+        /// <summary>
+        /// Copies of the witnesses that speak against <paramref name="entry"/>, one of each countable member: its first in the order of the
+        /// texts, the members in address order. Each is checked as it is asked for.
+        /// </summary>
+        private static IEnumerable<AttestationWitness> Against(string chain, long height, string signer, GaveUpEntry entry, IEnumerable<AttestationWitness> candidates, Judges judges,
+            Dictionary<(string, string, string), bool> verified)
+        {
             var provers = new HashSet<string>(StringComparer.Ordinal);
-            var verified = new Dictionary<(string, string, string), bool>();
             foreach (var w in candidates.Where(w => w != null).OrderBy(w => w.CasterAddress, StringComparer.Ordinal).ThenBy(w => w.Text, StringComparer.Ordinal))
             {
-                if (chosen.Count >= need) break;
                 if (provers.Contains(w.CasterAddress ?? "") || !IsAgainst(chain, height, signer, entry, w, judges, verified)) continue;
                 provers.Add(w.CasterAddress);
-                chosen.Add(new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature });
+                yield return new AttestationWitness { CasterAddress = w.CasterAddress, Text = w.Text, Signature = w.Signature };
             }
-            return chosen.Count >= need ? chosen : null;
         }
 
         /// <summary>

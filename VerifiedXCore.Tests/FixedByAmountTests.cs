@@ -102,6 +102,60 @@ namespace VerifiedXCore.Tests
             finally { Globals.TakeoverPayoutBoundHeight = prior; }
         }
 
+        /// <summary>
+        /// Rows taken out for one match and put back for the next: which is found, how many there are and how many come before one are those
+        /// of trying every row left, also when a row goes, is saved again or is added in between.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public void RowsTakenAndPutBack_AreFoundAndCountedAsTryingEveryRowLeftDoes(int seed)
+        {
+            var random = new Random(seed);
+            int found = 0, goneWhileTaken = 0;
+            for (var round = 0; round < 40; round++)
+            {
+                var tree = new BtcWithdrawals.FixedByAmount(100, booking: true);
+                var rows = new Dictionary<string, P>(StringComparer.Ordinal);
+                var taken = new HashSet<string>(StringComparer.Ordinal);
+                var size = 1 + random.Next(120);
+                void Save()
+                {
+                    var amount = 10_000L + random.Next(0, 1_200);
+                    var p = new P($"{(random.Next(2) == 0 ? "a" : "B")}{random.Next(0, size * 2)}", 1 + random.Next(9), amount, random.Next(4) == 0 ? random.Next(0, 300) : 0, 0, random.Next(3) == 0 ? random.Next(9_000, 11_000) : 0, false);
+                    rows[p.Ref] = p;
+                    taken.Remove(p.Ref); // saved again, it is another row
+                    tree.Add(RowOf(p));
+                }
+                for (var n = 0; n < size; n++) Save();
+                for (var op = 0; op < size * 4; op++)
+                {
+                    var some = rows.Count == 0 ? "none" : rows.Keys.ElementAt(random.Next(rows.Count));
+                    switch (random.Next(20))
+                    {
+                        case 0: tree.PutBack(); taken.Clear(); break;
+                        case 1: tree.Remove(some); rows.Remove(some); if (taken.Remove(some)) goneWhileTaken++; break;
+                        case 2: Save(); break;
+                        case < 6: tree.Take(some); if (rows.ContainsKey(some)) taken.Add(some); break;
+                        default:
+                            var amount = 10_000L + random.Next(-600, 1_800);
+                            var output = amount - random.Next(0, 1_500);
+                            // Held rows go by reference alone, and by their least share.
+                            var left = rows.Values.Where(p => !taken.Contains(p.Ref)).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
+                            var want = left.FirstOrDefault(p => Lowest(p) <= amount && amount <= Highest(p) && p.MinPayout <= output)?.Ref;
+                            Assert.Equal(want, tree.OldestAccepting(amount, output));
+                            Assert.Equal(left.Count, tree.Count);
+                            Assert.Equal(left.Count(p => string.CompareOrdinal(p.Ref, some) < 0), tree.CountBefore(0, some));
+                            if (want != null) { found++; if (random.Next(2) == 0) { tree.Take(want); taken.Add(want); } }
+                            break;
+                    }
+                }
+            }
+            Assert.True(found > 300, $"only {found} found");
+            Assert.True(goneWhileTaken > 10, $"only {goneWhileTaken} rows went while they were taken");
+        }
+
         [Fact]
         public void AVaultsFixedRows_ReadOneByOne_BuildTheTreeOnce_AtTheFirstQuery()
         {

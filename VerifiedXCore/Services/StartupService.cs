@@ -560,6 +560,10 @@ namespace VerifiedXCore.Services
             }
         }
 
+        /// <summary>
+        /// How the last run ended, and the record of this one. <paramref name="skipStateSync"/>: the "skip" argument, which leaves out the wait
+        /// after an improper stop only. The state such a stop may have left is flagged with it too.
+        /// </summary>
         internal static async Task RunSettingChecks(bool skipStateSync = false)
         {
             Settings? settings = null;
@@ -577,7 +581,7 @@ namespace VerifiedXCore.Services
                     // The StateTreiStatus flag is only written by a full rebuild, so it stays stale-green
                     // and can't detect this. Force an integrity rebuild: mark the state trie not-synced
                     // so DownloadBlocksOnStart runs ResetTreis before syncing blocks.
-                    if (!Debugger.IsAttached && !skipStateSync && Globals.LastBlock.Height > 0)
+                    if (!Debugger.IsAttached && Globals.LastBlock.Height > 0)
                     {
                         ErrorLogUtility.LogError(
                             "[STARTUP] Improper shutdown detected — state trie may be inconsistent with the chain. " +
@@ -641,6 +645,77 @@ namespace VerifiedXCore.Services
             // The state on disk was applied through the stored tip when the node stopped (a rebuild or restore that did not
             // finish says otherwise, and keeps the node from judging blocks): what the slashing digest is read against.
             StateData.SeedStateAppliedThroughAtStart();
+        }
+
+        /// <summary>
+        /// Finishes the stored tip when the last run ended before its state was in (<see cref="BlockApplyRecord"/>), before anything is
+        /// read from that state, judged on it or stored above it: a block no write of which was made is applied, and the payments due
+        /// at it are settled, as when it was taken. A block cut off between its writes cannot be finished; the state is flagged for a
+        /// restore or a rebuild. A state already flagged, or being replaced, is left to that.
+        /// </summary>
+        internal static async Task FinishLastBlockAsync()
+        {
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try { await FinishLastBlockInTheLockAsync(); }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+        }
+
+        /// <summary>
+        /// The stored tip is still to be finished, or it is not known whether it is: what says so could not be read. Asked again at the
+        /// start's check and before a block is judged, and none is judged until it is known: a block applied over it would leave it so for good.
+        /// </summary>
+        internal static bool LastBlockIsOpen { get; private set; }
+
+        /// <summary>As <see cref="FinishLastBlockAsync"/>, for a caller that holds ValidateBlockSemaphore. False while it is left open.</summary>
+        internal static async Task<bool> FinishLastBlockInTheLockAsync()
+        {
+            var tip = Globals.LastBlock;
+            var asked = LastBlockIsOpen;
+            LastBlockIsOpen = false;
+            if (tip == null || tip.Height < 0 || SnapshotRestoreUtility.StateDestroyedByFailedRestore) return true;
+            BlockApplyRecord.Tip came;
+            try { came = BlockApplyRecord.Of(tip); }
+            catch (Exception ex)
+            {
+                if (!asked) ErrorLogUtility.LogError($"How far block {tip.Height} came before this node stopped could not be read. No block is taken until it is: {ex.Message}", "StartupService.FinishLastBlockAsync");
+                return !(LastBlockIsOpen = true);
+            }
+            if (StateTreiStatusService.CannotBeRead())
+            {
+                if (came is BlockApplyRecord.Tip.NotApplied or BlockApplyRecord.Tip.NotSettled) return !(LastBlockIsOpen = true);
+                if (came != BlockApplyRecord.Tip.CutOff) return true; // nothing to finish
+            }
+            else
+            {
+                StateData.SeedStateAppliedThroughAtStart(); // left open when this was
+                if (StateTreiStatusService.IsBeingReplaced() || StateTreiStatusService.HoldsStateAppliedThroughDown()) return true;
+            }
+            try
+            {
+                switch (came)
+                {
+                    case BlockApplyRecord.Tip.Unknown:
+                        BlockApplyRecord.DoneThrough(tip.Height); // taken as applied, as before there was a record
+                        break;
+                    case BlockApplyRecord.Tip.NotApplied:
+                        ConsoleWriterService.Output($"[STARTUP] Block {tip.Height} was stored and not applied when this node stopped: applying it now.");
+                        await BlockValidatorService.ApplyAndSettleAsync(tip);
+                        break;
+                    case BlockApplyRecord.Tip.NotSettled:
+                        await ReserveService.Run();
+                        BlockApplyRecord.Done(tip);
+                        break;
+                    case BlockApplyRecord.Tip.CutOff:
+                        ConsoleWriterService.Output($"[STARTUP] ERROR: This node stopped while it was applying a block to its state (tip {tip.Height}). Some of its writes may be missing.");
+                        StateTreiStatusService.SetIncompleteApply($"The node stopped while it was applying a block to its state (tip {tip.Height}).");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                StateTreiStatusService.SetIncompleteApply($"Block {tip.Height}, not finished when this node stopped, could not be finished at its start: {ex.Message}");
+            }
+            return true;
         }
 
         internal static void SetLastBlockchainPoint() => VerifiedXCore.Utilities.SafeTask.Forget(SetLastBlockchainPointAsync(), "StartupService.SetLastBlockchainPoint");
@@ -1512,13 +1587,17 @@ namespace VerifiedXCore.Services
                 var blockCount = BlockchainData.GetBlocks().Count();
                 if (blockCount > 0)
                 {
-                    if (StateData.StateAppliedThrough < 0)
+                    if (StateData.StateAppliedThrough < 0 || LastBlockIsOpen)
                     {
                         // The record of the state could not be read when the tip was (or says a repair did not end): asked again.
                         await StateTreiStatusService.WaitForTheRecordAsync();
                         if (await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(0)) // no block is being applied meanwhile; else the next one sets it
                         {
-                            try { StateData.SeedStateAppliedThroughAtStart(); }
+                            try
+                            {
+                                StateData.SeedStateAppliedThroughAtStart();
+                                if (LastBlockIsOpen) await FinishLastBlockInTheLockAsync();
+                            }
                             finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
                         }
                     }
@@ -1648,7 +1727,10 @@ namespace VerifiedXCore.Services
                                     // re-marks it synced after enough clean blocks so snapshot
                                     // protection resumes. Real corruption surfaces as TX failures
                                     // and is handled by the recovery paths.
-                                    ConsoleWriterService.Output(
+                                    if (StateTreiStatusService.NeedsRepair())
+                                        ConsoleWriterService.Output(
+                                            $"[STARTUP] ERROR: The state is missing writes and no usable snapshot exists. Clean blocks do not bring them back: restart this node with the 'rebuildstate' argument.");
+                                    else ConsoleWriterService.Output(
                                         $"[STARTUP] WARNING: State trie is flagged unverified and no usable snapshot exists. " +
                                         $"Continuing on existing state — snapshots will resume automatically after clean block validation. " +
                                         $"If this node shows persistent TX/balance errors, restart it with the 'rebuildstate' argument for a full rebuild.");

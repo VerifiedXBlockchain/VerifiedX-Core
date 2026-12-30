@@ -423,6 +423,153 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A payment of this node's own is in the pool's byte total as soon as it waits, and out of it once another takes its place, or it leaves: not
+        /// from the next recount on, before which it was taken off without having been counted. The pool is not read again for it.
+        /// </summary>
+        [Fact]
+        public async Task ThisNodesOwnPayment_IsInTheByteTotalFromTheStart_AndLeavesItAsItWas()
+        {
+            FillPool(TransactionRating.A);
+            var pool = TransactionData.GetPool();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            try
+            {
+                Transaction Payment(string hash, TransactionRating rating, int bytes) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = TransactionType.TX, TransactionRating = rating, Data = new string('d', bytes) };
+                void IsExact() => Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+                Assert.Equal(3, pool.DeleteManySafe(x => x.Hash == "full0" || x.Hash == "full1" || x.Hash == "full2"));
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                IsExact();
+                Assert.True(await TransactionData.AddToPool(Payment("own", TransactionRating.F, 20_000)));
+                IsExact();
+                foreach (var (hash, rating) in new[] { ("low", TransactionRating.D), ("fills", TransactionRating.A) }) Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment(hash, rating, 10), pool));
+                Assert.Equal(new[] { "own" }, MempoolEvictionUtility.ChosenForTests(Payment("next", TransactionRating.A, 10)));
+                var reads = MempoolEvictionUtility.WholePoolReadsForTests;
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("evicts", TransactionRating.A, 10), pool));
+                Assert.False(pool.Exists(x => x.Hash == "own"));
+                IsExact();
+
+                // Into a pool that is kept and has no room, and out of it for the one after it, which needs two places.
+                Assert.True(await TransactionData.AddToPool(Payment("own2", TransactionRating.F, 20_000)));
+                IsExact();
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("evicts2", TransactionRating.A, 10), pool));
+                Assert.False(pool.Exists(x => x.Hash == "own2" || x.Hash == "low"));
+                IsExact();
+                Assert.Equal(reads, MempoolEvictionUtility.WholePoolReadsForTests);
+
+                // And as a block takes it.
+                var own = Payment("own3", TransactionRating.A, 5_000);
+                Assert.True(await TransactionData.AddToPool(own));
+                Assert.Equal(1, pool.DeleteManySafe(x => x.Hash == "own3"));
+                MempoolEvictionUtility.NoteRemoved(own);
+                IsExact();
+            }
+            finally
+            {
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        /// <summary>
+        /// Payments that read a contract wait among the contract calls, where a block takes them from too: however many there are, an ordinary
+        /// payment finds the payments' part of the pool. Those the pool kept over a restart do once their text was read.
+        /// </summary>
+        [Fact]
+        public void PaymentsThatReadAContract_TakeNoRoomOfOrdinaryPayments()
+        {
+            Transaction Payment(string hash, string? data = null) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A, Data = data };
+            const string reads = "{\"Function\":\"Transfer()\",\"ContractUID\":\"abc:1\"}";
+            FillPool(TransactionRating.A, data: reads);
+            var pool = TransactionData.GetPool();
+            Assert.Null(MempoolEvictionUtility.ChosenForTests(Payment("early"))); // no text was read yet: the oldest of equals stay
+            Assert.Empty(CandidateFacts.ReadMissing(pool.FindAll().ToList(), long.MaxValue, () => 0));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            var half = Globals.MaxMempoolEntries / 2;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("plain"), pool, out var reason), reason);
+            Assert.Equal(1, pool.Count(x => x.Data == null));
+            Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+            // Beside as many ordinary ones as their part holds, one that reads takes the place of a contract call and not of one of those.
+            pool.DeleteAll();
+            pool.InsertBulk(Enumerable.Range(0, half).Select(i => Payment($"plain{i}")));
+            pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - half).Select(i => new Transaction { Hash = $"call{i}", FromAddress = $"xc{i}", ToAddress = "y", Fee = 1M, Timestamp = 1, TransactionType = TransactionType.SC_TX, TransactionRating = TransactionRating.A, Data = "{}" }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            Assert.Equal(half, MempoolSizeUtility.PartOf(Globals.MaxMempoolEntries, MempoolSizeUtility.Lane.Payments));
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("reads", reads), pool, out reason), reason);
+            Assert.Equal((half, Globals.MaxMempoolEntries - half - 1), (pool.Count(x => x.Data == null), pool.Count(x => x.TransactionType == TransactionType.SC_TX)));
+        }
+
+        /// <summary>
+        /// All that make room for one arrival leave in one write of the store, however many they are: every other arrival waits for it, and
+        /// one write for each took most of that time. What they had leaves the byte total with them.
+        /// </summary>
+        [Fact]
+        public void ManyThatMakeRoomForOneArrival_LeaveInOneWrite()
+        {
+            Transaction Call(string hash, int bytes, TransactionRating rating) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Fee = 100M, Timestamp = 1, TransactionType = TransactionType.SC_TX, TransactionRating = rating, Data = new string('d', bytes) };
+            var pool = TransactionData.GetPool();
+            pool.InsertBulk(Enumerable.Range(0, 4_990).Select(i => Call($"c{i}", 10_300, i < 200 ? TransactionRating.D : TransactionRating.A)));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            var store = DbContext.DB_Mempool;
+            var checkpoints = store.CheckpointSize;
+            store.CheckpointSize = 0; // one would start the count of its writes again
+            try
+            {
+                int Writes() => store.GetCollection("$database").FindAll().Single()["currentReadVersion"].AsInt32;
+                var large = Call("large", 700_000, TransactionRating.A);
+                var chosen = MempoolEvictionUtility.ChosenForTests(large)!;
+                Assert.InRange(chosen.Length, 50, 200);
+                var before = Writes();
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(large, pool, out var reason), reason);
+                Assert.Equal(2, Writes() - before); // its own insert, and one for all of them
+                Assert.Equal(4_990 + 1 - chosen.Length, pool.Count());
+                Assert.DoesNotContain(pool.FindAll(), x => chosen.Contains(x.Hash));
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+            }
+            finally
+            {
+                store.CheckpointSize = checkpoints;
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
+        /// <summary>
+        /// What leaves the pool while a recount reads it is not in the new total, also of a pool kept over a restart, none of whose rows
+        /// has been measured yet.
+        /// </summary>
+        [Fact]
+        public void WhatLeavesDuringARecount_IsNotInItsTotal_AlsoTheFirstAfterARestart()
+        {
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            var pool = TransactionData.GetPool();
+            var hashes = Enumerable.Range(0, 3).Select(i => $"kept{i}-{Guid.NewGuid():N}").ToArray(); // measured by no other test
+            try
+            {
+                foreach (var hash in hashes) Pool(hash, TransactionRating.A, 1);
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+                MempoolEvictionUtility.RecountReadForTests = () =>
+                {
+                    Assert.Equal(1, pool.DeleteManySafe(DbQuery.EQ("Hash", hashes[1])));
+                    TransactionData.ReleasePrivateMempoolNullifiersForTx(hashes[1]); // as a block does
+                };
+                Assert.Equal(MempoolEvictionUtility.CalculateTransactionSize(pool.FindAll().First()) * 2, MempoolEvictionUtility.GetAdmissionStats().sizeBytes);
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+            }
+            finally
+            {
+                MempoolEvictionUtility.RecountReadForTests = null;
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         /// <summary>A full pool makes room from its own rows: that the vBTC store can not be read keeps no payment out.</summary>
         [Fact]
         public void AFullPool_MakesRoomForAPayment_WhileTheVbtcStoreCanNotBeRead()

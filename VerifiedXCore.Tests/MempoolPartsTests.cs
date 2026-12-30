@@ -36,6 +36,10 @@ namespace VerifiedXCore.Tests
         private static List<string>? Goes(List<MempoolParts.Row> pool, MempoolParts.Row asks, (long, long)? most = null) =>
             new MempoolParts(MempoolParts.ByArrival(pool)).MakeRoom(asks, Held(pool), most ?? Most)?.Select(x => x.Hash).ToList();
 
+        /// <summary>The same from rows of its own: what a pool followed step by step noted on those it has is neither used nor put right.</summary>
+        private static List<string>? GoesAnew(List<MempoolParts.Row> pool, MempoolParts.Row asks, (long, long)? most = null) =>
+            Goes(pool.Select(x => new MempoolParts.Row { Tx = x.Tx, Part = x.Part, Kind = x.Kind, Rating = x.Rating, Sender = x.Sender, ArrivedAt = x.ArrivedAt, Takes = x.Takes }).ToList(), asks, most);
+
         private static List<MempoolParts.Row> Of(List<MempoolParts.Row> pool, IEnumerable<string> hashes)
         {
             var named = hashes.ToHashSet();
@@ -173,7 +177,8 @@ namespace VerifiedXCore.Tests
                     MempoolParts.Row Asks(int n) => Row(types[n % types.Length], $"x{n % 7}", (TransactionRating)(1 + n % 3), 1 + n % 41, at: 1_000 + i);
                     var asked = random.Next(100_000);
                     var goes = followed.MakeRoom(Asks(asked), Held(pool), most)?.Select(x => x.Hash).ToList();
-                    Assert.True((goes == null) == (Goes(pool, Asks(asked), most) is not { } anew) && (goes == null || goes.SequenceEqual(Goes(pool, Asks(asked), most)!)), $"seed {seed}, step {i}");
+                    var anew = GoesAnew(pool, Asks(asked), most);
+                    Assert.True(goes == null ? anew == null : anew != null && goes.SequenceEqual(anew), $"seed {seed}, step {i}");
                     if (goes == null) refused++;
                     var gone = goes ?? (random.Next(3) == 0 ? pool.Where(_ => random.Next(10) == 0).Select(x => x.Tx.Hash).ToList() : new List<string>()); // others leave as blocks take them
                     Assert.Equal(gone.OrderBy(x => x), followed.Leave(gone.ToHashSet()).Select(x => x.Tx.Hash).OrderBy(x => x));
@@ -187,6 +192,43 @@ namespace VerifiedXCore.Tests
                 }
             }
             Assert.True(entered > 5_000 && refused > 2_000, $"{entered} entered, {refused} refused");
+        }
+
+        /// <summary>
+        /// One that needs the room of hundreds, whose going changes how much thousands behind them have waiting: those are put in order once, when it is next
+        /// asked who goes, and not moved one by one. One sender's are followed as they leave. Who goes next is the same as in a pool read anew.
+        /// </summary>
+        [Fact]
+        public void WhereThousandsWouldMove_TheyArePutInOrderOnce_AndTheSameGoNext()
+        {
+            // 67 senders of 150 payments each: the first half of them small and rated D, the later ones large and rated A.
+            var pool = Enumerable.Range(0, 10_050).Select(i => Row(TransactionType.TX, $"x{i % 67}", i < 5_025 ? TransactionRating.D : TransactionRating.A, i < 5_025 ? 700 : 9_800)).ToList();
+            var (parts, most) = (new MempoolParts(pool), Held(pool));
+            int MovedAsTheyLeave(List<string> goes)
+            {
+                var gone = goes.ToHashSet();
+                pool.RemoveAll(x => gone.Contains(x.Tx.Hash));
+                var loads = pool.Select(x => x.Load).ToList();
+                Assert.Equal(goes.Count, parts.Leave(gone).Count);
+                return pool.Where((x, i) => !ReferenceEquals(x.Load, loads[i])).Count();
+            }
+            for (var i = 0; i < 5; i++)
+            {
+                var asks = Row(TransactionType.VBTC_V2_CONTRACT_CREATE, $"xCreator{i}", bytes: 250_000);
+                var goes = parts.MakeRoom(asks, Held(pool), most)!;
+                Assert.InRange(goes.Count, 300, 400);
+                Assert.Equal(GoesAnew(pool, asks, most), goes.Select(x => x.Hash));
+                Assert.InRange(MovedAsTheyLeave(goes.Select(x => x.Hash).ToList()), 0, 200);
+                parts.Enter(asks);
+                pool.Add(asks);
+            }
+
+            // One sender's first leaves, as a block takes it: its others, and no more, are moved at once.
+            var next = Row(TransactionType.VBTC_V2_CONTRACT_CREATE, "xNext", bytes: 250_000);
+            Assert.NotNull(parts.MakeRoom(next, Held(pool), most));
+            var first = pool.First(x => x.Sender == "x3");
+            Assert.Equal(pool.Count(x => x.Sender == "x3") - 1, MovedAsTheyLeave(new List<string> { first.Tx.Hash }));
+            Assert.Equal(GoesAnew(pool, next, most), parts.MakeRoom(next, Held(pool), most)!.Select(x => x.Hash));
         }
 
         /// <summary>

@@ -245,8 +245,14 @@ Release.Snapshot(Method(snapshot, "Clear"), disposeSnapshot);
 Release.Rollback(undo);
 Release.Transaction(transaction.Methods.Single(m => m.Name == "Dispose" && m.HasParameters), disposeSnapshot,
     Call(Method(transaction, ".ctor"), "get_CurrentManagedThreadId"));
-Release.Monitor(Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction"));
+var releaseTransaction = Method(module.GetType("LiteDB.Engine.TransactionMonitor"), "ReleaseTransaction");
+Release.Monitor(releaseTransaction);
 Release.Finalizer(Method(transaction, "Finalize"));
+Opening.Snapshot(Method(snapshot, ".ctor"), disposeSnapshot);
+Opening.ReadHeader(Method(snapshot, ".ctor"), Call(getFree, "Enter"), Call(getFree, "Exit"));
+Opening.Query(module.GetType("LiteDB.Engine.QueryExecutor"), releaseTransaction);
+Allocation.ReadFreeHead(snapshot);
+Allocation.Publish(Method(transaction, "Commit"), Call(getFree, "Enter"), Call(getFree, "Exit"));
 
 if (module.AssemblyReferences.Any(a => a.Name == source.Assembly.Name.Name))
     throw new InvalidDataException("The output must not depend on the build utility.");

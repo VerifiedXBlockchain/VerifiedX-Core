@@ -267,7 +267,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool Of(LiteDatabase? db) => ReferenceEquals(db ?? BtcAttestStore.Db, _db);
 
             /// <summary>Everything kept is read again when next needed.</summary>
-            public void Drop() => (_open, _byDestination, _fixedByDestination, _fixedByAmount, _bookings, Generation) = (null, null, null, null, null, Generation + 1);
+            public void Drop()
+            {
+                (_open, _byDestination, _fixedByDestination, _fixedByAmount, _bookings) = (null, null, null, null, null);
+                _extendable = null;
+                _byPayment = null;
+                _paymentOf.Clear();
+                Generation++;
+            }
 
             /// <summary>Moves on each time what is kept is dropped (<see cref="Drop"/>): a stamp of <see cref="Stamp"/> holds within one generation.</summary>
             public int Generation { get; private set; }
@@ -296,11 +303,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 RowsOfferedForTests++;
                 if (_open == null || _byDestination == null) return;
                 if (!ReferenceEquals(db ?? BtcAttestStore.Db, _db)) { Drop(); return; }
-                if (_held.Remove(row.Ref)) _bookings = null;
+                if (_held.Remove(row.Ref))
+                {
+                    _bookings = null;
+                    ForgetOwner(row.Ref);
+                }
                 if (_open.Remove(row.Ref, out var was) && !string.IsNullOrEmpty(was.Row.DestinationScriptHex))
                 {
                     if (_byDestination.TryGetValue(was.Row.DestinationScriptHex, out var wasAt)) wasAt.Remove(row.Ref);
                     if (_heldByDestination.TryGetValue(was.Row.DestinationScriptHex, out var held)) held.Remove(row.Ref);
+                    if (_extendable != null && _extendable.TryGetValue(was.Row.DestinationScriptHex, out var due)) due.Remove(row.Ref);
                     if (_waitingExits!.TryGetValue(was.Row.DestinationScriptHex, out var exits)) exits.Remove(row.Ref);
                     if (_fixedByDestination!.TryGetValue(was.Row.DestinationScriptHex, out var wasFixedAt)) wasFixedAt.Remove(row.Ref);
                     if (_fixedByAmount!.TryGetValue(was.Row.DestinationScriptHex, out var wasByAmount)) wasByAmount.Remove(row.Ref);
@@ -362,6 +374,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row.State == VaultWithdrawalState.Held)
                 {
                     _held[row.Ref] = row;
+                    RememberWait(row);
+                    RememberOwner(row);
                     _bookings?.Added.Add(row);
                 }
                 if (string.IsNullOrEmpty(row.DestinationScriptHex)) return; // never paid by any (CouldPay)
@@ -524,18 +538,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public void Remove(string reference)
             {
                 if (!_byRef.Remove(reference, out var point)) return;
+                if (point.At < 0) _since.Remove(point);
+                if (point.Live) TakeOut(point);
+                else _taken.Remove(point); // and not put back
+            }
+
+            /// <summary>The points out of the running until <see cref="PutBack"/>.</summary>
+            private readonly HashSet<Point> _taken = new();
+
+            /// <summary>Takes a row out of the running until <see cref="PutBack"/>: a match gives each row one payment, and is made again and again over the same rows.</summary>
+            public void Take(string reference)
+            {
+                if (!_byRef.TryGetValue(reference, out var point) || !point.Live) return;
+                TakeOut(point);
+                _taken.Add(point);
+            }
+
+            private void TakeOut(Point point)
+            {
                 point.Live = false;
-                if (point.At < 0) { _since.Remove(point); return; }
+                if (point.At < 0) return; // looked at one by one
                 Update(0, _tree.Length, point.At);
                 if (_live != null)
                     for (int i = point.Rank + 1; i < _live.Length; i += i & -i) _live[i]--;
+            }
+
+            /// <summary>Puts every row taken with <see cref="Take"/> back in the running.</summary>
+            public void PutBack()
+            {
+                if (_taken.Count == 0) return;
+                foreach (var point in _taken) point.Live = true;
+                _taken.Clear();
+                UpdateAll(0, _tree.Length);
+                if (_live != null) CountLive();
             }
 
             // Allocate the reference order and its live prefix counts only for searches
             // that also have to reproduce the charge of the ordered walk.
             private Point[]? _ordered;
             private int[]? _live;
-            public int Count => _byRef.Count;
+            public int Count => _byRef.Count - _taken.Count;
 
             public int CountBefore(long height, string reference)
             {
@@ -545,12 +587,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _ordered = new Point[_tree.Length];
                     _live = new int[_tree.Length + 1];
                     foreach (var point in _tree) _ordered[point.Rank] = point;
-                    for (int i = 1; i <= _tree.Length; i++)
-                    {
-                        if (_ordered[i - 1].Live) _live[i]++;
-                        var parent = i + (i & -i);
-                        if (parent < _live.Length) _live[parent] += _live[i];
-                    }
+                    CountLive();
                 }
                 bool Before(Point point) => point.Height != height ? point.Height < height : string.CompareOrdinal(point.Ref, reference) < 0;
                 int lo = 0, hi = _ordered.Length;
@@ -562,8 +599,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 var count = 0;
                 for (; lo > 0; lo -= lo & -lo) count += _live![lo];
-                foreach (var added in _since) if (Before(added)) count++;
+                foreach (var added in _since) if (added.Live && Before(added)) count++;
                 return count;
+            }
+
+            private void CountLive()
+            {
+                Array.Clear(_live!, 0, _live!.Length);
+                for (int i = 1; i < _live.Length; i++)
+                {
+                    if (_ordered![i - 1].Live) _live[i]++;
+                    var parent = i + (i & -i);
+                    if (parent < _live.Length) _live[parent] += _live[i];
+                }
             }
 
             private static bool Older(Point a, Point b) =>
@@ -614,7 +662,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (_minLowest[middle], _maxLowest[middle], _minHighest[middle], _maxHighest[middle], _minFloor[middle], _maxFloor[middle]) =
                     (p.Lowest, p.Lowest, p.Highest, p.Highest, p.Floor, p.Floor);
                 _minReplacement[middle] = _maxReplacement[middle] = p.ReplacementFloor;
-                var oldest = p.Live ? middle : -1;
                 foreach (var (lo, hi) in new[] { (from, middle), (middle + 1, to) })
                 {
                     if (lo >= hi) continue;
@@ -624,10 +671,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _minFloor[middle] = Math.Min(_minFloor[middle], _minFloor[c]); _maxFloor[middle] = Math.Max(_maxFloor[middle], _maxFloor[c]);
                     _minReplacement[middle] = Math.Min(_minReplacement[middle], _minReplacement[c]);
                     _maxReplacement[middle] = Math.Max(_maxReplacement[middle], _maxReplacement[c]);
-                    if (_oldest[c] >= 0 && (oldest < 0 || _tree[_oldest[c]].Rank < _tree[oldest].Rank)) oldest = _oldest[c];
                 }
+                GatherOldest(from, to, middle);
+            }
+
+            /// <summary>Its oldest live point alone: the bounds are of all its points, live or not.</summary>
+            private void GatherOldest(int from, int to, int middle)
+            {
+                var oldest = _tree[middle].Live ? middle : -1;
+                if (from < middle) oldest = OlderOf(oldest, _oldest[(from + middle) / 2]);
+                if (middle + 1 < to) oldest = OlderOf(oldest, _oldest[(middle + 1 + to) / 2]);
                 _oldest[middle] = oldest;
             }
+
+            private int OlderOf(int a, int b) => b >= 0 && (a < 0 || _tree[b].Rank < _tree[a].Rank) ? b : a;
 
             private void Update(int from, int to, int at)
             {
@@ -635,7 +692,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var middle = (from + to) / 2;
                 if (at < middle) Update(from, middle, at);
                 else if (at > middle) Update(middle + 1, to, at);
-                Gather(from, to, middle);
+                GatherOldest(from, to, middle);
+            }
+
+            private void UpdateAll(int from, int to)
+            {
+                if (from >= to) return;
+                var middle = (from + to) / 2;
+                UpdateAll(from, middle);
+                UpdateAll(middle + 1, to);
+                GatherOldest(from, to, middle);
             }
 
             /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>
@@ -917,7 +983,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// it settled one. Nothing happens below the height, or for a spend-only event (no outputs to read).
         /// </summary>
         /// <paramref name="unmatched"/>: the transactions of this report an earlier coin matched to no open row, each with the
-        /// store's <see cref="BtcAttestStore.WritesVersion"/> after it was kept. A later coin of one of them, with nothing
+        /// store's write count after it was kept. A later coin of one of them, with nothing
         /// written since, would match the same rows to the same outputs and find the same kept payment, so it is not matched
         /// again: each coin of a release used to read and sort every open withdrawal of its vault once more.
         private static bool AttributeSpend(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db,
@@ -928,7 +994,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // One transaction pays one: an earlier coin of this transaction settled a row already.
             if (PaidAlready(vault, spend.Txid, db)) return true;
             var key = vault + "|" + spend.Txid;
-            if (unmatched != null && unmatched.TryGetValue(key, out var keptAt) && keptAt == BtcAttestStore.WritesVersion) return false;
+            // The report applies synchronously. A rollback elsewhere must not make a
+            // second coin pay to match the same transaction again.
+            long Writes() => ReportBudgeted(vfxHeight, db) ? BtcAttestStore.WritesOnThisThread : BtcAttestStore.WritesVersion;
+            if (unmatched != null && unmatched.TryGetValue(key, out var keptAt) && keptAt == Writes()) return false;
             var (inputs, inputSats) = ReportSpendsOf(spend.Txid, vault, effects);
             bool? inPlaceOfAnother = null;
             IEnumerable<VaultWithdrawalRow> open;
@@ -1010,6 +1079,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             int countedFixed = 0;
             int? totalFixed = null;
+            // A hold can name this very spend. Keep that one answer until the decision to save it.
+            (VaultPaymentRow? Row, long Version)? current = null;
+            Func<VaultWithdrawalRow, VaultPaymentRow?>? readForHold = null;
+            VaultPaymentRow? ReadForHold(VaultWithdrawalRow held)
+            {
+                var version = BtcAttestStore.WritesVersion;
+                var payment = BtcAttestStore.Payment(held.HeldForTxid ?? "", held.SmartContractUID, db);
+                if (held.HeldForTxid == spend.Txid && held.SmartContractUID == vault) current = (payment, version);
+                return payment;
+            }
+
+            bool HasPayment(VaultWithdrawalRow candidate) =>
+                rowsOfVault != null && !PaymentIndexOffForTests && rowsOfVault.Of(db)
+                    ? rowsOfVault.HasOwnPayment(candidate, readForHold ??= ReadForHold) : ItsPaymentIsKept(candidate, vfxHeight, db);
+
             void CountSkippedBefore(VaultWithdrawalRow? row, bool deciding = false)
             {
                 if (noneItCouldPay || figures == null || rowsOfVault == null || vfxHeight < Globals.SignedPaymentSettlesHeight
@@ -1018,7 +1102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (total == countedFixed) return;
                 // Away from the boundary a full count can wait until a row is paid or the search ends.
                 if (deciding && _reportBudget!.Used + (long)total - countedFixed < (ReportBudgetForTests ?? PinCoinReadBudget)) return;
-                if (row != null && ItsPaymentIsKept(row, vfxHeight, db)) row = null; // these come after all fixed rows
+                if (row != null && HasPayment(row)) row = null; // these come after all fixed rows
                 var through = row == null ? total : rowsOfVault.FixedCount(figures, row);
                 if (through == countedFixed || !(inPlaceOfAnother ??= ReplacesPayment(vault, spend.Txid, vfxHeight, db))) return;
                 ChargeReport(vfxHeight, db, through - countedFixed);
@@ -1029,7 +1113,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!noneItCouldPay) ChargeReport(vfxHeight, db, PinMatchCharge);
             // Keep request order within each group. A held row with its own payment comes last.
             if (vfxHeight >= Globals.SignedPaymentSettlesHeight)
-                open = open.OrderBy(r => ItsPaymentIsKept(r, vfxHeight, db));
+                open = open.OrderBy(HasPayment);
             foreach (var row in open)
             {
                 // The report may run out of room within a payment. A fixed or held row must still be tried.
@@ -1068,7 +1152,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keptAlready)
             {
                 // Kept, and open, since an earlier coin of it in this report: as reading it again would find it.
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
 
@@ -1077,19 +1161,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_reportKept != null && _reportKept.Contains(key))
             {
                 MarkKeptOpen(key);
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
             _reportKept?.Add(key); // kept below, or found kept and open
             if (ReportBudgeted(vfxHeight, db)) rowsOfVault?.NoteKept(spend.Outputs);
-            var kept = BtcAttestStore.Payment(spend.Txid, vault, db);
+            var kept = current is { } read && read.Version == BtcAttestStore.WritesVersion
+                ? read.Row : BtcAttestStore.Payment(spend.Txid, vault, db);
             if (kept != null)
             {
                 // Confirmed again after a Bitcoin rewind dropped it: claimable again, as of this confirmation.
                 if (!kept.Dropped)
                 {
                     MarkKeptOpen(key);
-                    if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                    if (unmatched != null) unmatched[key] = Writes();
                     return false;
                 }
                 var wasSeenAt = kept.SeenAtVfxHeight;
@@ -1101,7 +1186,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(false, wasSeenAt));
                 HoldOnFor(kept, vfxHeight, db);
                 MarkKeptOpen(key);
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
             ChargeReport(vfxHeight, db, 1 + spend.Outputs.Count + inputs.Count); // from Globals.WithdrawalMatchBudgetHeight, its size (SizeOf)
@@ -1114,7 +1199,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(true, 0)); // none was kept (read above)
             HoldOnFor(kept, vfxHeight, db);
             MarkKeptOpen(key);
-            if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+            if (unmatched != null) unmatched[key] = Writes();
             SCLogUtility.Log($"Vault {vault}: Bitcoin transaction {spend.Txid} spent its coins and paid nothing open on it; kept for a request or exit part for what it paid, for {BtcAttestRules.RememberedPaymentBlocks} blocks.", "BtcWithdrawals.AttributeSpend()");
             return false;
         }
@@ -1730,8 +1815,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// other payment is for another withdrawal first.
         /// </summary>
         private static bool ItsPaymentIsKept(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db) =>
-            row.State == VaultWithdrawalState.Held && BtcAttestStore.Payment(row.HeldForTxid ?? "", row.SmartContractUID, db) is { ClaimedByRef: null, Dropped: false } its
-            && PaidOutput(row, its.Outputs, its.InputSats, vfxHeight, db, atLeastItsOwn: false) != null;
+            row.State == VaultWithdrawalState.Held && IsKeptFor(row, BtcAttestStore.Payment(row.HeldForTxid ?? "", row.SmartContractUID, db), vfxHeight, db);
+
+        private static bool IsKeptFor(VaultWithdrawalRow row, VaultPaymentRow? payment, long vfxHeight, LiteDatabase? db) =>
+            payment is { ClaimedByRef: null, Dropped: false }
+            && PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) != null;
 
         /// <summary>
         /// Holds a withdrawal for the booking of its payment, in place of closing and refunding it: refunded in that very
@@ -1757,13 +1845,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void HoldOnFor(VaultPaymentRow payment, long vfxHeight, LiteDatabase? db)
         {
             var until = vfxHeight + BtcAttestRules.HeldForBookingBlocks;
-            foreach (var row in HeldRows(payment.SmartContractUID, vfxHeight, db).Where(r => r.HeldUntilVfxHeight < until && CouldPay(r, payment.Outputs)
-                         && PaidOutput(r, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) != null).OrderBy(r => r.Ref, StringComparer.Ordinal).ToList())
+            if (vfxHeight < Globals.SignedPaymentSettlesHeight) return;
+            var rows = _reportOpenRows != null && _reportHeight == vfxHeight && !PaymentIndexOffForTests && !PaymentAmountsOffForTests
+                && ReportOpenRowsOf(payment.SmartContractUID, db) is var report && report.Of(db)
+                ? report.WaitsPaidBy(payment)
+                : HeldRows(payment.SmartContractUID, vfxHeight, db).Where(r => r.HeldUntilVfxHeight < until && CouldPay(r, payment.Outputs)
+                    && PaidOutput(r, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) != null).OrderBy(r => r.Ref, StringComparer.Ordinal).ToList();
+            foreach (var row in rows)
             {
                 row.HeldUntilVfxHeight = until;
                 row.WaitingReason = $"Bitcoin transaction {payment.Txid} pays its destination and amount; it is refunded after block {until} unless its key holders confirm a payment signed for it";
-                BtcAttestStore.SaveWithdrawal(row, db);
             }
+            BtcAttestStore.SaveWithdrawals(rows, db);
         }
 
         /// <summary>The vault's withdrawals held for a booking; none below the height, from which there are any.</summary>

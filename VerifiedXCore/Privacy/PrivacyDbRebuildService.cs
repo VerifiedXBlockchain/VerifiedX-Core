@@ -83,6 +83,8 @@ namespace VerifiedXCore.Privacy
             catch (Exception ex) { ErrorLogUtility.LogError($"Privacy rebuild: database path unavailable: {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); return; }
             if (File.Exists(markerPath))
                 return;
+            try { Services.BlockApplyRecord.PrivacyStoreTakesEveryBlock(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Privacy store rebuild not started (will retry at next start): {ex.Message}", "PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync()"); return; }
             log("Privacy store: one-time rebuild from the chain (fund-loss audit item 1); this scans every block once...");
             var started = DateTime.UtcNow;
             var (ok, message) = await TryRebuildFromBlocksAsync(PrivacyDbContext.GetPrivacyDb(), default, log).ConfigureAwait(false);

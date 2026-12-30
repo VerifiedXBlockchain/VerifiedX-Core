@@ -576,12 +576,8 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 var uri = $"http://{ip}:{Globals.ValAPIPort}/valapi/validator/GetBlockHeight";
-                var resp = await client.GetAsync(uri, cts.Token);
-                if (!resp.IsSuccessStatusCode) return null;
-                var body = (await resp.Content.ReadAsStringAsync())?.Trim().Trim('"');
+                var body = (await VerifiedXCore.Utilities.NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromSeconds(3)))?.Trim().Trim('"');
                 return long.TryParse(body, out var h) ? h : null;
             }
             catch { return null; }
