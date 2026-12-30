@@ -63,9 +63,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(long.MaxValue, BtcWithdrawals.LowestRateWaitedFor(vault, rows, Base + 3));
                 Assert.Equal(noted ? 0L : count, reads.Documents(BtcAttestStore.Coins));
                 Assert.Equal(noted ? 0 : count == 1 ? 1 : 5, reads.Queries(BtcAttestStore.Coins));
-                // One lookup for the current key, one for the first key, and one for
-                // the repeated upper-case script, independent of the number of groups.
-                Assert.InRange(reads.Queries(BtcAttestStore.Scripts), 1, 4);
+                // EndKey reads both UID buckets for the current key and for the first.
+                // The repeated upper-case script adds one query across all groups.
+                Assert.Equal(noted ? 2 : count == 1 ? 4 : 5, reads.Queries(BtcAttestStore.Scripts));
                 reads.Reset();
                 Assert.Equal(0, BtcWithdrawals.KeptForTakeoverUntil(waiting, rows, Base + 3));
                 Assert.Equal(noted ? 0L : count, reads.Documents(BtcAttestStore.Coins));
