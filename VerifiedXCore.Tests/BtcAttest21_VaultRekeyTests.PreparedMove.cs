@@ -86,6 +86,55 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(1)]
+        [InlineData(300)]
+        public async Task VaultCreation_LeavesAPreparedMoveAndItsKeyTimeWithTheOwner(int attempts)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight);
+            string? held = null;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Globals.CeremonyStartSignedHeight = Tip + 1;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var api = new VBTCController();
+                var ask = new VBTCS3CVaultMovePayload { SmartContractUID = vault, OwnerAddress = Minter.Address };
+                JObject Prepare() => JObject.Parse(api.PrepareS3CVaultMoveRaw(ask));
+                var owner = SignedMove(Prepare(), vault, Minter);
+                held = owner.CeremonyId;
+                var waiting = FrostCoordinatorKeys.Peek(held);
+                Assert.NotNull(waiting);
+                for (int i = 0; i < attempts; i++)
+                {
+                    var move = SignedMove(Prepare(), vault, Signers[0]);
+                    Assert.Equal(held, move.CeremonyId);
+                    var creation = new ExecuteMPCCeremonyRawPayload
+                    {
+                        OwnerAddress = move.OwnerAddress, CeremonyId = move.CeremonyId, SessionId = move.SessionId,
+                        StartTimestamp = move.StartTimestamp, StartSignature = move.StartSignature,
+                        ShareDistributionTimestamp = move.ShareDistributionTimestamp,
+                        ShareDistributionSignature = move.ShareDistributionSignature, DelegationSignature = move.DelegationSignature
+                    };
+                    var reply = JObject.Parse(await api.ExecuteMPCCeremonyRaw(creation));
+                    Assert.False((bool)reply["Success"]!);
+                    Assert.Contains("vault creation", (string)reply["Message"]!);
+                    Assert.Same(waiting, FrostCoordinatorKeys.Peek(held));
+                }
+                Assert.Equal(held, (string)Prepare()["CeremonyId"]!);
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                var preparedAt = long.Parse(BtcVaultKeys.KeyUidTime(held));
+                var next = long.Parse(BtcVaultKeys.KeyUidTime(BtcVaultKeys.NewKeyUid(key)));
+                Assert.InRange(next, preparedAt + 1, Math.Max(preparedAt + 1, TimeUtil.GetTime()));
+                Assert.Contains("cannot be reached", await api.ExecuteS3CVaultMoveRaw(owner));
+            }
+            finally
+            {
+                if (held != null && FrostCoordinatorKeys.Peek(held) is { } waiting) FrostCoordinatorKeys.Claim(held, waiting);
+                (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight) = prior;
+            }
+        }
+
+        [Theory]
         [InlineData(true)]
         [InlineData(false)]
         public async Task APreparedMove_StaysWithItsOwnerUntilTheCeremonyCanStart(bool anotherAddress)

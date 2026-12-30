@@ -4361,6 +4361,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     string.IsNullOrEmpty(payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "All fields are required" });
 
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(payload.CeremonyId))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "A re-key ceremony ID cannot be used for vault creation." });
+
                 // Verify the start signature is valid for the owner address
                 var startMessage = $"{payload.SessionId}.{payload.OwnerAddress}.{payload.StartTimestamp}";
                 if (!SignatureService.VerifySignature(payload.OwnerAddress, startMessage, payload.StartSignature))
