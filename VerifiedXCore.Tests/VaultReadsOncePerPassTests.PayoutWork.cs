@@ -191,12 +191,12 @@ namespace VerifiedXCore.Tests
             finally { RestoreBudgetHeights(limits); }
         }
 
-        /// <summary>A vault's index of payments, moved on by each payment as it is kept, is the one that is built from all of them.</summary>
+        /// <summary>A vault's index of payments, moved on when it is asked for by all that were kept since, is the one that is built from all of them. Nothing is indexed for a payment while nobody asks.</summary>
         [Theory]
         [InlineData(1)]
         [InlineData(2)]
         [InlineData(3)]
-        public async Task TheIndexMovedOnByEachPayment_IsTheOneBuiltFromAll(int seed)
+        public async Task TheIndexMovedOnByThePaymentsSince_IsTheOneBuiltFromAll(int seed)
         {
             await Start();
             const string uid = "vault";
@@ -207,8 +207,9 @@ namespace VerifiedXCore.Tests
             KeptPaymentsCache.KeptSet Now() => KeptPaymentsCache.PackedSeenSince(uid, 0, height, null);
             using var write = StateWriteContext.WritingAt(height);
             var saved = new List<VaultPaymentRow>();
-            var movedOn = 0;
-            for (var step = 0; step < 120; step++)
+            int movedOn = 0, byMore = 0, since = 0;
+            Now();
+            for (var step = 0; step < 300; step++)
             {
                 if (saved.Count > 5 && draw.Next(4) == 0)
                 {
@@ -225,9 +226,20 @@ namespace VerifiedXCore.Tests
                     var indexed = KeptPaymentsCache.PaymentsIndexedForTests;
                     BtcAttestStore.SavePayment(payment);
                     saved.Add(payment);
-                    if (KeptPaymentsCache.PaymentsIndexedForTests == indexed + 1) movedOn++;
+                    Assert.Equal(indexed, KeptPaymentsCache.PaymentsIndexedForTests);
+                    since++;
                 }
+                if (draw.Next(3) != 0) continue;
                 var now = Now();
+                var before = KeptPaymentsCache.PaymentsIndexedForTests;
+                KeptPaymentsCache.InOrder(now, new());
+                if (saved.Count > since && since > 0)
+                {
+                    Assert.Equal(since, KeptPaymentsCache.PaymentsIndexedForTests - before);
+                    movedOn++;
+                    if (since > 1) byMore++;
+                }
+                since = 0;
                 var built = new KeptPaymentsCache.KeptSet { Payments = now.Payments };
                 Assert.Equal(saved.Count, now.Payments.Count);
                 string PaidAt(KeptPaymentsCache.KeptSet set, string address) =>
@@ -243,7 +255,105 @@ namespace VerifiedXCore.Tests
                 var some = Enumerable.Range(0, saved.Count).Where(_ => draw.Next(1 + step % 12) == 0).ToHashSet();
                 Assert.Equal(some.OrderBy(at => now.Payments[at].BitcoinHeight).ThenBy(at => now.Payments[at].Txid, StringComparer.Ordinal), KeptPaymentsCache.InOrder(now, some));
             }
-            Assert.True(movedOn > 60, $"only {movedOn} payments moved the index on");
+            Assert.True(movedOn > 50 && byMore > 20, $"the index was moved on only {movedOn} times, {byMore} of them by more than one payment");
+        }
+
+        /// <summary>A payment may have thousands of held withdrawals wait longer: they are saved together, each as it would be alone.</summary>
+        [Fact]
+        public async Task WaitsAPaymentLengthens_AreSavedTogether()
+        {
+            using var heights = new BookingHeights();
+            var limits = BudgetHeights();
+            try
+            {
+                await Start();
+                BudgetFrom(true);
+                async Task<long> Alone(int held)
+                {
+                    var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                    var uid = vault.Uid;
+                    await OwnerBalanceHeld(uid, vault.Script);
+                    await MineAndReport(Pay(vault.Script, 20_000));
+                    var coin = BtcAttestStore.FreeCoinsOf(uid).Single(c => c.ValueSats == 20_000);
+                    using (StateWriteContext.WritingAt(Tip))
+                        for (var n = 0; n <= held; n++) // the last asks for more than it pays
+                        {
+                            var row = HeldRequest(uid, n, DestinationHex, n < held ? 15_000 : 90_000, 1.ToString("x64"));
+                            row.HeldUntilVfxHeight = Tip + 10;
+                            BtcAttestStore.SaveWithdrawal(row);
+                        }
+                    if ((Tip + 1) % BtcAttestRules.TakeRetryBlocks == 0) await Apply(Tip + 1);
+                    var payment = Spending(coin, (Destination, 13_000L), (vault.Script, 5_000L)); // less than each one's own transaction pays: it settles none
+                    using var counts = CountedAttestStore.Install();
+                    await MineAndReport(payment);
+                    var until = Tip + BtcAttestRules.HeldForBookingBlocks;
+                    var rows = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal).ToArray();
+                    Assert.Equal(held + 1, rows.Length);
+                    Assert.All(rows[..held], r => Assert.Equal((until, Tip), (r.HeldUntilVfxHeight, r.LastModifiedHeight)));
+                    Assert.All(rows[..held], r => Assert.Contains(payment.GetHash().ToString(), r.WaitingReason));
+                    Assert.True(rows[held].HeldUntilVfxHeight < until);
+                    return counts.WritesAlone(BtcAttestStore.Withdrawals);
+                }
+                Assert.Equal(await Alone(2), await Alone(40));
+            }
+            finally { RestoreBudgetHeights(limits); }
+        }
+
+        /// <summary>Rows saved together are the same as saved one by one, a failure leaves none of them saved, and what another thread kept while they were not committed is read again.</summary>
+        [Fact]
+        public async Task RowsSavedTogether_AreAsSavedOneByOne_AndNoReaderKeepsThemAsTheyWere()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string uid = "vault";
+            using var write = StateWriteContext.WritingAt(500);
+            for (var n = 0; n < 20; n++) BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, BookingAddress(n % 3), 15_000, 1.ToString("x64")));
+            List<VaultWithdrawalRow> Longer(long until)
+            {
+                var rows = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal).ToList();
+                foreach (var row in rows) (row.HeldUntilVfxHeight, row.AmountSats, row.WaitingReason) = (until, until, "longer");
+                return rows;
+            }
+            string Stored() => string.Join("\n", BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).FindAll().Select(d => d.ToString()).OrderBy(d => d, StringComparer.Ordinal));
+            foreach (var row in Longer(700)) BtcAttestStore.SaveWithdrawal(row);
+            var alone = Stored();
+            BtcAttestStore.SaveWithdrawals(Longer(600), null);
+            Assert.NotEqual(alone, Stored());
+
+            // Another thread's operation reads the vault's held rows when the last of them is saved, before the commit, and again after it.
+            using var store = CountedAttestStore.Install();
+            long[] Seen(Func<IEnumerable<VaultWithdrawalRow>> read) => read().Select(r => r.AmountSats).Distinct().ToArray();
+            using var saved = new System.Threading.ManualResetEventSlim();
+            using var looked = new System.Threading.ManualResetEventSlim();
+            var together = Longer(700);
+            var last = 0;
+            Task<(long[], long[])> other;
+            using (System.Threading.ExecutionContext.SuppressFlow())
+                other = Task.Run(() =>
+                {
+                    using var operation = VaultFigureReads.Open();
+                    IEnumerable<VaultWithdrawalRow> Held() => BtcWithdrawals.PayoutRows.HeldOf(uid, 500, null);
+                    saved.Wait();
+                    var before = Seen(Held);
+                    looked.Set();
+                    while (System.Threading.Volatile.Read(ref last) == 0) System.Threading.Thread.Sleep(1);
+                    return (before, Seen(Held));
+                });
+            store.BeforeCommit = () => { saved.Set(); looked.Wait(); };
+            BtcAttestStore.SaveWithdrawals(together, null);
+            store.BeforeCommit = null;
+            System.Threading.Volatile.Write(ref last, 1);
+            var (uncommitted, committed) = await other;
+            Assert.Equal(new long[] { 600 }, uncommitted);
+            Assert.Equal(new long[] { 700 }, committed);
+            Assert.Equal(alone, Stored());
+
+            // It fails at the tenth.
+            var saves = 0;
+            FixedFigures.FailBetweenForTests = () => { if (++saves == 10) throw new InvalidOperationException("test"); };
+            try { Assert.Throws<InvalidOperationException>(() => BtcAttestStore.SaveWithdrawals(Longer(800), null)); }
+            finally { FixedFigures.FailBetweenForTests = null; }
+            Assert.Equal(alone, Stored());
         }
 
         /// <summary>What a block's apply kept of the vaults' rows is let go when the block has been applied.</summary>

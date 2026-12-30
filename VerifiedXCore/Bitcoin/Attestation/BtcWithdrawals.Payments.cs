@@ -1855,8 +1855,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 row.HeldUntilVfxHeight = until;
                 row.WaitingReason = $"Bitcoin transaction {payment.Txid} pays its destination and amount; it is refunded after block {until} unless its key holders confirm a payment signed for it";
-                BtcAttestStore.SaveWithdrawal(row, db);
             }
+            BtcAttestStore.SaveWithdrawals(rows, db);
         }
 
         /// <summary>The vault's withdrawals held for a booking; none below the height, from which there are any.</summary>

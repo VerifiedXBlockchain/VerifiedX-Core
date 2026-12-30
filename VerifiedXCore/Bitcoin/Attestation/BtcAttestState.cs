@@ -1391,6 +1391,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Saves withdrawal rows as <see cref="SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?)"/> of each in turn, in one transaction: committed one
+        /// by one, the thousands a single payment may have wait longer took seconds. All of them are saved, or none.
+        /// </summary>
+        internal static void SaveWithdrawals(IReadOnlyList<VaultWithdrawalRow> rows, LiteDatabase? db)
+        {
+            var store = db ?? Db;
+            var began = rows.Count > 1 && store.BeginTrans();
+            try
+            {
+                foreach (var row in rows) SaveWithdrawal(row, db);
+                if (began) store.Commit();
+            }
+            catch
+            {
+                if (began) store.Rollback();
+                throw;
+            }
+            if (!began) return;
+            // Until now another thread read the rows as they were before: whatever it kept of them is read again.
+            Interlocked.Increment(ref _withdrawalWrites);
+            var written = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((written, written), store, Array.Empty<VaultWithdrawalRow>());
+            NoteWritten(keepsHeldCoins: true);
+        }
+
+        /// <summary>
         /// Saves waiting rows with nothing changed but why they wait and the share they would be fixed with, all in one write: the
         /// same rows, stamped with the same height, as <see cref="SaveWithdrawal(VaultWithdrawalRow, LiteDatabase?, bool)"/> of
         /// each with reasonOnly. Neither what a waiting row claims (VaultClaims) nor <see cref="WritesVersion"/> moves for it.

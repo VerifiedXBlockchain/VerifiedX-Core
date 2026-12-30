@@ -92,6 +92,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal (HashSet<string> Scripts, long Version, long[] ToOwn, OwnKeys Keys)? Own;
             /// <summary>What the payments pay the destinations asked for (<see cref="PaidTo"/>); let go when the block ends.</summary>
             internal Dictionary<string, List<PaidThere>>? Paid;
+            /// <summary>Until the set is indexed: the last set before it that is, and where the payments added since are in this one, in order.</summary>
+            internal (KeptSet Indexed, int[] Added)? Before;
+            /// <summary><see cref="Paid"/> of the set this one's index was moved on from, where each of its payments is in this one, and the entries of those added.</summary>
+            internal (Dictionary<string, List<PaidThere>> Paid, int[] Moved, (uint Hash, int At, int Output, int Place)[] Added)? PaidBefore;
             internal static KeptSet Of(List<PackedPayment> payments) => new()
             {
                 Payments = payments, PaymentCount = payments.Count,
@@ -201,7 +205,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _withViews.Clear();
                 // And what each kept set worked out of the vault's own keys (KeptSet.Own), which the limit does not count: worked out again
                 // in the next block that matches the vault's rows.
-                foreach (var entry in _byVault.Values) if (entry.Set != null) (entry.Set.Own, entry.Set.Paid) = (null, null);
+                foreach (var entry in _byVault.Values)
+                    foreach (var set in new[] { entry.Set, entry.Set?.Before?.Indexed })
+                        if (set != null) (set.Own, set.Paid, set.PaidBefore) = (null, null, null);
             }
         }
 
@@ -524,6 +530,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void IndexOf(KeptSet set)
         {
             if (set.ByDestination != null) return;
+            if (set.Before is { } before)
+            {
+                ExtendIndex(set, before.Indexed, before.Added);
+                set.Before = null;
+                return;
+            }
             var entries = new List<(uint Hash, int At, int Output, int Place)>();
             var totals = new long[set.Payments.Count];
             for (var at = 0; at < set.Payments.Count; at++) totals[at] = AddEntries(entries, set.Payments[at].Outputs, at);
@@ -563,63 +575,64 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long PaymentsIndexedForTests => Interlocked.Read(ref _paymentsIndexed);
 
         /// <summary>
-        /// The index of a set that is <paramref name="before"/> with one payment more, at <paramref name="at"/>: the entries there were, moved on
-        /// by one from there, and those of the added one. A report that keeps many payments indexed every output of all of them again for each.
+        /// <paramref name="set"/> is <paramref name="before"/> with one payment more, at <paramref name="at"/>. Its index is moved on from the last
+        /// one there is when it is asked for, by all the payments added since: a report may keep hundreds, and ask after each or never again.
         /// </summary>
-        private static void ExtendIndex(KeptSet set, KeptSet? before, int at)
+        private static void IndexLater(KeptSet set, KeptSet before, int at)
         {
-            if (before?.ByDestination is not { } index) return; // not asked for yet: built when it is
-            Interlocked.Increment(ref _paymentsIndexed);
+            if (before.ByDestination != null) set.Before = (before, new[] { at });
+            else if (before.Before is { } earlier)
+                set.Before = (earlier.Indexed, earlier.Added.Where(a => a < at).Append(at).Concat(earlier.Added.Where(a => a >= at).Select(a => a + 1)).ToArray());
+        }
+
+        /// <summary>The index of a set that is <paramref name="before"/> with the payments at <paramref name="places"/> more: the entries there were, moved on, and those of the added ones.</summary>
+        private static void ExtendIndex(KeptSet set, KeptSet before, int[] places)
+        {
+            Interlocked.Add(ref _paymentsIndexed, places.Length);
+            var count = set.Payments.Count;
+            var moved = new int[before.Payments.Count]; // where each of its payments is now
+            for (int at = 0, was = 0, n = 0; at < count; at++)
+                if (n < places.Length && places[n] == at) n++;
+                else moved[was++] = at;
+
+            var totals = new long[count];
+            for (var was = 0; was < moved.Length; was++) totals[moved[was]] = before.Totals![was];
             var added = new List<(uint Hash, int At, int Output, int Place)>();
-            var total = AddEntries(added, set.Payments[at].Outputs, at);
+            foreach (var at in places) totals[at] = AddEntries(added, set.Payments[at].Outputs, at);
             added.Sort();
+            var index = before.ByDestination!;
             var entries = new (uint Hash, int At, int Output, int Place)[index.Length + added.Count];
-            var next = 0;
-            for (int i = 0, n = 0; n < entries.Length; n++)
+            for (int i = 0, next = 0, n = 0; n < entries.Length; n++)
             {
                 var entry = i < index.Length ? index[i] : default;
-                if (entry.At >= at) entry.At++;
-                if (i < index.Length && (next == added.Count || entry.Hash < added[next].Hash || entry.Hash == added[next].Hash && entry.At < at)) (entries[n], i) = (entry, i + 1);
+                if (i < index.Length) entry.At = moved[entry.At];
+                if (i < index.Length && (next == added.Count || entry.Hash < added[next].Hash || entry.Hash == added[next].Hash && entry.At < added[next].At)) (entries[n], i) = (entry, i + 1);
                 else entries[n] = added[next++];
             }
-            var totals = new long[set.Payments.Count];
-            Array.Copy(before.Totals!, totals, at);
-            totals[at] = total;
-            Array.Copy(before.Totals!, at, totals, at + 1, totals.Length - at - 1);
-            var (height, txid) = (set.Payments[at].BitcoinHeight, set.Payments[at].Txid);
-            bool ComesFirst(int other)
+
+            int ByAge(int a, int b)
             {
-                var order = set.Payments[other].BitcoinHeight.CompareTo(height);
-                if (order == 0) order = string.CompareOrdinal(set.Payments[other].Txid, txid);
-                return order < 0 || order == 0 && other < at;
+                var order = set.Payments[a].BitcoinHeight.CompareTo(set.Payments[b].BitcoinHeight);
+                if (order == 0) order = string.CompareOrdinal(set.Payments[a].Txid, set.Payments[b].Txid);
+                return order != 0 ? order : a.CompareTo(b);
             }
-            var byAge = new int[totals.Length];
-            var placed = false;
-            for (int i = 0, n = 0; n < byAge.Length; n++)
+            var newer = (int[])places.Clone();
+            Array.Sort(newer, ByAge);
+            var byAge = new int[count];
+            for (int i = 0, next = 0, n = 0; n < count; n++)
             {
-                var other = i < before.ByAge!.Length ? before.ByAge[i] : -1;
-                if (other >= at) other++;
-                if (placed || other >= 0 && ComesFirst(other)) (byAge[n], i) = (other, i + 1);
-                else (byAge[n], placed) = (at, true);
+                var there = i < moved.Length ? moved[before.ByAge![i]] : -1;
+                if (there >= 0 && (next == newer.Length || ByAge(there, newer[next]) < 0)) (byAge[n], i) = (there, i + 1);
+                else byAge[n] = newer[next++];
             }
             (set.ByDestination, set.Totals, set.ByAge) = (entries, totals, byAge);
-            Interlocked.Add(ref _indexBytes, 16L * added.Count + 12L);
-            if (before.Paid == null) return;
-            set.Paid = new(before.Paid.Count, StringComparer.OrdinalIgnoreCase);
-            var alone = added.ToArray();
-            foreach (var (destination, there) in before.Paid)
-            {
-                var paid = new List<PaidThere>(there.Count + 1);
-                foreach (var one in there) if (one.At < at) paid.Add(one);
-                AddPaid(paid, set, PayersIn(alone, set, TryBytes(destination), destination));
-                foreach (var one in there) if (one.At >= at) paid.Add(one with { At = one.At + 1 });
-                set.Paid[destination] = paid;
-            }
+            Interlocked.Add(ref _indexBytes, 16L * added.Count + 12L * places.Length);
+            if (before.Paid is { Count: > 0 } paid) set.PaidBefore = (paid, moved, added.ToArray());
         }
 
         /// <summary>
         /// What the set's payments, claimed and dropped ones too, pay <paramref name="destination"/>, in the set's order. Read from the index: no
-        /// payment is unpacked for it, and once for a set and those made of it by adding a payment. Not changed by its callers.
+        /// payment is unpacked for it, and once for a set and those made of it by adding payments. Not changed by its callers.
         /// </summary>
         internal static List<PaidThere> PaidTo(KeptSet set, string destination)
         {
@@ -627,7 +640,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 set.Paid ??= new(StringComparer.OrdinalIgnoreCase);
                 if (set.Paid.TryGetValue(destination, out var paid)) return paid;
-                AddPaid(paid = new(), set, PayersOf(set, TryBytes(destination), destination));
+                IndexOf(set);
+                paid = new();
+                // Taken over from the set before it, which works it out again should it still be asked.
+                if (set.PaidBefore is not { } before || !before.Paid.Remove(destination, out var there)) AddPaid(paid, set, PayersOf(set, TryBytes(destination), destination));
+                else
+                {
+                    var added = new List<PaidThere>();
+                    AddPaid(added, set, PayersIn(before.Added, set, TryBytes(destination), destination));
+                    var next = 0;
+                    foreach (var one in there)
+                    {
+                        var at = before.Moved[one.At];
+                        while (next < added.Count && added[next].At < at) paid.Add(added[next++]);
+                        paid.Add(one with { At = at });
+                    }
+                    while (next < added.Count) paid.Add(added[next++]);
+                }
                 return set.Paid[destination] = paid;
             }
         }
@@ -949,7 +978,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             next.Add(added);
             for (var i = at; i < payments.Count; i++) next.Add(payments[i]);
             var set = KeptSet.Of(next);
-            ExtendIndex(set, kept != null ? kept.Set : block!.Set, at);
+            if ((kept != null ? kept.Set : block!.Set) is { } before) IndexLater(set, before, at);
             var bytes = BytesOf(added);
             if (kept != null)
             {
