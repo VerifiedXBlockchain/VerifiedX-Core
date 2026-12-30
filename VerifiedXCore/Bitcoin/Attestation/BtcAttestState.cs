@@ -968,6 +968,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
                     var prior = scripts.FindById(row.ScriptHex);
                     scripts.Upsert(row);
+                    // A new holder count alone changes neither KeyCoinRow.SetKey nor the stranded amount.
+                    if (prior != null && prior.SmartContractUID == row.SmartContractUID && prior.ScriptHex == row.ScriptHex
+                        && prior.Generation == row.Generation && (prior.SiblingOfScriptHex == null) == (row.SiblingOfScriptHex == null)
+                        && (prior.RetiredAtVfxHeight > 0) == (row.RetiredAtVfxHeight > 0)
+                        && (prior.StrandedSinceVfxHeight > 0) == (row.StrandedSinceVfxHeight > 0)
+                        && (prior.RekeyDueSinceVfxHeight > 0) == (row.RekeyDueSinceVfxHeight > 0)) return;
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
