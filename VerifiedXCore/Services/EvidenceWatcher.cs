@@ -760,10 +760,12 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>A block was added: each text in its certificate against what this node holds from that signer there, and kept.</summary>
-        public static void SawBlock(Block? block)
+        public static void SawBlock(Block? block) => SawBlock(block, block?.ConsensusCertificate?.Attestations);
+
+        internal static void SawBlock(Block? block, List<CasterAttestation>? entries)
         {
             SawCarriedFinalityVotes(block);
-            if (block?.ConsensusCertificate?.Attestations is not { Count: > 0 } entries) return;
+            if (block == null || entries is not { Count: > 0 }) return;
             // This node's own key's texts first, from the V2 height (each verified before it alarms), whether or not the watcher works.
             foreach (var own in entries.Where(e => e?.Text != null && OwnKeyAlarm.IsOwn(e.CasterAddress)).Take(ConsensusAttestationStore.MaxPerHeight))
                 OwnKeyAlarm.SawAttestation(block.Height, own.CasterAddress, own, verified: false);

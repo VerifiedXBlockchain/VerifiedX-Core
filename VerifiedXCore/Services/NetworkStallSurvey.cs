@@ -192,12 +192,9 @@ namespace VerifiedXCore.Services
                 try
                 {
                     if (!InputValidationHelper.IsPeerIPAddress(n.Ip)) return new Reply { Ip = n.Ip };
-                    using var client = Globals.HttpClientFactory.CreateClient();
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
                     var uri = $"http://{n.Ip}:{Globals.ValAPIPort}/valapi/validator/Health";
-                    var resp = await client.GetAsync(uri, cts.Token);
-                    if (!resp.IsSuccessStatusCode) return new Reply { Ip = n.Ip };
-                    var body = await resp.Content.ReadAsStringAsync();
+                    var body = await NodeHttp.GetForShortReplyAsync(uri, timeout: TimeSpan.FromSeconds(timeoutSeconds), maxBytes: 64 * 1024);
+                    if (body == null) return new Reply { Ip = n.Ip };
                     var parsed = JsonConvert.DeserializeAnonymousType(body, new { Height = -1L, TipHash = "", Casting = false, SilencedThrough = 0L, ElectionHeld = "" });
                     if (parsed == null) return new Reply { Ip = n.Ip };
                     return new Reply { Ip = n.Ip, Height = parsed.Height, TipHash = parsed.TipHash ?? "", Casting = parsed.Casting, SilencedThrough = parsed.SilencedThrough, ElectionHeld = parsed.ElectionHeld ?? "" };
