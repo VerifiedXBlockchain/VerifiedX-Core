@@ -108,7 +108,7 @@ namespace VerifiedXCore.Services
         {
             var now = Now();
             var turn = now / TurnSeconds;
-            if (view.TipHeight + 1 >= _onTheWayTo) _onTheWayTo = -1; // it got there
+            if (view.TipHeight >= _onTheWayTo) _onTheWayTo = -1; // it got there
             // One that began late in the last turn may wait for blocks nobody gives: it must not hold this node up in this turn too.
             if (now % TurnSeconds < BeginSeconds && Open(view) && ForkRecoveryUtility.IsRecoveryInProgress) BlockDownloadService.RequestAbort();
             if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips || KeptThrough(view.TipHeight) is not long kept) return false;
@@ -142,8 +142,8 @@ namespace VerifiedXCore.Services
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
             if (await BranchAsync(height, hash, kept, ip) is not { } branch) return Failed(turn, tipHash);
-            // On this node's own chain, unless it is on its way up there.
-            if (branch.Count == 0 || (branch[0].Height > Globals.LastBlock.Height && height <= tipHeight + 1)) return false;
+            // On this node's own chain, unless it is on its way up there: then the last block too.
+            if (branch.Count == 0 || (branch[0].Height > Globals.LastBlock.Height && height > _onTheWayTo)) return false;
             _wentOverAt = long.MaxValue;
             try
             {
@@ -173,8 +173,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The heights of an elector's branch from the one after the last common block up to <paramref name="height"/>, the lowest first, each with its hash when it is short. Of a long
-        /// one only the place where it parts from this node's chain is known, by a few hashes in between (GetBlockHash): a wrong answer leads to a block that does not follow on this
-        /// node's, and nothing is taken back for that. Null when the elector does not say, or does not give the block it named, or they part at <paramref name="kept"/> or below it.
+        /// one only the last has its hash, and the place where it parts from this node's chain is known by a few hashes in between (GetBlockHash): a wrong answer leads to a block that does
+        /// not follow on this node's, and nothing is taken back for that. Null when the elector does not say, or does not give the block it named, or they part at <paramref name="kept"/> or below it.
         /// </summary>
         private static async Task<List<(long Height, string? Hash)>?> BranchAsync(long height, string hash, long kept, string ip)
         {
@@ -192,7 +192,7 @@ namespace VerifiedXCore.Services
                 if (common) same = middle; else other = middle;
             }
             var branch = new List<(long Height, string? Hash)>();
-            for (; other <= height; other++) branch.Add((other, null));
+            for (; other <= height; other++) branch.Add((other, other == height ? hash : null));
             return branch;
         }
 

@@ -346,7 +346,7 @@ namespace VerifiedXCore.Services
         internal enum BranchTaken
         {
             All,
-            /// <summary>The time was up, or the seat gave no more of a branch whose hashes were not known: what was taken is good.</summary>
+            /// <summary>The time was up, or the seat gave no more of a branch whose hashes were not all known: what was taken is good.</summary>
             PartWay,
             /// <summary>A block named was not given, or one given was not valid here.</summary>
             Broken,
@@ -365,14 +365,16 @@ namespace VerifiedXCore.Services
             using var sources = RecoverySourcePolicy.Hold(new[] { ip }, Array.Empty<string>());
             if (sources == null) return BranchTaken.Broken;
             var began = TermEnd.Seconds();
+            var allNamed = true;
             foreach (var (height, named) in branch)
             {
+                allNamed &= named != null;
                 if (named != null && Holds(height, named)) continue; // came by another way meanwhile
                 if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= HeldSeconds) return BranchTaken.PartWay;
                 var given = await NamedAsync(ip, height, named);
                 if (given != null && Holds(height, given.Hash)) continue;
                 // Looked at before anything is taken back: only a branch that was named from its top is known to follow on this node's chain.
-                if (given is not { } block || !Holds(height - 1, block.PrevHash)) return named == null ? BranchTaken.PartWay : BranchTaken.Broken;
+                if (given is not { } block || !Holds(height - 1, block.PrevHash)) return allNamed ? BranchTaken.Broken : BranchTaken.PartWay;
                 var hash = block.Hash;
                 if (Globals.LastBlock.Height >= height)
                 {

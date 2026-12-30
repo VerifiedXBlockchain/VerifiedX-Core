@@ -441,6 +441,26 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The elector names one block and gives another one, as good, in its place when this node comes to it. The node has not got to where it was going: it stays on the block
+        /// below, which both stand on, and gets to the elector's block in a later turn.
+        /// </summary>
+        [Fact]
+        public async Task AnotherBlockInPlaceOfTheOneNamed_IsNotTakenForIt()
+        {
+            var (_, theirs, served) = await LongSplit(60);
+            var other = Above(theirs[^2], 1_000);
+            Assert.NotEqual(theirs[^1].Hash, other.Hash);
+            var (turn, times) = (NextTurnOf(8, 0), StateData.TimesTakenBack);
+            await Turn(new() { [8] = new(760, theirs[^1].Hash) }, served, asked: path => path == "GetBlock/760" && StateData.TimesTakenBack != times ? JsonConvert.SerializeObject(other) : null);
+            Assert.NotEqual(times, StateData.TimesTakenBack);
+            Assert.Equal((759, theirs[^2].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            NextTurnOf(8, turn);
+            await Turn(new() { [8] = new(760, theirs[^1].Hash) }, served);
+            Assert.Equal((760, theirs[^1].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
+        /// <summary>
         /// An elector says that its branch parts from this node's further up than it does, or at the last final block, or stops saying where, or this node cannot keep its own
         /// blocks for the way back. Nothing is taken back, and the rest of the turn is left to other repairs.
         /// </summary>
