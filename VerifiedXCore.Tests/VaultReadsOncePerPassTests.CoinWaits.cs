@@ -55,6 +55,33 @@ namespace VerifiedXCore.Tests
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = prior; }
         }
 
+        /// <summary>A transfer writes both holders' ledger entries. What is kept of a vault's figures is read again after it; how long its coins wait is not.</summary>
+        [Fact]
+        public async Task ATransfer_LeavesWhatIsKeptOfTheCoins_AndNothingElse()
+        {
+            var prior = Globals.VaultLedgerHeight;
+            try
+            {
+                await Start();
+                Globals.VaultLedgerHeight = Tip + 1;
+                await Apply(Tip + 1);
+                Assert.True(VaultLedgerStore.MovedInThisState());
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                await MineAndReport(Pay(vault.Script, 200_000));
+                var transfer = TransferTo(vault.Uid, 0.001M, NewKey());
+                Assert.True((await Verify(transfer, Next(retry: false))).Ok);
+                var (ledger, coins, held, all) = (BtcAttestStore.LedgerWrites, BtcAttestStore.CoinsVersion, BtcAttestStore.HeldCoinsVersion, BtcAttestStore.WritesVersion);
+
+                await Apply(Next(retry: false), transfer);
+
+                Assert.Equal(ledger + 2, BtcAttestStore.LedgerWrites);
+                Assert.Equal(coins, BtcAttestStore.CoinsVersion);
+                Assert.True(BtcAttestStore.HeldCoinsVersion >= held + 2);
+                Assert.True(BtcAttestStore.WritesVersion >= all + 2);
+            }
+            finally { Globals.VaultLedgerHeight = prior; }
+        }
+
         /// <summary>
         /// The largest coins of a vault were made by one payment of many coins, and the smallest coin that covers a request by another. The one
         /// request reads both, each more than half of the block's budget: the other half stays for the next vault's request all the same.
