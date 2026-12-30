@@ -143,6 +143,36 @@ namespace VerifiedXCore.Tests
             finally { (Globals.CeremonyLivenessHeight, Globals.RetiredKeyHealthHeight, Globals.ValidatorBondHeight, Globals.KeyClassRecordedHeight) = prior; }
         }
 
+        [Fact]
+        public async Task AKeyRowBelowTheHeight_IsStoredAndCommittedAsBefore_AndOneFromItDiffersByTheClassAlone()
+        {
+            await Start();
+            var prior = Globals.KeyClassRecordedHeight;
+            try
+            {
+                var below = BtcAttestStore.ScriptRowForVault((await CreateVault(Tip + 1, keyHolders: Signers, isS3C: false)).Uid)!.ScriptHex;
+                Globals.KeyClassRecordedHeight = Tip + 1;
+                var from = BtcAttestStore.ScriptRowForVault((await CreateVault(Tip + 1, keyHolders: Signers, isS3C: false)).Uid)!.ScriptHex;
+                BtcVaultKeys.CheckHealth(Tip + 1);                                  // both saved again
+                foreach (var row in BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().ToList())
+                    BtcAttestStore.SaveScript(row);
+                LiteDB.BsonDocument BsonOf(string script) => BtcAttestStore.Db.GetCollection(BtcAttestStore.Scripts).FindById(script);
+
+                Assert.False(BsonOf(below).ContainsKey("S3C"));
+                Assert.DoesNotContain("S3C", CheckpointCommitment.CanonicalRow(BsonOf(below)));
+                // A public vault's false is stored and committed: a row without the field is one recorded below the height.
+                Assert.False(BsonOf(from)["S3C"].AsBoolean);
+                var stored = BsonOf(from);
+                var commitment = CheckpointCommitment.Compute(Tip, "").Commitment;
+                var asCommitted = CheckpointCommitment.CanonicalRow(stored);
+                stored.Remove("S3C");
+                Assert.Equal(asCommitted.Replace("\"S3C\":false,", ""), CheckpointCommitment.CanonicalRow(stored));
+                BtcAttestStore.Db.GetCollection(BtcAttestStore.Scripts).Update(stored);
+                Assert.NotEqual(commitment, CheckpointCommitment.Compute(Tip, "").Commitment);
+            }
+            finally { Globals.KeyClassRecordedHeight = prior; }
+        }
+
         /// <summary>A validator's exit, in the stored block at <paramref name="height"/> that the registry reads (as the fixture's registrations are).</summary>
         private static void ValidatorExitAt(long height, V who)
         {
@@ -184,6 +214,8 @@ namespace VerifiedXCore.Tests
                 ValidatorExitAt(251, Signers[3]);                                    // a holder of the four signers' keys leaves (read from 252 on)
                 while (Tip < 320) await Apply(Tip + 1);
                 await AddKey(moved);                                                // the owner's move and its new key
+                var keptS3C = (await CreateVault(Tip + 1, keyHolders: Signers, isS3C: true)).Uid;   // keys that keep their class and list
+                var keptPublic = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;             // the holder that exits with its bond held
                 while (Tip < 520) await Apply(Tip + 1);
                 OutsideABlock(() =>                                                 // a holder exits while its bond still holds
                 {
@@ -203,6 +235,9 @@ namespace VerifiedXCore.Tests
                 Assert.True(BtcAttestStore.ScriptRowsForVault(moved).Count == 2);
                 Assert.True(BtcAttestStore.ScriptRowForVault(moved)!.S3C == true);
                 Assert.All(keys.Where(k => k.CreatedAtVfxHeight < 300), k => Assert.Null(k.S3C));
+                // Kept classes where they decide the count: the exited holder counts for the S3C key alone.
+                Assert.Equal((true, 3), (BtcAttestStore.ScriptRowForVault(keptS3C)!.S3C == true, BtcAttestStore.ScriptRowForVault(keptS3C)!.HealthyHolders));
+                Assert.Equal((false, 2), (BtcAttestStore.ScriptRowForVault(keptPublic)!.S3C == true, BtcAttestStore.ScriptRowForVault(keptPublic)!.HealthyHolders));
                 // The exited holder counts for the S3C key the four signers hold, not for the public ones.
                 Assert.Equal(3, BtcAttestStore.ScriptRowForVault(vaults[3])!.HealthyHolders);
                 Assert.Equal(2, BtcAttestStore.ScriptRowForVault(vaults[2])!.HealthyHolders);
@@ -211,9 +246,9 @@ namespace VerifiedXCore.Tests
                 readsBefore = BtcVaultKeys.HealthVaultReadsForTests;
                 var (_, _, states) = await ApplyAgain(recorded, RecordedTipBefore, () => Task.FromResult(""), null);
                 Assert.Null(FirstDifference(recorded, RecordedStates, states));
-                // Every vault at each of the seven checks, against: from the bonded exit (the checks at 600 and 700), the four vaults
-                // with a key recorded before 300 that lists the exited holder.
-                Assert.Equal(35L, everyVaultReads);
+                // Every vault at each check, against: from the bonded exit (the checks at 600 and 700), the four vaults with a key
+                // recorded before 300 that lists the exited holder. Those recorded since keep their class, and are not read.
+                Assert.Equal(35L + 10L, everyVaultReads);                        // and the two vaults made at 323, at the five checks after
                 Assert.Equal(8L, BtcVaultKeys.HealthVaultReadsForTests - readsBefore);
             }
             finally

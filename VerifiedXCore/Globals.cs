@@ -1896,7 +1896,8 @@ namespace VerifiedXCore
         /// From this height the row of each vault key recorded (a creation, a re-key, a key made on another branch) keeps whether its
         /// vault is an S3C vault (Bitcoin.Attestation.VaultDepositScriptRow.S3C), as the apply that records it reads the vault, and the
         /// keys' health count takes the class from there instead of reading each vault's contract (and, after a start, running its
-        /// code). A vault's code cannot change once it is made, so the row says what reading the vault would. A row recorded before
+        /// code). The class is the vault's as recorded: its code cannot change once made, and a read that fails on one node no longer
+        /// changes what that node counts. A row recorded before
         /// the height has none, and its vault is read as before. Every node of a network has it before the height: the rows it records
         /// are committed with the class. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
         /// </summary>
