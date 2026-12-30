@@ -1074,10 +1074,11 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>In their original order, the entries that count at this block's height.</summary>
-        internal static List<CasterAttestation> CountedEntries(Block block, List<CasterAttestation> entries, int limit)
+        internal static List<CasterAttestation> CountedEntries(Block block, List<CasterAttestation> entries, int limit,
+            Dictionary<(string, string, string), bool>? verified = null)
         {
             var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-            ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, limit, counted);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, limit, counted, verified);
             return entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList();
         }
 

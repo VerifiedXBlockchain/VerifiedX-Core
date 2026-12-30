@@ -218,18 +218,27 @@ namespace VerifiedXCore.Services
         /// holds more entries than are taken unread (<see cref="Signers"/>),
         /// keep the entries that counted, even when an older rule counted a later entry
         /// for the same address or the committee's entries followed the storage limit.
-        /// Entries no more than the committee has members are cut only when the ones left still certify the block.</summary>
+        /// Entries no more than the committee has members are cut only when the ones left still certify the block.
+        /// An entry with witnesses keeps those its release proof needs (<see cref="KeepNeededWitnesses"/>).</summary>
         internal static void TrimStoredCertificate(Block block)
         {
             var certificate = block.ConsensusCertificate;
             if (certificate?.Attestations is not { Count: > 0 } original) return;
             TrimCertificate(block);
             if (!ConsensusCertificateVerifier.Required(block)) return;
+            var verified = new Dictionary<(string, string, string), bool>(); // no witness's signature is checked twice for one block
+            KeepCountedEntries(block, certificate, original, verified);
+            KeepNeededWitnesses(block, certificate, verified);
+        }
+
+        private static void KeepCountedEntries(Block block, ConsensusCertificate certificate, List<CasterAttestation> original,
+            Dictionary<(string, string, string), bool> verified)
+        {
             var whole = ReferenceEquals(original, certificate.Attestations);
             var (needed, most) = Signers(block);
             if (whole && original.Count <= needed) return;
 
-            var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries);
+            var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries, verified);
             if (counted.Count == 0 || whole && original.Count <= most && counted.Count < needed) return;
             // A vote already verified at an earlier height may need the node's shorter
             // spelling to fit on disk. Keep all other signatures exactly as received.
@@ -249,6 +258,30 @@ namespace VerifiedXCore.Services
             }
             certificate.Attestations = counted;
             TrimCertificate(block);
+        }
+
+        /// <summary>
+        /// Neither the block's hash nor a vote's signature covers the witnesses beside the vote, so whoever passes a block on, or the
+        /// vote's own signer, can add some that prove nothing. The verifier passes over them; the stored copy keeps, for each block a vote
+        /// names as given up, only the witnesses that prove it (<see cref="ReleaseProof.Needed"/>). A vote whose judges cannot be read
+        /// here, or whose witnesses do not prove what it names, is left as it is. The entries received are not changed.
+        /// </summary>
+        private static void KeepNeededWitnesses(Block block, ConsensusCertificate certificate, Dictionary<(string, string, string), bool> verified)
+        {
+            var entries = certificate.Attestations;
+            if (!entries.Any(a => a.Proof is { Count: > 0 })) return;
+            using var judging = ConsensusCertificateVerifier.JudgingFromV2(block);
+            if (AttestationV2.ExpectedFor(block) is not { } expected || ReleaseProof.JudgesAt(block, expected.Committee) is not { } judges) return;
+            var kept = entries.Select(a =>
+            {
+                if (a.Proof is not { Count: > 0 } || !AttestationV2.TryParse(a.Text, out var text) || !AttestationV2.Names(text!, expected)) return a;
+                var needed = ReleaseProof.Needed(text!, a.CasterAddress, a.Proof, judges, verified);
+                return needed == null || needed.Count == a.Proof.Count ? a : new CasterAttestation
+                {
+                    CasterAddress = a.CasterAddress, Signature = a.Signature, Timestamp = a.Timestamp, Text = a.Text, Proof = needed.Count > 0 ? needed : null
+                };
+            }).ToList();
+            if (!kept.SequenceEqual(entries)) certificate.Attestations = kept;
         }
 
         /// <summary>
