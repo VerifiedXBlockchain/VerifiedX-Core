@@ -116,8 +116,14 @@ namespace VerifiedXCore.Services
             if (ReserveRecovery.AnyOpen() || oldest.Any(r => r.TransactionType != TransactionType.TX && r.TransactionType != TransactionType.VBTC_V2_TRANSFER))
             {
                 var next = Page(world.AfterDelayedSend ?? At(oldest[0]), Units / 4);
-                world.AfterDelayedSend = next.Count == 0 ? null : At(next[^1]);
                 Take(next, 0);
+                // The first reserve's turn can use part of this page's room. Stop before the first send left out.
+                if (next.Count == 0) world.AfterDelayedSend = null;
+                foreach (var row in next)
+                {
+                    if (!seen.Contains(row.Hash)) break;
+                    world.AfterDelayedSend = At(row);
+                }
             }
             else world.AfterDelayedSend = null;
             Take(oldest, 0);

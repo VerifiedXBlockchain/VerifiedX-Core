@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -57,6 +58,60 @@ namespace VerifiedXCore.Tests
             rows.InsertBulk(Enumerable.Range(0, ReserveSettlement.Units).Select(i => Unpaid(i, Reserve)));
             var part = ReserveSettlement.ForBlock(rows, 2, new WorldTrei());
             Assert.Equal(ReserveSettlement.Units / units, part.Count);
+        }
+
+        [Fact]
+        public void Settlement_AFirstTurnCanUsePartOfTheHandoverPageWithoutSkippingAnyOfIt()
+        {
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            var waiting = Enumerable.Range(0, 1_200).Select(i => Unpaid(i, "xRBXfirst")).ToArray();
+            waiting[0].TransactionType = TransactionType.NFT_TX;
+            rows.InsertBulk(waiting);
+            var uid = Uid(900_001);
+            SmartContractStateTrei.GetSCST()!.InsertSafe(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, OwnerAddress = Else, ContractData = new string('a', ReserveSettlement.Units / 4 * BlockWriteLimit.LargeRowBytes)
+            });
+            var dear = Unpaid(2_000, "xRBXnext", 2, TransactionType.NFT_TX);
+            dear.Data = Newtonsoft.Json.JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid } });
+            rows.Insert(dear);
+            string At(int i) => $"{ChangeOrder.Number(1)}|{ChangeOrder.Number(2)}|{waiting[i].Hash}";
+            var world = new WorldTrei { AfterDelayedSend = At(700) };
+            var selected = ReserveSettlement.ForBlock(rows, 3, world);
+            Assert.Contains(selected, r => r.Hash == dear.Hash);
+            var through = 700 + ReserveSettlement.Units / 2 - (int)new BlockWriteLimit.RowSizes(0).OfSettlement(dear);
+            Assert.Contains(selected, r => r.Hash == waiting[through].Hash);
+            Assert.DoesNotContain(selected, r => r.Hash == waiting[through + 1].Hash);
+            Assert.Equal(At(through), world.AfterDelayedSend);
+        }
+
+        [Fact]
+        public void Settlement_TheLargestAllowedSendFitsInTheFirstTurn()
+        {
+            // Count three UTF-8 bytes per character and fill even the lists that cannot all be full together.
+            string Text(int length) => new string('界', length);
+            var topic = new TokenVoteTopic
+            {
+                TopicUID = Text(LedgerIntegrityRules.MaxTopicIdLength), TopicName = Text(LedgerIntegrityRules.MaxTopicNameLength),
+                TopicDescription = Text(LedgerIntegrityRules.MaxTopicDescriptionLength)
+            };
+            var txBytes = Math.Max(Globals.MaxVbtcVaultTxSizeBytes, LedgerIntegrityRules.DefaultMaxTxSizeBytes);
+            var contract = new SmartContractStateTrei
+            {
+                ContractData = new string('a', txBytes), Locators = new string('a', txBytes), MD5List = new string('a', txBytes),
+                PurchaseKeys = Enumerable.Repeat(Text(BtcVaultLedger.MaxSaleKeyLength), BtcVaultLedger.MaxPurchaseKeys).ToList(),
+                CancelledSaleBuyers = Enumerable.Repeat(Text(LedgerIntegrityRules.MaxBanAddressLength), BtcVaultLedger.MaxCancelledSaleBuyers).ToList(),
+                TokenDetails = new TokenDetails
+                {
+                    TokenName = Text(LedgerIntegrityRules.MaxTokenNameLength), TokenTicker = Text(LedgerIntegrityRules.MaxTokenTickerLength),
+                    TokenTopicList = Enumerable.Repeat(topic, LedgerIntegrityRules.MaxTokenTopics).ToList(),
+                    AddressBlackList = Enumerable.Repeat(Text(LedgerIntegrityRules.MaxBanAddressLength), LedgerIntegrityRules.MaxTokenBans).ToList()
+                }
+            };
+            var handover = ReserveSettlement.WithFigure + BlockWriteLimit.Large(txBytes, 0)
+                + BlockWriteLimit.UnitsOfHandingOver(contract) - BlockWriteLimit.ContractRow;
+            var payment = 1 + 2 * BlockWriteLimit.Large(LedgerIntegrityRules.MaxTokenAccountTextChars + txBytes, LedgerIntegrityRules.MaxTokenAccounts);
+            Assert.InRange(Math.Max(handover, payment), 1, ReserveSettlement.Units / 2);
         }
 
         [Fact]
