@@ -185,6 +185,80 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// From Globals.KeyClassRecordedHeight the count goes through a bounded number of keys a block. A count that takes them all in
+        /// its first block moves keys off the pair one at a time, least room first, as below the height.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_ACountOfEveryKeyInOneBlock_MovesKeysOffThePairAsBefore()
+        {
+            var prior = Globals.KeyClassRecordedHeight;
+            try
+            {
+                Globals.KeyClassRecordedHeight = 1;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);
+                BtcVaultKeys.CountHealthSlice(At);
+                Assert.Equal((At, 0L), (DueSince("dd"), DueSince("ee")));
+                BtcVaultKeys.CountHealthSlice(At + 100);
+                BtcVaultKeys.CountHealthSlice(At + 200);
+                Assert.Equal((At, 0L), (DueSince("dd"), DueSince("ee")));
+                var d = BtcAttestStore.ScriptRow("dd")!;
+                d.RetiredAtVfxHeight = At + 250;
+                BtcAttestStore.SaveScript(d);
+                BtcVaultKeys.CountHealthSlice(At + 300);
+                Assert.Equal(At + 300, DueSince("ee"));
+            }
+            finally { Globals.KeyClassRecordedHeight = prior; }
+        }
+
+        /// <summary>
+        /// A count over several blocks picks the key off the pair the count before found, as its blocks left the keys: still one key
+        /// off the pair due at a time (a key it made due holds the next pick back), the first such count picking none.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_ACountOverSeveralBlocks_StillMovesOneKeyOffThePairAtATime()
+        {
+            var prior = (Globals.KeyClassRecordedHeight, BtcVaultKeys.HealthRowsPerBlockForTests);
+            try
+            {
+                Globals.KeyClassRecordedHeight = 1;
+                BtcVaultKeys.HealthRowsPerBlockForTests = 1;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);           // room 6
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);           // room 8
+                Key("f:1", "ff", _seats.Take(59).ToList(), 30);           // room 9
+                int DueOffThePair() => new[] { "aa", "dd", "ee", "ff" }.Count(s => BtcAttestStore.ScriptRow(s) is { RetiredAtVfxHeight: 0, RekeyDueSinceVfxHeight: > 0 });
+                void CountFrom(long start)
+                {
+                    var h = start;
+                    do
+                    {
+                        BtcVaultKeys.CountHealthSlice(h++);
+                        Assert.InRange(DueOffThePair(), 0, 1);
+                    }
+                    while (BtcAttestStore.GetMeta()!.Health!.Since != 0);     // one key a block, to the last
+                }
+                CountFrom(At);
+                Assert.Equal(0, DueOffThePair());                          // the first such count has no pick of its own
+                Key("a:1", "aa", _seats.Take(56).ToList(), 30);           // room 6, as dd's, and first by script: the next least room
+                CountFrom(At + 100);                                       // dd, the pick of the count before, in the block that counts it
+                Assert.Equal((0L, At + 101, 0L, 0L), (DueSince("aa"), DueSince("dd"), DueSince("ee"), DueSince("ff")));
+                CountFrom(At + 200);                                       // dd is due: nothing else is picked
+                Assert.Equal((0L, 0L, 0L), (DueSince("aa"), DueSince("ee"), DueSince("ff")));
+
+                var d = BtcAttestStore.ScriptRow("dd")!;                    // dd's re-key done
+                d.RetiredAtVfxHeight = At + 250;
+                BtcAttestStore.SaveScript(d);
+                CountFrom(At + 300);                                       // the count at 200 found dd due: no pick yet
+                Assert.Equal(0L, DueSince("aa"));
+                CountFrom(At + 400);                                       // aa, least room of the rest, in the block that counts it
+                Assert.Equal((At + 400, 0L, 0L), (DueSince("aa"), DueSince("ee"), DueSince("ff")));
+            }
+            finally { (Globals.KeyClassRecordedHeight, BtcVaultKeys.HealthRowsPerBlockForTests) = prior; }
+        }
+
+        /// <summary>
         /// From StaggerMoveOnHeight a picked key whose re-key has not come through within a full re-key budget no longer
         /// holds the others back: the pick moves on to the next key, and the first stays due. Inside the budget the move is
         /// still one at a time.
