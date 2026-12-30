@@ -61,7 +61,7 @@ namespace VerifiedXCore.Services
         private static bool Open(VreeElection.ElectionView view) =>
             view.TipAgeSeconds >= VreeElection.ElectSeconds && !view.Epoch.Dark && VreeElection.Active(view.TipHeight + 1);
 
-        private static (string Ip, long Height, string Hash)? TipOf(Bitcoin.Models.VBTCValidator elector, IReadOnlyDictionary<string, (long Height, string Hash)> tips) =>
+        internal static (string Ip, long Height, string Hash)? TipOf(Bitcoin.Models.VBTCValidator elector, IReadOnlyDictionary<string, (long Height, string Hash)> tips) =>
             VreeService.ContactIp(elector) is { } ip && tips.TryGetValue(ip, out var tip) ? (ip, tip.Height, tip.Hash) : null;
 
         /// <summary>

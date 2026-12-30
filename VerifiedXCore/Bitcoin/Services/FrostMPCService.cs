@@ -2892,7 +2892,8 @@ namespace VerifiedXCore.Bitcoin.Services
                 // is over, or the session it opened would keep one of this leader's places there until it lapsed.
                 var leftOut = asked.Where(v => !round1Nonces.ContainsKey(v.ValidatorAddress)).ToList();
                 if (leftOut.Count > 0 && !string.IsNullOrEmpty(startSignature)) _ = BroadcastSigningAbort(sessionId, leaderAddress, startTimestamp, startSignature, leftOut);
-                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel, pullsRound2.Keys.ToHashSet(StringComparer.Ordinal), late);
+                var unavailable = new System.Collections.Concurrent.ConcurrentBag<string>();
+                var round2Shares = await CollectSigningRound2Shares(sessionId, committed, round1Nonces, leaderAddress, startTimestamp, startSignature, cancel, pullsRound2.Keys.ToHashSet(StringComparer.Ordinal), late, unavailable);
                 // Only the holders in the commitment set sign this session: a share from one whose commitment was not
                 // taken has nothing to aggregate against, and is not counted.
                 round2Shares = round2Shares?.Where(kv => round1Nonces.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
@@ -2909,6 +2910,7 @@ namespace VerifiedXCore.Bitcoin.Services
                         $"{withheld.Count} holder(s) committed in Round 1 and gave no share: {string.Join(", ", withheld)}",
                         round2Shares!.Count, round1Nonces.Count, validators.Count, null, inputIndex);
                     withheldOutcome.Withholders = withheld;
+                    withheldOutcome.UnavailableHolders = withheld.Where(unavailable.Contains).ToList();
                     return withheldOutcome;
                 }
                 if (round2Shares == null || round2Shares.Count < requiredCount)
@@ -3350,10 +3352,16 @@ namespace VerifiedXCore.Bitcoin.Services
             string startSignature,
             CancellationToken cancel = default,
             IReadOnlySet<string>? pullsRound2 = null,
-            System.Collections.Concurrent.ConcurrentBag<string>? late = null)
+            System.Collections.Concurrent.ConcurrentBag<string>? late = null,
+            System.Collections.Concurrent.ConcurrentBag<string>? unavailable = null)
         {
             try
             {
+                // Whichever of the round's messages a holder answers so: the next may be answered another way, its nonce being used up.
+                void NoteUnavailable(string holder, HttpResponseMessage? answer)
+                {
+                    if (answer?.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable) unavailable?.Add(holder);
+                }
                 var shares = new Dictionary<string, string>();
                 // When each share came, and when half the signers had given theirs: a share more than SigningGrace after
                 // that is late (PeerAsk's measure for this round's own wait).
@@ -3489,6 +3497,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     if (response.StatusCode == System.Net.HttpStatusCode.Conflict) await response.Content.LoadIntoBufferAsync();
                                 }
                                 finally { NoteManifestExchange(validator.ValidatorAddress, firstSent); }
+                                NoteUnavailable(validator.ValidatorAddress, response);
                                 // Once, the manifest again carrying what this signer could not get from the others.
                                 if (response.StatusCode == System.Net.HttpStatusCode.Conflict
                                     && NeededOf(await response.Content.ReadAsStringAsync(manifestDeadline.Token), nonces) is { Count: > 0 } needed)
@@ -3498,6 +3507,7 @@ namespace VerifiedXCore.Bitcoin.Services
                                     var againSent = began.Elapsed;
                                     try { response = await _httpClient.SendAsync(againReq, manifestDeadline.Token); }
                                     finally { NoteManifestExchange(validator.ValidatorAddress, againSent); }
+                                    NoteUnavailable(validator.ValidatorAddress, response);
                                 }
                                 if (response is { IsSuccessStatusCode: true })
                                     manifestShare = ShareIn(await response.Content.ReadAsStringAsync(manifestDeadline.Token));
@@ -3527,6 +3537,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             using var wholeReq = Make(noncePayload, round2BodySignature, false);
                             wholeSentAt[validator.ValidatorAddress] = began.Elapsed;
                             response = await _httpClient.SendAsync(wholeReq, postDeadline.Token);
+                            NoteUnavailable(validator.ValidatorAddress, response);
                         }
                         
                         if (response.IsSuccessStatusCode)
@@ -3668,6 +3679,25 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 ErrorLogUtility.LogError($"Share collection error: {ex.Message}", "FrostMPCService.CollectSigningRound2Shares");
                 return null;
+            }
+        }
+
+        internal static void CacheInitialPublicPackage(string scUID, string pubkeyPackage)
+        {
+            try
+            {
+                var localContract = VBTCContractV2.GetContract(scUID);
+                if (localContract != null)
+                {
+                    VBTCService.BeforeRecordWriteForTests?.Invoke(scUID);
+                    localContract.FrostPubkeyPackage = pubkeyPackage;
+                    VBTCContractV2.SavePublicPackage(localContract);
+                    LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
+                }
+            }
+            catch (Exception cacheEx)
+            {
+                LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
             }
         }
 
@@ -3848,20 +3878,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
                         // Cache it locally so we don't need to fetch again. Only the package of the key a vault was created
                         // with is kept in the vault's record: a later key's is asked for again on every run.
-                        if (attested != null && laterKey == null) try
-                        {
-                            var localContract = VBTCContractV2.GetContract(scUID);
-                            if (localContract != null)
-                            {
-                                localContract.FrostPubkeyPackage = pubkeyPackage;
-                                VBTCContractV2.UpdateContract(localContract);
-                                LogUtility.Log($"[FROST MPC] Cached pubkey package to local VBTCContractV2", "FrostMPCService.AggregateSignature");
-                            }
-                        }
-                        catch (Exception cacheEx)
-                        {
-                            LogUtility.Log($"[FROST MPC] Warning: Failed to cache pubkey package locally: {cacheEx.Message}", "FrostMPCService.AggregateSignature");
-                        }
+                        if (attested != null && laterKey == null)
+                            CacheInitialPublicPackage(scUID, pubkeyPackage);
                     }
                 }
 

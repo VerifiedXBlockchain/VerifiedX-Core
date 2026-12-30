@@ -213,6 +213,9 @@ namespace VerifiedXCore.Tests
             (ok, why) = await Verify(nearlyAll, Rule + 1);
             Assert.True(ok, why);
             Assert.False((await Verify(Send(v, _friend, 10M), Rule + 1)).Ok);   // 10 and its fee would dip into the stake
+            // The producer's quick check says the same of those that waited since before the address was bonded.
+            Assert.Contains("bonded and cannot be sent", new ProposalPrecheck(Rule + 1).DeadReason(Send(v, _friend, 10M)));
+            Assert.Null(new ProposalPrecheck(Rule + 1).DeadReason(nearlyAll));
 
             // Two sends that each leave the stake alone, and together do not: refused as a block's transactions together.
             var state = new SameBlockDebitGuard.State { BlockHeight = Rule + 1 };

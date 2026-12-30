@@ -50,7 +50,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Damages the key of one row in a collection's id index on the disk, not the row, and opens the store again: the store's look-ups lose
-        /// their way at it, and find some of the rows after it no more.
+        /// their way at it, and find some of the rows after it no more. Which rows' keys do that is up to the levels the store drew for them, so
+        /// it is the first from <paramref name="id"/> on that does.
         /// </summary>
         private static void DamageKeyOnDisk(string store, string file, string collection, long id)
         {
@@ -59,8 +60,7 @@ namespace VerifiedXCore.Tests
             db.Dispose(); // written through to the file
             var path = GetPathUtility.GetDatabasePath() + file;
             var bytes = System.IO.File.ReadAllBytes(path);
-            var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
-            bool Damaged(int at)
+            bool Damaged(int at, long id)
             {
                 bytes[at + 6] ^= 0x40;
                 try
@@ -73,7 +73,12 @@ namespace VerifiedXCore.Tests
                 bytes[at + 6] ^= 0x40; // not that collection's key
                 return false;
             }
-            Assert.Contains(Enumerable.Range(0, bytes.Length - key.Length), at => bytes.AsSpan(at, key.Length).SequenceEqual(key) && Damaged(at));
+            bool AnyDamaged(long id)
+            {
+                var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
+                return Enumerable.Range(0, bytes.Length - key.Length).Any(at => bytes.AsSpan(at, key.Length).SequenceEqual(key) && Damaged(at, id));
+            }
+            Assert.Contains(Enumerable.Range(0, 20), n => AnyDamaged(id + n));
             System.IO.File.WriteAllBytes(path, bytes);
             held.SetValue(null, new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { Filename = path })), db.Mapper));
         }
@@ -125,9 +130,10 @@ namespace VerifiedXCore.Tests
             int Pointers(long id) // where the node's pointers of the lowest level begin
             {
                 var key = new[] { (byte)BsonType.Int64 }.Concat(BitConverter.GetBytes(id)).ToArray();
-                return pages.SelectMany(p => Enumerable.Range(p * 8192 + 32, 8192 - 32 - key.Length)).Where(at => bytes.AsSpan(at, key.Length).SequenceEqual(key))
-                    .SelectMany(at => Enumerable.Range(1, 32).Select(levels => (Start: at - 12 - 10 * levels, Levels: levels)))
-                    .Single(n => n.Start % 8192 >= 32 && bytes[n.Start] == 0 && bytes[n.Start + 1] == n.Levels).Start + 12;
+                // A page ends with where each of its entries begins (byte 30: the last of them). What it held before may still be between them.
+                return pages.SelectMany(p => Enumerable.Range(0, bytes[p * 8192 + 30] + 1).Select(i => (Page: p * 8192, At: (int)BitConverter.ToUInt16(bytes, (p + 1) * 8192 - 4 * i - 2))))
+                    .Where(e => e.At > 0).Select(e => e.Page + e.At)
+                    .Single(start => bytes[start] == 0 && bytes.AsSpan(start + 12 + 10 * bytes[start + 1], key.Length).SequenceEqual(key)) + 12;
             }
             byte[] Pointer(long id, bool on) => bytes.AsSpan(Pointers(id) + (on ? 5 : 0), 5).ToArray();
             Assert.Equal(Pointer(to - 1, on: true), Pointer(to + 1, on: false));                             // the nodes are these rows'

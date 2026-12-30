@@ -255,9 +255,11 @@ namespace VerifiedXCore.Bitcoin.Models
         }
 
         /// <summary>
-        /// Save vBTC V2 smart contract to local database (for contract owners)
+        /// Save vBTC V2 smart contract to local database (for contract owners). A record made for a vault on chain names the owner the state
+        /// has once the record is there (<see cref="FollowChainOwner"/>); one of a vault this node is making (<paramref name="madeHere"/>)
+        /// names the owner it is made for, and who made the vault that is then found on chain is compared with it.
         /// </summary>
-        public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null)
+        public static async Task SaveSmartContract(SmartContractMain scMain, string? scText = null, string? vfxAddress = null, bool madeHere = false)
         {
             var contracts = GetDb();
 
@@ -300,6 +302,7 @@ namespace VerifiedXCore.Bitcoin.Models
                             // One record for a vault, also when a received transfer, a restore and the backfill save it at once.
                             lock (_oneRecord)
                                 if (GetContract(contract.SmartContractUID) == null) contracts.InsertSafe(contract);
+                            if (!madeHere) FollowChainOwner(contract.SmartContractUID);
                         }
                         else
                         {
@@ -332,7 +335,7 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 // No contract record exists - create the canonical record using SaveSmartContract
                 // This ensures consistent contract data (FROST keys, deposit address, etc.)
-                // Note: The OwnerAddress will be the contract minter, not the token holder
+                // Note: The OwnerAddress will be the contract's owner, not the token holder
                 // Token holder balances are tracked in SmartContractStateTrei.SCStateTreiTokenizationTXes
                 await SaveSmartContract(scMain, scText, null);
             }
@@ -348,7 +351,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (contract != null)
                 {
                     contract.Balance = newBalance;
-                    WriteBack(GetDb(), contract);
+                    SaveScannedBalance(contract);
                 }
             }
             catch (Exception ex)
@@ -360,37 +363,51 @@ namespace VerifiedXCore.Bitcoin.Models
         public static void UpdateWithdrawalStatus(string smartContractUID, VBTCWithdrawalStatus status, 
             string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
         {
+            if (GetContract(smartContractUID) is { } contract)
+                UpdateWithdrawalStatus(contract, status, btcDestination, amount, requestHash, requestBlock);
+        }
+
+        /// <summary>
+        /// The withdrawal fields of a record that still has the status and request it had when <paramref name="contract"/> was read: a request
+        /// or a step that was stored since stays.
+        /// </summary>
+        internal static void UpdateWithdrawalStatus(VBTCContractV2 contract, VBTCWithdrawalStatus status,
+            string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
+        {
             try
             {
-                var contract = GetContract(smartContractUID);
-
-                if (contract != null)
-                {
-                    contract.WithdrawalStatus = status;
-                    
-                    if (status == VBTCWithdrawalStatus.Requested)
-                    {
-                        contract.ActiveWithdrawalBTCDestination = btcDestination;
-                        contract.ActiveWithdrawalAmount = amount;
-                        contract.ActiveWithdrawalRequestHash = requestHash;
-                        contract.WithdrawalRequestBlock = requestBlock;
-                    }
-                    else if (status == VBTCWithdrawalStatus.None || status == VBTCWithdrawalStatus.Completed || status == VBTCWithdrawalStatus.Cancelled)
-                    {
-                        // Clear active withdrawal data
-                        contract.ActiveWithdrawalBTCDestination = null;
-                        contract.ActiveWithdrawalAmount = null;
-                        contract.ActiveWithdrawalRequestHash = null;
-                        contract.WithdrawalRequestBlock = null;
-                    }
-
-                    WriteBack(GetDb(), contract);
-                }
+                SaveWithdrawalStatus(contract, status, btcDestination, amount, requestHash, requestBlock);
             }
             catch (Exception ex)
             {
                 ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.UpdateWithdrawalStatus()");
             }
+        }
+
+        // A later request or a later step of this request owns the fields once it is stored.
+        internal static void SaveWithdrawalStatus(VBTCContractV2 contract, VBTCWithdrawalStatus status,
+            string? btcDestination = null, decimal? amount = null, string? requestHash = null, long? requestBlock = null)
+        {
+            var smartContractUID = contract.SmartContractUID;
+            var (id, previous, priorHash) = (contract.Id, contract.WithdrawalStatus, contract.ActiveWithdrawalRequestHash);
+            System.Linq.Expressions.Expression<Func<VBTCContractV2, bool>> sameRequest = x =>
+                x.Id == id && x.SmartContractUID == smartContractUID
+                && x.WithdrawalStatus == previous && x.ActiveWithdrawalRequestHash == priorHash;
+            if (status == VBTCWithdrawalStatus.Requested || status == VBTCWithdrawalStatus.None
+                || status == VBTCWithdrawalStatus.Completed || status == VBTCWithdrawalStatus.Cancelled)
+            {
+                var requested = status == VBTCWithdrawalStatus.Requested;
+                if (!requested) (btcDestination, amount, requestHash, requestBlock) = (null, null, null, null);
+                UpdateFields(x => new VBTCContractV2
+                {
+                    WithdrawalStatus = status,
+                    ActiveWithdrawalBTCDestination = btcDestination,
+                    ActiveWithdrawalAmount = amount,
+                    ActiveWithdrawalRequestHash = requestHash,
+                    WithdrawalRequestBlock = requestBlock
+                }, sameRequest);
+            }
+            else UpdateFields(x => new VBTCContractV2 { WithdrawalStatus = status }, sameRequest);
         }
 
         /// <summary>
@@ -423,7 +440,8 @@ namespace VerifiedXCore.Bitcoin.Models
 
                     contract.WithdrawalHistory.Add(record);
                     KeepNewestHistory(contract);
-                    WriteBack(GetDb(), contract);
+                    var history = contract.WithdrawalHistory;
+                    SaveLocalFields(contract, x => new VBTCContractV2 { WithdrawalHistory = history });
                 }
             }
             catch (Exception ex)
@@ -575,6 +593,94 @@ namespace VerifiedXCore.Bitcoin.Models
             if (removed > 0)
                 SCLogUtility.Log($"Removed {removed} vault records kept under ids no contract on the chain can have.", "VBTCContractV2.KeepAllBounded()");
             return all;
+        }
+
+        /// <summary>
+        /// Writes the owner of a vault to its record, that field only, where the record names another: for a block that changed the owner,
+        /// after its write to the state. Whether it was written. A damaged record is left as it is (<see cref="GetContractToNote"/>); any other
+        /// fault of the store is the caller's.
+        /// </summary>
+        internal static bool SetOwner(string smartContractUID, string? owner)
+        {
+            if (RecordedText(owner) is not { } now || GetContractToNote(smartContractUID) is not { } record || record.OwnerAddress == now) return false;
+            var id = record.Id;
+            return UpdateFields(x => new VBTCContractV2 { OwnerAddress = now }, x => x.Id == id && x.SmartContractUID == smartContractUID) > 0;
+        }
+
+        /// <summary>
+        /// Brings a record made or kept from an earlier read to the owner the state has. A block writes the state first and then the record
+        /// (<see cref="SetOwner"/>), so whichever of the two comes last finds the other: it is asked again until nothing was left to write.
+        /// The record of a vault this node made or expects (as <see cref="SetVaultFieldsFrom"/> says) is left as it is.
+        /// <paramref name="recordId"/>: its id in the store, for a caller that goes over the records, which then searches the store for none.
+        /// </summary>
+        internal static void FollowChainOwner(string smartContractUID, long? recordId = null)
+        {
+            bool Written()
+            {
+                var record = recordId is { } known ? GetDb().FindById(known) : GetContract(smartContractUID);
+                if (record?.SmartContractUID != smartContractUID || !string.IsNullOrEmpty(record.CreateTxHash) || !string.IsNullOrEmpty(record.FrostPubkeyPackage)) return false;
+                if (RecordedText(SmartContractStateTrei.GetSmartContractHeader(smartContractUID)?.OwnerAddress) is not { } now || record.OwnerAddress == now) return false;
+                var id = record.Id;
+                return UpdateFields(x => new VBTCContractV2 { OwnerAddress = now }, x => x.Id == id && x.SmartContractUID == smartContractUID) > 0;
+            }
+            try { while (Written()) { } }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.FollowChainOwner()");
+            }
+        }
+
+        // A local operation can finish after a transfer or a block's withdrawal update.
+        // Persist only the fields that operation owns and only on the record it read.
+        internal static void SaveValidatorActivity(VBTCContractV2 record)
+        {
+            var height = record.LastValidatorActivityBlock;
+            SaveLocalFields(record, x => new VBTCContractV2 { LastValidatorActivityBlock = height });
+        }
+
+        /// <summary>
+        /// Marks a companion as another's, while the record still has the owner and the key it was compared with: one that was transferred since is
+        /// its new owner's to use. Whether it was marked.
+        /// </summary>
+        internal static bool SaveCompanionTaken(VBTCContractV2 record)
+        {
+            try
+            {
+                var (id, uid, owner, key) = (record.Id, record.SmartContractUID, record.OwnerAddress, record.FrostGroupPublicKey);
+                return UpdateFields(x => new VBTCContractV2 { TakenByAnotherVault = true },
+                    x => x.Id == id && x.SmartContractUID == uid && x.OwnerAddress == owner && x.FrostGroupPublicKey == key) > 0;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.SaveCompanionTaken()");
+                return false;
+            }
+        }
+
+        internal static void SavePublicPackage(VBTCContractV2 record)
+        {
+            var package = record.FrostPubkeyPackage;
+            SaveLocalFields(record, x => new VBTCContractV2 { FrostPubkeyPackage = package });
+        }
+
+        internal static void SaveCreation(VBTCContractV2 record)
+        {
+            var (hash, time) = (record.CreateTxHash, record.CreateTxTimestamp);
+            SaveLocalFields(record, x => new VBTCContractV2 { CreateTxHash = hash, CreateTxTimestamp = time });
+        }
+
+        private static void SaveLocalFields(VBTCContractV2 record,
+            System.Linq.Expressions.Expression<Func<VBTCContractV2, VBTCContractV2>> fields)
+        {
+            try
+            {
+                var (id, uid) = (record.Id, record.SmartContractUID);
+                UpdateFields(fields, x => x.Id == id && x.SmartContractUID == uid);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.ToString(), "VBTCContractV2.SaveLocalFields()");
+            }
         }
 
         /// <summary>The one partial update of records: the fields <paramref name="set"/> names, where <paramref name="where"/> holds as the store writes.</summary>
@@ -783,12 +889,32 @@ namespace VerifiedXCore.Bitcoin.Models
             return true;
         }
 
+        /// <summary>What happens on the node between a block's reading of a record and its writing of it, for tests.</summary>
+        internal static Action<string>? BeforeNoteWrittenForTests;
+
+        /// <summary>
+        /// Writes what a block noted of a vault's withdrawals (the status, the active request, the history), those fields only: the owner, the
+        /// balance or another field can have been written since <paramref name="contract"/> was read. One not in its form yet is written whole.
+        /// </summary>
         public static void UpdateContract(VBTCContractV2 contract)
         {
             try
             {
-                var contracts = GetDb();
-                WriteBack(contracts, contract);
+                BeforeNoteWrittenForTests?.Invoke(contract.SmartContractUID);
+                if (!IsBounded(contract)) { WriteBack(GetDb(), contract); return; }
+                var (id, uid, status, history) = (contract.Id, contract.SmartContractUID, contract.WithdrawalStatus, contract.WithdrawalHistory);
+                var (hash, amount, destination) = (contract.ActiveWithdrawalRequestHash, contract.ActiveWithdrawalAmount, contract.ActiveWithdrawalBTCDestination);
+                var (rate, time) = (contract.ActiveWithdrawalFeeRate, contract.ActiveWithdrawalRequestTime);
+                UpdateFields(x => new VBTCContractV2
+                {
+                    WithdrawalStatus = status,
+                    ActiveWithdrawalRequestHash = hash,
+                    ActiveWithdrawalAmount = amount,
+                    ActiveWithdrawalBTCDestination = destination,
+                    ActiveWithdrawalFeeRate = rate,
+                    ActiveWithdrawalRequestTime = time,
+                    WithdrawalHistory = history,
+                }, x => x.Id == id && x.SmartContractUID == uid);
             }
             catch (Exception ex)
             {

@@ -2508,6 +2508,65 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A vault changes hands between two addresses here while the backfill makes the wallet's record of it: the record names the owner the
+        /// state has afterwards, whether the block came before the record was there or after.
+        /// </summary>
+        [Fact]
+        public async Task ARecordMadeWhileItsVaultChangesHands_NamesTheOwnerItHasThen()
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var other = FundedAddressHere().Address;
+            var uid = NewUid();
+            State(uid, VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture", snapshot: Holders, dkgProof: "theproof"));
+
+            var changed = 0;
+            VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = id =>
+            {
+                if (id != uid || Interlocked.Exchange(ref changed, 1) != 0) return;
+                Assert.Null(VBTCContractV2.GetContract(uid));
+                var state = SmartContractStateTrei.GetSmartContractState(uid)!;
+                state.OwnerAddress = other; // as a block that moves it writes it: there is no record to bring along yet
+                SmartContractStateTrei.UpdateSmartContract(state);
+            };
+            try { await VerifiedXCore.Bitcoin.Services.VBTCService.BackfillLocalVBTCContracts(); }
+            finally { VerifiedXCore.Bitcoin.Services.VBTCService.BeforeRecordWriteForTests = null; }
+
+            Assert.Equal(1, changed);
+            Assert.Equal(other, VBTCContractV2.GetContract(uid)!.OwnerAddress);
+        }
+
+        /// <summary>
+        /// A record an earlier build left with the vault's owner before a sale or a recovery is shown with the state's owner, and names it
+        /// from the next start on, with everything else it holds. The record of a vault this node made or expects is not written from the
+        /// chain: who made the vault there is compared with it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARecordWithAnEarlierOwner_IsShownWithTheStates_AndNamesItFromTheNextStart(bool madeHere)
+        {
+            Globals.PathAuditRulesHeight = 0;
+            LocalOwner();
+            var uid = NewUid();
+            State(uid, VbtcTestContracts.VaultContractData(uid, Minter, "tb1qfixture", snapshot: Holders, dkgProof: "theproof"));
+            VBTCContractV2.GetDb().InsertSafe(new VBTCContractV2
+            {
+                SmartContractUID = uid, OwnerAddress = "xOwnerBefore", DepositAddress = "tb1qfixture", Balance = 2M, ValidatorAddressesSnapshot = Holders.ToList(),
+                CreateTxHash = madeHere ? "created" : null, ActiveWithdrawalRequestHash = "request",
+            });
+
+            var details = JObject.Parse(await new VerifiedXCore.Bitcoin.Controllers.VBTCController().GetContractDetails(uid));
+            Assert.Equal(_owner, (string)details["Contract"]!["OwnerAddress"]!);
+            Assert.Equal("xOwnerBefore", VBTCContractV2.GetContract(uid)!.OwnerAddress); // shown, not written
+
+            await StartupService.UpdateSCOwnership();
+            var record = VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(madeHere ? "xOwnerBefore" : _owner, record.OwnerAddress);
+            Assert.Equal((2M, "request"), (record.Balance, record.ActiveWithdrawalRequestHash));
+        }
+
+        /// <summary>
         /// Bringing an old record to its bounded form never writes its owner back from the read it started from: an owner set by
         /// a transfer of the vault between that read and the write stays.
         /// </summary>

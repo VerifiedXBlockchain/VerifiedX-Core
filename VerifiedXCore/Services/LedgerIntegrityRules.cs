@@ -1046,6 +1046,8 @@ namespace VerifiedXCore.Services
             return $"A contract's Royalty feature cannot be changed after creation (stored: {Describe(before)}; carried: {Describe(after)}).";
         }
 
+        internal const string NotEvolvingMessage = "Only a contract with the Evolving feature can be evolved or devolved.";
+
         /// <summary>The functions through which a contract's minter rewrites a sold NFT's body.</summary>
         private static readonly HashSet<string> EvolutionFunctions = new(StringComparer.Ordinal) { "Evolve()", "Devolve()", "ChangeEvolveStateSpecific()" };
 
@@ -1063,7 +1065,7 @@ namespace VerifiedXCore.Services
             var stored = SmartContractStateTrei.GetSmartContractState(payload.ContractUID);
             if (stored == null) return null; // the function's own rule refuses a contract that does not exist
             if (!StoredFeatures(stored.ContractData).Evolving)
-                return "Only a contract with the Evolving feature can be evolved or devolved.";
+                return NotEvolvingMessage;
             if (!HasEvolvingFeature(payload.Data))
                 return "An evolution carries the contract's whole body, Evolving feature included.";
             return null;
@@ -1096,6 +1098,8 @@ namespace VerifiedXCore.Services
         internal static void ForgetStoredFeatureReads()
         {
             _storedFeatureReads.Clear();
+            _storedReads.Clear();
+            _carriedEvolving.Clear();
             SmartContractMain.ForgetRefusedReads();
             _bodyFacts.Clear();
         }
@@ -1131,7 +1135,7 @@ namespace VerifiedXCore.Services
             var runLimited = !(ContractClock.BlockHeight is long judged && judged < Globals.ContractRunLimitsHeight);
             // From StoredReadOncePerBlockHeight a body whose answer is kept is read once in a block: a later read there takes
             // the answer the first gave (a failure's too), and runs and counts nothing.
-            var onceKey = timeless || clockOnly ? "features|" + digest : null;
+            var onceKey = timeless || clockOnly ? FeaturesKey(digest) : null;
             if (onceKey != null && StoredReadOnce() && VerifiedXCore.Trillium.ContractReadWork.TryAnswered(onceKey, out var known)
                 && known is ValueTuple<KeptRoyalty?, bool> answered)
                 return answered;
@@ -1152,10 +1156,10 @@ namespace VerifiedXCore.Services
             try { decompiled = SmartContractMain.GenerateSmartContractInMemory(body, out units); }
             catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException)
             {
-                CountStoredRead(units, onceKey, ((KeptRoyalty?)null, false)); // the work a failed read spent counts too
+                CountStoredRead(units, onceKey, ((KeptRoyalty?)null, false), ofTheCode: !VerifiedXCore.Data.StateData.IsNodeLocalFault(ex)); // the work a failed read spent counts too
                 return (null, false);
             }
-            var answer = (ComparedRoyalty(RoyaltyIn(decompiled)), decompiled?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true);
+            var answer = (ComparedRoyalty(RoyaltyIn(decompiled)), Evolves(decompiled));
             CountStoredRead(units, onceKey, answer);
 
             var readAt = ContractClock.HeightHandedSince(mark);
@@ -1167,13 +1171,100 @@ namespace VerifiedXCore.Services
             return answer;
         }
 
+        // ── What earlier reads of stored code told, for a look that reads none ──────────────────────────────────
+
+        /// <summary>
+        /// What the last counted read of a stored body gave, by the key a block counts it under (<see cref="CountStoredRead"/>): its units
+        /// and its answer, a failed read's too. Only a producer's look at a waiting transaction asks here (ProposalPrecheck): no rule
+        /// takes an answer from it.
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, (VerifiedXCore.Trillium.ContractReadUnits Units, object? Answer)> _storedReads = new(16_384, StringComparer.Ordinal);
+
+        /// <summary>The key a block keeps the features of a stored body under (<see cref="CountStoredRead"/>).</summary>
+        private static string FeaturesKey(string bodyDigest) => "features|" + bodyDigest;
+
+        /// <summary>
+        /// Whether a body some transaction carried has the Evolving feature, by its digest: an owner's Update() was read before it was mined, so
+        /// this node can tell of the code it stored without reading it again (<see cref="KnownEvolving"/>).
+        /// </summary>
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<string, bool> _carriedEvolving = new(16_384, StringComparer.Ordinal);
+
+        internal static void NoteCarriedRead(string digest, SmartContractMain? read) => _carriedEvolving.Set(digest, Evolves(read));
+
+        private static bool Evolves(SmartContractMain? read) => read?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true;
+
+        /// <summary>The digest of the code stored for the contract <paramref name="uid"/>, empty when it has none; null when there is no such contract.</summary>
+        internal static string? StoredCode(string? uid) =>
+            string.IsNullOrEmpty(uid) || SmartContractStateTrei.GetSmartContractHeader(uid) is not { } contract ? null
+            : contract.ContractData is { Length: > 0 } code ? BodyDigest(code) : "";
+
+        /// <summary><see cref="StoredCode"/>, empty also when there is no such contract.</summary>
+        internal static string StoredCodeDigest(string? uid) => StoredCode(uid) ?? "";
+
+        /// <summary>Whether this node knows of the code with this digest that every read of it is alike whenever it runs.</summary>
+        private static bool AlwaysReadsAlike(string digest) =>
+            _bodyFacts.TryGet(digest, out var facts) && facts.Fault == null
+            && (facts.NeverRuns || (facts.NotTimelessWithConversions == null && !facts.TakesHeight));
+
+        /// <summary>
+        /// Whether the code with this digest has the Evolving feature, by an earlier read of it, stored or carried (no code has none); null
+        /// where this node has read neither, or the code can answer otherwise later.
+        /// </summary>
+        private static bool? KnownEvolving(string digest) =>
+            digest.Length == 0 ? false
+            : KnownRead(digest, FeaturesKey(digest))?.Answer is ValueTuple<KeptRoyalty?, bool> stored ? stored.Item2
+            : AlwaysReadsAlike(digest) && _carriedEvolving.TryGet(digest, out var carried) ? carried : null;
+
+        /// <summary>
+        /// The last counted read, kept under <paramref name="key"/>, of the code with this digest, where every read of it is alike whenever
+        /// it runs; null where this node has read neither the code nor its text, or the code can answer otherwise later.
+        /// </summary>
+        private static (VerifiedXCore.Trillium.ContractReadUnits Units, object? Answer)? KnownRead(string digest, string key) =>
+            AlwaysReadsAlike(digest) && _storedReads.TryGet(key, out var read) ? read : null;
+
+        /// <summary>
+        /// For a producer's look that reads no code: why <see cref="EvolutionNeedsAnEvolvingContract"/> refuses <paramref name="tx"/>, whose
+        /// payload names <paramref name="function"/> and a contract with the stored code <paramref name="digest"/> (<see cref="StoredCode"/>), when
+        /// that code is known to have no Evolving feature; else null, and the full check tells.
+        /// </summary>
+        internal static string? KnownEvolutionRefusal(Transaction tx, string? function, string digest, long height) =>
+            height >= Globals.EvolveRulesHeight && function != null && EvolutionFunctions.Contains(function)
+            && ContractFunctionTypes.Contains(tx.TransactionType) && JudgedRewriteType(tx, height)
+            && KnownEvolving(digest) == false ? NotEvolvingMessage : null;
+
+        /// <summary>
+        /// For a producer's look that reads no code: why <paramref name="tx"/>, whose own bodies count <paramref name="carried"/> units, fits no
+        /// block beside the stored code <paramref name="digest"/> of the contract <paramref name="uid"/> its payload names
+        /// (<see cref="BlockReadRefusal"/>), by what earlier reads of that code counted. What is not known counts nothing: null then
+        /// says only that the full check tells.
+        /// </summary>
+        internal static string? KnownReadRefusal(Transaction tx, string? function, string uid, string digest, long carried, long height)
+        {
+            if (height < Globals.ContractBlockReadBudgetHeight || height < Globals.StoredBodyReadCountHeight || height < Globals.StoredReadOncePerBlockHeight
+                || tx.TransactionType == TransactionType.NFT_SALE) return null;
+            var text = height >= Globals.ContractTextReadCountHeight;
+            long Counted(string key) => KnownRead(digest, key)?.Units.Counted(text) ?? 0;
+            var units = carried;
+            if (height >= Globals.VbtcV1RetirementHeight && !(function != null && VbtcV1OnlyFunctions.Contains(function)) && !WatchedVaultNeedsNoV1Read(tx, uid, height))
+                // Code that is not timeless is only parsed for the V1 check (CountParsedOnly): its text tells what that counts.
+                units = VerifiedXCore.Trillium.ContractReadWork.Add(units, height >= Globals.PathAuditRulesHeight && _bodyFacts.TryGet(digest, out var facts) && facts is { Fault: null, NotTimeless: not null }
+                    ? new VerifiedXCore.Trillium.ContractReadUnits(0, facts.TextUnits).Counted(text) : Counted(V1ReadKey(digest)));
+            if (CarriedReadOverAdmissionRoom(units, height) is { } over) return over;
+            if (function == null || !ContractRewritingFunctions.Contains(function) || !JudgedRewriteType(tx, height)) return null;
+            units = VerifiedXCore.Trillium.ContractReadWork.Add(units, Counted(FeaturesKey(digest)));
+            if (CarriedReadOverAdmissionRoom(units, height) is not { } rewriteOver) return null;
+            // A rewrite to the very code that is stored has none of it read for its royalty (RoyaltyUnchangedByRewrite).
+            return (height >= Globals.EvolveRulesHeight && EvolutionFunctions.Contains(function))
+                || (height >= Globals.RoyaltyRewriteRulesHeight && BodyDigest(SmartContractDeployBinding.ReadPayload(tx.Data, height).Data ?? "") != digest) ? rewriteOver : null;
+        }
+
         /// <summary>Whether a contract body decompiles with the Evolving feature. Throws nothing but a fault of this node (NodeStateFaultException).</summary>
         private static bool HasEvolvingFeature(string? body)
         {
             if (string.IsNullOrEmpty(body)) return false;
             try
             {
-                return SmartContractMain.ReadCarriedInMemory(body)?.Features?.Any(f => f != null && f.FeatureName == FeatureName.Evolving) == true;
+                return Evolves(SmartContractMain.ReadCarriedInMemory(body));
             }
             catch (Exception ex) when (ex is not VerifiedXCore.Data.NodeStateFaultException) { return false; }
         }
@@ -1533,6 +1624,9 @@ namespace VerifiedXCore.Services
         /// <summary><see cref="CodeCanChange"/> for who keeps an answer of <paramref name="body"/>: also where a fault of this node left it open. No code always reads alike.</summary>
         internal static bool CanAnswerOtherwiseLater(string? body) => !string.IsNullOrEmpty(body) && (FactsOf(body).Fault != null || CodeCanChange(body));
 
+        /// <summary>Whether a read of a body <paramref name="tx"/> carries can answer otherwise later, or cost more (<see cref="CodeCanChange"/>).</summary>
+        internal static bool CarriesCodeThatCanChange(Transaction tx) => CarriedContractBodies(tx.Data).Any(CodeCanChange);
+
         /// <summary>
         /// Whether judging <paramref name="tx"/> at <paramref name="height"/> runs code whose answer can change
         /// (<see cref="CodeCanChange"/>): a body it carries, or the stored one of the contract it names where its call has that run
@@ -1544,7 +1638,7 @@ namespace VerifiedXCore.Services
             if (tx?.Data == null) return false;
             try
             {
-                if (CarriedContractBodies(tx.Data).Any(CodeCanChange)) return true;
+                if (CarriesCodeThatCanChange(tx)) return true;
                 var payload = SmartContractDeployBinding.ReadPayload(tx.Data, height);
                 if (string.IsNullOrEmpty(payload.ContractUID)
                     || SmartContractStateTrei.GetSmartContractHeader(payload.ContractUID) is not { ContractData: { Length: > 0 } stored } || !CodeCanChange(stored)) return false;
@@ -3251,11 +3345,13 @@ namespace VerifiedXCore.Services
         /// block when its answer is kept (<paramref name="onceKey"/>, with <paramref name="answer"/>; ContractReadWork.NoteFirstRead):
         /// a later read there takes the answer and runs nothing. A read whose answer is not kept (a sale's) counts every time.
         /// The body's length counts with its runs from <see cref="Globals.ContractTextReadCountHeight"/>, and always outside a
-        /// block (admission).
+        /// block (admission). <paramref name="ofTheCode"/>: false for a read that a fault of this node ended, which says nothing of the
+        /// code (<see cref="KnownRead"/>).
         /// </summary>
-        internal static void CountStoredRead(VerifiedXCore.Trillium.ContractReadUnits read, string? onceKey = null, object? answer = null)
+        internal static void CountStoredRead(VerifiedXCore.Trillium.ContractReadUnits read, string? onceKey = null, object? answer = null, bool ofTheCode = true)
         {
             if (VerifiedXCore.Trillium.ContractReadScope.Height is not long height || height < Globals.StoredBodyReadCountHeight) return;
+            if (onceKey != null && ofTheCode) _storedReads.Set(onceKey, (read, answer));
             var units = read.Counted(text: ContractClock.BlockHeight == null || height >= Globals.ContractTextReadCountHeight);
             if (units <= 0) return;
             if (onceKey != null && height >= Globals.StoredReadOncePerBlockHeight) VerifiedXCore.Trillium.ContractReadWork.NoteFirstRead(onceKey, units, answer);

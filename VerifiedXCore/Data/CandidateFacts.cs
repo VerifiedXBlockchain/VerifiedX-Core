@@ -28,7 +28,7 @@ namespace VerifiedXCore.Data
         public string? CreationInText { get; }
         /// <summary>The function and the contract the Data names (LedgerIntegrityRules.DispatchedCall).</summary>
         public (string? Function, string? ContractUID) Dispatched { get; }
-        internal (string? Key, decimal? Payments) Sale { get; }
+        internal (string? Key, decimal? Payments, string? Buyer) Sale { get; }
         internal string? LockId { get; }
         internal (string? Uid, string? Recipient)[] Credits { get; } = Array.Empty<(string?, string?)>();
         internal (string? Vault, string? Hash)? Completion { get; }
@@ -38,6 +38,8 @@ namespace VerifiedXCore.Data
         public (string Id, string[] Vaults)? WithdrawalKey { get; }
         /// <summary>The call that the vault burn and V1 retirement rules see in a payment.</summary>
         internal (string? Function, string? ContractUID) PaymentCall { get; }
+        /// <summary>The call the rules on stored contract code read, of any transaction that may read code (<see cref="ReadRuleCall"/>).</summary>
+        internal (string? Function, string? ContractUID) RuleCall { get; }
         /// <summary>The function GetSCTXFunctionAndUID reads (the creation refusal's key).</summary>
         public string? ScFunction { get; }
         /// <summary>Whether judging it may read contract code (LedgerIntegrityRules.MayReadContractCode), read at <see cref="ReadAt"/>.</summary>
@@ -129,12 +131,12 @@ namespace VerifiedXCore.Data
                     return (data["ContractUID"]?.ToObject<string?>(), data["WithdrawalRequestHash"]?.ToObject<string?>());
                 }, null);
             if (tx.TransactionType == TransactionType.NFT_SALE)
-                Sale = Safe<(string?, decimal?)>(() =>
+                Sale = Safe<(string?, decimal?, string?)>(() =>
                 {
                     var data = ConsensusData.ParseObjectNoDates(tx.Data, height);
                     var payments = Dispatched.Function is "Sale_Complete()" or "M_Sale_Complete()"
                         ? data["Transactions"]?.ToObject<List<Transaction>?>()?.Sum(x => x.Amount + x.Fee) : null;
-                    return (data["KeySign"]?.ToObject<string?>(), payments);
+                    return (data["KeySign"]?.ToObject<string?>(), payments, data["NextOwner"]?.ToObject<string?>());
                 }, default);
             if (height >= Globals.BlockWriteLimitHeight && LedgerIntegrityRules.ContractCallTypes.Contains(tx.TransactionType))
                 CallRecipient = Safe(() => LedgerIntegrityRules.CallRecipient(tx.Data), null);
@@ -167,6 +169,7 @@ namespace VerifiedXCore.Data
             }
             ScFunction = Safe(() => TransactionUtility.GetSCTXFunctionAndUID(tx).Item4, null);
             MayReadCode = Safe(() => LedgerIntegrityRules.MayReadContractCode(tx, height), true);
+            if (MayReadCode) RuleCall = ReadRuleCall(tx, height);
             // As the debit guard of a proposal at this height reads them (one whose Data it cannot read goes to its full check,
             // and the closing passes leave it out as they would).
             Debits = Safe(() => SameBlockDebitGuard.ProposalDebits(tx, height, out var debits) ? debits : debits, new List<(SameBlockDebitGuard.DebitKey, decimal)>());
@@ -233,6 +236,13 @@ namespace VerifiedXCore.Data
             // these facts are kept for as long as it waits: none are made, and it is read again when next asked.
             if (faults.LackedMemory)
                 throw new NodeStateFaultException($"What {tx.Hash} says could not be read on this node: it was out of memory", faults.Seen);
+        }
+
+        /// <summary>The function and the contract the rules on stored contract code read of <paramref name="tx"/> (SmartContractDeployBinding.ReadPayload).</summary>
+        internal static (string? Function, string? ContractUID) ReadRuleCall(Transaction tx, long height)
+        {
+            var call = Safe(() => SmartContractDeployBinding.ReadPayload(tx.Data, height), default);
+            return (call.Function, call.ContractUID);
         }
 
         private static (string Id, string[] Vaults)? ReadWithdrawalKey(Transaction tx, long height)

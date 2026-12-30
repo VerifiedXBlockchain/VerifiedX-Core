@@ -261,14 +261,58 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
         internal static bool WriteFailsForTests;
 
+        /// <summary>A wait for the disk begins (true) or ends, for tests.</summary>
+        internal static Action<bool>? WaitingForTests;
+
         /// <summary>What happens on the node between the reading of the records and the writing of one, for tests.</summary>
         internal static Action? BeforeRecordForTests;
+
+        /// <summary>
+        /// How long a signing waits for its record to be on disk. The node that leads the run hears in time that there is no share then, goes on
+        /// with the others and does not take it for one held back: less than the shortest time it gives a holder
+        /// (half of FrostMPCService.SigningRound2Grace).
+        /// </summary>
+        internal static TimeSpan DiskWait = TimeSpan.FromSeconds(4);
+
+        // The waits for the disk go one after another, each on a thread of its own: a disk that hangs holds one thread, however many signings
+        // come. The newest has not started while _waitsFor names its store, so it covers every record written until then, and all of them share it.
+        private static readonly object Waits = new();
+        private static Task<bool> _wait = Task.FromResult(true);
+        private static LiteDatabase? _waitsFor;
+
+        /// <summary>Where the waits run; tests set one that refuses, as the system does when it has no thread to give.</summary>
+        internal static TaskScheduler WaitsOn = TaskScheduler.Default;
+
+        private static bool OnDiskInTime(LiteDatabase db)
+        {
+            Task<bool> wait;
+            lock (Waits)
+            {
+                // One that ended without having started had no thread: the next record asks for another.
+                if (!ReferenceEquals(_waitsFor, db) || _wait.IsCompleted)
+                {
+                    _wait = _wait.ContinueWith(_ =>
+                    {
+                        lock (Waits) if (ReferenceEquals(_waitsFor, db)) _waitsFor = null;
+                        using var unit = DbBackgroundWork.Enter(); // it may outlast this call: the stores stay open for it
+                        WaitingForTests?.Invoke(true);
+                        try { if (unit.Entered) db.WaitForLog(); }
+                        finally { WaitingForTests?.Invoke(false); }
+                        return unit.Entered;
+                    }, CancellationToken.None, TaskContinuationOptions.LongRunning, WaitsOn);
+                    _waitsFor = db; // only once the wait is there: with none made, _wait is still the one before, which may have begun
+                }
+                wait = _wait;
+            }
+            return Task.WaitAny(new Task[] { wait }, DiskWait) == 0 && wait.GetAwaiter().GetResult(); // a writer that failed says so
+        }
 
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
         /// that shared no coin with it then met no record of it, and both could pay. A record without a transaction id
-        /// is completed by the first one that names one.
+        /// is completed by the first one that names one. True once the record is on disk; false also when that takes longer than
+        /// <see cref="DiskWait"/>.
         /// </summary>
         public static bool Record(string scUID, string withdrawalRequestHash, string? btcTxId, IEnumerable<string>? outpoints)
         {
@@ -294,8 +338,9 @@ namespace VerifiedXCore.Bitcoin.Models
                     if (rec.Id == 0) c.Insert(rec);
                     else if (!c.Update(rec)) return false;
                 }
-                DbContext.DB_vBTC.WaitForLog();
-                return true;
+                if (OnDiskInTime(DbContext.DB_vBTC)) return true;
+                ErrorLogUtility.LogError($"The signing record for {scUID}/{withdrawalRequestHash} was not on disk within {DiskWait.TotalSeconds} seconds.", "FrostSignedWithdrawalEvidence");
+                return false;
             }
             catch (Exception ex)
             {

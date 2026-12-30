@@ -137,6 +137,7 @@ namespace VerifiedXCore.Services
             _acks.Clear(); _peerSeq.Clear(); _lastProbeUnix = 0; _firstProbeUnix = 0; _reachCount = 0; _probedCommittee = "";
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
+            _heldOff = null;
             _electorViews.Clear(); _marks.Clear(); _verifiedReports.Clear();
             ElectorTurns.ResetForTests();
         }
@@ -405,12 +406,41 @@ namespace VerifiedXCore.Services
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
                 // Counted from the start of the stall: another block at the tip's height, made just now, begins no hold anew.
-                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.TimeAt),
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.TimeAt) && HoldsMayGoOn(view),
                 RatifiedHold = VreeElection.WithinRatifiedHold(held, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
                 TermEnded = ended,
             };
+        }
+
+        /// <summary>
+        /// How long maintenance holds kept this elector from signing in the term of the committee in office: at each tip, how long it had stood when a
+        /// hold last did. Its own count, not that of the records: a hold no block carried is dropped after a while, and another can take
+        /// its place at its sequence, so a committee that signs one with every block would have each count as its first.
+        /// </summary>
+        private sealed record HeldOff((long Seq, long From) Term, Dictionary<long, long> Stood);
+        private static HeldOff? _heldOff;
+        private static readonly object HeldOffSync = new();
+
+        /// <summary>
+        /// Whether a hold may keep this elector from signing at this tip: all of a term's together for no longer than one can last
+        /// (<see cref="VreeElection.MaxHoldSeconds"/>). Time a hold was announced for and nobody would have signed in costs nothing. A committee without a
+        /// term has no such limit: it would never have another hour.
+        /// </summary>
+        private static bool HoldsMayGoOn(VreeElection.ElectionView view)
+        {
+            if (VreeElection.TermOf(TermBegan(CasterMembershipStore.GetForHeight(view.TipHeight + 1)), _ => null) is not { } term) return true;
+            lock (HeldOffSync)
+            {
+                if (_heldOff?.Term != (term.RecordSeq, term.EffectiveFromHeight)) _heldOff = new HeldOff((term.RecordSeq, term.EffectiveFromHeight), new Dictionary<long, long>());
+                var stood = _heldOff.Stood;
+                var counted = stood.GetValueOrDefault(view.TipHeight);
+                var here = Math.Max(counted, view.TipAgeSeconds);
+                if (stood.Values.Sum() - counted + here > VreeElection.MaxHoldSeconds) return false;
+                if (here > 0) stood[view.TipHeight] = here;
+                return true;
+            }
         }
 
         /// <summary>What the collector of a later rung signs to ask for signatures on it: the record it proposes, which gives the election, the rung and the replaced members.</summary>

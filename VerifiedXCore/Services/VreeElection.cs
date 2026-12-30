@@ -1587,6 +1587,21 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// How long this node waited for the blocks after <paramref name="from"/> up to <paramref name="to"/>, by its own clock and with no one wait counted
+        /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included.
+        /// </summary>
+        internal static long? WaitedFor(long from, long to, long most)
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            try
+            {
+                var at = Arrivals()?.Find(DbQuery.Between("_id", from, to)).OrderBy(a => a.Id).Select(a => a.At).ToList();
+                return at?.Count == to - from + 1 ? at.Zip(at.Skip(1), (one, next) => Math.Clamp(next - one, 0, most)).Sum() : null;
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when blocks {from} to {to} came: {ex.Message}", "VreeElection.WaitedFor()"); return null; }
+        }
+
+        /// <summary>
         /// What a route taking records from peers (an announce, a caster's probe, a membership pull, a history check) refuses
         /// before any of its signatures is verified: an election record taking effect at or below the next block that carries
         /// fewer signatures than any election ratifies with (<see cref="MinElectors"/>), for a rung that never opened

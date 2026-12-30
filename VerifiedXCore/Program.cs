@@ -1244,7 +1244,7 @@ namespace VerifiedXCore
                             // CHURN-FIX: remember the eviction so ConnectToPeers does not re-dial this
                             // same lagging node 10 seconds later (a -1 height means the probe failed,
                             // which gets a shorter cooldown than confirmed lag).
-                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0);
+                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0, node.NodeHeight);
                             await P2PClient.RemoveNode(node);
                         }
                     }

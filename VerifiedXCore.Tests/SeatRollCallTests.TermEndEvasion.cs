@@ -939,6 +939,9 @@ namespace VerifiedXCore.Tests
 
         // ── Nodes that could not go back, or were left alone ────────────────────────────────────────────────
 
+        /// <summary>The seats that have an order vote for no checkpoint past the end.</summary>
+        private Func<long, IEnumerable<Seat>> UpTo(long end) => target => FinalityVote.HeightOf(target) < end ? _seats : Enumerable.Empty<Seat>();
+
         /// <summary>A node that caught up through the standstill, or stopped being synced in it, has a snapshot to go back by to the end of the term.</summary>
         [Theory]
         [InlineData(700, 760)]
@@ -952,7 +955,7 @@ namespace VerifiedXCore.Tests
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             if (checkpoint == 760) await RunCommittee(Opens(71) + 5, _ => _seats, Honest, Slots, due: due);
             var end = TermEnd.EndsAtFor(checkpoint);
-            await RunCommittee(end + 48, _ => _seats, Dishonest(Carrying.EveryOther), Slots, due: due);
+            await RunCommittee(end + 48, UpTo(end), Dishonest(Carrying.EveryOther), Slots, due: due);
             Globals.IsChainSynced = true;
             Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
             await TermEndService.AtTheEndAsync();
@@ -979,7 +982,7 @@ namespace VerifiedXCore.Tests
                 await NetworkThatEndsTerms();
                 (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
                 Plan plan = (target, votes, tip) => movesOn && target == 63 ? votes.Select(v => (v, 675L)) : Dishonest(Carrying.EveryOther)(target, votes, tip);
-                await RunCommittee(840, _ => _seats, plan, tip =>
+                await RunCommittee(840, UpTo(782), plan, tip =>
                 {
                     if (tip == 674) Assert.Equal(610, Finality.FinalThrough());
                     if (tip < 700) { Snapshots(tip); return; }
@@ -1040,9 +1043,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// However late an order reaches a node, and whatever became final below the end meanwhile, the node goes back to the end of the term. From there it can go over
+        /// However late an order reaches a node, and whatever became final below the end meanwhile, the node can go back to the end of the term. From there it can go over
         /// to any branch that parts at the order's checkpoint or at the last final block, but never below that one. The committee carries the votes it held back in
-        /// the first block after the end.
+        /// the first block after the end. Where they make it look as if finality never stood still, a node more than ten blocks past the end goes back only for an election.
         /// </summary>
         [Theory]
         [InlineData(10, 71, 735, 750, 76, 795)]
@@ -1063,6 +1066,11 @@ namespace VerifiedXCore.Tests
             await Blocks(learntAt, syncedUpTo);
             Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
             await TermEndService.AtTheEndAsync();
+            if (learntAt >= end + 10 && end / blocks - later < 6)
+            {
+                Assert.Equal(learntAt, Globals.LastBlock.Height);
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(end - 1));                // as it does for the elected block
+            }
             Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
 
             var final = later * blocks;

@@ -81,6 +81,8 @@ namespace VerifiedXCore.Tests
             var eviction = source.IndexOf("if (node.NodeHeight < behindBelow)", StringComparison.Ordinal);
             var measure = eviction < 0 ? -1 : source.LastIndexOf($"var behindBelow = P2PClient.BehindBelow({peers}.Select(x => x.NodeHeight));", eviction, StringComparison.Ordinal);
             Assert.True(eviction > 0 && measure > 0 && eviction - measure < 400, "the eviction's height is the network height, read just before it");
+            var noted = source.IndexOf("PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0, node.NodeHeight);", eviction, StringComparison.Ordinal);
+            Assert.True(noted > 0 && noted - eviction < 600, "the height of a dropped peer goes on counting (P2PClient.MayBeBehind)");
             Assert.Equal(P2PClient.NetworkHeight(new[] { long.MaxValue / 2, long.MaxValue }) - 3, P2PClient.BehindBelow(new[] { long.MaxValue / 2, long.MaxValue }));
         }
 

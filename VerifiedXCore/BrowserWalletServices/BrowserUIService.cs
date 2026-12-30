@@ -411,6 +411,11 @@ code,.mono{font-family:'SF Mono','Fira Code',Consolas,monospace;font-size:12px}
       <label>Amount</label>
       <input class='form-inp' id='tok-amount' type='text' placeholder='0.00'>
     </div>
+    <div class='form-grp'>
+      <label>Fee in VFX (optional, at most 0.1)</label>
+      <input class='form-inp' id='tok-fee' type='text' placeholder='Smallest fee'>
+      <div style='font-size:12px;color:var(--muted);margin-top:6px;line-height:1.5'>A higher fee gets into a full block sooner. It does not bring a transfer in ahead of an earlier token call of this address that still waits, and sending a waiting transfer again sends the tokens twice.</div>
+    </div>
     <div class='msg' id='tok-msg'></div>
     <div class='modal-foot'>
       <button class='btn-sec' onclick='closeTok()'>Cancel</button>
@@ -1430,6 +1435,7 @@ window.openSendToken=function(scUID,name,ticker){
   el('tok-name-disp').value=name+' ('+ticker+')';
   el('tok-to').value='';
   el('tok-amount').value='';
+  el('tok-fee').value='';
   hideMsg('tok-msg');
   el('tok-overlay').classList.add('on');
 };
@@ -1440,10 +1446,14 @@ window.doTransferToken=function(){
   var from=el('tok-from-addr').value;
   var to=el('tok-to').value.trim();
   var amt=el('tok-amount').value.trim();
+  var fee=el('tok-fee').value.trim();
   if(!to||!amt){showMsg('tok-msg','Please fill all fields.','err');return;}
+  /* The route reads a comma as a thousands separator: 1,5 would be 15. */
+  var plain=/^(\d+(\.\d+)?|\.\d+)$/;
+  if(!plain.test(amt)||(fee&&!plain.test(fee))){showMsg('tok-msg','Write the amount and the fee as plain numbers, with a point for the decimals.','err');return;}
   var btn=el('tok-btn');
   btn.disabled=true;btn.textContent='Sending...';
-  fetch('/tkapi/tk/TransferToken/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt))
+  fetch('/tkapi/TKV2/TransferToken/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt)+(fee?'?fee='+encodeURIComponent(fee):''))
     .then(function(r){
       if(r.status===403)throw new Error('API must be enabled and unlocked. Use /api/v1/UnlockWallet/{password} first.');
       return r.text();

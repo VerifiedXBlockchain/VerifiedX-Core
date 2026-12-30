@@ -221,6 +221,39 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Get pending vBTC V2 reserve-transfer total
+        /// <summary>The in-flight (Pending) VBTC_V2_TRANSFERs from a reserve address of an amount above zero; none when they cannot be read.</summary>
+        internal static List<(string Hash, string? ContractUID, decimal Amount)> PendingVBTCTransfers(string fromAddress)
+        {
+            var found = new List<(string Hash, string? ContractUID, decimal Amount)>();
+            try
+            {
+                var db = GetReserveTransactionsDb();
+                if (db == null) return found;
+
+                var pending = db.Query().Where(x => x.FromAddress == fromAddress
+                    && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
+                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                foreach (var rtx in pending)
+                {
+                    if (string.IsNullOrEmpty(rtx.Data)) continue;
+                    try
+                    {
+                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
+                        var amt = jobj["Amount"]?.ToObject<decimal?>();
+                        if (amt.HasValue && amt.Value > 0) found.Add((rtx.Hash, jobj["ContractUID"]?.ToObject<string>(), amt.Value));
+                    }
+                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
+                }
+                return found;
+            }
+            catch (Exception ex)
+            {
+                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
+                ErrorLogUtility.LogError(ex.ToString(), "ReserveTransactions.PendingVBTCTransfers()");
+                return new();
+            }
+        }
+
         /// <summary>
         /// Sum of in-flight (Pending) VBTC_V2_TRANSFER amounts from a reserve address for one
         /// contract. Reserve vBTC sends defer the ledger debit until unlock, so consensus must
@@ -228,39 +261,20 @@ namespace VerifiedXCore.Models
         /// repeatedly during the unlock window. Rows are written at block-apply on every node,
         /// so this is deterministic. excludeHash skips the TX being validated (replay safety).
         /// </summary>
-        public static decimal GetPendingVBTCTransferTotal(string fromAddress, string scUID, string? excludeHash = null)
+        public static decimal GetPendingVBTCTransferTotal(string fromAddress, string scUID, string? excludeHash = null) =>
+            TotalOf(PendingVBTCTransfers(fromAddress), scUID, excludeHash);
+
+        /// <summary>What the transfers of one contract among <paramref name="transfers"/> (<see cref="PendingVBTCTransfers"/>) add up to.</summary>
+        internal static decimal TotalOf(IEnumerable<(string Hash, string? Uid, decimal Amount)> transfers, string scUID, string? excludeHash = null)
         {
-            try
+            decimal total = 0M;
+            foreach (var (hash, uid, amount) in transfers)
             {
-                var db = GetReserveTransactionsDb();
-                if (db == null) return 0M;
-
-                var pending = db.Query().Where(x => x.FromAddress == fromAddress
-                    && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-
-                decimal total = 0M;
-                foreach (var rtx in pending)
-                {
-                    if (excludeHash != null && rtx.Hash == excludeHash) continue;
-                    if (string.IsNullOrEmpty(rtx.Data)) continue;
-                    try
-                    {
-                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
-                        if (jobj["ContractUID"]?.ToObject<string>() != scUID) continue;
-                        var amt = jobj["Amount"]?.ToObject<decimal?>();
-                        if (amt.HasValue && amt.Value > 0) total += amt.Value;
-                    }
-                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
-                }
-                return total;
+                if (excludeHash != null && hash == excludeHash) continue;
+                if (uid != scUID) continue;
+                try { total += amount; } catch (OverflowException) { }
             }
-            catch (Exception ex)
-            {
-                VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
-                ErrorLogUtility.LogError(ex.ToString(), "ReserveTransactions.GetPendingVBTCTransferTotal()");
-                return 0M;
-            }
+            return total;
         }
 
         #endregion
