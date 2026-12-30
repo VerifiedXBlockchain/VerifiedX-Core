@@ -2072,7 +2072,8 @@ namespace VerifiedXCore.Data
         private static async Task MoveReserveBalancesDebitFirst(AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, string stateRoot,
             long height, LiteDB.ILiteCollection<AccountStateTrei> stDb, RecoveryTokens? named = null, bool keepLocked = false)
         {
-            if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)) return;
+            if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)
+                || (height >= Globals.RecoverySameAccountHeight && recovery?.Id == rsrv.Id)) return;
             var credit = rsrv.Balance;
             List<TokenAccount>? tokens = recovery?.TokenAccounts;
             var left = new List<TokenAccount>();
