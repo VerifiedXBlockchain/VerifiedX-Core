@@ -939,9 +939,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
-            finally { NoteScriptsWritten(row.SmartContractUID, db); }
+            var keys = (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts);
+            var stranded = keys.FindById(row.ScriptHex)?.StrandedSinceVfxHeight > 0;
+            try { keys.Upsert(row); }
+            finally
+            {
+                if (stranded != row.StrandedSinceVfxHeight > 0) Interlocked.Increment(ref _strandedKeysVersion);
+                NoteScriptsWritten(row.SmartContractUID, db);
+            }
         }
+
+        /// <summary>
+        /// Moves on after every key saved that is stranded now and was not before, or the other way round: which of a vault's coins count
+        /// (BtcDepositMaturity.YoungSats) changes with that alone. What may change every key moves <see cref="CoinsVersion"/>. Node-local; never stored.
+        /// </summary>
+        internal static long StrandedKeysVersion => Interlocked.Read(ref _strandedKeysVersion);
+        private static long _strandedKeysVersion;
 
         /// <summary>
         /// Moves on after every write that can change the vault key rows of any database: a key saved (<see cref="SaveScript"/>),
@@ -1044,7 +1057,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Moves with <see cref="HeldCoinsVersion"/>, except for the writes that say nothing of a coin or Bitcoin's height: a vault's
         /// ledger entries, its totals other than what its coins move, its kept payments, a key of one vault, and a spent coin of which
         /// only the holders changed (a withdrawal settled by the payment that spent it). How long coins wait (BtcDepositMaturity) is kept
-        /// under it, and with <see cref="ScriptsVersion"/> a vault's young sats: kept under the others, a block read the same coins again after
+        /// under it, and with <see cref="StrandedKeysVersion"/> a vault's young sats: kept under the others, a block read the same coins again after
         /// each transfer, each key it kept and each withdrawal it fixed or settled, and a node after each block with a transfer of any vault.
         /// Node-local; never stored.
         /// </summary>

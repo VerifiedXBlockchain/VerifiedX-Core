@@ -77,12 +77,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
             var key = (kind, scUID, height);
-            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
-            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' own, and that of the keys whose coins do not count).
+            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.StrandedKeysVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.
-            // Young sats are kept under a version no ledger write moves (BtcAttestStore.CoinsVersion).
+            // Young sats are kept under a version no ledger write moves (BtcAttestStore.CoinsVersion), nor a key saved for anything but being
+            // stranded: kept under every key write, a block of bookings of the owner's, each followed by a new vault, read the coins again for each.
             if (scope.Settling && !ofCoins) version -= BtcAttestStore.LedgerWrites;
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             // Across admissions the store itself is compared (not the argument, null for the node's own): reopened, it is another.
