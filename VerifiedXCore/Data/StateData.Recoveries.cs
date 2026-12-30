@@ -217,10 +217,11 @@ namespace VerifiedXCore.Data
         /// Whether the recovery takes this waiting row back, now or when it comes to it: it does not go out meanwhile. Not a VFX payment
         /// that had fallen due when the reserve was recovered: its amount had left the balance, and it is its payee's (fifth review,
         /// rounds 29 and 30). A contract, a vault or vBTC that is still waiting has not left the reserve, due or not (a vault waits past its
-        /// time for its coins to be buried), and goes with all the rest it holds. Nor a vault the recovery itself hands over later.
+        /// time for its coins to be buried), and goes with all the rest it holds. Nor a vault the recovery itself hands over later. From
+        /// Globals.SignedReserveWaitHeight a payment is its payee's once it settles, and the recovery takes back every one that waits.
         /// </summary>
         internal static bool TakesBack(ReserveRecovery r, ReserveTransactions row) =>
-            (row.TransactionType != TransactionType.TX || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
+            (r.Height >= Globals.SignedReserveWaitHeight || row.TransactionType != TransactionType.TX || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
             && !row.Hash.StartsWith(HandoverHash, StringComparison.Ordinal);
     }
 }

@@ -1952,7 +1952,7 @@ namespace VerifiedXCore
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
-        /// the validators no longer acknowledge it, or that makes blocks far too slowly (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// the validators no longer acknowledge it, or that makes blocks far too slowly or dates them far back (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
@@ -1997,6 +1997,22 @@ namespace VerifiedXCore
         /// <summary>From this height a recovery to the reserve's own account leaves its balances in place under any spelling.</summary>
         public static long RecoverySameAccountHeight = long.MaxValue;
         public const long RecoverySameAccountTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve's CallBack() in a block costs at most, and leaves its reserve at least (what it brings back included),
+        /// TransactionValidatorService.CallBackRest: enough for the Recover() that brings everything back. A mempool and a proposal hold
+        /// it to that at every height. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CallBackCostHeight = long.MaxValue;
+        public const long CallBackCostTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
+        /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered
+        /// for as long as it waits. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
+        /// validator signs none dated long before it came (FinalityVoteService), so for the first 21 hours nothing settles.
+        /// (A vault that a recovery hands over later is no payment, and waits for its coins alone.) Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SignedReserveWaitHeight = long.MaxValue;
+        public const long SignedReserveWaitTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a

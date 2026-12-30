@@ -294,7 +294,8 @@ namespace VerifiedXCore.Services
         /// count, sooner), and that this node did not hear from itself; null when it names nobody.
         /// False when it cannot say: outside a window, not a seat, not there to hear the votes for at least
         /// <see cref="Finality.RegularVotesNeeded"/> of the checkpoints judged, or not hearing from more than half of the
-        /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone. A seat that has
+        /// reference, as then it is the one that is cut off. A checkpoint whose votes it missed counts for everyone, and so does one
+        /// that was dated far back as it came: others may have signed it, or not (<see cref="DatedFarBack"/>). A seat that has
         /// no vote yet is heard by its heartbeats (<see cref="HeardWithoutAVote"/>): for a change point from Globals.FinalityLeastVotesHeight.
         /// It cannot help make a checkpoint final, so the voters left once others are suspended may be few, and only from that
         /// height a group under a third is never enough of them (Finality.QuorumFor).
@@ -346,9 +347,10 @@ namespace VerifiedXCore.Services
             {
                 var countable = new Countable();
                 bool Heard(string voter, long t) => HeardInTime(voter, t, look, countable);
+                var forAll = targets.Where(t => !listened.Contains(t) || DatedFarBack(FinalityVote.HeightOf(t))).ToHashSet();
                 if (set.Members.Count(m => m == self || withoutVote.Contains(m) || targets.Count(t => Heard(m, t)) >= Finality.RegularVotesNeeded) * 2 > set.Reference)
                     notVoting = SeatRollCall.Encode(set.Members, Finality.VotersFor(justified.Epoch, look.Oldest, null, height)
-                        .Where(v => v != self && targets.Count(t => !listened.Contains(t) || Heard(v, t) || look.CarriedInTime(v, t)) < Finality.RegularVotesNeeded).ToHashSet(StringComparer.Ordinal));
+                        .Where(v => v != self && targets.Count(t => forAll.Contains(t) || Heard(v, t) || look.CarriedInTime(v, t)) < Finality.RegularVotesNeeded).ToHashSet(StringComparer.Ordinal));
                 else
                     notVoting = Said(changePoint)?.NotVoting;                                      // it cannot say this part
             }
@@ -356,6 +358,12 @@ namespace VerifiedXCore.Services
             statement = says.Silent == null && says.NotVoting == null ? null : says;
             return true;
         }
+
+        /// <summary>
+        /// Whether this node noted that the checkpoint at <paramref name="height"/> was dated more than an hour before it came. From Globals.SignedReserveWaitHeight a validator does not sign one dated
+        /// longer before it came to it than TermEnd.UnsignedSeconds, which one that came to another a moment sooner was not.
+        /// </summary>
+        private static bool DatedFarBack(long height) => height >= Globals.SignedReserveWaitHeight && VreeElection.DatedBackBy(height, height) > TermEnd.DatedBackSeconds;
 
         /// <summary>
         /// The members of <paramref name="set"/> that had no vote yet at the <paramref name="oldest"/> checkpoint judged (in P only since the

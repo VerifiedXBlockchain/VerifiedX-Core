@@ -936,7 +936,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The election open at this tip: the rotation from an elected committee's lapse, otherwise an emergency once the
+        /// The election open at this tip: the rotation from an elected committee's lapse (a drawn one's: from the block it opens at), otherwise an emergency once the
         /// tip is stale. Rungs of one election are siblings: they all succeed the record below any rung already installed.
         /// </summary>
         public static ElectionView? ViewAt(CasterMembershipRecord? head, long tipHeight, string? tipHash, long tipAgeSeconds, Func<long, CasterMembershipRecord?> bySeq, long tipTimestampAgeSeconds = -1)
@@ -951,7 +951,10 @@ namespace VerifiedXCore.Services
             // A drawn term's rotation is signed from its seed's block, a deadline before the lapse; a stall in that window is
             // an emergency (its later rungs, taking effect at the tip, would come before the lapse no block could carry).
             var stalledBeforeLapse = term?.ChangeType == DrawnTermChangeType && tipHeight < term.LapseHeight && tipAgeSeconds >= ElectSeconds;
-            if (term != null && tipHeight >= RotationOpensAt(term) && !stalledBeforeLapse)
+            // A committee that such an emergency elected gets no rotation of its own at that lapse. It would be for the same opening block as the one of the committee
+            // before it, which the electors have signed, and an elector signs one record for a block and rung: it could never be ratified. Its term lapses into an emergency.
+            var electedWhileOpen = term?.ChangeType == DrawnTermChangeType && term.EffectiveFromHeight > RotationOpensAt(term);
+            if (term != null && tipHeight >= RotationOpensAt(term) && !stalledBeforeLapse && !electedWhileOpen)
             {
                 var rotation = EpochForRotation(term, governing!);
                 if (rotation != null)
@@ -1550,6 +1553,15 @@ namespace VerifiedXCore.Services
             [LiteDB.BsonId] public long Id { get; set; }
             /// <summary>This node's clock as it stored the block.</summary>
             public long At { get; set; }
+            /// <summary>The block's own time.</summary>
+            public long? Made { get; set; }
+            /// <summary>
+            /// Set when the tip moved back down to this block (<see cref="TipMovedBackTo"/>): when the last block came of the branch then left. <see cref="At"/> is when this node first
+            /// took this one, and not when the wait for the block after it began.
+            /// </summary>
+            public long? LeftBranchAt { get; set; }
+            /// <summary>The longest this node waited for a block of the branches it left above this one.</summary>
+            public long LongestWaitThere { get; set; }
         }
 
         private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
@@ -1561,7 +1573,7 @@ namespace VerifiedXCore.Services
         /// that took it while catching up reads the stall as undecided, and a peer reporting a height far past this node cannot
         /// make it so. At most the evidence window is kept.
         /// </summary>
-        /// <param name="made">The block's own time. Read only while this node may be behind since its start (<see cref="StartedUnsure"/>).</param>
+        /// <param name="made">The block's own time, noted beside it (<see cref="DatedBackBy"/>). Read here only while this node may be behind since its start (<see cref="StartedUnsure"/>).</param>
         internal static void NoteArrival(long height, long at, long? made = null)
         {
             if (height < 0 || !FollowingTheChain(height)) return;
@@ -1574,7 +1586,7 @@ namespace VerifiedXCore.Services
             {
                 var arrivals = Arrivals();
                 if (arrivals == null) return;
-                arrivals.Upsert(new BlockArrival { Id = height, At = at });
+                arrivals.Upsert(new BlockArrival { Id = height, At = at, Made = made });
                 if (height % 64 == 0) arrivals.DeleteMany(x => x.Id < height - SlashingEvidence.WindowBlocks - 2);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
@@ -1598,9 +1610,7 @@ namespace VerifiedXCore.Services
         internal static void StartedUnsure() => _startedUnsure = true;
 
         /// <summary>
-        /// The tip moved down to <paramref name="height"/> (a rollback or restore), or the node started (0): the times of the
-        /// blocks from it up are gone. The tip's own is of when it was first taken, before the branch now left; a restart's
-        /// are of a chain this process did not follow.
+        /// The times of the blocks from <paramref name="height"/> up are gone: all of them when the node starts (0), as they are of a chain this process did not follow.
         /// </summary>
         internal static void ForgetArrivalsFrom(long height)
         {
@@ -1608,27 +1618,91 @@ namespace VerifiedXCore.Services
             catch (Exception ex) { ErrorLogUtility.LogError($"Forgetting when blocks from {height} came: {ex.Message}", "VreeElection.ForgetArrivalsFrom()"); }
         }
 
-        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it.</summary>
+        /// <summary>
+        /// The tip moved down to <paramref name="height"/> (a rollback or restore): the times of the blocks above it are gone. Its own is of when it was first taken, before
+        /// the branch now left, so no wait is read from it any more (<see cref="ArrivalAt"/>, <see cref="WaitedFor"/>). How long before that it was dated is as true as it was
+        /// (<see cref="DatedBackBy"/>), and so is that this node took blocks since, of the branch now left (<see cref="FollowedFor"/>).
+        /// </summary>
+        internal static void TipMovedBackTo(long height)
+        {
+            BlockArrival? tip = null;
+            using (NodeStateFaultException.ReadingOwnRecord())
+            {
+                try
+                {
+                    var noted = Arrivals()?.Find(DbQuery.GTE("_id", height)).OrderBy(a => a.Id).ToList();
+                    if (noted?.FirstOrDefault() is { } first && first.Id == height)
+                    {
+                        first.LongestWaitThere = noted.Zip(noted.Skip(1), (one, next) => next.At - TookBlocksUntil(one)).Concat(noted.Select(a => a.LongestWaitThere)).Max();
+                        first.LeftBranchAt = TookBlocksUntil(noted[^1]);
+                        tip = first;
+                    }
+                }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Reading when the blocks from {height} came: {ex.Message}", "VreeElection.TipMovedBackTo()"); }
+            }
+            ForgetArrivalsFrom(height);
+            if (tip == null) return;
+            try { Arrivals()?.Upsert(tip); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Noting that the tip moved back to {height}: {ex.Message}", "VreeElection.TipMovedBackTo()"); }
+        }
+
+        /// <summary>From when this node waited for the block after this one: since it took it, or since the last block came of a branch it left above it.</summary>
+        private static long TookBlocksUntil(BlockArrival block) => block.LeftBranchAt ?? block.At;
+
+        /// <summary>When this node took the block at <paramref name="height"/> as its tip, if it noted it and its tip did not move back down to it since.</summary>
         internal static long? ArrivalAt(long height)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
-            try { return Arrivals()?.FindById(height)?.At; }
+            try { return Arrivals()?.FindById(height) is { LeftBranchAt: null } noted ? noted.At : null; }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reading when block {height} came: {ex.Message}", "VreeElection.ArrivalAt()"); return null; }
         }
 
         /// <summary>
         /// How long this node waited for the blocks after <paramref name="from"/> up to <paramref name="to"/>, by its own clock and with no one wait counted
-        /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included.
+        /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included, or when its
+        /// tip moved back down to one of them: a node that takes its tip back and again while the chain stands would count one stop twice.
         /// </summary>
-        internal static long? WaitedFor(long from, long to, long most)
+        internal static long? WaitedFor(long from, long to, long most) =>
+            NotedFor(from, to) is { } noted && noted.All(a => a.LeftBranchAt == null) ? noted.Zip(noted.Skip(1), (one, next) => Math.Clamp(next.At - one.At, 0, most)).Sum() : null;
+
+        /// <summary>
+        /// How many seconds before this node took it, by its own clock, each of the blocks from <paramref name="from"/> to <paramref name="to"/> was dated, at the
+        /// least. Null when it did not note when every one of them came and of when it was.
+        /// </summary>
+        internal static long? DatedBackBy(long from, long to) =>
+            NotedFor(from, to) is { } noted && noted.All(a => a.Made != null) ? noted.Min(a => a.At - a.Made!.Value) : null;
+
+        /// <summary>
+        /// Whether this node followed the chain through the last <paramref name="seconds"/> seconds before the block at <paramref name="to"/> came: it noted when blocks came
+        /// for as long, and never waited <paramref name="most"/> seconds or more for the next one. The blocks of a branch it left since count as taken, unless it took
+        /// all of those seconds until the next block of its chain came: that one may have been made as long before.
+        /// </summary>
+        internal static bool FollowedFor(long to, long seconds, long most)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
             try
             {
-                var at = Arrivals()?.Find(DbQuery.Between("_id", from, to)).OrderBy(a => a.Id).Select(a => a.At).ToList();
-                return at?.Count == to - from + 1 ? at.Zip(at.Skip(1), (one, next) => Math.Clamp(next - one, 0, most)).Sum() : null;
+                if (Arrivals() is not { } arrivals) return false;
+                long? last = null, next = null;
+                for (var top = to; top > to - SlashingEvidence.WindowBlocks; top -= 200)
+                    foreach (var one in arrivals.Find(DbQuery.Between("_id", top - 199, top)).OrderByDescending(a => a.Id))
+                    {
+                        last ??= one.At;
+                        if (next - TookBlocksUntil(one) >= most || one.LongestWaitThere >= most || next - one.At >= seconds) return false;
+                        if (last - one.At >= seconds) return true;
+                        next = one.At;
+                    }
+                return false;
             }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when blocks {from} to {to} came: {ex.Message}", "VreeElection.WaitedFor()"); return null; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading how long blocks came up to {to}: {ex.Message}", "VreeElection.FollowedFor()"); return false; }
+        }
+
+        /// <summary>What this node noted of the blocks from <paramref name="from"/> to <paramref name="to"/>, in their order, or null when one is missing.</summary>
+        private static List<BlockArrival>? NotedFor(long from, long to)
+        {
+            using var own = NodeStateFaultException.ReadingOwnRecord();
+            try { return Arrivals()?.Find(DbQuery.Between("_id", from, to)).OrderBy(a => a.Id).ToList() is { } noted && noted.Count == to - from + 1 ? noted : null; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when blocks {from} to {to} came: {ex.Message}", "VreeElection.NotedFor()"); return null; }
         }
 
         /// <summary>

@@ -348,7 +348,11 @@ namespace VerifiedXCore.Data
             rsrvTransactions.EnsureIndexSafe(x => x.FromAddress);
             // The snapshot reads the rows changed since a slot's height.
             rsrvTransactions.EnsureIndexSafe(x => x.LastModifiedHeight);
-            try { rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); } // round 34
+            try
+            {
+                rsrvTransactions.EnsureIndex(ReserveTransactions.DueIndexName, ReserveTransactions.DueIndexExpression); // round 34
+                rsrvTransactions.EnsureIndex(ReserveTransactions.HandoverIndexName, ReserveTransactions.HandoverIndexExpression);
+            }
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every
             // request row ever stored, on every node, and the table only grows (fifth review, round 33). Readers keep the

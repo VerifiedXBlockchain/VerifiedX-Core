@@ -167,7 +167,8 @@ namespace VerifiedXCore.Utilities
         /// <summary>
         /// When the payment a reserve's CallBack() names settles (its pending reserve row's ConfirmTimestamp), after which the
         /// CallBack() can no longer be valid; long.MinValue when the payment is no longer pending (it settled, or was called back
-        /// or recovered); null for any other transaction, or one validation refuses for want of such a row.
+        /// or recovered), long.MaxValue while it is from Globals.SignedReserveWaitHeight, where no clock settles it; null for any other
+        /// transaction, or one validation refuses for want of such a row.
         /// </summary>
         internal static long? CallBackDeadline(Transaction tx)
         {
@@ -201,7 +202,8 @@ namespace VerifiedXCore.Utilities
             var row = ReserveTransactions.GetTransactions(paymentHash);
             if (row == null) return null;
             // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
-            return row.ReserveTransactionStatus == ReserveTransactionStatus.Pending ? row.ConfirmTimestamp : long.MinValue;
+            if (row.ReserveTransactionStatus != ReserveTransactionStatus.Pending) return long.MinValue;
+            return (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.SignedReserveWaitHeight ? long.MaxValue : row.ConfirmTimestamp;
         }
 
         /// <summary>Serialises admissions, so a capacity decision and the insert it allows cannot interleave with another.</summary>
