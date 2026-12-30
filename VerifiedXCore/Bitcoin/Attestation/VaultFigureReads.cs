@@ -27,6 +27,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
             public long Reads;
             public bool Admission;
+            public bool Transfer;
             public bool Settling;
             public Booking? Booking;
             public long BookedPayments;
@@ -45,12 +46,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// waiting payments and restores the caller's scope when the batch ends.
         /// <paramref name="admission"/>: one transaction's admission, which may take what earlier admissions read (above); it
         /// counts only for a scope this call opens, never for one nested in a block's or a pool pass's.
+        /// <paramref name="transfer"/>: a transfer admission can also keep its figures at this tip through unrelated writes.
         /// </summary>
-        public static IDisposable Open(bool admission = false, bool settling = false)
+        public static IDisposable Open(bool admission = false, bool settling = false, bool transfer = false)
         {
             var outer = _scope.Value;
             if (!settling && outer != null) return NoScope.Instance;
-            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling };
+            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling, Transfer = admission && !settling && transfer };
             return new Closer(outer);
         }
 
@@ -67,6 +69,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
+            if (scope.Transfer && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
+            {
+                var figures = _transfers.GetValue(storeForTransfer, d => new(4_096, StringComparer.Create(d.Collation.Culture, d.Collation.SortOptions)));
+                TransferFigures? entry;
+                lock (figures)
+                {
+                    if (!figures.TryGet(scUID, out entry) || entry == null || entry.Vault != scUID
+                        || entry.Tip != tip.Hash || entry.Height != tip.Height)
+                    {
+                        entry = new TransferFigures(scUID, tip.Hash, tip.Height);
+                        figures.Set(scUID, entry);
+                    }
+                }
+                // Wait only for this vault's read. Writers can discard the entry without waiting for it.
+                lock (entry.Values)
+                {
+                    if (entry.Values.TryGetValue((kind, height), out var known)) return known;
+                    scope.Reads++;
+                    Interlocked.Increment(ref _readsForTests);
+                    return entry.Values[(kind, height)] = read();
+                }
+            }
             var key = (kind, scUID, height);
             // Kept under the store's write version, or one that moves on every write the figure can read (versionOf).
             var version = versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
@@ -93,6 +117,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (scope.Booking == null) scope.Kept[key] = (db, version, value);
             if (scope.Admission) _acrossAdmissions.Set(key, (store, version, value));
             return value;
+        }
+
+        // Transfer admission alone can reuse a vault's three inputs at the same tip. Balances, pending
+        // sends and completed withdrawals are still read for each transfer. Keep spelling exact on read,
+        // but invalidate every spelling the store considers equal. A racing read fills only its old entry.
+        private sealed record TransferFigures(string Vault, string? Tip, long Height)
+        {
+            public readonly Dictionary<(string Kind, long Height), long> Values = new();
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
+            VerifiedXCore.Utilities.TwoGenerationCache<string, TransferFigures?>> _transfers = new();
+
+        internal static void TransferInputsChanged(LiteDatabase? db, string? vault = null)
+        {
+            if (db == null || !_transfers.TryGetValue(db, out var figures)) return;
+            lock (figures)
+            {
+                if (string.IsNullOrEmpty(vault)) figures.Clear();
+                else if (figures.TryGet(vault, out var entry) && entry != null) figures.Set(vault, null);
+            }
         }
 
         // A request that was not fixed can be briefly pinned to an already spent payment, then settled.

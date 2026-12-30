@@ -101,7 +101,11 @@ namespace VerifiedXCore.Bitcoin.Models
                 if (written) VerifiedXCore.Bitcoin.Attestation.VaultClaims.OnLockSaved(before, rec);
                 return written;
             }
-            finally { Interlocked.Increment(ref _changes); }
+            finally
+            {
+                Interlocked.Increment(ref _changes);
+                Attestation.VaultFigureReads.TransferInputsChanged(Attestation.BtcAttestStore.Db, rec.SmartContractUID);
+            }
         }
 
         private static long _changes;
@@ -114,6 +118,7 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static void NoteChanged()
         {
             Interlocked.Increment(ref _changes);
+            Attestation.VaultFigureReads.TransferInputsChanged(Attestation.BtcAttestStore.Db);
             Attestation.GiveBackLocks.Forget();
         }
 

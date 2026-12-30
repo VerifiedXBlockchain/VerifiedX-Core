@@ -347,8 +347,9 @@ namespace VerifiedXCore.Services
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
             // pass it is part of): each owner debit and each figure rule read them again. An admission alone also takes what
-            // earlier admissions read while the store was not written (VaultFigureReads).
-            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: blockHeight == null && !blockVerify && !blockDownloads);
+            // earlier admissions read. Transfers can keep a vault's figures at this tip across unrelated writes.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(
+                admission: blockHeight == null && !blockVerify && !blockDownloads, transfer: txRequest is { TransactionType: TransactionType.VBTC_V2_TRANSFER });
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the

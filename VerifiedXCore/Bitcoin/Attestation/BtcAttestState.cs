@@ -783,7 +783,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             meta.Id = AttestationMetaRow.TheId;
             meta.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<AttestationMetaRow>(Meta).Upsert(meta); }
-            finally { NoteWritten(); }
+            finally { NoteWritten(); VaultFigureReads.TransferInputsChanged(db ?? Db); }
         }
 
         // ── Headers ─────────────────────────────────────────────────────────────────────────────────────────
@@ -955,6 +955,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keysVersionOf.Clear();
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
+            VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
             NoteWritten();
@@ -1241,6 +1242,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ApplyKeyCoins(d, changes, depositKey);
             });
             VaultFigures.OnCoinSaved(coin, previous, d);
+            VaultFigureReads.TransferInputsChanged(d, coin.SmartContractUID);
+            if (previous != null && previous.SmartContractUID != coin.SmartContractUID)
+                VaultFigureReads.TransferInputsChanged(d, previous.SmartContractUID);
             if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
             {
@@ -1268,6 +1272,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             NoteWritten(pinsOnly);
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            VaultFigureReads.TransferInputsChanged(d, coin.SmartContractUID);
         }
 
         /// <summary>
@@ -1316,6 +1321,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             }
             NoteWritten(keepsHeldCoins: true); // and after, as for a coin
+            foreach (var vault in coins.Select(c => c.SmartContractUID).Distinct()) VaultFigureReads.TransferInputsChanged(d, vault);
         }
 
         public static void AddSettledExit(string scUID, long sats, LiteDatabase? db = null)
@@ -1462,7 +1468,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
             VaultClaims.OnWithdrawalSaved(before, row);
             BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
-            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWithdrawalWrite(row.Ref); // and after, as for a coin
+            if (!stillWaits)
+            {
+                NoteWithdrawalWrite(row.Ref);
+                VaultFigureReads.TransferInputsChanged(db ?? Db, row.SmartContractUID);
+            }
         }
 
         /// <summary>

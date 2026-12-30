@@ -2,6 +2,7 @@ using LiteDB;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 
 namespace VerifiedXCore.Bitcoin.Attestation
@@ -201,7 +202,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Pinned before this block: what the block's validation saw. A withdrawal pinned earlier in the same block (a report
             // bringing the coins it waited for) is pinned as it would be a block after the move, so the move admitted against the
             // state before the block still opens at its apply.
-            if (FixedWithdrawal.OfVault(uid, db).Any(w => PinnedBefore(w, vfxHeight)))
+            if (PinnedBefore(uid, vfxHeight, db))
                 return "A vault with a pinned withdrawal is not moved: its Bitcoin transaction is fixed under the current key. Move it once that settles.";
             // The new pool: enough S3C validators, each one that could take part in a key ceremony now.
             if (to.Count < FrostDkgAttestation.MinParticipants || to.Count > FrostDkgAttestation.MaxParticipants)
@@ -224,7 +225,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 : null;
 
         /// <summary>Whether a pinned withdrawal was pinned below <paramref name="vfxHeight"/> (one with no pin kept counts as pinned before).</summary>
-        private static bool PinnedBefore(FixedWithdrawal pinned, long vfxHeight) => pinned.Says.FirstAt is not { } first || first < vfxHeight;
+        internal static bool PinnedBefore(string vault, long vfxHeight, LiteDatabase? db)
+        {
+            // As in FixedWithdrawal.OfVault, include long names and check the actual vault and state.
+            // FirstAt includes replaced and dead pins. Ask for one matching id, without loading the list.
+            bool Found(string key) => EarlierPin(vault, vfxHeight, key, db).FirstOrDefault() != null;
+            return Found(vault + "|" + VaultWithdrawalState.Pinned) || Found(vault);
+        }
+
+        internal static ILiteQueryableResult<BsonDocument> EarlierPin(string vault, long vfxHeight, string key, LiteDatabase? db) =>
+            (db ?? BtcAttestStore.Db).GetCollection(BtcAttestStore.Withdrawals).Query()
+                .Where(DbQuery.EQ(BtcAttestStore.VaultStateIndexExpression, key))
+                .Where(BsonExpression.Create("$.SmartContractUID = @0 AND $.State = 'Pinned' AND (COUNT($.Pins[*]) = 0 OR ($.Pins[*].PinnedAtVfxHeight ANY < @1))", vault, vfxHeight))
+                .Select("{ Ref: $._id }").Limit(1);
 
         /// <summary>
         /// Applies a move request (judged again against the state it lands on): the vault's key is due from this block, with
