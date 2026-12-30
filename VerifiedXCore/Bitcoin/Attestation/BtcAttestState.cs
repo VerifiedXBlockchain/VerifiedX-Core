@@ -1412,7 +1412,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Until now another thread read the rows as they were before: whatever it kept of them is read again.
             Interlocked.Increment(ref _withdrawalWrites);
             var written = Interlocked.Increment(ref _payoutWrites);
-            BtcWithdrawals.PayoutRows.NoteSaved((written, written), store, Array.Empty<VaultWithdrawalRow>());
+            BtcWithdrawals.PayoutRows.NoteSaved((written, written), store, rows);
             NoteWritten(keepsHeldCoins: true);
         }
 
