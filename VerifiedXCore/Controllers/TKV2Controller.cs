@@ -150,10 +150,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
         /// <param name="toAddress"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("TransferToken/{scUID}/{fromAddress}/{toAddress}/{amount}")]
-        public async Task<string> TransferToken(string scUID, string fromAddress, string toAddress, decimal amount)
+        public async Task<string> TransferToken(string scUID, string fromAddress, string toAddress, decimal amount, decimal? fee = null)
         {
             try
             {
@@ -205,7 +206,7 @@ namespace VerifiedXCore.Controllers
                 if (tokenAccount.Balance < amount)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Insufficient Balance. Current Balance: {tokenAccount.Balance} - Attempted Send of: {amount}." });
 
-                var result = await TokenContractService.TransferToken(sc, tokenAccount, fromAddress, toAddress, amount);
+                var result = await TokenContractService.TransferToken(sc, tokenAccount, fromAddress, toAddress, amount, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }
@@ -220,10 +221,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
         /// <param name="amount"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("BurnToken/{scUID}/{fromAddress}/{amount}")]
-        public async Task<string> BurnToken(string scUID, string fromAddress, decimal amount)
+        public async Task<string> BurnToken(string scUID, string fromAddress, decimal amount, decimal? fee = null)
         {
             try
             {
@@ -261,7 +263,7 @@ namespace VerifiedXCore.Controllers
                 if (tokenAccount.Balance < amount)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Insufficient Balance. Current Balance: {tokenAccount.Balance} - Attempted Send of: {amount}." });
 
-                var result = await TokenContractService.BurnToken(sc, tokenAccount, fromAddress, amount);
+                var result = await TokenContractService.BurnToken(sc, tokenAccount, fromAddress, amount, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }
@@ -277,10 +279,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
         /// <param name="amount"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("TokenMint/{scUID}/{fromAddress}/{amount}")]
-        public async Task<string> TokenMint(string scUID, string fromAddress, decimal amount)
+        public async Task<string> TokenMint(string scUID, string fromAddress, decimal amount, decimal? fee = null)
         {
             try
             {
@@ -311,7 +314,7 @@ namespace VerifiedXCore.Controllers
                 if (sc.TokenDetails.StartingSupply > 0.0M)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Token supply was not set to infinite." });
 
-                var result = await TokenContractService.TokenMint(sc, fromAddress, amount);
+                var result = await TokenContractService.TokenMint(sc, fromAddress, amount, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }
@@ -326,10 +329,11 @@ namespace VerifiedXCore.Controllers
         /// </summary>
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("PauseTokenContract/{scUID}/{fromAddress}")]
-        public async Task<string> PauseTokenContract(string scUID, string fromAddress)
+        public async Task<string> PauseTokenContract(string scUID, string fromAddress, decimal? fee = null)
         {
             try
             {
@@ -357,7 +361,7 @@ namespace VerifiedXCore.Controllers
                 if (account.Address != sc.TokenDetails.ContractOwner)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"Account does not own this token contract." });
 
-                var result = await TokenContractService.PauseTokenContract(sc, fromAddress, pause);
+                var result = await TokenContractService.PauseTokenContract(sc, fromAddress, pause, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }
@@ -373,10 +377,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
         /// <param name="banAddress"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("BanAddress/{scUID}/{fromAddress}/{banAddress}")]
-        public async Task<string> BanAddress(string scUID, string fromAddress, string banAddress)
+        public async Task<string> BanAddress(string scUID, string fromAddress, string banAddress, decimal? fee = null)
         {
             try
             {
@@ -403,7 +408,7 @@ namespace VerifiedXCore.Controllers
 
                 banAddress = banAddress.Replace(" ", "").ToAddressNormalize();
 
-                var result = await TokenContractService.BanAddress(sc, fromAddress, banAddress);
+                var result = await TokenContractService.BanAddress(sc, fromAddress, banAddress, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }
@@ -419,10 +424,11 @@ namespace VerifiedXCore.Controllers
         /// <param name="scUID"></param>
         /// <param name="fromAddress"></param>
         /// <param name="toAddress"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet]
         [Route("ChangeTokenContractOwnership/{scUID}/{fromAddress}/{toAddress}")]
-        public async Task<string> ChangeTokenContractOwnership(string scUID, string fromAddress, string toAddress)
+        public async Task<string> ChangeTokenContractOwnership(string scUID, string fromAddress, string toAddress, decimal? fee = null)
         {
             try
             {
@@ -462,7 +468,7 @@ namespace VerifiedXCore.Controllers
 
                 toAddress = toAddress.Replace(" ", "").ToAddressNormalize();
 
-                var result = await TokenContractService.ChangeTokenContractOwnership(sc, fromAddress, toAddress);
+                var result = await TokenContractService.ChangeTokenContractOwnership(sc, fromAddress, toAddress, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
 
@@ -524,7 +530,7 @@ namespace VerifiedXCore.Controllers
                     if (!buildResult)
                         return JsonConvert.SerializeObject(new { Success = false, Message = $"Failed to create topic." });
 
-                    var result = await TokenContractService.CreateTokenVoteTopic(sc, fromAddress, topic);
+                    var result = await TokenContractService.CreateTokenVoteTopic(sc, fromAddress, topic, fee: topicCreate.Fee);
 
                     return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
                 }
@@ -543,9 +549,10 @@ namespace VerifiedXCore.Controllers
         /// <param name="fromAddress"></param>
         /// <param name="topicUID"></param>
         /// <param name="voteType"></param>
+        /// <param name="fee">Optional (?fee=): the fee in VFX, from the smallest one to 0.1; left out, the smallest. A higher fee does not bring a call in ahead of an earlier token call of its address that still waits, and sending a waiting one again sends it twice.</param>
         /// <returns></returns>
         [HttpGet("CastTokenTopicVote/{scUID}/{fromAddress}/{topicUID}/{voteType}")]
-        public async Task<string> CastTokenTopicVote(string scUID, string fromAddress, string topicUID, VoteType voteType)
+        public async Task<string> CastTokenTopicVote(string scUID, string fromAddress, string topicUID, VoteType voteType, decimal? fee = null)
         {
             try
             {
@@ -593,7 +600,7 @@ namespace VerifiedXCore.Controllers
                 if (voteExist)
                     return JsonConvert.SerializeObject(new { Success = false, Message = $"This address has already casted a vote." });
 
-                var result = await TokenContractService.CastTokenVoteTopic(sc, tokenAccount, fromAddress, topicUID, voteType);
+                var result = await TokenContractService.CastTokenVoteTopic(sc, tokenAccount, fromAddress, topicUID, voteType, fee: fee);
 
                 return JsonConvert.SerializeObject(new { Success = result.Item1, Message = $"Result: {result.Item2}" });
             }

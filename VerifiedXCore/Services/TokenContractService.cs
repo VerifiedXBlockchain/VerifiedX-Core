@@ -13,9 +13,13 @@ using System.Xml.Linq;
 
 namespace VerifiedXCore.Services
 {
+    /// <summary>
+    /// The token calls this wallet builds, signs and sends. Each pays the smallest fee, or the <c>fee</c> its owner chose
+    /// (<see cref="FeeCalcService.CalculateTXFee(Transaction, decimal?, out string?)"/>).
+    /// </summary>
     public class TokenContractService
     {
-        public static async Task<(bool, string)> TransferToken(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, string toAddress, decimal amount, PrivateKey? reserveAccountKey = null, int unlockTime = 0)
+        public static async Task<(bool, string)> TransferToken(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, string toAddress, decimal amount, PrivateKey? reserveAccountKey = null, int unlockTime = 0, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -50,7 +54,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = rAccount != null ? TimeUtil.GetReserveSendTime(unlockTime) : null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -122,7 +128,7 @@ namespace VerifiedXCore.Services
             return (false, "Reached end of method.");
         }
 
-        public static async Task<(bool, string)> TokenMint(SmartContractStateTrei sc, string fromAddress, decimal amount)
+        public static async Task<(bool, string)> TokenMint(SmartContractStateTrei sc, string fromAddress, decimal amount, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -156,7 +162,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -226,7 +234,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> BurnToken(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, decimal amount, PrivateKey? reserveAccountKey = null, int unlockTime = 0)
+        public static async Task<(bool, string)> BurnToken(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, decimal amount, PrivateKey? reserveAccountKey = null, int unlockTime = 0, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -259,7 +267,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = rAccount != null ? TimeUtil.GetReserveSendTime(unlockTime) : null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -332,7 +342,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> BanAddress(SmartContractStateTrei sc, string fromAddress, string banAddress)
+        public static async Task<(bool, string)> BanAddress(SmartContractStateTrei sc, string fromAddress, string banAddress, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -361,7 +371,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -431,7 +443,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> ChangeTokenContractOwnership(SmartContractStateTrei sc, string fromAddress, string toAddress)
+        public static async Task<(bool, string)> ChangeTokenContractOwnership(SmartContractStateTrei sc, string fromAddress, string toAddress, decimal? fee = null)
         {
             var tokenTx = new Transaction();
             long? unlockTime = null;
@@ -477,7 +489,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = unlockTime
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -552,7 +566,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> PauseTokenContract(SmartContractStateTrei sc, string fromAddress, bool pause)
+        public static async Task<(bool, string)> PauseTokenContract(SmartContractStateTrei sc, string fromAddress, bool pause, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -581,7 +595,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -650,7 +666,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> CreateTokenVoteTopic(SmartContractStateTrei sc, string fromAddress, TokenVoteTopic tokenTopic)
+        public static async Task<(bool, string)> CreateTokenVoteTopic(SmartContractStateTrei sc, string fromAddress, TokenVoteTopic tokenTopic, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -679,7 +695,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
@@ -749,7 +767,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static async Task<(bool, string)> CastTokenVoteTopic(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, string topicUID, VoteType voteType, PrivateKey? reserveAccountKey = null, int unlockTime = 0)
+        public static async Task<(bool, string)> CastTokenVoteTopic(SmartContractStateTrei sc, TokenAccount tokenAccount, string fromAddress, string topicUID, VoteType voteType, PrivateKey? reserveAccountKey = null, int unlockTime = 0, decimal? fee = null)
         {
             var tokenTx = new Transaction();
 
@@ -782,7 +800,9 @@ namespace VerifiedXCore.Services
                     UnlockTime = rAccount != null ? TimeUtil.GetReserveSendTime(unlockTime) : null
                 };
 
-                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx);
+                tokenTx.Fee = FeeCalcService.CalculateTXFee(tokenTx, fee, out var feeRefusal);
+                if (feeRefusal != null)
+                    return (false, feeRefusal);
 
                 tokenTx.Build();
 
