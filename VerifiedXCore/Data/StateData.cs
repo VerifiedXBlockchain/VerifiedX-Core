@@ -1610,6 +1610,11 @@ namespace VerifiedXCore.Data
                                 if (scStateTreiRec != null && asOf != null && asOf.Height >= Globals.VaultAccountingV3Height
                                     && Services.LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(scStateTreiRec.SmartContractUID) is long young)
                                 {
+                                    if (asOf.Height >= Globals.ReserveSettlementHeight && !rtx.WaitedForCoins)
+                                    {
+                                        rtx.WaitedForCoins = true;
+                                        await Written(rtxDb.UpdateSafeAsync(rtx), "rtx");
+                                    }
                                     LogUtility.Log($"UpdateTreiFromReserve: transfer {rtx.Hash} of vault {scUID} waits: it holds {young} sats of deposits not yet buried as deep as their value asks.", "StateData.UpdateTreiFromReserve()");
                                     continue;
                                 }
@@ -1836,6 +1841,7 @@ namespace VerifiedXCore.Data
                     if (rTX != null)
                     {
                         // HAL-070 Fix: Idempotence guard - skip if already processed
+                        if (rTX.ConfirmTimestamp < ReserveSettlement.ParentTime(height)) return;
                         if (rTX.ReserveTransactionStatus != ReserveTransactionStatus.Pending)
                         {
                             ErrorLogUtility.LogError($"CallBack skipped for hash {callBackHash} - status is {rTX.ReserveTransactionStatus}, not Pending", "StateData.CallBackReserveAccountTx()");

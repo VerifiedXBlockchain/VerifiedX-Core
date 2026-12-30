@@ -68,10 +68,11 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Judge a pending payment by the block's time less its margin, or by the local clock at admission.
-        /// Taking a later settlement turn changes neither deadline.
+        /// A call-back cannot use the margin to recall a payment that only the line kept pending in the parent.
         /// </summary>
-        public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now)
+        public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now, long height = 0)
         {
+            if (confirmTimestamp < ReserveSettlement.ParentTime(height)) return true;
             if (blockTime != null) return confirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime);
             if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return confirmTimestamp <= now;
             return false;
@@ -150,7 +151,7 @@ namespace VerifiedXCore.Services
                 && TopicVotingEnded(topic.VotingEndDate, next >= Globals.PathAuditRulesHeight, null))
                 return "Voting for this topic has ended.";
             var callBackNow = CallBackClock();
-            if (f.CallBackHash is { Length: > 0 } paymentHash && MempoolEvictionUtility.CallBackDeadlineOf(paymentHash) is { } settles && CallBackPassed(settles, null, callBackNow))
+            if (f.CallBackHash is { Length: > 0 } paymentHash && MempoolEvictionUtility.CallBackDeadlineOf(paymentHash) is { } settles && CallBackPassed(settles, null, callBackNow, next))
                 return "This TX has already passed and can no longer be called back.";
             if (f.IsRecover && f.RecoverSignedAt is { } signedAt && RecoverExpired(signedAt, null, forPool: true))
                 return "Recover request has expired.";

@@ -77,6 +77,10 @@ namespace VerifiedXCore.Data
                         if (ChangeOrder.Compare(place, after) == 0) continue;
                         if (sum >= units && ChangeOrder.Compare(place, found[^1].Place) != 0) return (found, false);
                         // The store compares without regard to letter case: another address's row among them is passed over, and counts for its reading.
+                        // The ledger balance and the contract itself must stay until the due send has had its
+                        // turn. Wait here, before a later send or the sweep of all positions can take either.
+                        if (row is ReserveTransactions send && send.FromAddress == from && send.TransactionType != TransactionType.TX
+                            && PayeeComesFirst(r, send)) return (found, false);
                         var its = isIts(row);
                         var part = new RecoveryPart(place, its ? unitsOf(row) : 1, its ? () => move(row) : () => Task.CompletedTask);
                         found.Add(part);
@@ -131,6 +135,7 @@ namespace VerifiedXCore.Data
                 }
                 catch (Exception ex) when (IsTransactionDataFault(ex)) { RecoverPartFailed(reserve, "balances", ex); }
                 new ReserveRecovery { Id = ReserveRecovery.IdOf(reserve), Reserve = reserve, Recovery = recoveryAddress, Height = block.Height, Timestamp = block.Timestamp, Open = true,
+                    PayBefore = ReserveSettlement.ParentTime(block.Height),
                     // With the block's own hash, which is not known before the block is made; that of the block before it is known to who sends the Recover().
                     Drawn = BtcWithdrawals.TurnOf($"{block.Height}|{block.Hash}|{reserve}") }.Save();
             }
@@ -156,7 +161,12 @@ namespace VerifiedXCore.Data
             // All of its share, or its last. One that fails has no other turn in this block, and the others go on.
             async Task Turn(ReserveRecovery r, long share)
             {
-                try { left -= await GoOn(r, share, block); }
+                try
+                {
+                    var (used, waiting) = await GoOn(r, share, block);
+                    left -= used;
+                    if (waiting) turns.Remove(r);
+                }
                 catch (Exception ex) when (IsTransactionDataFault(ex)) { turns.Remove(r); RecoverPartFailed(r.Reserve, $"{r.Part} after {r.After}", ex); }
                 if (!r.Open) turns.Remove(r);
             }
@@ -170,12 +180,17 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>Moves up to <paramref name="units"/> more of what the recovery has left (past them by one thing at most), and ends it with the last. The units it took.</summary>
-        private static async Task<long> GoOn(ReserveRecovery r, long units, Block block)
+        private static async Task<(long Used, bool Waiting)> GoOn(ReserveRecovery r, long units, Block block)
         {
             var left = units;
             while (r.Part != ReserveRecovery.Parts.Done && left > 0)
             {
                 var (found, all) = Next(r, left, block);
+                if (!all && found.Count == 0)
+                {
+                    r.Save();
+                    return (units - left, true);
+                }
                 using var vaultFigures = r.Part == ReserveRecovery.Parts.Waiting ? VaultFigureReads.Open(settling: true) : null;
                 foreach (var part in found)
                 {
@@ -190,8 +205,9 @@ namespace VerifiedXCore.Data
             if (r.Part == ReserveRecovery.Parts.Done)
             {
                 r.Open = false;
-                // Kept until here for the payments it had to take back.
-                if (r.Reserve != r.Recovery && GetSpecificAccountStateTrei(r.Reserve) is { LockedBalance: not 0M } row)
+                // With a line, each payment releases its own lock in TakeBackWaiting or when paid.
+                // Zeroing the rest would release the locks of the payee's still pending payments too.
+                if (r.Height < Globals.ReserveSettlementHeight && r.Reserve != r.Recovery && GetSpecificAccountStateTrei(r.Reserve) is { LockedBalance: not 0M } row)
                 {
                     row.LockedBalance = 0M;
                     await Written(GetAccountStateTrei().UpdateSafeAsync(row), "rsrvAccount");
@@ -200,7 +216,7 @@ namespace VerifiedXCore.Data
                 if (block.Height > r.Height + 1) LogUtility.Log($"Block {block.Height}: the recovery of {r.Reserve} to {r.Recovery} begun at block {r.Height} is complete.", "StateData.StepRecoveries()");
             }
             r.Save();
-            return units - left;
+            return (units - left, false);
         }
 
         private static readonly List<(long Height, string Reserve, string Recovery)> _recoveriesEnded = new();
@@ -216,11 +232,14 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Whether the recovery takes this waiting row back, now or when it comes to it: it does not go out meanwhile. Not a VFX payment
         /// that had fallen due when the reserve was recovered: its amount had left the balance, and it is its payee's (fifth review,
-        /// rounds 29 and 30). A contract, a vault or vBTC that is still waiting has not left the reserve, due or not (a vault waits past its
-        /// time for its coins to be buried), and goes with all the rest it holds. Nor a vault the recovery itself hands over later.
+        /// rounds 29 and 30). Once settlement takes turns, protect every kind of send due in the parent until it has had a turn.
+        /// A vault that had to wait for young deposits can still be recovered. Never recall a recovery's own later handover.
         /// </summary>
         internal static bool TakesBack(ReserveRecovery r, ReserveTransactions row) =>
-            (row.TransactionType != TransactionType.TX || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
+            !PayeeComesFirst(r, row) && (row.TransactionType != TransactionType.TX || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
             && !row.Hash.StartsWith(HandoverHash, StringComparison.Ordinal);
+
+        private static bool PayeeComesFirst(ReserveRecovery r, ReserveTransactions row) =>
+            row.ConfirmTimestamp < r.PayBefore && !row.WaitedForCoins;
     }
 }

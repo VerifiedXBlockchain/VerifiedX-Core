@@ -3332,7 +3332,7 @@ namespace VerifiedXCore.Services
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
                                             // admission, so that a call-back past its time is not sent.
-                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
+                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow, dataReaderHeight))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");

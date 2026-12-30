@@ -184,6 +184,8 @@ namespace VerifiedXCore.Tests
             var first = pending[0];
             Assert.True(ClockRules.CallBackPassed(first.ConfirmTimestamp, null, first.ConfirmTimestamp));
             Assert.False(ClockRules.CallBackPassed(first.ConfirmTimestamp, TimeOf(Recovers + 1), 0));
+            Assert.True(ClockRules.CallBackPassed(first.ConfirmTimestamp, TimeOf(Recovers + 1), 0, Recovers + 1));
+            Assert.False(ClockRules.CallBackPassed(TimeOf(Recovers), TimeOf(Recovers + 1), 0, Recovers + 1));
             Assert.True(ClockRules.CallBackPassed(first.ConfirmTimestamp, first.ConfirmTimestamp + LedgerIntegrityRules.BlockTimeMarginSeconds, 0));
             await Mine(Tx(TransactionType.RESERVE, Reserve, "Reserve_Base", 0, new { Function = "CallBack()", first.Hash }));
             Assert.Empty(WaitingAtTip());

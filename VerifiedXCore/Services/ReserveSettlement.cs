@@ -22,6 +22,11 @@ namespace VerifiedXCore.Services
         internal const string ByReserve = "IIF($.ReserveTransactionStatus = 'Pending', $.FromAddress + '|' + " + Place + ", null)";
         private static string At(ReserveTransactions r) => ChangeOrder.Number(r.ConfirmTimestamp) + "|" + ChangeOrder.Number(r.Height) + "|" + r.Hash;
 
+        // Before the first limited block, every due send already had a turn.
+        internal static long? ParentTime(long height) => height <= Globals.ReserveSettlementHeight ? null
+            : NodeStateFaultException.OnRead("the parent time for reserve payments", () => BlockchainData.StoredBlockTimeAt(height - 1)
+                ?? throw new IOException($"Missing parent of block {height} for reserve payments."));
+
         internal static void EnsureIndexes(ILiteCollection<ReserveTransactions> rows)
         {
             rows.EnsureIndex("SettlementTime", ByTime);

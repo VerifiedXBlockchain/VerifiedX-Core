@@ -26,6 +26,9 @@ namespace VerifiedXCore.Models
         public TransactionType TransactionType { get; set; }
         public ReserveTransactionStatus ReserveTransactionStatus { get; set; }
 
+        /// <summary>The transfer had its turn but the vault was still waiting for its deposits to mature.</summary>
+        public bool WaitedForCoins { get; set; }
+
         /// <summary>
         /// Block height at which this row was last written. Stamped by the typed overloads in
         /// <see cref="Extensions.StateTreiStampExtensions"/> and used by StateSnapshotService to copy only changed rows
@@ -53,7 +56,7 @@ namespace VerifiedXCore.Models
             var due = DbQuery.LT(DueIndexExpression, before);
             var recovering = ReserveRecovery.OpenByReserve();
             var rows = !ReserveRecovery.AnyOpen() ? col.Find(due)
-                : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType }").ToEnumerable()
+                : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType, WaitedForCoins: $.WaitedForCoins }").ToEnumerable()
                     .Where(row => !(recovering(row["FromAddress"].AsString) is { } recovery && StateData.TakesBack(recovery, LiteDB.BsonMapper.Global.ToObject<ReserveTransactions>(row))))
                     .Select(row => row["_id"]).ToList().Select(id => col.FindById(id)).Where(x => x != null);
             return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();

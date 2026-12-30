@@ -18,7 +18,11 @@ namespace VerifiedXCore.Tests
         public async Task Settlement_TheLocksRemainUntilEachPaymentGoesOut()
         {
             Globals.ReserveSettlementHeight = Rule;
-            await Delayed(ReserveSettlement.Units * 4 + 3);
+            Holding(Reserve, Recovery, 0, 0, 0, 0);
+            await MineTo(Sends - 1);
+            for (int i = 0; i < 4; i++)
+                await Mine(Enumerable.Range(0, ReserveSettlement.Units + (i == 0 ? 3 : 0))
+                    .Select(_ => Tx(TransactionType.TX, Reserve, Payee, 0.1M, unlock: TimeOf(Recovers) - 2)).ToArray());
             await Mine();
             await Mine(Recover(Reserve, Recovery));
             await Mine();
@@ -74,6 +78,21 @@ namespace VerifiedXCore.Tests
             BlockRollbackUtility.StateWipedForTests = () => { Assert.Null(WorldTrei.GetWorldTreiRecord()); _seed(); };
             Assert.True(await BlockRollbackUtility.ResetTreis());
             Paid();
+        }
+
+        [Fact]
+        public void Settlement_AHandoverThatWaitedForDepositsCanStillBeRecovered()
+        {
+            var recovery = new ReserveRecovery { Height = Rule + 1, PayBefore = TimeOf(Rule), Timestamp = TimeOf(Rule + 1) };
+            var transfer = Unpaid(1, Reserve, TimeOf(Rule) - 1, TransactionType.NFT_TX);
+            Assert.False(StateData.TakesBack(recovery, transfer));
+            transfer.WaitedForCoins = true;
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            rows.Insert(transfer);
+            Assert.True(StateData.TakesBack(recovery, rows.FindById(transfer.Id)));
+            transfer.WaitedForCoins = false;
+            transfer.ConfirmTimestamp = TimeOf(Rule);
+            Assert.True(StateData.TakesBack(recovery, transfer));
         }
 
         [Fact]
