@@ -960,6 +960,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long WritesVersion => Interlocked.Read(ref _writesVersion);
         private static long _writesVersion;
 
+        internal static long LedgerWrites => Interlocked.Read(ref _ledgerWrites);
+        private static long _ledgerWrites;
+
+        internal static void NoteLedgerWritten()
+        {
+            NoteWritten();
+            Interlocked.Increment(ref _ledgerWrites);
+        }
+
         /// <summary>
         /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
         /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's young sats

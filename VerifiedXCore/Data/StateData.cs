@@ -1451,6 +1451,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
@@ -2370,6 +2371,7 @@ namespace VerifiedXCore.Data
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
                                 || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
                     
+                        using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
                             await TakeBackWaiting(rTX, stateRoot, height, blockTimestamp, keepTransfersPending);
                     }
