@@ -24,6 +24,8 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
+        /// <summary>Whether a block is judged or applied now, or the block lock held for other work.</summary>
+        internal static bool BlockUnderWay => ValidateBlockSemaphore.CurrentCount == 0;
 
         private static readonly object CheckpointBeforeBlock = new();
         private static bool _inCheckpointBeforeBlock, _lockKeptForExit;

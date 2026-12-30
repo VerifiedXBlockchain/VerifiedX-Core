@@ -235,6 +235,17 @@ namespace VerifiedXCore.P2P
             }
         }
 
+        /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
+        private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
+
+        /// <summary>Gives a place back after a pause, and not while a block is judged or applied (<see cref="MessageLock.RefusedPlaceMs"/>, <see cref="MessageLock.RefusedPlaceBlockMs"/>).</summary>
+        private static async Task FreeLater(SemaphoreSlim place, long pauseMs)
+        {
+            if (pauseMs > 0) await Task.Delay((int)pauseMs);
+            for (var waited = 0; waited < MessageLock.RefusedPlaceBlockMs && BlockValidatorService.BlockUnderWay; waited += 250) await Task.Delay(250);
+            place.Release();
+        }
+
         private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func)
         {
             // HAL-16 Fix: Select appropriate semaphore based on message type
@@ -259,9 +270,11 @@ namespace VerifiedXCore.P2P
             var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
 
             T Result = default;
+            var begun = 0L;
             try
             {
                 await semaphore.WaitAsync();
+                begun = Environment.TickCount64;
                 Interlocked.Increment(ref Lock.ConnectionCount);
                 
                 // HAL-054 Fix: Track global resources
@@ -287,7 +300,10 @@ namespace VerifiedXCore.P2P
                     Interlocked.Decrement(ref Globals.GlobalConnectionCount);
                     Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                     
-                    semaphore.Release(); 
+                    if (messageType == SignalRMessageType.Transaction && WasNotTaken(Result))
+                        _ = FreeLater(semaphore, MessageLock.RefusedPlaceMs - (Environment.TickCount64 - begun)); // the caller has its answer meanwhile
+                    else
+                        semaphore.Release(); 
                 } 
                 catch { }
             }
