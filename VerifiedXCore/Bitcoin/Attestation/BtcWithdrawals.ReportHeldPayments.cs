@@ -43,6 +43,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row.State != VaultWithdrawalState.Held) return false;
                 if (_byPayment == null)
                 {
+                    EnsureRead(); // dropped, what was held before says nothing
                     _byPayment = new(StringComparer.Ordinal);
                     foreach (var held in _held.Values) RememberOwner(held);
                 }

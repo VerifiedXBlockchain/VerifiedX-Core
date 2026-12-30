@@ -467,5 +467,26 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(expected, BtcWithdrawals.OwedInstead(settled, payment, Tip + 1, null)?.Ref);
                 }
         }
+
+        /// <summary>Asked first after everything a report keeps was let go, whether a held withdrawal's own payment is kept is answered from the row as it is now.</summary>
+        [Fact]
+        public async Task HeldPaymentAnswers_AfterADropAreOfTheRowsReadAgain()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            var uid = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+            using var write = StateWriteContext.WritingAt(Tip);
+            var payment = BookingPayment(uid, 12, 100, Tip, (BookingAddress(12), 14_000));
+            BtcAttestStore.SavePayment(payment);
+            var row = HeldForBooking(uid, "held", BookingAddress(12), 15_000);
+            row.HeldForTxid = payment.Txid;
+            BtcAttestStore.SaveWithdrawal(row);
+            var view = new BtcWithdrawals.ReportOpenRows(uid, null, Tip);
+            Assert.True(view.HasOwnPayment(view.HeldForShortfall().Single()));
+            view.Drop();
+            row.AmountSats = 30_000; // which that payment does not pay
+            BtcAttestStore.SaveWithdrawal(row);
+            Assert.False(view.HasOwnPayment(row));
+        }
     }
 }
