@@ -432,7 +432,11 @@ namespace VerifiedXCore.Data
                 while (!(moved = _logLength() <= limit || _moveLog!() != 0) && Environment.TickCount64 < Volatile.Read(ref _logHoldUntil))
                     Thread.Sleep(1);
             }
-            catch (Exception ex) { NoteMoveFailed(ex); } // the commit before it is in the log: the write is not failed for it
+            catch (Exception ex)
+            {
+                if (!LogIsWritten()) throw; // the log's own write failed: the commit is not stored, as before
+                NoteMoveFailed(ex);         // the commit before it is in the log: the write is not failed for it
+            }
             finally
             {
                 lock (_gate)
@@ -447,7 +451,8 @@ namespace VerifiedXCore.Data
 
         // A commit is in the log once the engine took it; the engine then moves the log into the data file, as MoveLogIfFarPast does.
         // A move that fails (a full or failing disk) takes nothing of the commit back: the log keeps it, and the next move or the next
-        // start puts it in the data file. So a write is not reported failed for it, and a write outside a transaction is made in one
+        // start puts it in the data file. So a write is not reported failed for it (once the log writer says it wrote all it was
+        // given: a move first waits for that writer, whose own failure would come out of the move too), and a write outside a transaction is made in one
         // of its own, so that what it returns is known when the move after its commit fails.
 
         private long _moveFailedLogged = -60_000;
@@ -466,8 +471,16 @@ namespace VerifiedXCore.Data
             if (_moveLog == null || _inTransaction!()) return false; // the commit itself failed: its transaction is still open
             var move = _moveLog.Method.MethodHandle;
             if (!new System.Diagnostics.StackTrace(ex).GetFrames().Any(f => f.GetMethod() is { } m && m.MethodHandle == move)) return false;
+            if (!LogIsWritten()) return false;
             NoteMoveFailed(ex);
             return true;
+        }
+
+        /// <summary>Whether the store's log writer has written every commit it was given; one that failed says so to every later wait.</summary>
+        private bool LogIsWritten()
+        {
+            try { ((ILogWait)_store).WaitForLog(); return true; }
+            catch (Exception) { return false; }
         }
 
         private T OwnTransaction<T>(Func<T> write)

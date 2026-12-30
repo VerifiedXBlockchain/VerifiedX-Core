@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
             _streams.ForEach(s => s.Dispose());
         }
 
-        /// <summary>A data file whose next writes fail, as a full disk fails them, once armed.</summary>
+        /// <summary>A store's file (its data file or its log) whose next writes fail, as a full disk fails them, once armed.</summary>
         private sealed class DataFile : FileStream
         {
             private int _fail;
@@ -52,16 +52,17 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>A store opened as the node opens it (in a <see cref="StoreRoom"/>) on a data file that fails when armed, its log moved after each commit.</summary>
-        private (LiteDatabase Db, DataFile Data) Open(string path, BsonMapper? mapper = null)
+        private (LiteDatabase Db, DataFile Data) Open(string path, BsonMapper? mapper = null) => OpenWithLog(path, mapper) is var (db, data, _) ? (db, data) : default;
+
+        private (LiteDatabase Db, DataFile Data, DataFile Log) OpenWithLog(string path, BsonMapper? mapper = null)
         {
             var data = new DataFile(path);
-            var log = new FileStream(Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + "-log" + Path.GetExtension(path)),
-                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+            var log = new DataFile(Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + "-log" + Path.GetExtension(path)));
             _streams.Add(data);
             _streams.Add(log);
             var db = new LiteDatabase(new StoreRoom(new LiteEngine(new EngineSettings { DataStream = data, LogStream = log })), mapper);
             db.Pragma("CHECKPOINT", 1);
-            return (db, data);
+            return (db, data, log);
         }
 
         private DataFile Reopen(string file)
@@ -176,6 +177,52 @@ namespace VerifiedXCore.Tests
             db.Dispose();
             using var reopened = new LiteDatabase(path);
             Assert.Equal(expected, Rows(reopened));
+        }
+
+        /// <summary>
+        /// A commit whose pages the log writer could not write is not stored, though the move after it is what reports it: the write
+        /// throws, as before, and is not there once the store is opened again.
+        /// </summary>
+        [Fact]
+        public void AWriteWhoseLogWriteFails_StillThrows()
+        {
+            var path = Path.Combine(GetPathUtility.GetDatabasePath(), $"logfails_{Guid.NewGuid():N}.db");
+            var (db, _, log) = OpenWithLog(path);
+            var rows = db.GetCollection("rows");
+            rows.Insert(new BsonDocument { ["_id"] = 1, ["text"] = new string('a', 20_000) });
+            log.FailNext(1);
+            Assert.ThrowsAny<IOException>(() => rows.Insert(new BsonDocument { ["_id"] = 2, ["text"] = new string('a', 20_000) }));
+            Assert.Equal(1, log.Failed);
+            try { db.Dispose(); } catch (IOException) { } // the writer's failure is reported again at the close
+            using var reopened = new LiteDatabase(path);
+            Assert.Equal(new[] { 1 }, reopened.GetCollection("rows").FindAll().Select(d => d["_id"].AsInt32).ToArray());
+        }
+
+        /// <summary>A block whose state write was not written to the log is applied incompletely, as before.</summary>
+        [Fact]
+        public async Task ABlockWhoseStateWriteTheLogDoesNotTake_IsNotCountedApplied()
+        {
+            await Start();
+            var path = GetPathUtility.GetDatabasePath() + DbContext.RSRV_DB_ASTATE_TREI;
+            var open = DbContext.DB_AccountStateTrei;
+            var mapper = open.Mapper;
+            using (DbBackgroundWork.BeginClose()) open.Dispose();
+            var (db, _, log) = OpenWithLog(path, mapper);
+            DbContext.DB_AccountStateTrei = db;
+            var block = NextBlock(null, null, Transfer());
+            log.FailNext(1);
+            try
+            {
+                await BlockValidatorService.ValidateBlock(Relayed(block), false);
+                Assert.Equal(1, log.Failed);
+                Assert.True(StateData.StateAppliedThrough < block.Height);
+            }
+            finally
+            {
+                // The writer's failure stays with that engine: the test's own close gets a store that works.
+                using (DbBackgroundWork.BeginClose()) try { db.Dispose(); } catch (IOException) { }
+                DbContext.DB_AccountStateTrei = new LiteDatabase(new StoreRoom(DbContext.OpenEngine(path)), mapper);
+            }
         }
 
         /// <summary>
