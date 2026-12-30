@@ -545,9 +545,9 @@ namespace VerifiedXCore.Services
                 // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
                 // offence's record), before the sender's account and signature, and long before the check's own signature and
                 // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
-                // A Recover() larger than a wallet writes one is not taken into a mempool or a proposal (node-local).
-                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.RecoverOverItsSize(txRequest) is { } recoverTooLarge)
-                    return (false, recoverTooLarge);
+                // A reserve's Recover() or CallBack() is taken into a mempool or a proposal only as a wallet writes one (node-local).
+                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.ReserveCallRefusal(txRequest) is { } reserveCall)
+                    return (false, reserveCall);
                 // Nor one whose own text no producer takes (TransactionData.NoProducerTakes): it would only use a proposal's check.
                 if (blockHeight == null && !blockVerify && !blockDownloads && TransactionData.NoProducerTakes(txRequest) is { } noProducerTakes)
                     return (false, noProducerTakes);

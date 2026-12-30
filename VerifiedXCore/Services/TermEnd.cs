@@ -26,7 +26,8 @@ namespace VerifiedXCore.Services
     /// standing still acknowledges it no more, and a committee that lost two thirds of the validators stands down; the chain stalls and
     /// the electors choose another (VreeElection). One that runs altered software goes on instead, and as its chain never
     /// stalls no election opens. Nor does one for a committee that makes each block just before an election would open: a term is counted
-    /// in blocks, so it would sit for weeks. Nor for one that dates its blocks hours back, though what waits for a time on the
+    /// in blocks, so it would sit for weeks. Nor for one that keeps a reserve account's CallBack() or Recover() out of blocks until the
+    /// payment has settled, which is sooner than its term ends. Nor for one that dates its blocks hours back, though what waits for a time on the
     /// chain goes by those dates. So the electors end its term themselves, at a block that is still ahead: from there every
     /// node takes only a block that carries an election, the chain stands still for whoever holds the order, and the
     /// ordinary emergency election follows.
@@ -167,7 +168,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// What this node holds against the committee in office, for which its term may be ended, or null: that it keeps finality standing
-        /// still (Finality.CommitteeStopsFinality), that it is slow, or that it dates its blocks far back. Slow is judged by when this node took the
+        /// still (Finality.CommitteeStopsFinality), that it leaves a reserve's call out of blocks (<see cref="ReserveCallsLeftOut"/>), that it is slow, or
+        /// that it dates its blocks far back. Slow is judged by when this node took the
         /// blocks, never by the times in them, which are the committee's word; dated back by the one against the other. Both only over blocks the committee
         /// made after another of its own: the wait for its first is that of the committee before and of the election. A node most of whose peers are further says
         /// nothing: one that falls behind waits longer for the blocks than the chain did, and takes them long after they were made. Of the dates neither does one
@@ -177,7 +179,9 @@ namespace VerifiedXCore.Services
         internal static string? ProofAgainst(long tip, CasterMembershipRecord? term = null)
         {
             if (Finality.CommitteeStopsFinality(tip) is { } stops) return stops;
-            if ((term ?? TermAt(tip + 1)) is not { } serving || tip - SlowBlocks < serving.EffectiveFromHeight) return null;
+            if ((term ?? TermAt(tip + 1)) is not { } serving) return null;
+            if (ReserveCallsLeftOut.Proof(serving.EffectiveFromHeight) is { } leavesOut) return leavesOut;
+            if (tip - SlowBlocks < serving.EffectiveFromHeight) return null;
             var held = LastBlocksTook(tip) is long took && took > SlowSeconds ? $"its last {SlowBlocks} blocks took {took}s to come"
                 : LastBlocksDatedBack(tip) is long back && back > DatedBackSeconds && !CatchesUp(tip) ? $"its last {SlowBlocks} blocks were each dated {back}s or more before they came" : null;
             return held == null || P2P.P2PClient.MayBeBehind(tip, SlowBlocks) ? null : held;

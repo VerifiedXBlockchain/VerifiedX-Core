@@ -453,7 +453,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A wallet that no order reached asks for one while blocks are dated half as far back as an elector ends a term on, and for as long after as an order
-        /// may be ahead of it.
+        /// may be ahead of it. Else it asks only every two minutes.
         /// </summary>
         [Fact]
         public async Task ANodeWithoutAnOrder_AsksWhileBlocksAreDatedFarBack_AndAWhileAfter()
@@ -461,19 +461,29 @@ namespace VerifiedXCore.Tests
             await NetworkThatEndsTerms();
             VreeService.LocalKey = () => ("", null, "");                                           // a wallet
             Globals.ValidatorAddress = "";
-            async Task<bool> Asks() => (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+            var last = 0L;
+            async Task<bool> Asks()
+            {
+                var asks = (await WithSeats(async _ => await TermEndService.TickAsync(), (_, _, _) => "0")).Any(a => a.Contains(" GetTermEnd/"));
+                if (asks) last = _seconds;
+                return asks;
+            }
+            // It has asked in quiet times, and may ask again once there is something to ask for.
+            async Task AskedJustNow() { _seconds += TermEndService.QuietPullSeconds; Assert.True(await Asks()); _seconds += TermEndService.PullSeconds; }
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             await RunCommittee(740, _ => _seats, Honest, due: due);
             DatedBack(Each(1_800, 26));
+            await AskedJustNow();
             Assert.False(await Asks());
             await RunCommittee(762, _ => _seats, Honest, due: due, back: _ => 1_801);
+            await AskedJustNow();
             Assert.False(await Asks());                                                            // three of the last 25 are not that far back
             await RunCommittee(765, _ => _seats, Honest, due: due, back: _ => 1_801);
             Assert.True(await Asks());
             for (var tip = 766L; tip <= 830; tip++)
             {
                 await RunCommittee(tip, _ => _seats, Honest, due: due, back: _ => 0);              // dated right from here
-                if (tip % 3 == 0) Assert.Equal((tip, tip <= TermEnd.EndsAtFor(765)), (tip, await Asks()));  // it asks at most every half minute
+                if (tip % 3 == 0) Assert.Equal((tip, tip <= TermEnd.EndsAtFor(765) || _seconds - last >= TermEndService.QuietPullSeconds), (tip, await Asks()));  // it asks at most every half minute
             }
         }
     }

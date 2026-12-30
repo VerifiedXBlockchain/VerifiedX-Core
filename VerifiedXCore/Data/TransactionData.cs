@@ -535,7 +535,9 @@ namespace VerifiedXCore.Data
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(transaction),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction),
-                    () => MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool));
+                    () => ReserveCallsLeftOut.Arrived(transaction, TransactionPool), // before what it takes the place of is gone
+                    () => MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool),
+                    () => MempoolEvictionUtility.GiveWayToCallBack(transaction, TransactionPool));
                 return true;
             }
         }
@@ -1293,7 +1295,7 @@ namespace VerifiedXCore.Data
             }
 
             // The block is filled one candidate at a time, from three lanes (MempoolSizeUtility.Lane): what has priority (a
-            // reserve's Recover() among it), ordinary payments, and the rest, taken a contract or token at a time. Each lane has
+            // reserve's Recover() and CallBack()s among it), ordinary payments, and the rest, taken a contract or token at a time. Each lane has
             // its own part of the block's room, of the full checks, of the rows looked at and of the time; what a lane does not
             // use goes to the others once each has had its part, and no lane takes another's. A candidate is prechecked when its
             // turn comes (ProposalPrecheck): one that can no longer be valid leaves the pool, one the block cannot take beside
@@ -1684,11 +1686,7 @@ namespace VerifiedXCore.Data
                     {
                         case ProposalPrecheck.Verdict.Dead:
                             deadRows.Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
-                            if (CandidateFacts.Of(tx).Clock.IsRecover && tx.FromAddress != null)
-                            {
-                                cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
-                                restTurns = null;
-                            }
+                            if (cut.Failed(tx)) restTurns = null; // its reserve's other transactions are candidates again
                             break;
                         case ProposalPrecheck.Verdict.Held:
                             leftOutForClaims.Add(tx); // offered again if a claim is given back (Settle)
@@ -1735,11 +1733,7 @@ namespace VerifiedXCore.Data
                         else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
                         {
                             CountLeftOut(sender); // failed its check and left the pool
-                            if (facts.Clock.IsRecover)
-                            {
-                                cut.Release(sender); // its reserve's other transactions are candidates again
-                                restTurns = null;
-                            }
+                            if (cut.Failed(tx)) restTurns = null; // its reserve's other transactions are candidates again
                         }
                     }
                     Recount();
@@ -2455,11 +2449,7 @@ namespace VerifiedXCore.Data
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
                                         waitsBesideOthers.Add(tx.Hash);
                                         waitsForItsNonce = tx;
-                                        if (CandidateFacts.Of(tx).Clock.IsRecover)
-                                        {
-                                            cut.Release(tx.FromAddress); // its reserve's earlier ones, withheld beside it, are what it waits for
-                                            restTurns = null;
-                                        }
+                                        if (cut.Failed(tx)) restTurns = null; // its reserve's earlier ones, withheld beside it, are what it waits for
                                     }
                                     else
                                     {
@@ -2789,8 +2779,15 @@ namespace VerifiedXCore.Data
         {
             if (!NeedsWaitingSum(tx)) return null;
             var pool = GetPool();
-            return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
+            return OverspendWithWaiting(tx, WaitingBeside(tx, pool), pool);
         }
+
+        /// <summary>
+        /// The waiting rows of its sender that a transaction coming into the pool is judged beside. None for a reserve's CallBack(): a block takes it before them
+        /// (MempoolSizeUtility.BlockCut), and whoever has the reserve's key could keep it out of the pools with a payment that waits.
+        /// </summary>
+        private static List<WaitingRow> WaitingBeside(Transaction tx, LiteDB.ILiteCollection<Transaction> pool) =>
+            MempoolSizeUtility.ReserveCallOf(tx) == "CallBack()" ? new List<WaitingRow>() : WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
 
         /// <summary>
         /// Puts a transaction submitted already signed into this node's pool when a peer would take it there: no refusal once it
@@ -3168,7 +3165,7 @@ namespace VerifiedXCore.Data
             var mempool = GetPool();
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check
             // reads a row's Data.
-            var txs = takenBeside == null ? WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+            var txs = takenBeside == null ? WaitingBeside(tx, mempool)
                 : takenBeside.Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)).ToList();
             if (beside != null)
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()

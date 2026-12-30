@@ -105,13 +105,11 @@ namespace VerifiedXCore.Tests
         {
             var sigTime = signedAt ?? TimeUtil.GetTime();
             var sig = SignatureService.CreateSignature($"{sigTime}{r.RecoveryAddress}", r.Recovery.Key, r.Recovery.Pub);
-            object data = padding == 0
-                ? new { Function = "Recover()", r.RecoveryAddress, RecoverySigScript = sig, SignatureTime = sigTime }
-                : new { Function = "Recover()", r.RecoveryAddress, RecoverySigScript = sig, SignatureTime = sigTime, Pad = new string('p', padding) };
+            var data = new { Function = "Recover()", r.RecoveryAddress, RecoverySigScript = sig, SignatureTime = sigTime };
             return Sign(new Transaction
             {
                 FromAddress = r.Address, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
-                Data = JsonConvert.SerializeObject(data),
+                Data = JsonConvert.SerializeObject(data)[..^1] + new string(' ', padding) + "}",
             }, r.Vault, timestamp);
         }
 
@@ -598,7 +596,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A candidate of the rest lane that names no contract takes its turns with its sender's: a reserve's CallBack() with that
+        /// A candidate that names no contract takes its turns with its sender's: a reserve's CallBack() with that
         /// reserve's, a name with its owner's, not with every row of its type.
         /// </summary>
         [Fact]
