@@ -231,6 +231,35 @@ namespace VerifiedXCore.Tests
             Assert.Empty(DbContext.DB_DNR.GetCollection(DbContext.RSRV_DNR).FindAll());
         }
 
+        /// <summary>
+        /// A table dropped and then stopped before its indexes were all made again (an index that cannot be made, or a stop) keeps their
+        /// definitions in its store: the repair fails and says which, and the next repair makes every index, the unique ones too.
+        /// </summary>
+        [Fact]
+        public void AnIndexNotMadeAgain_FailsTheRepair_AndTheNextRepairMakesEveryIndex()
+        {
+            static List<string> Indexes() => DbContext.DB_Privacy.GetCollection("$indexes").Find(DbQuery.EQ("collection", VerifiedXCore.Privacy.PrivacyDbContext.PRIV_NULLIFIERS))
+                .Where(index => index["name"].AsString != "_id").Select(index => $"{index["name"].AsString}|{index["expression"].AsString}|{index["unique"].AsBoolean}")
+                .OrderBy(x => x, StringComparer.Ordinal).ToList();
+            var before = Indexes();
+            Assert.Contains(before, index => index.EndsWith("|True", StringComparison.Ordinal));
+            var thrown = 0;
+            TableRenewal.MakingIndexForTests = (table, _) =>
+            {
+                if (table == VerifiedXCore.Privacy.PrivacyDbContext.PRIV_NULLIFIERS && thrown++ == 0) throw new InvalidOperationException("The index could not be made.");
+            };
+            try
+            {
+                var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+                Assert.Contains(VerifiedXCore.Privacy.PrivacyDbContext.PRIV_NULLIFIERS, error.Message);
+                Assert.NotEqual(before, Indexes()); // dropped, and not all made again
+                BlockRollbackUtility.WipeChainDerivedState();
+                Assert.Equal(before, Indexes());
+                Assert.Empty(DbContext.DB_Privacy.GetCollection(TableRenewal.PendingIndexes).FindAll());
+            }
+            finally { TableRenewal.MakingIndexForTests = null; }
+        }
+
         /// <summary>A table that cannot be made anew stops the repair, and says which.</summary>
         [Fact]
         public void ATableThatCannotBeMadeAnew_StopsTheRepair_AndIsNamed()

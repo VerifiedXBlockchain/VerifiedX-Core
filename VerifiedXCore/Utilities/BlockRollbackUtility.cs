@@ -834,18 +834,9 @@ namespace VerifiedXCore.Utilities
 
             // A table is made anew, its indexes too, not emptied row by row: a file that lost the write of one index page can
             // keep an entry that an emptied table still reaches, where a replayed row is then refused or hidden.
-            void Renew(LiteDatabase db, string name)
-            {
-                var indexes = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", name)).Where(index => index["name"].AsString != "_id")
-                    .Select(index => (Name: index["name"].AsString, Expression: index["expression"].AsString, Unique: index["unique"].AsBoolean)).ToList();
-                db.DropCollection(name);
-                var rows = db.GetCollection(name);
-                foreach (var index in indexes) rows.EnsureIndex(index.Name, BsonExpression.Create(index.Expression), index.Unique);
-            }
-
             void Clear(LiteDatabase db, string name, string? label = null) => Attempt(label ?? name, () =>
             {
-                Renew(db, name);
+                TableRenewal.Renew(db, name);
                 CheckEmpty(db, name);
             });
 
@@ -855,13 +846,13 @@ namespace VerifiedXCore.Utilities
             Attempt("SmartContractStateTrei", () =>
             {
                 var db = DbContext.DB_SmartContractStateTrei;
-                foreach (var name in db.GetCollectionNames().ToList())
+                foreach (var name in db.GetCollectionNames().Where(name => name != TableRenewal.PendingIndexes).ToList())
                     Clear(db, name, $"SmartContractStateTrei.{name}");
             });
             Attempt("DecShopStateTrei", () =>
             {
                 var db = DbContext.DB_DecShopStateTrei;
-                foreach (var name in db.GetCollectionNames().ToList())
+                foreach (var name in db.GetCollectionNames().Where(name => name != TableRenewal.PendingIndexes).ToList())
                     Clear(db, name, $"DecShopStateTrei.{name}");
             });
             Clear(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI);
