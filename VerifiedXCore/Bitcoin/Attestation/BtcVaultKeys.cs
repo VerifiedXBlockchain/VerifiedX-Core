@@ -195,8 +195,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static TokenizationV2Feature? FeatureOf(VaultDepositScriptRow key, HealthCount? count) =>
             count == null ? VBTCChainView.GetVault(key.SmartContractUID)?.Feature : count.Feature(key);
 
+        /// <summary>
+        /// Whether the key's vault is an S3C vault: as the key's row keeps it (recorded from Globals.KeyClassRecordedHeight; a vault's
+        /// code does not change once it is made), otherwise as the vault reads. Null when there is no vault to read.
+        /// </summary>
+        private static bool? ClassOf(VaultDepositScriptRow key, HealthCount? count) =>
+            !ReadEveryVaultForTests && key.S3C is { } kept ? kept : FeatureOf(key, count)?.IsS3C;
+
         internal static long HealthVaultReadsForTests => Interlocked.Read(ref _healthVaultReads);
         private static long _healthVaultReads;
+
+        /// <summary>Tests only: every key's vault is read for its class, whether or not the class can change what the key counts, and whatever its row keeps.</summary>
+        internal static bool ReadEveryVaultForTests;
 
         /// <summary>
         /// Which holders of vault keys count at one block, as <see cref="CheckHealth"/> counts them. It reads committed blocks and
@@ -252,21 +262,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return counts;
             }
 
-            /// <summary>Whether <paramref name="key"/> is an S3C vault's, read only from Globals.CeremonyLivenessHeight (below it the class changes nothing).</summary>
-            private bool S3C(VaultDepositScriptRow key) =>
-                _height >= Globals.CeremonyLivenessHeight && Feature(key)?.IsS3C == true;
+            private readonly Dictionary<string, bool> _classMatters = new(StringComparer.Ordinal);
+
+            /// <summary>
+            /// Whether a holder counts otherwise for an S3C key than for a public one (<see cref="IsHealthy"/>). Only a holder that
+            /// has exited while the bonds apply, or one the seats heard from that is not active, can: for any other both take the
+            /// same path, and neither is worked out for this.
+            /// </summary>
+            private bool ClassMatters(string address)
+            {
+                if (_classMatters.TryGetValue(address, out var matters)) return matters;
+                matters = ((!_active.Contains(address) && _heard?.Contains(address) == true)
+                        || (VerifiedXCore.Services.ValidatorBond.Active(_height)
+                            && VerifiedXCore.Services.ValidatorBond.Row(address, _db) is { ExitHeight: not 0 }))
+                    && Counts(address, true) != Counts(address, false);
+                return _classMatters[address] = matters;
+            }
+
+            /// <summary>Whether the key's vault is an S3C vault (<see cref="ClassOf(VaultDepositScriptRow, HealthCount?)"/>).</summary>
+            public bool? ClassOf(VaultDepositScriptRow key) => BtcVaultKeys.ClassOf(key, this);
+
+            /// <summary>
+            /// Whether <paramref name="key"/> counts as an S3C vault's, from Globals.CeremonyLivenessHeight (below it the class changes
+            /// nothing). Its class is asked for only when one of <paramref name="holders"/> counts otherwise by it: a key held by
+            /// none of those counts alike either way, and its vault is not read for it.
+            /// </summary>
+            private bool S3C(VaultDepositScriptRow key, List<string> holders) =>
+                _height >= Globals.CeremonyLivenessHeight && (ReadEveryVaultForTests || holders.Any(ClassMatters)) && ClassOf(key) == true;
 
             /// <summary>The holders of a current key that count: a holder asked to leave does not.</summary>
             public int Current(VaultDepositScriptRow key, List<string> holders)
             {
-                var s3c = S3C(key);
+                var s3c = S3C(key, holders);
                 return holders.Count(h => Counts(h, s3c) && !Leaving.Contains(h));
             }
 
             /// <summary>The holders of a retired key that count.</summary>
             public int Retired(VaultDepositScriptRow key, List<string> holders)
             {
-                var s3c = S3C(key);
+                var s3c = S3C(key, holders);
                 return holders.Count(h => Counts(h, s3c));
             }
         }
@@ -506,9 +540,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             public string? StaggerPick(LiteDatabase? db, HealthCount count)
             {
+                // The class is asked for only for a key off the pair: one on it is never picked, whatever its class.
                 var offPair = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(x => x.RetiredAtVfxHeight == 0)
-                    .Where(k => count.Feature(k)?.IsS3C != true).Select(k => (Key: k, Holders: HoldersOf(k, count), Threshold: ThresholdOf(k, count)))
-                    .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold)).ToList();
+                    .Where(k => !ReadEveryVaultForTests || count.ClassOf(k) != true)
+                    .Select(k => (Key: k, Holders: HoldersOf(k, count), Threshold: ThresholdOf(k, count)))
+                    .Where(x => x.Holders.Count > 0 && x.Threshold > 0 && OffThePair(x.Holders, x.Threshold) && count.ClassOf(x.Key) != true).ToList();
                 var movesOn = _height >= Globals.StaggerMoveOnHeight;
                 if (offPair.Any(x => x.Key.RekeyDueSinceVfxHeight > 0 && (!movesOn || _height - x.Key.RekeyDueSinceVfxHeight < Globals.RekeyBudgetBlocks))) return null;
                 return offPair.Where(x => x.Key.RekeyDueSinceVfxHeight == 0)
@@ -516,9 +552,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary>Whether a current key is due under the rooms rule or the move to the pair.</summary>
-            public bool Due(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick, HealthCount count)
+            /// <remarks>An S3C vault's key is never due under it; its class is asked for only when the key would otherwise be.</remarks>
+            public bool Due(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick, HealthCount count) =>
+                (!ReadEveryVaultForTests || count.ClassOf(key) != true)
+                && DueIfPublic(key, holders, threshold, staggerPick) && count.ClassOf(key) != true;
+
+            private bool DueIfPublic(VaultDepositScriptRow key, List<string> holders, int threshold, string? staggerPick)
             {
-                if (count.Feature(key)?.IsS3C == true) return false;
                 if (Room(holders, threshold) <= Spare) return true;
                 if (!OffThePair(holders, threshold)) return false;
                 // Once picked, due until replaced: the pick moves on only when no key off the pair is due (from
@@ -1051,7 +1091,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// matter and is never below it.
         /// </summary>
         internal static bool BelowFloor(VaultDepositScriptRow key, int holders, int minSigners, long height, HealthCount? count = null) =>
-            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && FeatureOf(key, count)?.IsS3C == false;
+            minSigners < FrostDkgAttestation.FloorThreshold(holders, height) && ClassOf(key, count) == false;
 
         /// <summary>
         /// A public vault's key that signs with more than the pair's count of its holders (<see cref="FrostDkgAttestation.PairThreshold"/>),
@@ -1062,7 +1102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static bool AbovePair(VaultDepositScriptRow key, int holders, int minSigners, long height, HealthCount? count = null) =>
             height >= Globals.KeyAbovePairHeight && FrostDkgAttestation.PairActive(height)
-            && minSigners > FrostDkgAttestation.PairThreshold(holders) && FeatureOf(key, count)?.IsS3C == false;
+            && minSigners > FrostDkgAttestation.PairThreshold(holders) && ClassOf(key, count) == false;
 
         /// <summary>
         /// Why a bridge lock on this vault is refused at <paramref name="height"/>: from
@@ -1289,6 +1329,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SiblingOfScriptHex = siblingOf?.ScriptHex, RetiredAtVfxHeight = siblingOf != null ? vfxHeight : 0,
                 // The package the new key's holders attested (the proof must name it, checked above), kept from the height.
                 PublicKeyPackageHash = vfxHeight >= Globals.RekeyPackageHashRecordedHeight ? proof.PublicKeyPackageHash : null,
+                // The vault's class, as read above, kept from the height for the health count.
+                S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? s3c : null,
             };
             return null;
         }

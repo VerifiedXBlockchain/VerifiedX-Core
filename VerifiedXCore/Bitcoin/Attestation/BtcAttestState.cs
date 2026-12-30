@@ -114,6 +114,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// proof names it) and for a key recorded before the height; a null is not written to the row.
         /// </summary>
         public string? PublicKeyPackageHash { get; set; }
+        /// <summary>
+        /// From <see cref="Globals.KeyClassRecordedHeight"/>: whether the key's vault is an S3C vault, as the apply that recorded the key
+        /// read the vault. The keys' health count takes it from here (BtcVaultKeys.HealthCount). Null for a
+        /// key recorded before the height, whose vault is read; a null is not written to the row.
+        /// </summary>
+        public bool? S3C { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 

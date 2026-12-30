@@ -202,6 +202,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // RequiredThreshold is written as 51 by every creation route whatever the ceremony used.)
                     MinSigners = FrostDkgAttestation.ParseProof(vault.Feature.DKGProof)?.Threshold is > 0 and var attested
                         ? attested : FrostDkgAttestation.ThresholdFor(holders.Count, vault.Feature.RequiredThreshold),
+                    // Its class, kept from the height for the keys' health count (it reads the vault for a row without it).
+                    S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? vault.Feature.IsS3C : null,
                 }, db);
             }
             catch (Exception ex)
