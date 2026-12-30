@@ -5,8 +5,8 @@ using VerifiedXCore.Utilities;
 namespace VerifiedXCore.Models
 {
     /// <summary>
-    /// A delayed reserve row's status change, kept for the snapshot slots. A row's body never changes once written: it is
-    /// copied into a slot once, and when it settles (or is called back or recovered) a slot takes the new status from here
+    /// The status of a delayed reserve send. Marking a transfer that had to wait restamps its whole row.
+    /// When it settles, is called back or is recovered, a slot takes the new status from here
     /// instead of copying the row and its data again. Stored in the snapshot DB beside the deletion records and dropped
     /// with them: above a rollback's target, and once every slot has passed it.
     /// </summary>

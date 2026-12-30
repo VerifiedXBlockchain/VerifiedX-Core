@@ -96,6 +96,47 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task Settlement_APendingContractAfterItsTurnCanBeRecoveredAfterRewindAndRebuild()
+        {
+            Globals.ReserveSettlementHeight = Rule;
+            _seed = () => Holding(Reserve, Recovery, 0, 1, 0, 0);
+            _seed();
+            await MineTo(Sends - 1);
+            var send = Tx(TransactionType.NFT_TX, Reserve, Payee, 0M,
+                new[] { new { Function = "Transfer()", ContractUID = Uid((int)Contracts), ToAddress = Payee } }, TimeOf(Recovers + 1) - 2);
+            await Mine(send);
+            await MineTo(Recovers);
+            var before = Globals.LastBlock;
+            StateTreiStatusService.SetSynced(before.Height);
+            await StateSnapshotService.UpdateCycleAsync(before.Height, before.Hash);
+            Assert.Equal(before.Height, StateSnapshotService.PickVerifiedSlotForRestore(before.Height)?.Height);
+            ReserveTransactions Row() => ReserveTransactions.GetTransactions(send.Hash)!;
+            Assert.False(Row().WaitedForCoins);
+            StateData.SettleRowForTests = r => { if (r.Hash == send.Hash) throw new FormatException("unreadable transfer"); };
+            try
+            {
+                await Mine();
+                var turn = Globals.LastBlock;
+                Assert.True(Row().WaitedForCoins);
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(before.Height), await Log());
+                Assert.False(Row().WaitedForCoins);
+                // Restoring to the parent removed the later block. Replay it from the same slot.
+                BlockchainData.GetBlocks().InsertSafe(turn);
+                Globals.LastBlock = turn;
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(turn.Height), await Log());
+                Assert.True(Row().WaitedForCoins);
+                Globals.LastBlock = turn;
+                BlockRollbackUtility.StateWipedForTests = () => _seed();
+                Assert.True(await BlockRollbackUtility.ResetTreis());
+                Assert.True(Row().WaitedForCoins);
+                await Mine(Recover(Reserve, Recovery));
+                await MineToTheEnd();
+                Assert.Equal(ReserveTransactionStatus.Recovered, Row().ReserveTransactionStatus);
+            }
+            finally { StateData.SettleRowForTests = null; }
+        }
+
+        [Fact]
         public void Settlement_OnlyDueReservesTakeTurns()
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb()!;

@@ -20,7 +20,7 @@ namespace VerifiedXCore.Services
     /// - The two big treis (account state, SC state) are diff-copied via their
     ///   <c>LastModifiedHeight</c> stamp (see StateTreiStampExtensions) plus deletion tombstones;
     ///   every other chain-derived collection is small (&lt;1 MB) and fully re-copied each cycle.
-    /// - A delayed reserve row is copied into a slot once; its later status changes reach the slot as small records
+    /// - A delayed reserve row is copied on creation and again if marked as waiting. Status changes reach the slot as small records
     ///   (ReserveStatusChange) kept beside the rows and applied when the slot is restored.
     /// - From the block path, a slot that must be retaken whole (empty, invalid, left mid-cycle, or its anchor block
     ///   replaced) is copied by a background task while blocks go on; a later cycle brings it to its own block by the

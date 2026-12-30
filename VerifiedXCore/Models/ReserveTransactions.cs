@@ -26,7 +26,7 @@ namespace VerifiedXCore.Models
         public TransactionType TransactionType { get; set; }
         public ReserveTransactionStatus ReserveTransactionStatus { get; set; }
 
-        /// <summary>The transfer had its turn but the vault was still waiting for its deposits to mature.</summary>
+        /// <summary>The transfer had a turn and is still recoverable, including a vault waiting for deposits to mature.</summary>
         public bool WaitedForCoins { get; set; }
 
         /// <summary>

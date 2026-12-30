@@ -1482,8 +1482,20 @@ namespace VerifiedXCore.Data
             var settlementFaults = 0;
             // The recoveries that go on as these payments settle.
             Func<string?, ReserveRecovery?> recovering = asOf?.Height >= Globals.BlockWriteLimitHeight ? ReserveRecovery.OpenByReserve() : _ => null;
+            async Task MarkWaiting(ReserveTransactions row)
+            {
+                if (row.WaitedForCoins || row.ReserveTransactionStatus != ReserveTransactionStatus.Pending) return;
+                row.WaitedForCoins = true;
+                // A change to the body must reach a slot that already has the row. Upsert returns
+                // false for an existing row as well as on failure, so check the stored mark.
+                await rtxDb.UpsertSafeAsync(row);
+                if (ReserveTransactions.GetRowForApply(rtxDb, row.Id)?.WaitedForCoins != true)
+                    throw new IOException($"The wait of reserve transfer {row.Hash} was not written.");
+            }
+
             foreach (var rtx in txList.OrderBy(x => x.ConfirmTimestamp).ThenBy(x => x.Height).ThenBy(x => x.Hash, StringComparer.Ordinal))
             {
+                bool hadTurn = false;
                 try
                 {
                     // Its reserve is being recovered, and the recovery takes it back when it comes to it.
@@ -1499,6 +1511,7 @@ namespace VerifiedXCore.Data
                         continue;
                     }
 
+                    hadTurn = asOf?.Height >= Globals.ReserveSettlementHeight && rtx.TransactionType != TransactionType.TX;
                     SettleRowForTests?.Invoke(rtx);
 
                     if(rtx.TransactionType == TransactionType.TX)
@@ -1610,11 +1623,7 @@ namespace VerifiedXCore.Data
                                 if (scStateTreiRec != null && asOf != null && asOf.Height >= Globals.VaultAccountingV3Height
                                     && Services.LedgerIntegrityRules.YoungCoinsHoldBackAChangeOfHands(scStateTreiRec.SmartContractUID) is long young)
                                 {
-                                    if (asOf.Height >= Globals.ReserveSettlementHeight && !rtx.WaitedForCoins)
-                                    {
-                                        rtx.WaitedForCoins = true;
-                                        await Written(rtxDb.UpdateSafeAsync(rtx), "rtx");
-                                    }
+                                    if (hadTurn) await MarkWaiting(currentRow);
                                     LogUtility.Log($"UpdateTreiFromReserve: transfer {rtx.Hash} of vault {scUID} waits: it holds {young} sats of deposits not yet buried as deep as their value asks.", "StateData.UpdateTreiFromReserve()");
                                     continue;
                                 }
@@ -1745,7 +1754,14 @@ namespace VerifiedXCore.Data
                     // Runs after the block's state is applied, so the block is not flagged for it: a fault of this node's
                     // storage marks the state failed here. Left as it was, the row stayed Pending on this node alone and
                     // was judged again a block later, against other state than its peers' (fourth review, round 6).
-                    if (IsNodeLocalFault(ex))
+                    if (hadTurn && IsTransactionDataFault(ex))
+                    {
+                        // A recovery waits only for transfers that have not had a turn. A call that
+                        // could not finish may already have ended. Never reopen it or mark a local fault.
+                        var remaining = ReserveTransactions.GetRowForApply(rtxDb, rtx.Id);
+                        if (remaining != null) await MarkWaiting(remaining);
+                    }
+                    else if (hadTurn || IsNodeLocalFault(ex))
                     {
                         appliedCleanly = false;
                         var failure = $"Reserve settlement {rtx.Hash} failed on this node: {ex.Message}";

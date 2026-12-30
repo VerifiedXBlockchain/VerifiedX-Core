@@ -38,7 +38,7 @@ namespace VerifiedXCore.Tests
             ["Data/BlockchainData.cs"] = 1,
             ["Data/DbContext.cs"] = 1,
             ["Data/StateData.Recoveries.cs"] = 1,
-            ["Data/StateData.cs"] = 72,
+            ["Data/StateData.cs"] = 73, // MarkWaiting restamps the reserve transfer through UpsertSafeAsync.
             ["Data/TransactionData.cs"] = 17,
             ["Engines/AuctionEngine.cs"] = 4,
             ["Extensions/StateTreiStampExtensions.cs"] = 37,
