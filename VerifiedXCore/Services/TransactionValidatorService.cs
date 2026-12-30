@@ -969,6 +969,7 @@ namespace VerifiedXCore.Services
                 contractBodyError = LedgerIntegrityRules.ContractBodyAllowed(txRequest, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1), inBlock: blockHeight != null);
                 carriedReadUnits = carriedWork.Units;
             }
+            if (proposalReceipts != null) proposalReceipts.CarriedReadUnits = carriedReadUnits;
             if (contractBodyError != null)
                 return (txResult, contractBodyError);
             // From ContractBlockReadBudgetHeight one transaction never carries more read work than a whole block may hold:
@@ -5087,7 +5088,7 @@ namespace VerifiedXCore.Services
                 await admissionReads.EnterAsync();
                 if (LedgerIntegrityRules.BlockReadRefusal(txRequest, carriedReadUnits, dataReaderHeight, out var blockUnits) is { } neverFits)
                     return (txResult, neverFits);
-                VerifiedXCore.Trillium.ContractAdmissionReads.NoteBlockUnits(txRequest.Hash, blockUnits, LedgerIntegrityRules.ReadsCodeThatCanChange(txRequest, dataReaderHeight));
+                admissionReads.NoteAccepted(blockUnits, carriedReadUnits);
             }
             txResult = true;
             

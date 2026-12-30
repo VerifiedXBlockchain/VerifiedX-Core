@@ -704,7 +704,7 @@ namespace VerifiedXCore.Tests
                 if (full)
                     TransactionData.GetPool().InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - 10).Select(i => new Transaction
                     {
-                        Hash = $"full{i}", FromAddress = "xOthers", ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = i, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A,
+                        Hash = $"full{i}", FromAddress = $"xOther{i}", ToAddress = "xOthers", Amount = 1M, Fee = 1M, Timestamp = i, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A,
                     }));
                 MempoolEvictionUtility.InvalidateAdmissionStats();
                 HashSet<int> seen;
@@ -722,7 +722,7 @@ namespace VerifiedXCore.Tests
                 finally
                 {
                     Globals.ValidatorBondHeight = priorBonds;
-                    if (full) Assert.Equal(Globals.MaxMempoolEntries - 10, TransactionData.GetPool().DeleteManySafe(t => t.FromAddress == "xOthers"));
+                    if (full) Assert.Equal(Globals.MaxMempoolEntries - 10, TransactionData.GetPool().DeleteManySafe(t => t.ToAddress == "xOthers"));
                     MempoolEvictionUtility.InvalidateAdmissionStats();
                 }
                 Assert.Contains(0, seen);

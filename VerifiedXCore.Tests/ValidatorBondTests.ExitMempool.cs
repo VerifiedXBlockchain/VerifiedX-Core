@@ -187,27 +187,14 @@ namespace VerifiedXCore.Tests
             var pool = TransactionData.GetPool();
             Assert.Equal(3, pool.Count());
 
-            // Free exits from other validators, to within 300 bytes of the pool's size cap (pooled before the per-validator
-            // rule, or each at the cap from its own bonded validator: either way they are rated A and pay nothing). Rows
-            // over a megabyte each, as HeartbeatMempoolAdmissionTests explains.
-            const int Rows = 40;
-            var remaining = Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes - 300;
-            for (var i = 0; i < Rows; i++)
+            // Free exits from other validators, one of each, in every place of the pool: they are rated A and pay nothing.
+            pool.InsertBulk(Enumerable.Range(3, Globals.MaxMempoolEntries - 3).Select(i => new Transaction
             {
-                var row = new Transaction
-                {
-                    Hash = $"free-{i}-{Guid.NewGuid():N}", FromAddress = $"xFree{i}", ToAddress = $"xFree{i}", Amount = 0M, Fee = 0M,
-                    Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT,
-                    TransactionRating = TransactionRating.A, Signature = "x", Data = "",
-                };
-                pool.InsertSafe(row); // measured with the row id the insert gives it, as the pool measures it
-                var share = remaining / (Rows - i);
-                row.Data = new string('d', (int)(share - MempoolEvictionUtility.CalculateTransactionSize(row)));
-                remaining -= MempoolEvictionUtility.CalculateTransactionSize(row);
-                Assert.True(pool.UpdateSafe(row), $"free row {i} was not written");
-            }
+                Hash = $"free-{i}", FromAddress = $"xFree{i}", ToAddress = $"xFree{i}", Amount = 0M, Fee = 0M, Timestamp = TimeUtil.GetTime(),
+                TransactionType = TransactionType.VBTC_V2_VALIDATOR_EXIT, TransactionRating = TransactionRating.A, Signature = "x", Data = "{}",
+            }));
             MempoolEvictionUtility.InvalidateAdmissionStats();
-            Assert.InRange(Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes, 0, 300);
+            Assert.Equal(Globals.MaxMempoolEntries, pool.Count());
 
             // A free exit does not displace another.
             var late = ExitToRelay(_old[3]);
@@ -219,7 +206,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(rating, await TransactionRatingService.GetTransactionRating(transfer));
             await RelayFromAPeer(transfer);
             Assert.True(IsPooled(transfer), $"the fee-paying transfer rated {rating} was refused by a pool full of free exits");
-            Assert.True(MempoolEvictionUtility.GetMempoolStats().sizeBytes <= Globals.MaxMempoolSizeBytes);
+            Assert.True(pool.Count() <= Globals.MaxMempoolEntries);
         }
 
         /// <summary>The node's own second exit, while its first waits, is not pooled, not sent and not reported as sent.</summary>

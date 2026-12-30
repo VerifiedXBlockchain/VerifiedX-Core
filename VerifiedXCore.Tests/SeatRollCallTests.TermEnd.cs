@@ -483,7 +483,7 @@ namespace VerifiedXCore.Tests
         /// A node the order did not reach follows the committee past the end of its term. While finality stands still it asks a few
         /// seats now and then; the order that comes takes it back to the end, however far on it is, and it takes the block
         /// that carries the election there. The snapshot it goes back by is the one it had when finality stopped: the
-        /// others are of blocks after the end.
+        /// others are of blocks after the end. The seats have the order and vote for nothing past the end.
         /// </summary>
         [Theory]
         [InlineData(3)]
@@ -492,7 +492,7 @@ namespace VerifiedXCore.Tests
         {
             await NetworkThatEndsTerms();
             (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));          // a wallet: no part of the seats' own exchange
-            await RunCommittee(781 + past, _ => _seats, Dishonest(Carrying.EveryOther), Snapshots);
+            await RunCommittee(781 + past, UpTo(782), Dishonest(Carrying.EveryOther), Snapshots);
             Assert.Equal(640, StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid).Min(x => x.Height));
             OnlyTheDirectoryKnowsASeat();
             var order = JsonConvert.SerializeObject(Order(750, Outside.Take(4)));

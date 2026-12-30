@@ -231,7 +231,7 @@ namespace VerifiedXCore.Tests
                 local.OwnerAddress = Minter.Address;
                 local.LinkedContractUID = s3c.Uid;
                 local.FrostGroupPublicKey = "02" + new string('a', 64);
-                VBTCContractV2.UpdateContract(local);
+                Assert.True(VBTCContractV2.GetDb().Update(local));
             }
             if (beforeRun != null) await beforeRun(s3c.Uid);
             S3CAutoBridgeService.RequestClock = clock;

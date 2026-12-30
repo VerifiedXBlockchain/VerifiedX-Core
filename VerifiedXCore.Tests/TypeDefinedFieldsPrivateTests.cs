@@ -269,7 +269,7 @@ namespace VerifiedXCore.Tests
                 long bodyUnits;
                 using (var work = VerifiedXCore.Trillium.ContractReadWork.Begin())
                 {
-                    LedgerIntegrityRules.ContractBodyAllowed(mint, height, inBlock: true);
+                    LedgerIntegrityRules.ContractBodyAllowed(mint, height); // as a mempool and a producer count it, the body's length with it
                     bodyUnits = work.Units;
                 }
                 Assert.True(bodyUnits > 0);
