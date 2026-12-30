@@ -78,12 +78,18 @@ namespace VerifiedXCore.Services
             if (!StateTreiStatusService.NeedsRepair()) TryEnd(block.Height, block.Hash, Step.Done);
         }
 
-        /// <summary>A rebuild, a restore or a rollback left the state as of the stored block at <paramref name="height"/>.</summary>
+        /// <summary>The state is as of the stored block at <paramref name="height"/>, the tip it was at before: a rebuild left it so.</summary>
         internal static void DoneThrough(long height)
         {
-            try { End(height, BlockchainData.StoredBlockHashAt(height) ?? "", Step.Done); }
+            try { TakenBackTo(height); }
             catch (Exception ex) { NotWritten(height, Step.Done, ex); }
         }
+
+        /// <summary>
+        /// A rollback or a restore took the state back to the stored block at <paramref name="height"/>. Throws when that cannot be
+        /// written: the row would go on naming a removed block as done, and that block, taken again, would read as applied.
+        /// </summary>
+        internal static void TakenBackTo(long height) => End(height, BlockchainData.StoredBlockHashAt(height) ?? "", Step.Done);
 
         /// <summary>
         /// The privacy store is about to be rebuilt from every stored block. One that waits to be applied and carries private

@@ -28,10 +28,15 @@ namespace VerifiedXCore.Models
             return worldState;
         }
 
+        /// <summary>Test seam: runs before the record is written.</summary>
+        internal static Action? BeforeWriteForTests;
+
+        /// <summary>Marks the state as of <paramref name="block"/>. A failed write is not reported.</summary>
         public static void UpdateWorldTrei(Block block)
         {
             try
             {
+                BeforeWriteForTests?.Invoke();
                 var wTrei = GetWorldTrei();
                 var record = wTrei.FindOne(x => true);
                 if (record == null)

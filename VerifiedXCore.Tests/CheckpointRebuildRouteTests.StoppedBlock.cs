@@ -257,22 +257,35 @@ namespace VerifiedXCore.Tests
             Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
         }
 
-        /// <summary>A block a rollback removed is taken again, and the node stops before it is applied: the start applies it, as any other.</summary>
+        /// <summary>
+        /// A block a rollback removed is taken again, and the node stops before it is applied: the start applies it, as any other. So it does
+        /// where the fast rollback could not write what says which block the state is of, and a snapshot was restored instead. With no
+        /// snapshot such a rollback fails, and the state is flagged.
+        /// </summary>
         [Theory]
-        [InlineData(1)]
-        [InlineData(2)]
-        public async Task ABlockTakenAgainAfterARollback_AndNotAppliedYet_IsAppliedAtTheStart(int removed)
+        [InlineData(1, "")]
+        [InlineData(2, "")]
+        [InlineData(1, "the state's mark")]
+        [InlineData(1, "the record")]
+        public async Task ABlockTakenAgainAfterARollback_AndNotAppliedYet_IsAppliedAtTheStart(int removed, string fails)
         {
             await StartTheChain();
             Globals.FinalityVoteHeight = long.MaxValue;
             await Take(Made(Signed(Casters[2], NewKey().Address, 0.25M, 102)));
+            if (fails != "") await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
             var blocks = new List<VfxBlock>();
             for (var i = 0; i < removed; i++)
             {
                 blocks.Add(Made(Signed(Casters[i], NewKey().Address, 0.25M, 103 + i)));
                 await Take(blocks[^1]);
             }
-            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(removed));
+            var failed = 0;
+            void FailOnce() { if (failed++ == 0) throw new IOException("the disk did not take it"); }
+            if (fails == "the state's mark") WorldTrei.BeforeWriteForTests = FailOnce;
+            if (fails == "the record") BlockApplyRecord.BeforeStepForTests = (s, h) => { if (s == BlockApplyRecord.Step.Done) FailOnce(); };
+            try { Assert.True(await BlockRollbackUtility.RollbackBlocksFast(removed)); }
+            finally { WorldTrei.BeforeWriteForTests = null; }
+            Assert.Equal(fails != "", failed > 0);
             Assert.Equal(102, Tip);
 
             foreach (var block in blocks.SkipLast(1)) await Take(block);
@@ -286,6 +299,45 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Tip, StateData.StateAppliedThrough);
             Assert.False(StateTreiStatusService.NeedsRepair());
             Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+        }
+
+        [Theory]
+        [InlineData("the state's mark")]
+        [InlineData("the record")]
+        public async Task ARollbackThatCannotSayWhichBlockTheStateIsOf_FailsWithoutASnapshot_AndFlagsTheState(string fails)
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await Take(Made(Signed(Casters[2], NewKey().Address, 0.25M, 102)));
+            StateSnapshotService.InvalidateAbove(-1);
+            void Fail() => throw new IOException("the disk did not take it");
+            if (fails == "the state's mark") WorldTrei.BeforeWriteForTests = Fail;
+            else BlockApplyRecord.BeforeStepForTests = (s, h) => { if (s == BlockApplyRecord.Step.Done) Fail(); };
+            try { Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1)); }
+            finally { WorldTrei.BeforeWriteForTests = null; BlockApplyRecord.BeforeStepForTests = null; }
+            Assert.True(StateTreiStatusService.NeedsRepair());
+        }
+
+        /// <summary>A restore that cannot record the block it ends at does not report success, and the node takes no block over the state.</summary>
+        [Fact]
+        public async Task ARestoreThatCannotRecordItsBlock_IsNotReportedAsDone()
+        {
+            await StartTheChain();
+            Globals.FinalityVoteHeight = long.MaxValue;
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            await Take(Made(Signed(Casters[0], NewKey().Address, 0.25M, 102)));
+            BlockApplyRecord.BeforeStepForTests = (s, h) => { if (s == BlockApplyRecord.Step.Done && h == 101) throw new IOException("the disk did not take it"); };
+            try
+            {
+                Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(101));
+                Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+                Assert.False(StateTreiStatusService.IsSynced());
+            }
+            finally
+            {
+                BlockApplyRecord.BeforeStepForTests = null;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+            }
         }
 
         /// <summary>
