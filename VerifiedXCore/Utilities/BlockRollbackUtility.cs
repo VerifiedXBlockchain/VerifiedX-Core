@@ -806,43 +806,52 @@ namespace VerifiedXCore.Utilities
                     // opening the next. Local tables can reuse pages or grow past this boundary.
                     var last = db.GetCollection("$database").FindAll().Single()["lastPageID"];
                     if (!last.IsInt32 || last.AsInt32 < 0) throw new System.IO.IOException("Missing or invalid last page ID.");
+                    // An empty index holds its first and last entry only; any more is an entry whose row is gone.
+                    var entries = tables.ToDictionary(name => name, _ => 0L, StringComparer.OrdinalIgnoreCase);
                     for (long id = 0; id <= last.AsInt32; id++)
                     {
                         var query = "$dump({pageID:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture) + "})";
                         var page = db.GetCollection(query).FindAll().Single();
                         if (!page["pageID"].IsInt32 || page["pageID"].AsInt32 != id)
                             throw new System.IO.IOException($"Expected page {id} while checking cleared tables.");
-                        if (page["pageType"].AsString != "Data") continue;
                         var name = page["collection"].AsString;
+                        if (page["pageType"].AsString == "Index" && name != null && entries.ContainsKey(name)) entries[name] += page["itemsCount"].AsInt32;
+                        if (page["pageType"].AsString != "Data") continue;
                         if (!tables.Remove(name)) continue;
                         failed.Add(name);
                         Console.WriteLine($"[WipeChainDerivedState] Data pages remain in {name}.");
                     }
+                    var store = DbContext.Stores().FirstOrDefault(s => ReferenceEquals(s.Db, db)).Name ?? "its store";
+                    foreach (var (name, count) in entries)
+                    {
+                        var indexes = db.GetCollection("$indexes").Count(DbQuery.EQ("collection", name));
+                        if (count <= 2L * indexes || failed.Contains(name)) continue;
+                        failed.Add(name);
+                        Console.WriteLine($"[WipeChainDerivedState] Index entries remain in {name}, whose rows are gone: remove the file of {store} and rebuild the state.");
+                    }
                 });
+            }
+
+            // A table is made anew, its indexes too, not emptied row by row: a file that lost the write of one index page can
+            // keep an entry that an emptied table still reaches, where a replayed row is then refused or hidden.
+            void Renew(LiteDatabase db, string name)
+            {
+                var indexes = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", name)).Where(index => index["name"].AsString != "_id")
+                    .Select(index => (Name: index["name"].AsString, Expression: index["expression"].AsString, Unique: index["unique"].AsBoolean)).ToList();
+                db.DropCollection(name);
+                var rows = db.GetCollection(name);
+                foreach (var index in indexes) rows.EnsureIndex(index.Name, BsonExpression.Create(index.Expression), index.Unique);
             }
 
             void Clear(LiteDatabase db, string name, string? label = null) => Attempt(label ?? name, () =>
             {
-                db.GetCollection(name).DeleteAll();
+                Renew(db, name);
                 CheckEmpty(db, name);
             });
-
-            // Keep the collection lock. DeleteAllSafe logs failures and otherwise returns
-            // the same result as an empty collection.
-            void ClearLocked(LiteDatabase db, string name, Action clear) => Attempt(name, () =>
-            {
-                using var errors = new DbExtensions.FailureScope(name);
-                clear();
-                if (errors.Count != 0) throw new System.IO.IOException($"Delete failed for {name}.");
-                CheckEmpty(db, name);
-            });
-
-            static ILiteCollection<T> Required<T>(ILiteCollection<T>? rows) =>
-                rows ?? throw new System.IO.IOException("The collection could not be opened.");
 
             // Leave state_trei_status in the account file. It records the stop across a restart.
-            ClearLocked(DbContext.DB_AccountStateTrei, DbContext.RSRV_ASTATE_TREI, () => Required(StateData.GetAccountStateTrei()).DeleteAllSafe());
-            ClearLocked(DbContext.DB_WorldStateTrei, DbContext.RSRV_WSTATE_TREI, () => Required(WorldTrei.GetWorldTrei()).DeleteAllSafe());
+            Clear(DbContext.DB_AccountStateTrei, DbContext.RSRV_ASTATE_TREI);
+            Clear(DbContext.DB_WorldStateTrei, DbContext.RSRV_WSTATE_TREI);
             Attempt("SmartContractStateTrei", () =>
             {
                 var db = DbContext.DB_SmartContractStateTrei;
@@ -855,12 +864,12 @@ namespace VerifiedXCore.Utilities
                 foreach (var name in db.GetCollectionNames().ToList())
                     Clear(db, name, $"DecShopStateTrei.{name}");
             });
-            ClearLocked(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI, () => Required(TopicTrei.GetTopics()).DeleteAllSafe());
-            ClearLocked(DbContext.DB_Vote, DbContext.RSRV_VOTE, () => Required(Vote.GetVotes()).DeleteAllSafe());
+            Clear(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI);
+            Clear(DbContext.DB_Vote, DbContext.RSRV_VOTE);
             Clear(DbContext.DB_Wallet, DbContext.RSRV_TOKEN_VOTE);
-            ClearLocked(DbContext.DB_DNR, DbContext.RSRV_DNR, () => Required(Adnr.GetAdnr()).DeleteAllSafe());
+            Clear(DbContext.DB_DNR, DbContext.RSRV_DNR);
             Clear(DbContext.DB_DNR, DbContext.RSRV_BITCOIN_ADNR);
-            ClearLocked(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS, () => Required(ReserveTransactions.GetReserveTransactionsDb()).DeleteAllSafe());
+            Clear(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS);
             Clear(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK);
             Clear(DbContext.DB_Reserve, ReserveRecovery.CollectionName);
             Clear(DbContext.DB_TokenizedWithdrawals, DbContext.RSRV_TOKENIZED_WITHDRAWALS);
@@ -869,6 +878,8 @@ namespace VerifiedXCore.Utilities
             var beforeWithdrawals = failed.Count;
             Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () =>
             {
+                // Emptied one at a time, not made anew: a record can be long, and a drop reads them all at once. The pages check below
+                // finds an index entry left behind.
                 StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS));
                 CheckEmpty(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CONTRACTS);
             });

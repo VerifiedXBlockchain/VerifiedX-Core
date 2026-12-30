@@ -50,7 +50,11 @@ namespace VerifiedXCore.Tests
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             _called(method!.Name, args?.Length > 0 ? args[0] as string : null);
-            if (_keepRowsOnClear != null && method.Name == nameof(ILiteEngine.DeleteMany) && args?[0] as string == _keepRowsOnClear) return 0;
+            if (_keepRowsOnClear != null && args?[0] as string == _keepRowsOnClear)
+            {
+                if (method.Name == nameof(ILiteEngine.DeleteMany)) return 0;
+                if (method.Name == nameof(ILiteEngine.DropCollection)) return false; // a clear, emptying or making the table anew, that leaves its rows
+            }
             if (_onQuery != null && method.Name == nameof(ILiteEngine.Query) && args?[0] is string name && args[1] is Query query)
                 _onQuery(name, query);
             return method.Invoke(_inner, BindingFlags.DoNotWrapExceptions, null, args, null);

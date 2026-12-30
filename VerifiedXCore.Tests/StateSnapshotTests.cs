@@ -31,6 +31,8 @@ namespace VerifiedXCore.Tests
         private readonly LiteDatabase _live;
         private readonly LiteDatabase _snap;
         private readonly bool _priorSynced = Globals.IsChainSynced;
+        /// <summary>Set by a test that writes into a slot itself: its digests then describe other rows.</summary>
+        private bool _slotWrittenByTheTest;
 
         public StateSnapshotTests()
         {
@@ -73,6 +75,9 @@ namespace VerifiedXCore.Tests
             try { StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
             StateSnapshotService.ForgetRebuildForTests(); // a roll under way is stopped and waited for first
             Globals.IsChainSynced = _priorSynced;
+            // On every route a test takes, a slot marked valid holds the rows of the digests it was marked with.
+            var mismatched = _slotWrittenByTheTest || DbContext.DB_Snapshot != _snap ? new List<int>()
+                : StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid && !StateSnapshotService.SlotHoldsItsRowsForTests(x)).Select(x => x.SlotId).ToList();
             try { _live.Dispose(); } catch { }
             try { _snap.Dispose(); } catch { }
             DbContext.DB_AccountStateTrei = null;
@@ -92,6 +97,7 @@ namespace VerifiedXCore.Tests
             DbContext.DB_Snapshot = null;
             try { if (File.Exists(_livePath)) File.Delete(_livePath); } catch { }
             try { if (File.Exists(_snapPath)) File.Delete(_snapPath); } catch { }
+            Assert.Empty(mismatched);
         }
 
         private ILiteCollection<AccountStateTrei> Accounts()
@@ -898,6 +904,7 @@ namespace VerifiedXCore.Tests
             var marked = inSlot.FindOne("$.Hash = @0", "untouched");
             marked["Signature"] = "left in place";
             inSlot.Update(marked);
+            _slotWrittenByTheTest = true;
 
             await AnchoredCycle(70);
 
@@ -1010,6 +1017,7 @@ namespace VerifiedXCore.Tests
                         inSlot.Update(doc);
                     }
                 }
+                _slotWrittenByTheTest = true;
 
                 // Every row falls due after block 65 and settles there, as the block path settles them.
                 var due = ReserveRows().FindAll().ToList();
@@ -1499,6 +1507,7 @@ namespace VerifiedXCore.Tests
             var marked = locksInSlot.FindById("untouched");
             marked["EvmDestination"] = "left in place";
             locksInSlot.Update(marked);
+            _slotWrittenByTheTest = true;
 
             // Block 65 draws on one lock, adds one, redeems a burn and exits the failed burn again: the exit's apply deletes the
             // failed record and writes the new exit's record under the same burn.

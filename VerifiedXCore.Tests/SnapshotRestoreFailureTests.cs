@@ -175,6 +175,163 @@ namespace VerifiedXCore.Tests
             throw new InvalidOperationException("No table was found that hides rows from a clear.");
         }
 
+        /// <summary>
+        /// One index page stands as the checkpoint before left it, in a table that a clear row by row cannot empty (it fails on the
+        /// damaged index). The repair makes the table anew instead, its indexes too, so no old index page is reached: it ends synced,
+        /// and the table takes every row back and finds each.
+        /// </summary>
+        [Theory]
+        [InlineData(DbContext.RSRV_DNR, false)]
+        [InlineData(DbContext.RSRV_DNR, true)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, false)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, true)]
+        public async Task ARepairOverATableWhoseFileLostAnIndexWrite_MakesItAnew_AndTheTableTakesEveryRow(string name, bool restore)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore)
+            {
+                await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+                Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(45));
+            }
+            Globals.LastBlock = AddBlock(46);
+            using var copy = new MemoryStream();
+            copy.Write(TableARowByRowClearCannotEmpty(name));
+            using var damaged = new LiteDB.LiteDatabase(copy);
+            var previous = (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals);
+            if (name == DbContext.RSRV_TOKENIZED_WITHDRAWALS) DbContext.DB_TokenizedWithdrawals = damaged;
+            else DbContext.DB_DNR = damaged;
+            try
+            {
+                Assert.True(restore ? await SnapshotRestoreUtility.TryRestoreAsync(46) : await BlockRollbackUtility.ResetTreis());
+                Assert.True(StateTreiStatusService.IsSynced());
+                Assert.True(TakesEveryRow(damaged.GetCollection(name)), "the repaired table refuses or hides a row");
+            }
+            finally { (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals) = previous; }
+        }
+
+        /// <summary>
+        /// A repair's clear makes each table anew with the indexes it had: names, keys and uniqueness, in every store. (A table with no
+        /// index but its id is made again by its first row.)
+        /// </summary>
+        [Fact]
+        public void ARepairMakesEachClearedTableAnew_WithTheIndexesItHad()
+        {
+            DbContext.DB_DNR.GetCollection(DbContext.RSRV_DNR).Insert(Row(1));
+            static List<string> Indexes() => DbContext.Stores().SelectMany(store => store.Db.GetCollection("$indexes").FindAll()
+                    .Where(index => index["name"].AsString != "_id")
+                    .Select(index => $"{store.Name}|{index["collection"].AsString}|{index["name"].AsString}|{index["expression"].AsString}|{index["unique"].AsBoolean}"))
+                .OrderBy(x => x, StringComparer.Ordinal).ToList();
+            var before = Indexes();
+            Assert.Contains(before, index => index.Contains("|" + VerifiedXCore.Privacy.PrivacyDbContext.PRIV_NULLIFIERS + "|", StringComparison.Ordinal));
+            BlockRollbackUtility.WipeChainDerivedState();
+            var after = Indexes();
+            Assert.Empty(before.Except(after));
+            Assert.Empty(after.Except(before));
+            Assert.Empty(DbContext.DB_DNR.GetCollection(DbContext.RSRV_DNR).FindAll());
+        }
+
+        /// <summary>A table that cannot be made anew stops the repair, and says which.</summary>
+        [Fact]
+        public void ATableThatCannotBeMadeAnew_StopsTheRepair_AndIsNamed()
+        {
+            DbContext.DB_DNR = WatchedStore.InPlaceOf(DbContext.DB_DNR, DbContext.RSRV_DB_DNR, (method, table) =>
+            {
+                if (method == "DropCollection" && table == DbContext.RSRV_DNR) throw new IOException("The table could not be dropped.");
+            });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Equal($"Could not clear chain state in {DbContext.RSRV_DNR}.", error.Message);
+        }
+
+        /// <summary>
+        /// The wallet's vault records are emptied one at a time, not made anew. A cleared table whose index pages hold more than the first
+        /// and last entry of each index stops the repair, and the message says which store's file to remove.
+        /// </summary>
+        [Fact]
+        public void AnIndexEntryLeftInAClearedTable_StopsTheRepair_AndNamesTheFileToRemove()
+        {
+            var records = DbContext.RSRV_VBTC_V2_CONTRACTS;
+            DbContext.DB_vBTC.GetCollection(records).Insert(new LiteDB.BsonDocument { ["_id"] = 1, ["SmartContractUID"] = "a:1" });
+            BlockRollbackUtility.WipeChainDerivedState(); // honest: emptied, and its index pages hold their first and last entries only
+            var indexes = DbContext.DB_vBTC.GetCollection("$indexes").Count(DbQuery.EQ("collection", records));
+            var entries = DbContext.DB_vBTC.GetCollection("$dump").FindAll()
+                .Where(page => page["pageType"].AsString == "Index" && page["collection"].AsString == records).Sum(page => page["itemsCount"].AsInt32);
+            Assert.True(indexes > 0);
+            Assert.Equal(2 * indexes, entries);
+
+            var output = new StringWriter();
+            var priorOut = Console.Out;
+            DbContext.DB_vBTC = WatchedStore.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC, (_, _) => { },
+                onQuery: (name, query) =>
+                {
+                    if (name == PageQuery(1)) // one page that reads as the table's index page with an entry more
+                        query.Select = LiteDB.BsonExpression.Create("{pageID:$.pageID,pageType:'Index',collection:'" + records + "',itemsCount:" + (2 * indexes + 1) + "}");
+                });
+            try
+            {
+                Console.SetOut(output);
+                var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+                Assert.Contains(records, error.Message);
+            }
+            finally { Console.SetOut(priorOut); }
+            Assert.Contains("remove the file of DB_vBTC", output.ToString());
+        }
+
+        private const int RowsInTheTable = 1000;
+
+        private static LiteDB.BsonDocument Row(int id) => new() { ["_id"] = id, ["Name"] = $"name-{id}", ["Height"] = id };
+
+        /// <summary>Whether an empty table takes back every row of the table it was made from, and finds each.</summary>
+        private static bool TakesEveryRow(LiteDB.ILiteCollection<LiteDB.BsonDocument> rows)
+        {
+            try
+            {
+                for (var id = 1; id <= RowsInTheTable; id++) rows.Insert(Row(id));
+                return rows.Count() == RowsInTheTable && Enumerable.Range(1, RowsInTheTable).All(id => rows.FindById(id) != null);
+            }
+            catch (Exception) { return false; }
+        }
+
+        // As TableThatHidesRowsFromAClear: a lost page write after which a clear row by row fails, and the table made anew takes every row.
+        private static byte[] TableARowByRowClearCannotEmpty(string name)
+        {
+            const int size = 8192, indexPage = 3;
+            for (var attempt = 0; attempt < 50; attempt++)
+            {
+                using var image = new MemoryStream();
+                using var db = new LiteDB.LiteDatabase(image);
+                var order = Enumerable.Range(1, RowsInTheTable).OrderBy(_ => Random.Shared.Next()).ToList();
+                var before = Array.Empty<byte>();
+                for (var first = 0; first < RowsInTheTable; first += 100)
+                {
+                    db.GetCollection(name).Insert(order.Skip(first).Take(100).Select(Row));
+                    db.Checkpoint();
+                    var after = image.ToArray();
+                    for (var at = size; at < before.Length; at += size)
+                    {
+                        if (before[at + 4] != indexPage || before.AsSpan(at, size).SequenceEqual(after.AsSpan(at, size))) continue;
+                        var stale = (byte[])after.Clone();
+                        Array.Copy(before, at, stale, at, size);
+                        LiteDB.LiteDatabase Open() { var trial = new MemoryStream(); trial.Write(stale); return new LiteDB.LiteDatabase(trial); }
+                        try
+                        {
+                            using (var rowByRow = Open())
+                            {
+                                try { rowByRow.GetCollection(name).DeleteAll(); continue; } // emptied: not this damage
+                                catch (Exception) { }
+                            }
+                            using var anew = Open();
+                            anew.DropCollection(name);
+                            if (TakesEveryRow(anew.GetCollection(name))) return stale;
+                        }
+                        catch (Exception) { }
+                    }
+                    before = after;
+                }
+            }
+            throw new InvalidOperationException("No table was found that a clear row by row cannot empty.");
+        }
+
         [Fact]
         public void ARepairReadsThePagesOncePerFileAndLeavesOtherTablesAlone()
         {
@@ -296,7 +453,7 @@ namespace VerifiedXCore.Tests
             var reads = new List<(string Key, int Order)>();
             bool cleared = false;
             DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY,
-                (method, name) => { if (method == "DeleteMany" && name == table) cleared = true; },
+                (method, name) => { if (method is "DeleteMany" or "DropCollection" && name == table) cleared = true; },
                 onQuery: (name, query) =>
                 {
                     if (cleared && name == table && query.OrderBy != null)
@@ -328,7 +485,7 @@ namespace VerifiedXCore.Tests
             var clears = 0;
             DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY, (method, table) =>
             {
-                if (method == "DeleteMany" && table == name) clears++;
+                if (method is "DeleteMany" or "DropCollection" && table == name) clears++;
             }, keepRowsOnClear: name);
             int replayed = 0;
             StateData.ApplyStepForTests = _ => replayed++;
