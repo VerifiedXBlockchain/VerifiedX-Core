@@ -136,6 +136,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// in one round with the requests, exits that each drew on a vault of its own and all on the same one, which spent the allowance, took
         /// a block each, and a request waited for all of them.</para>
         ///
+        /// <para>A try also counts matching the row to the payments kept for its vault, and one Bitcoin payment is kept for every vault it spent a coin of: a few large ones
+        /// made each of many vaults count a block's turns alone, and a request behind them waited a block for each. So when a vault with many had its turn in the requests'
+        /// round, or ends it, the vaults with few (<see cref="FewToMatch"/>) go on, from a place of their own (<see cref="AttestationMetaRow.CoinTurnsAheadAfter"/>), until
+        /// their tries have counted half of what the start has left then. The round itself stays where it was: the one that ended it is first in the next block.</para>
+        ///
         /// While a vault still waits for its turn no new request of such a vault is read in the block. Returns whether a held row is still to
         /// wait: its vault had no turn and is not read.
         /// </summary>
@@ -150,34 +155,68 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && r.CancelRequestedAtVfxHeight == null && (r.IsBridgeExit || !ClosesUntried(r, vfxHeight));
             var most = TurnVaultsForTests ?? HeldDrawVaultLimit;
             var until = (start.StartWork + StartShareNow) / 2;
+            // Whether the row's vault has its turn now: true, false for one left to a later block, null when there is nothing to try.
+            bool? HasTurn(VaultWithdrawalRow held)
+            {
+                var vault = held.SmartContractUID;
+                if (had.Contains(vault) || waits.Counted(vault)) return null;
+                EnterIfUnmarked(held, vfxHeight, db);
+                // A large vault's row is matched to its kept payments first: another of its rows may have been.
+                if (held.MatchMark is not { Void: false, Pass: 0 } && Matchable(held, vfxHeight) && IsLargeVault(vault, vfxHeight, db)) return null;
+                if (!waits.HasRoom || had.Count > 0 && start.StartWork >= until) return false;
+                done.Add(held.Ref);
+                BeginRowReads();
+                TryHeld(held, drawn: had.Count == 0, start, vfxHeight, db);
+                // Held back again before a coin was read, by what the vaults before it left: no turn, so it is first in the next block, which has room for it.
+                if (had.Count > 0 && !waits.Counted(vault) && HeldSince(held) != null) return false;
+                had.Add(vault);
+                return true;
+            }
             var left = false;
             foreach (var exits in vfxHeight % 2 == 0 ? new[] { true, false } : new[] { false, true }) // a retry's block, which has no turns, is even
             {
-                var after = BtcAttestStore.GetMeta(db) is not { } place ? null : exits ? place.ExitCoinTurnsAfter : place.CoinTurnsAfter;
-                var vaults = partial ? BtcAttestStore.CoinTurns(exits, after, most, TurnRowsLookedAt, Waits, db) : null;
-                var waiting = vaults?.Where(v => v.Row != null).Select(v => (v.Tag, Row: v.Row!))
-                    ?? LongestHeldFirst(inTurn.Where(r => r.IsBridgeExit == exits && Waits(r))).Select(r => (Tag: BtcAttestStore.OrderTagOf(r.SmartContractUID), Row: r));
-                var last = after;
-                foreach (var (tag, held) in waiting.OrderBy(r => string.CompareOrdinal(r.Tag, after) > 0 ? 0 : 1).ThenBy(r => r.Tag, StringComparer.Ordinal).ToList())
+                var place = BtcAttestStore.GetMeta(db);
+                var after = exits ? place?.ExitCoinTurnsAfter : place?.CoinTurnsAfter;
+                var (looked, lookedAt) = (0, after);
+                // The held rows of the round's vaults from a place on, one of each vault: of a part of them no more than the round's vaults for a block are looked up.
+                IEnumerable<(string Tag, VaultWithdrawalRow Row)> From(string? at)
                 {
-                    var vault = held.SmartContractUID;
-                    if (had.Contains(vault) || waits.Counted(vault)) continue;
-                    EnterIfUnmarked(held, vfxHeight, db);
-                    // A large vault's row is matched to its kept payments first: another of its rows may have been.
-                    if (held.MatchMark is not { Void: false, Pass: 0 } && Matchable(held, vfxHeight) && IsLargeVault(vault, vfxHeight, db)) continue;
-                    if (!waits.HasRoom || had.Count > 0 && start.StartWork >= until) { left = true; break; }
-                    done.Add(held.Ref);
-                    BeginRowReads();
-                    TryHeld(held, drawn: had.Count == 0, start, vfxHeight, db);
-                    // Held back again before a coin was read, by what the vaults before it left: no turn, so it is first in the next block, which has room for it.
-                    if (had.Count > 0 && !waits.Counted(vault) && HeldSince(held) != null) { left = true; break; }
-                    had.Add(vault);
+                    if (!partial)
+                        foreach (var next in LongestHeldFirst(inTurn.Where(r => r.IsBridgeExit == exits && Waits(r))).Select(r => (Tag: BtcAttestStore.OrderTagOf(r.SmartContractUID), Row: r))
+                                     .OrderBy(r => string.CompareOrdinal(r.Tag, at) > 0 ? 0 : 1).ThenBy(r => r.Tag, StringComparer.Ordinal).ToList())
+                            yield return next;
+                    else
+                        foreach (var (tag, row) in BtcAttestStore.CoinTurns(exits, at, most - looked, TurnRowsLookedAt, Waits, db))
+                        {
+                            (looked, lookedAt) = (looked + 1, tag);
+                            if (row != null) yield return (tag, row);
+                        }
+                }
+                var last = after;
+                var many = false; // one with many kept payments had its turn, or ends the turns
+                foreach (var (tag, held) in From(after))
+                {
+                    if (HasTurn(held) is not { } turn) continue;
+                    many |= !exits && !FewToMatch(held.SmartContractUID, start);
+                    if (!turn) { left = true; break; }
                     last = tag;
                 }
-                if (!left && vaults?.Count == most) last = vaults[^1].Tag; // the next block goes on behind them
-                if (last != after && BtcAttestStore.GetMeta(db) is { } meta)
+                if (!left && partial && looked == most) last = lookedAt; // the next block goes on behind them
+                var (ahead, aheadAfter) = (place?.CoinTurnsAheadAfter, place?.CoinTurnsAheadAfter);
+                if (left && many && waits.HasRoom)
+                {
+                    until = (start.StartWork + StartShareNow) / 2;
+                    foreach (var (tag, held) in From(ahead ?? last))
+                    {
+                        if (!waits.HasRoom || start.StartWork >= until) break;
+                        if (FewToMatch(held.SmartContractUID, start)) HasTurn(held);
+                        aheadAfter = tag; // one that cannot be tried now has its turn in the round
+                    }
+                }
+                if ((last != after || aheadAfter != ahead) && BtcAttestStore.GetMeta(db) is { } meta)
                 {
                     if (exits) meta.ExitCoinTurnsAfter = last; else meta.CoinTurnsAfter = last;
+                    meta.CoinTurnsAheadAfter = aheadAfter;
                     BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
                 }
                 if (left) break;
@@ -185,6 +224,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             waits.Leave(left || partial);
             return row => row.WaitsForCoinReads == true && !had.Contains(row.SmartContractUID) && !waits.Counted(row.SmartContractUID);
         }
+
+        /// <summary>Whether matching a row to the vault's kept payments counts no more than fixing one: the store's sums tell, and no payment is read (as SmallWindowRoomOnly).</summary>
+        private static bool FewToMatch(string vault, PinBudget budget) =>
+            PaymentWindowUnits(vault, budget.Height, budget.Db) + BtcAttestStore.ScriptRowCountForVault(vault, budget.Db) / KeyRowsPerUnit <= PinFixCharge;
 
         /// <summary>How many of a vault's oldest held rows are looked at for the one that has its turn, when the block's page is not all there is.</summary>
         private const int TurnRowsLookedAt = 50;
