@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task SignedWaits_OnlyAQualifiedPaymentInTheLineBelongsToItsPayee_AfterRestartAndReplay(bool recover) => await AsAValidator(async () =>
+        public async Task SignedWaits_OnlyAQualifiedPaymentInTheLineBelongsToItsPayee_AfterRestartAndReplay(bool recover) => await AsAValidator(settleInTurns: true, async () =>
         {
             var prior = (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverRulesHeight);
             try

@@ -20,15 +20,21 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class ProducerBlockRoomTests
     {
-        private async Task WithSignedWaits(Func<long> from, Func<Task> act)
+        private static void SignedWaitFrom(long from, bool settleInTurns)
+        {
+            Globals.SignedReserveWaitHeight = from;
+            Globals.ReserveSettlementHeight = settleInTurns ? from : long.MaxValue;
+        }
+
+        private async Task WithSignedWaits(Func<Task> act)
         {
             var prior = (Globals.ReserveSettlementHeight, Globals.SignedReserveWaitHeight, Globals.PathAuditRulesHeight, Globals.BlockWriteLimitHeight, Globals.CsReportV3RulesHeight);
             var priorTimes = (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime);
             try
             {
                 await Start();
-                (Globals.SignedReserveWaitHeight, Globals.PathAuditRulesHeight) = (from(), 1);
-                Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight;
+                Globals.PathAuditRulesHeight = 1;
+                SignedWaitFrom(long.MaxValue, false);
                 (Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime, Globals.PathAuditRulesBlockTime) = (1, 0, 1); // the payments fall due under them
                 await act();
             }
@@ -51,17 +57,19 @@ namespace VerifiedXCore.Tests
 
         private static ReserveTransactionStatus StatusOf(string hash) => ReserveTransactions.GetTransactions(hash)!.ReserveTransactionStatus;
 
-        [Fact]
-        public async Task APaymentPastItsTime_CanBeCalledBackUntilItSettles_FromTheHeight() => await WithSignedWaits(() => long.MaxValue, async () =>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task APaymentPastItsTime_CanBeCalledBackUntilItSettles_FromTheHeight(bool settleInTurns) => await WithSignedWaits(async () =>
         {
             const string passed = "This TX had passed by its block's time and can no longer be called back.";
             var r = AReserve();
             var payment = await Due(r, 900M);
             var call = CallsBack(r, payment);
-            Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = Tip + 2;
+            SignedWaitFrom(Tip + 2, settleInTurns);
             Assert.Equal((false, passed), await TransactionValidatorService.VerifyTX(call, false, true, false, null, false, Tip + 1, Now));
             Assert.True(MempoolEvictionUtility.PastItsDeadline(call, Now));
-            Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = Tip + 1;
+            SignedWaitFrom(Tip + 1, settleInTurns);
             Assert.True((await TransactionValidatorService.VerifyTX(call, false, true, false, null, false, Tip + 1, Now)).Item1);
             Assert.True(await ChainTakes());
             Assert.Equal(ReserveTransactionStatus.Pending, StatusOf(payment.Hash));
@@ -84,11 +92,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>Below the height the payment settles by the date of the next block; from it a Recover() takes back what waits, whether it does all in its block or goes on in the next ones.</summary>
         [Theory]
-        [InlineData(true, true)]
-        [InlineData(true, false)]
-        [InlineData(false, true)]
-        [InlineData(false, false)]
-        public async Task ARecovery_TakesBackAPaymentPastItsTime_FromTheHeight(bool rule, bool inTurns) => await WithSignedWaits(() => long.MaxValue, async () =>
+        [InlineData(true, true, false)]
+        [InlineData(true, true, true)]
+        [InlineData(true, false, false)]
+        [InlineData(true, false, true)]
+        [InlineData(false, true, false)]
+        [InlineData(false, false, false)]
+        public async Task ARecovery_TakesBackAPaymentPastItsTime_FromTheHeight(bool rule, bool inTurns, bool settleInTurns) => await WithSignedWaits(async () =>
         {
             (Globals.BlockWriteLimitHeight, Globals.CsReportV3RulesHeight) = (inTurns ? 1 : long.MaxValue, 1);
             var r = AReserve();
@@ -98,7 +108,7 @@ namespace VerifiedXCore.Tests
             var handover = StateData.HandoverHash + "1";
             if (rule)
             {
-                Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = Tip + 1;
+                SignedWaitFrom(Tip + 1, settleInTurns);
                 ReserveTransactions.GetReserveTransactionsDb()!.InsertSafe(new ReserveTransactions { Id = Guid.NewGuid(), FromAddress = r.Address, ToAddress = r.Recovery.Address, Hash = handover, Height = 1,
                     ConfirmTimestamp = Now - 3_600, TransactionType = TransactionType.SC_TX, Data = "[{\"Function\":\"Transfer()\",\"ContractUID\":\"" + new string('a', 32) + ":1\"}]", ReserveTransactionStatus = ReserveTransactionStatus.Pending });
                 var call = CallsBack(r, new Transaction { Hash = handover });

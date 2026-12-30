@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
         private readonly List<Block> _made = new();
         private bool _validatorsUp = true;
 
-        private async Task AsAValidator(Func<Task> act)
+        private async Task AsAValidator(bool settleInTurns, Func<Task> act)
         {
             var prior = (Globals.SeatRollCallHeight, Globals.FinalityLeastVotesHeight, Globals.SignedReserveWaitHeight, Globals.ReserveSettlementHeight, Globals.IsChainSynced, FinalityVoteService.LocalKey, FinalityVoteService.Post);
             try
@@ -37,7 +37,8 @@ namespace VerifiedXCore.Tests
                 SigningRecord.ResetForTests();
                 VreeElection.ForgetArrivalsFrom(0);
                 Globals.IsChainSynced = true;
-                Globals.SeatRollCallHeight = Globals.FinalityLeastVotesHeight = Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = 600;
+                Globals.SeatRollCallHeight = Globals.FinalityLeastVotesHeight = Globals.SignedReserveWaitHeight = 600;
+                Globals.ReserveSettlementHeight = settleInTurns ? Globals.SignedReserveWaitHeight : long.MaxValue;
                 FinalityVoteService.LocalKey = () => (_seats[0].Address, _seats[0].Key, _seats[0].Pub);
                 FinalityVoteService.Post = (_, _) => Task.FromResult<string?>("held");
                 OpenTheReserve();
@@ -94,10 +95,12 @@ namespace VerifiedXCore.Tests
         /// lies between two checkpoints the validators signed after it.
         /// </summary>
         [Theory]
-        [InlineData(true, 130)]
-        [InlineData(true, 700)]                                                                    // however many blocks they make in that time
-        [InlineData(false, 130)]
-        public async Task APaymentInBlocksDatedBackForItsWholeWait_StillWaits(bool rule, int blocks) => await AsAValidator(async () =>
+        [InlineData(true, 130, false)]
+        [InlineData(true, 130, true)]
+        [InlineData(true, 700, false)]
+        [InlineData(true, 700, true)]                                                                    // however many blocks they make in that time
+        [InlineData(false, 130, false)]
+        public async Task APaymentInBlocksDatedBackForItsWholeWait_StillWaits(bool rule, int blocks, bool settleInTurns) => await AsAValidator(settleInTurns, async () =>
         {
             if (!rule) Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = long.MaxValue;
             while (Globals.LastBlock.Height < 760) await Next(_clock += Block10Minutes);
@@ -129,10 +132,13 @@ namespace VerifiedXCore.Tests
         /// store included. Once the dates are right and the validators up, every payment settles.
         /// </summary>
         [Theory]
-        [InlineData(1)]
-        [InlineData(2)]
-        [InlineData(3)]
-        public async Task HoweverACommitteeDatesItsBlocks_APaymentWaitsAsLongAsTheValidatorsSay(int seed) => await AsAValidator(async () =>
+        [InlineData(1, false)]
+        [InlineData(1, true)]
+        [InlineData(2, false)]
+        [InlineData(2, true)]
+        [InlineData(3, false)]
+        [InlineData(3, true)]
+        public async Task HoweverACommitteeDatesItsBlocks_APaymentWaitsAsLongAsTheValidatorsSay(int seed, bool settleInTurns) => await AsAValidator(settleInTurns, async () =>
         {
             var random = new Random(seed);
             var came = new Dictionary<string, (Transaction Payment, long At)>();
@@ -218,16 +224,24 @@ namespace VerifiedXCore.Tests
         /// nothing. Below the height it signs whatever the date.
         /// </summary>
         [Theory]
-        [InlineData(7_200, 0, true, 600, true)]
-        [InlineData(7_201, 0, true, 600, false)]
-        [InlineData(21 * 3_600, 0, true, 600, false)]
-        [InlineData(0, 30 * 3_600, true, 600, true)]
-        [InlineData(0, 7_100, false, 600, true)]
-        [InlineData(0, 7_300, false, 600, false)]
-        [InlineData(21 * 3_600, 0, true, 611, true)]
-        public async Task AValidatorSignsNoCheckpointDatedLongBeforeItCame(long back, long since, bool noted, long from, bool signs) => await AsAValidator(async () =>
+        [InlineData(7_200, 0, true, 600, true, false)]
+        [InlineData(7_200, 0, true, 600, true, true)]
+        [InlineData(7_201, 0, true, 600, false, false)]
+        [InlineData(7_201, 0, true, 600, false, true)]
+        [InlineData(21 * 3_600, 0, true, 600, false, false)]
+        [InlineData(21 * 3_600, 0, true, 600, false, true)]
+        [InlineData(0, 30 * 3_600, true, 600, true, false)]
+        [InlineData(0, 30 * 3_600, true, 600, true, true)]
+        [InlineData(0, 7_100, false, 600, true, false)]
+        [InlineData(0, 7_100, false, 600, true, true)]
+        [InlineData(0, 7_300, false, 600, false, false)]
+        [InlineData(0, 7_300, false, 600, false, true)]
+        [InlineData(21 * 3_600, 0, true, 611, true, false)]
+        [InlineData(21 * 3_600, 0, true, 611, true, true)]
+        public async Task AValidatorSignsNoCheckpointDatedLongBeforeItCame(long back, long since, bool noted, long from, bool signs, bool settleInTurns) => await AsAValidator(settleInTurns, async () =>
         {
-            Globals.ReserveSettlementHeight = Globals.SignedReserveWaitHeight = from;
+            Globals.SignedReserveWaitHeight = from;
+            Globals.ReserveSettlementHeight = settleInTurns ? from : long.MaxValue;
             _clock = TimeUtil.GetTime() - since;
             while (Globals.LastBlock.Height < 622) await Next(_clock - back);
             if (!noted) VreeElection.ForgetArrivalsFrom(0);
@@ -237,8 +251,10 @@ namespace VerifiedXCore.Tests
         });
 
         /// <summary>A node whose store lacks the block of a signed checkpoint cannot tell what settles, and says so instead of settling something else.</summary>
-        [Fact]
-        public async Task ANodeWithoutTheBlockOfASignedCheckpoint_SettlesNothing_AndIsMarkedForRepair() => await AsAValidator(async () =>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANodeWithoutTheBlockOfASignedCheckpoint_SettlesNothing_AndIsMarkedForRepair(bool settleInTurns) => await AsAValidator(settleInTurns, async () =>
         {
             var payment = SentIn(_clock);
             await Next(_clock, payment);
