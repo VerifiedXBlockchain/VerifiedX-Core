@@ -128,6 +128,20 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void ADrawableLockMatchesTheOpenLocksWithMoneyLeft_IncludingOlderAndPaddedNames()
+        {
+            var locks = VBTCBridgeLockState.GetCollection();
+            var n = 0;
+            foreach (var vault in Vaults.Append("|long"))
+                locks.Insert(new VBTCBridgeLockState { LockId = $"lock{++n}", SmartContractUID = vault, Amount = 1, UnlockedAmount = n % 3 });
+            var older = DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName);
+            older.Insert(new LiteDB.BsonDocument { ["_id"] = "old", ["SmartContractUID"] = "old", ["Amount"] = 1m });
+            locks.Insert(new VBTCBridgeLockState { LockId = "padded", SmartContractUID = "short" + new string('\u200b', 205), Amount = 1 });
+            foreach (var vault in Asked.Append("short").Append("old"))
+                Assert.Equal(VBTCBridgeLockState.OpenLocksOf(vault).Any(l => l.RemainingAmount > 0), VBTCBridgeLockState.HasDrawableLock(vault));
+        }
+
+        [Fact]
         public void WhetherAUidHasALock_IsAnIndexSeek()
         {
             VBTCBridgeLockState.GetCollection(); // the store's indexes are made when it is opened

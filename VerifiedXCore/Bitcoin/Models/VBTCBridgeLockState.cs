@@ -81,6 +81,7 @@ namespace VerifiedXCore.Bitcoin.Models
             var c = DbContext.DB_VBTCWithdrawalRequests.GetCollection<VBTCBridgeLockState>(CollectionName);
             c.EnsureIndex(x => x.OwnerAddress, false);
             c.EnsureIndex(OpenLockIndexName, OpenLockIndexExpression, false); // a vault's open locks: unlocked ones are never read
+            c.EnsureIndex("DrawableLockVault", DrawableLockIndexExpression, false);
             c.EnsureIndex(x => x.IsUnlocked, false); // the Bitcoin still locked for vBTC.b (BridgeLockCeiling) reads only these
             c.EnsureIndex(LockVaultIndexName, LockVaultIndexExpression, false); // whether a vault UID has any lock, open or closed
             return c;
@@ -171,6 +172,20 @@ namespace VerifiedXCore.Bitcoin.Models
                 .GroupBy(x => x.LockId, StringComparer.Ordinal).Select(g => g.First())
                 .Where(x => !x.IsUnlocked && !x.IsBlacklisted && !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0)
                 .ToList();
+        }
+
+        // The sweep ceiling asks only whether one open lock can still pay. Older locks can lack UnlockedAmount.
+        private const string DrawableLockIndexExpression = "IIF($.IsUnlocked = true OR $.IsBlacklisted = true OR COALESCE($.Amount, 0) <= COALESCE($.UnlockedAmount, 0), null, " + LockVaultIndexExpression + ")";
+
+        internal static bool HasDrawableLock(string scUID)
+        {
+            var col = GetCollection();
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200)
+                return col.Find(x => x.SmartContractUID == scUID).Any(x => !x.IsUnlocked && !x.IsBlacklisted && x.RemainingAmount > 0);
+            var collation = DbContext.DB_VBTCWithdrawalRequests.Collation;
+            // A longer spelling can compare equal to a short one, as in OpenLocksOf.
+            return col.Find(DbQuery.In(DrawableLockIndexExpression, new BsonValue[] { scUID, "|long" }))
+                .Any(x => !string.IsNullOrEmpty(x.SmartContractUID) && collation.Compare(x.SmartContractUID, scUID) == 0);
         }
 
         public static VBTCBridgeLockState? GetByLockId(string lockId)

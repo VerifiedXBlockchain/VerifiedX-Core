@@ -245,7 +245,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // outbids it up to BtcCanonicalWithdrawal.MaxFeeRate once it stalls: its moving keys are kept back at that ceiling
             // from the start. Kept back at SweepMaxFeeRate until a part was pinned, an owner that spent its surplus first left
             // the difference to the holders. A vault no lock draws on keeps SweepMaxFeeRate.
-            var exitsCanDraw = atCeiling && VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.OpenLocksOf(scUID).Any(l => l.RemainingAmount > 0);
+            var exitsCanDraw = atCeiling && VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.HasDrawableLock(scUID);
             long CeilingOf(string script) => exitsCanDraw || exitHeld.Contains(script) ? BtcCanonicalWithdrawal.MaxFeeRate : SweepMaxFeeRate;
             long Payable(long feeSats, long sats) => Math.Max(0, Math.Min(feeSats, sats - BtcCanonicalWithdrawal.DustSats));
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
