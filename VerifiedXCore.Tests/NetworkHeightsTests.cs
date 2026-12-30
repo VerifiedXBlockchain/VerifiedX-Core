@@ -51,6 +51,21 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void TheWithdrawalMatchBudget_StartsNoEarlierThanTheBudgetAndCoinsInValueOrder()
+        {
+            Globals.IsTestNet = false;
+            (Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (100, 500, 300);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(500, Globals.WithdrawalMatchBudgetHeight);
+            (Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (100, 300, 700);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(700, Globals.WithdrawalMatchBudgetHeight);
+            (Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (900, 300, 700);
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(900, Globals.WithdrawalMatchBudgetHeight);
+        }
+
+        [Fact]
         public void Testnet_GetsTheHeightsTheWardenCopyHadLeftAtMainnetValues()
         {
             Globals.IsTestNet = true;

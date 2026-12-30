@@ -59,6 +59,13 @@ namespace VerifiedXCore.Tests
         private static void Final(long height) => DbContext.DB_BtcAttest.GetCollection<FinalityCheckpointRow>(Finality.CheckpointsCollection)
             .Upsert(new FinalityCheckpointRow { Epoch = height / 50, Hash = $"hash-{height}", Justified = true, Final = true });
 
+        /// <summary>A cycle, and the slot it rolls forward off the block path, if any.</summary>
+        private static async Task Rolled(Task cycle)
+        {
+            await cycle;
+            if (StateSnapshotService.RollCopy is { } roll) await roll.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+
         private static List<long> Slots() => StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Select(s => s.Height).ToList();
 
         /// <summary>
@@ -87,7 +94,7 @@ namespace VerifiedXCore.Tests
                 if (StateSnapshotService.AnchorDue(tip) is var anchor && anchor != 0)
                 {
                     StateTreiStatusService.SetSynced(tip);
-                    await StateSnapshotService.UpdateAnchorCycleAsync(tip, $"hash-{tip}", anchor);
+                    await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(tip, $"hash-{tip}", anchor));
                     taken++;
                 }
                 if (tip < 1_200) continue;
@@ -116,7 +123,7 @@ namespace VerifiedXCore.Tests
         {
             Chain(1_100);
             Final(1_000);
-            foreach (var anchor in new[] { SnapshotManifest.AnchorSlot1000, SnapshotManifest.AnchorSlot100 }) await StateSnapshotService.UpdateAnchorCycleAsync(900, "hash-900", anchor);
+            foreach (var anchor in new[] { SnapshotManifest.AnchorSlot1000, SnapshotManifest.AnchorSlot100 }) await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(900, "hash-900", anchor));
             (Globals.FinalityEnforceHeight, Globals.IsChainSynced) = (2_000, synced);
             Assert.Equal(slot, StateSnapshotService.AnchorDue(height));
         }
@@ -126,14 +133,14 @@ namespace VerifiedXCore.Tests
         {
             Chain(200);
             Final(150);
-            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            foreach (var tip in new[] { 150, 160, 170 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
             var reads = 0;
             DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
             {
                 if (method == "Query" && name == DbContext.RSRV_SNAPSHOT_MANIFEST && ++reads == 2)
                     throw new IOException("A second read of the snapshot manifest failed.");
             });
-            await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
+            await Rolled(StateSnapshotService.UpdateCycleAsync(180, "hash-180"));
             Assert.Equal(1, reads);
             reads = 0;
             _ = StateSnapshotService.AnchorDue(200);
@@ -166,12 +173,12 @@ namespace VerifiedXCore.Tests
         {
             Chain(190);
             Final(150);
-            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            foreach (var tip in new[] { 150, 160, 170 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
             var reads = FailOneRead(finalMark);
-            await StateSnapshotService.UpdateCycleAsync(180, "hash-180", background);
+            await Rolled(StateSnapshotService.UpdateCycleAsync(180, "hash-180", background));
             Assert.True(reads() > 0);
             Assert.Equal(new[] { 150L, 160, 170 }, Slots().OrderBy(h => h));
-            await StateSnapshotService.UpdateCycleAsync(190, "hash-190", background);
+            await Rolled(StateSnapshotService.UpdateCycleAsync(190, "hash-190", background));
             Assert.Equal(new[] { 150L, 170, 190 }, Slots().OrderBy(h => h));
         }
 
@@ -183,10 +190,10 @@ namespace VerifiedXCore.Tests
             Chain(300);
             Globals.IsChainSynced = true;
             Final(150);
-            foreach (var tip in new[] { 150, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
-            await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", SnapshotManifest.AnchorSlot100);
+            foreach (var tip in new[] { 150, 170, 180 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
+            await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", SnapshotManifest.AnchorSlot100));
             var reads = FailOneRead(finalMark);
-            await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
+            await Rolled(StateSnapshotService.UpdateDueCycleAsync(200, "hash-200"));
             Assert.True(reads() > 0);
             Assert.Equal(new[] { 150L, 160, 170, 180 }, Slots().OrderBy(h => h));
             Assert.Equal(SnapshotManifest.AnchorSlot100, StateSnapshotService.AnchorDue(300));
@@ -199,11 +206,11 @@ namespace VerifiedXCore.Tests
         {
             Chain(180);
             Final(150);
-            foreach (var tip in new[] { 150, 160 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            foreach (var tip in new[] { 150, 160 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
             var reads = FailOneRead(true);
             try
             {
-                await StateSnapshotService.UpdateCycleAsync(170, "hash-170", background);
+                await Rolled(StateSnapshotService.UpdateCycleAsync(170, "hash-170", background));
                 Assert.True(reads() > 0);
                 if (background)
                 {
@@ -224,9 +231,9 @@ namespace VerifiedXCore.Tests
         {
             Chain(180);
             Globals.FinalityEnforceHeight = 200;
-            foreach (var tip in new[] { 150, 160, 170 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            foreach (var tip in new[] { 150, 160, 170 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
             var reads = FailOneRead(true);
-            await StateSnapshotService.UpdateCycleAsync(180, "hash-180");
+            await Rolled(StateSnapshotService.UpdateCycleAsync(180, "hash-180"));
             Assert.Equal(0, reads());
             Assert.Equal(new[] { 160L, 170, 180 }, Slots().OrderBy(h => h));
         }
@@ -237,15 +244,15 @@ namespace VerifiedXCore.Tests
             Chain(200);
             Globals.IsChainSynced = true;
             Final(150);
-            await StateSnapshotService.UpdateAnchorCycleAsync(150, "hash-150", SnapshotManifest.AnchorSlot100);
-            foreach (var tip in new[] { 160, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+            await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(150, "hash-150", SnapshotManifest.AnchorSlot100));
+            foreach (var tip in new[] { 160, 170, 180 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
             var reads = 0;
             DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
             {
                 if (method == "Query" && name == DbContext.RSRV_SNAPSHOT_MANIFEST && ++reads == 2)
                     throw new IOException("Another read in the same block failed.");
             });
-            await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
+            await Rolled(StateSnapshotService.UpdateDueCycleAsync(200, "hash-200"));
             Assert.Equal(1, reads);
             reads = 0;
             Assert.Equal(new[] { 150L, 170, 180, 200 }, Slots().OrderBy(h => h));
@@ -266,20 +273,20 @@ namespace VerifiedXCore.Tests
             {
                 const int anchor = SnapshotManifest.AnchorSlot100;
                 if (!emptySlots)
-                    foreach (var tip in new[] { 130, 140 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
-                await StateSnapshotService.UpdateCycleAsync(150, "hash-150");
-                if (!sameAnchor) await StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", anchor);
-                await StateSnapshotService.UpdateAnchorCycleAsync(170, "hash-170", sameAnchor ? anchor : SnapshotManifest.AnchorSlot1000, rebuildInBackground: true);
+                    foreach (var tip in new[] { 130, 140 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
+                await Rolled(StateSnapshotService.UpdateCycleAsync(150, "hash-150"));
+                if (!sameAnchor) await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(160, "hash-160", anchor));
+                await Rolled(StateSnapshotService.UpdateAnchorCycleAsync(170, "hash-170", sameAnchor ? anchor : SnapshotManifest.AnchorSlot1000, rebuildInBackground: true));
                 Assert.True(await StateSnapshotService.RebuildCopy!.WaitAsync(TimeSpan.FromSeconds(30)));
                 Finality.AcceptedFinalReadFailsForTests = sameAnchor;
-                await StateSnapshotService.UpdateDueCycleAsync(200, "hash-200");
+                await Rolled(StateSnapshotService.UpdateDueCycleAsync(200, "hash-200"));
                 long HeldAt() => StateSnapshotService.GetSlots().Single(s => s.SlotId == anchor && s.Status == SnapshotSlotStatus.Valid).Height;
                 var held = sameAnchor ? 200L : 160L;
                 Assert.Equal(held, HeldAt());
                 Finality.AcceptedFinalReadFailsForTests = true;
                 for (var tip = 210; tip < readableAt; tip += 10)
                 {
-                    await StateSnapshotService.UpdateDueCycleAsync(tip, $"hash-{tip}");
+                    await Rolled(StateSnapshotService.UpdateDueCycleAsync(tip, $"hash-{tip}"));
                     Assert.Equal(held, HeldAt());
                     if (StateSnapshotService.RebuildCopy is { } copy)
                         Assert.True(await copy.WaitAsync(TimeSpan.FromSeconds(30)));
@@ -288,9 +295,9 @@ namespace VerifiedXCore.Tests
                 if (!sameAnchor)
                 {
                     Finality.AcceptedFinalReadFailsForTests = false;
-                    await StateSnapshotService.UpdateDueCycleAsync(readableAt, $"hash-{readableAt}");
+                    await Rolled(StateSnapshotService.UpdateDueCycleAsync(readableAt, $"hash-{readableAt}"));
                     Assert.Equal((long)readableAt, HeldAt());
-                    await StateSnapshotService.UpdateDueCycleAsync(readableAt + 10, $"hash-{readableAt + 10}");
+                    await Rolled(StateSnapshotService.UpdateDueCycleAsync(readableAt + 10, $"hash-{readableAt + 10}"));
                     Assert.Equal((long)readableAt, HeldAt());
                     Assert.Contains((long)readableAt + 10, Slots());
                 }
@@ -313,9 +320,9 @@ namespace VerifiedXCore.Tests
             {
                 Chain(200);
                 Final(150);
-                foreach (var tip in new[] { 130, 140, 150 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}");
+                foreach (var tip in new[] { 130, 140, 150 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}"));
                 SnapshotManifest.GetManifest()!.Upsert(new SnapshotManifest { SlotId = 1, Status = SnapshotSlotStatus.Invalid });
-                foreach (var tip in new[] { 160, 170, 180 }) await StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}", rebuildInBackground: true);
+                foreach (var tip in new[] { 160, 170, 180 }) await Rolled(StateSnapshotService.UpdateCycleAsync(tip, $"hash-{tip}", rebuildInBackground: true));
                 Assert.Equal(new[] { 150L, 180 }, Slots().OrderBy(h => h));
             }
             finally
@@ -332,7 +339,7 @@ namespace VerifiedXCore.Tests
         public async Task ATargetFarPastTheTip_EndsSoon()
         {
             Chain(60);
-            await StateSnapshotService.UpdateCycleAsync(50, "hash-50");
+            await Rolled(StateSnapshotService.UpdateCycleAsync(50, "hash-50"));
             var restore = Task.Run(() => SnapshotRestoreUtility.TryRestoreAsync(1_000_000_000_000));
             Assert.Same(restore, await Task.WhenAny(restore, Task.Delay(TimeSpan.FromSeconds(30))));
             Assert.False(await restore);
@@ -352,7 +359,7 @@ namespace VerifiedXCore.Tests
         {
             Chain(final + 60);
             Globals.LastBlock = BlockAt(100);
-            await StateSnapshotService.UpdateCycleAsync(100, "hash-100");
+            await Rolled(StateSnapshotService.UpdateCycleAsync(100, "hash-100"));
             Globals.LastBlock = BlockAt(final + 60);
             Final(final);
             if (missing > 0) BlockchainData.GetBlocks().DeleteManySafe(x => x.Height == missing);

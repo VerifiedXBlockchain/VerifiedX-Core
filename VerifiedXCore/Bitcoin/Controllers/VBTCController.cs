@@ -2104,13 +2104,14 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = result });
 
                 // A vault the chain watches: no vote. The cancel is accepted only while no Bitcoin transaction is fixed
-                // for the withdrawal, and takes effect in the block that mines it.
+                // for the withdrawal, and takes effect in the block that mines it (from WithdrawalMatchBudgetHeight, for a held one,
+                // at its vault's turn: BtcWithdrawals.CancelOutcome).
                 if (VerifiedXCore.Bitcoin.Attestation.BtcAttestBalance.IsAttestedVault(payload.SmartContractUID))
                     return JsonConvert.SerializeObject(new
                     {
                         Success = true,
                         Attested = true,
-                        Message = "Cancel transaction broadcast. When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held.",
+                        Message = "Cancel transaction broadcast. " + VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelOutcome(payload.SmartContractUID, payload.WithdrawalRequestHash),
                         CancelTxHash = result
                     });
 
@@ -3882,7 +3883,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     Data = tx.Data,
                     Attested = attestedCancel,
                     Message = attestedCancel
-                        ? "Sign the Hash field and submit via SendRawCancelWithdrawalTx. When it is mined the withdrawal is closed and its vBTC returned at once; no vote is held."
+                        ? "Sign the Hash field and submit via SendRawCancelWithdrawalTx. " + VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.CancelOutcome(payload.SmartContractUID, payload.WithdrawalRequestHash)
                         : "Sign the Hash field and submit via SendRawCancelWithdrawalTx."
                 });
             }
@@ -3987,12 +3988,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!string.Equals(key.MoveRequestedBy, payload.OwnerAddress, StringComparison.Ordinal))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
                 var next = Services.VBTCService.NextBlockHeight;
-                var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress);
-                var startTimestamp = TimeUtil.GetTime();
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(next);
-                var coordinator = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(keyUid)?.Address : null;
-                if (signedStarts && coordinator == null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var (keyUid, coordinator, wait) = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.PrepareMove(
+                    VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NextKeyHex(key), payload.OwnerAddress, key.MoveRequestedAtVfxHeight, signedStarts,
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress));
+                if (keyUid == null)
+                    return JsonConvert.SerializeObject(new { Success = false, Message = wait ? "A move just started. Prepare again in a second." : CoordinatorKeysFull });
+                var startTimestamp = TimeUtil.GetTime();
                 var sessionId = RawCeremonySessionId(payload.OwnerAddress, next, coordinator);
                 return JsonConvert.SerializeObject(new
                 {
@@ -4025,24 +4027,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid start signature" });
                 if (!SignatureService.VerifySignature(payload.OwnerAddress, $"{payload.SessionId}.{payload.OwnerAddress}.{payload.ShareDistributionTimestamp}", payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
-                VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey? coordinator = null;
-                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(Services.VBTCService.NextBlockHeight))
-                {
-                    coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
-                    if (coordinator == null)
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareS3CVaultMoveRaw again (a key is kept for an hour)." });
-                    if (string.IsNullOrEmpty(payload.DelegationSignature) || !SignatureService.VerifySignature(payload.OwnerAddress,
-                            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
-                            payload.DelegationSignature))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
-                    if (!VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, coordinator))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
-                }
                 var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
                 {
                     SessionId = payload.SessionId, StartSignature = payload.StartSignature, StartTimestamp = payload.StartTimestamp,
                     ShareDistributionSignature = payload.ShareDistributionSignature, ShareDistributionTimestamp = payload.ShareDistributionTimestamp,
-                    DelegationSignature = coordinator == null ? null : payload.DelegationSignature, Coordinator = coordinator,
+                    DelegationSignature = payload.DelegationSignature,
                 }, payload.CeremonyId);
                 return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Re-key submitted: the vault's new key is recorded when it is mined.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
             }
@@ -4371,6 +4360,9 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     string.IsNullOrEmpty(payload.SessionId) || string.IsNullOrEmpty(payload.StartSignature) ||
                     string.IsNullOrEmpty(payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "All fields are required" });
+
+                if (VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.IsRekeyUidForm(payload.CeremonyId))
+                    return JsonConvert.SerializeObject(new { Success = false, Message = "A re-key ceremony ID cannot be used for vault creation." });
 
                 // Verify the start signature is valid for the owner address
                 var startMessage = $"{payload.SessionId}.{payload.OwnerAddress}.{payload.StartTimestamp}";
@@ -5097,8 +5089,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     var scStateTrei = SmartContractStateTrei.GetSmartContractState(scUID);
                     if (scStateTrei != null && !string.IsNullOrWhiteSpace(scStateTrei.ContractData))
                     {
-                        var scMainFallback = SmartContractMain.ReadStored(scStateTrei);
-                        var tknzFallback = scMainFallback?.Features?
+                        var tknzFallback = Services.VBTCChainView.KeptDetails(scStateTrei) ?? SmartContractMain.ReadStored(scStateTrei)?.Features?
                             .Where(x => x.FeatureName == FeatureName.TokenizationV2)
                             .Select(x => x.FeatureFeatures)
                             .FirstOrDefault() as TokenizationV2Feature;

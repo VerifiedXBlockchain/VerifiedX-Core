@@ -8,6 +8,7 @@ namespace VerifiedXCore.Tests
         public static readonly Dictionary<string, int> Allowed = new()
         {
             ["Bitcoin/Attestation/BtcAttestState.cs"] = 1,
+            ["Bitcoin/Attestation/BtcAttestStore.HeldByKey.cs"] = 3, // Derived, node-local, rebuilt from the coins.
             ["Bitcoin/Attestation/BtcAttestTxValidator.cs"] = 2,
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 5,
             ["Bitcoin/Attestation/FixedWithdrawal.cs"] = 2,

@@ -176,6 +176,7 @@ namespace VerifiedXCore.Data
             while (r.Part != ReserveRecovery.Parts.Done && left > 0)
             {
                 var (found, all) = Next(r, left, block);
+                using var vaultFigures = r.Part == ReserveRecovery.Parts.Waiting ? VaultFigureReads.Open(settling: true) : null;
                 foreach (var part in found)
                 {
                     // What a row's data makes throw does so on every node: that one stays where it is, and the others go on.

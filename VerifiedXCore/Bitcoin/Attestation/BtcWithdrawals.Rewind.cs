@@ -38,6 +38,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static void OnRewind(long bitcoinHeight, Transaction rewind, long vfxHeight, LiteDatabase? db = null)
         {
+            using var applying = new ApplyingPins(vfxHeight, db);
             // A fault here is logged and passed on: the rewind then counts as not applied on this node and the node is
             // flagged (a rewind taken back half-way is state no other node has). It does not stop the chain.
             try
@@ -150,6 +151,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     next.SpentByTxid = null;
                     next.SpentInHeight = 0;
+                    next.HoldersToClose = null; // those not closed yet hold it again
                 }
                 var isHeld = SetHolders(next, db); // the withdrawals still to be paid by a transaction that spends it
                 if (coin.CreatedInHeight > bitcoinHeight)

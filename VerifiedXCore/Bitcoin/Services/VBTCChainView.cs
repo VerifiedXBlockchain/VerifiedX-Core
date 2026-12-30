@@ -126,12 +126,28 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Tests only: runs as a vault's texts are about to be shortened.</summary>
         internal static Action? ShorteningForTests;
 
-        /// <summary>
-        /// The proof as the contract's code gives it, for an answer that shows one vault. Its code is run again, as <see cref="FromState(SmartContractStateTrei?)"/>
-        /// ran it, only where the proof is kept in short, which no proof is that is as a key ceremony writes it. Throws when it cannot be read now.
-        /// </summary>
+        // Keep the original display fields of a few recent vaults separately, keyed by the exact feature kept for
+        // this code and its run limits. Two generations, each with at most eight entries and 2 MiB of display text.
+        private static readonly TwoGenerationCache<TokenizationV2Feature, TokenizationV2Feature> _details =
+            new(8, 2 * 1024 * 1024, f => 2L * ((f.DKGProof?.Length ?? 0) + (f.DepositAddress?.Length ?? 0)
+                + (f.FrostGroupPublicKey?.Length ?? 0) + (f.LinkedContractUID?.Length ?? 0)), ReferenceEqualityComparer.Instance);
+
+        internal static TokenizationV2Feature? KeptDetails(SmartContractStateTrei state)
+        {
+            using (AsMade(VBTCService.WatchedSince(state.SmartContractUID)))
+            {
+                if (!_cache.TryGetValue((state.SmartContractUID, VBTCService.ReadIsRunLimited), out var entry)
+                    || !entry.ProofInShort || entry.Digest != DigestOf(state.ContractData)) return null;
+                if (_details.TryGet(entry.Feature!, out var details)) return details;
+            }
+            // The short entry can outlast its proof. Restore the caller's clock before reading the code again.
+            return FromState(state, out _, out _, asWritten: true)?.Feature;
+        }
+
+        /// <summary>The proof as written, read again only if the longer text is no longer kept.</summary>
         internal static string? ProofOnChain(Vault vault) =>
             !vault.ProofInShort ? vault.Feature.DKGProof
+            : _details.TryGet(vault.Feature, out var details) ? details.DKGProof
             : (FromState(vault.State, out _, out _, asWritten: true) ?? throw new InvalidOperationException("The vault's key ceremony proof cannot be read now. Ask again.")).Feature.DKGProof;
 
         /// <summary>
@@ -254,7 +270,17 @@ namespace VerifiedXCore.Bitcoin.Services
                     // them: that is a lack of memory as in the read itself. The apply has all it asks for, and a later read keeps it.
                     if (!asWritten) entry = kept ?? throw VerifiedXCore.Services.LedgerIntegrityRules.CodeNotRead(lack!);
                     VBTCService.DecompileSucceeded(failureKey);
-                    if (fault == null && kept != null) _cache[key] = kept; // (else this node could not read the text, which might say otherwise)
+                    if (fault == null && kept != null)
+                    {
+                        if (kept.ProofInShort && feature != null)
+                            _details.Set(kept.Feature!, new TokenizationV2Feature
+                            {
+                                DepositAddress = feature.DepositAddress, FrostGroupPublicKey = feature.FrostGroupPublicKey,
+                                RequiredThreshold = feature.RequiredThreshold, DKGProof = feature.DKGProof, ProofBlockHeight = feature.ProofBlockHeight,
+                                IsS3C = feature.IsS3C, LinkedContractUID = feature.LinkedContractUID,
+                            });
+                        _cache[key] = kept;
+                    }
                     failed = false;
                     return true;
                 }

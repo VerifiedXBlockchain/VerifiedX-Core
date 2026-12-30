@@ -1994,6 +1994,9 @@ namespace VerifiedXCore
         /// </summary>
         public static long RecoveryOverflowStaysHeight = long.MaxValue;
         public const long RecoveryOverflowStaysTestnetHeight = long.MaxValue;
+        /// <summary>From this height a recovery to the reserve's own account leaves its balances in place under any spelling.</summary>
+        public static long RecoverySameAccountHeight = long.MaxValue;
+        public const long RecoverySameAccountTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
@@ -2010,6 +2013,29 @@ namespace VerifiedXCore
         /// </summary>
         public static long CheckpointFoldHeight = long.MaxValue;
         public const long CheckpointFoldTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) matching a waiting withdrawal or exit part to the
+        /// vault's kept payments counts for the block's budget (BtcWithdrawals.PinMatchCharge for the request, and one for each kept
+        /// payment to its address), and once the budget is spent no more are matched in the block: they wait as held back, and are
+        /// tried first at the next block's start. A cancel of a withdrawal held back so is taken at once and closes it at its vault's
+        /// turn among the held ones, matched to the vault's kept payments first: settled if one pays it, else refunded. Before it,
+        /// every waiting request was matched to every kept payment to its address at every retry and block start, whatever the
+        /// block had spent.
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalMatchBudgetHeight = long.MaxValue;
+        public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
+        /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe
+        /// (BtcWithdrawals.ShareTurns), and closing the withdrawals whose coins another Bitcoin transaction spent
+        /// (BtcWithdrawals.CloseTurns). A report still settles every withdrawal it shows as paid in its own block. A
+        /// Bitcoin transaction that spends coins of several vaults is no withdrawal's payment from it. Before it, one block did all there
+        /// was of either, and such a transaction was taken for a payment in each of the vaults. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalWorkInTurnsHeight = long.MaxValue;
+        public const long WithdrawalWorkInTurnsTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,

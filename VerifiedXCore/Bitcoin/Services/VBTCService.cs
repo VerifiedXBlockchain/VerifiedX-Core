@@ -141,7 +141,10 @@ namespace VerifiedXCore.Bitcoin.Services
                         : r.RequestBlockHeight + VBTCWithdrawalRequest.EXPIRY_BLOCKS,
                     Expired = isExpired,
                     Unpayable = watched == null && GetUnpayableWithdrawalMessage(r) != null,
-                    CancellationPending = watched == null && VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID),
+                    // On a watched vault, a held withdrawal whose cancel is taken and closes it at its vault's turn (from WithdrawalMatchBudgetHeight).
+                    CancellationPending = watched == null
+                        ? VBTCWithdrawalCancellation.HasPendingCancellation(r.TransactionHash, now, scUID)
+                        : watched.State == Attestation.VaultWithdrawalState.Waiting && watched.CancelRequestedAtVfxHeight != null,
                     Attested = watched != null,
                     AttestedState = watched?.State.ToString(),
                     BitcoinTxid = watched?.State == Attestation.VaultWithdrawalState.Held ? null : watched?.Pins.LastOrDefault(p => !p.Dead)?.Txid,
@@ -462,7 +465,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// </summary>
         internal static long? WatchedSince(string? scUID) =>
             string.IsNullOrEmpty(scUID) || DbContext.DB_BtcAttest == null ? null
-                : Attestation.BtcAttestStore.ScriptRowsForVault(scUID).FirstOrDefault()?.CreatedAtVfxHeight;
+                : Attestation.VaultKeyCheckReads.FirstKey(scUID)?.CreatedAtVfxHeight;
 
         /// <summary>
         /// Whether a transaction is being judged within a read budget in a block below <see cref="Globals.ContractTextReadCountHeight"/>. There
@@ -3769,15 +3772,33 @@ namespace VerifiedXCore.Bitcoin.Services
                     return (false, "No move of this vault is open: send its move request first and wait until it is mined.");
                 if (!string.Equals(key.MoveRequestedBy, ownerAddress, StringComparison.Ordinal))
                     return (false, "This move was opened by an earlier owner of the vault: send a move request of your own first.");
-                var tip = Globals.LastBlock?.Height ?? 0;
+                // The UID the chain reserved for the vault's next key; a pre-signed ceremony runs once, under the UID its owner signed for.
+                if (keyUid != null && !keyUid.StartsWith(Attestation.BtcVaultKeys.NextKeyHex(key) + ":", StringComparison.Ordinal))
+                    return (false, "The ceremony's UID is not the one the chain fixed for this vault's next key.");
+                // Only the owner of this open move can use its preparation.
+                if (preSigned != null)
+                {
+                    if (keyUid == null) return (false, "A prepared move requires its ceremony ID.");
+                    if (FROST.Models.FrostDkgLeaderAuth.StartSignedActive(NextBlockHeight))
+                    {
+                        var waiting = FROST.FrostCoordinatorKeys.Peek(keyUid);
+                        if (waiting == null) return (false, "No coordinator key is waiting for this ceremony: call PrepareS3CVaultMoveRaw again (a key is kept for an hour).");
+                        if (string.IsNullOrEmpty(preSigned.DelegationSignature) || !VerifiedXCore.Services.SignatureService.VerifySignature(ownerAddress,
+                                FROST.Models.FrostDkgLeaderAuth.DelegationMessage(ConsensusMessageFormatter.NetworkName, keyUid, waiting.Address),
+                                preSigned.DelegationSignature))
+                            return (false, "Invalid delegation signature");
+                        preSigned.Coordinator = waiting;
+                    }
+                    else preSigned.DelegationSignature = null;
+                }
                 // Exactly the S3C validators the move request named, where the registry has them.
                 var named = new HashSet<string>(key.MoveTo ?? new List<string>(), StringComparer.Ordinal);
                 var validators = await FrostMPCService.ProbeValidatorReachability(VBTCValidatorRegistry.GetActiveValidators().Where(v => named.Contains(v.ValidatorAddress)).ToList());
                 if (validators.Count != named.Count)
                     return (false, $"{named.Count - validators.Count} of the {named.Count} S3C validators the move names cannot be reached; the ceremony needs all of them.");
-                // The UID the chain reserved for the vault's next key; a pre-signed ceremony runs once, under the UID its owner signed for.
-                if (keyUid != null && !keyUid.StartsWith(Attestation.BtcVaultKeys.NextKeyHex(key) + ":", StringComparison.Ordinal))
-                    return (false, "The ceremony's UID is not the one the chain fixed for this vault's next key.");
+                // Leave the preparation in place while a named validator is unavailable.
+                if (preSigned != null && !FROST.FrostCoordinatorKeys.TakeMove(keyUid!, preSigned.Coordinator, DateTime.UtcNow))
+                    return (false, "This ceremony's coordinator key was taken by another request.");
                 var run = await FrostMPCService.CoordinateDKGCeremony(keyUid ?? Attestation.BtcVaultKeys.NewKeyUid(key, ownerAddress), ownerAddress, validators,
                     VerifiedXCore.Bitcoin.FROST.FrostDkgAttestation.RekeyThresholdPercent, // an S3C key signs at the re-key share, pair rule or not
                     preSignedAuths: preSigned == null ? null : new List<VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth> { preSigned },

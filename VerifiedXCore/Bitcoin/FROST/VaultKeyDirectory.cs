@@ -216,7 +216,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             var failed = false;
             string? key = null;
             if (BtcAttestBalance.IsAttestedVault(contract.SmartContractUID))
-                key = BtcAttestStore.ScriptRowsForVault(contract.SmartContractUID).FirstOrDefault()?.GroupKeyHex; // the key it was made with
+                key = BtcAttestStore.FirstScriptRowForVault(contract.SmartContractUID)?.GroupKeyHex; // the key it was made with
             if (string.IsNullOrEmpty(key))
             {
                 var vault = VBTCChainView.FromState(contract.CodeOnly(), out failed);
