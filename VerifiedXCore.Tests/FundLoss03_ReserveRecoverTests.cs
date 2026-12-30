@@ -508,6 +508,39 @@ namespace VerifiedXCore.Tests
             finally { (Globals.ValidatorBondHeight, Globals.ContractTextBoundHeight) = prior; }
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task RecoveryToTheSameAccount_KeepsItsBalancesFromTheHeight(bool inTurns, bool active)
+        {
+            var prior = (Globals.CsReportV3RulesHeight, Globals.BlockWriteLimitHeight, Globals.RecoverySameAccountHeight, Globals.ValidatorBondHeight);
+            var height = Math.Max(Globals.PathAuditRulesHeight, Gate) + 10;
+            try
+            {
+                Globals.CsReportV3RulesHeight = height - 1;
+                Globals.RecoverySameAccountHeight = active ? height : height + 1;
+                Globals.BlockWriteLimitHeight = inTurns ? height - 1 : long.MaxValue;
+                Globals.ValidatorBondHeight = long.MaxValue;
+                var accounts = StateData.GetAccountStateTrei();
+                var reserve = accounts.FindOne(x => x.Key == _reserve);
+                var address = _reserve.ToUpperInvariant();
+                reserve.RecoveryAccount = address;
+                reserve.TokenAccounts = new List<TokenAccount> { TokenAccount.CreateTokenAccount("tok:1", "T", "T", 50M, 2, 0) };
+                accounts.UpdateSafe(reserve);
+                Assert.Equal(reserve.Id, StateData.GetSpecificAccountStateTrei(address)!.Id);
+                var time = TimeUtil.GetTime();
+                var recover = Recover(new { Function = "Recover()", RecoveryAddress = address, RecoverySigScript = RecoverySig(time, address), SignatureTime = time }, fee: 0M);
+                recover.Height = height;
+                Assert.True(await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } }));
+                var saved = StateData.GetSpecificAccountStateTrei(_reserve)!;
+                Assert.Equal(active ? 1000M : 2000M, saved.Balance);
+                Assert.Equal(active ? 50M : 100M, Assert.Single(saved.TokenAccounts!).Balance);
+            }
+            finally { (Globals.CsReportV3RulesHeight, Globals.BlockWriteLimitHeight, Globals.RecoverySameAccountHeight, Globals.ValidatorBondHeight) = prior; }
+        }
+
         /// <summary>
         /// From CsReportV3RulesHeight the reserve is debited before the recovery address is credited: a write that fails in
         /// between leaves the balance taken off the reserve and credited nowhere, a fault of this node's store that it flags,
