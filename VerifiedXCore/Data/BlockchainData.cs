@@ -44,20 +44,14 @@ namespace VerifiedXCore.Data
                     GenesisRules.RequireMatch(block);
                 }
 
-                DbContext.BeginTrans();
                 if (block == null)
                 {
                     await TransactionData.CreateGenesisTransction();
                     block = BlockData.CreateGenesisBlock(trxPool.FindAll().ToList());
                 }
 
-                await AddBlock(block);
-                await StateData.CreateGenesisWorldTrei(block);
-
-                // clear mempool
+                await StoreBlock(block, notifyCLI: false, createGenesis: true);
                 await trxPool.DeleteAllSafeAsync();
-
-                DbContext.Commit();
             }
         }
 
@@ -883,7 +877,30 @@ namespace VerifiedXCore.Data
         /// and the store are as they were. The tip used to move first, and a failed write was logged and swallowed (twice: the
         /// store's write wrapper swallows it too), so the caller applied the state of a block the node did not hold.
         /// </summary>
-        public static async Task AddBlock(Block block, bool notifyCLI = false)
+        public static Task AddBlock(Block block, bool notifyCLI = false) =>
+            StoreBlock(block, notifyCLI, createGenesis: false);
+
+        // A LiteDB transaction belongs to the thread that opened it. Wait for the pool and the
+        // block lock first, then write the local genesis and its accounts without yielding.
+        private static void StoreGenesis(ILiteCollection<Block> blocks, Block block)
+        {
+            using var writes = new DbExtensions.FailureScope(DbContext.RSRV_BLOCKS, DbContext.RSRV_WSTATE_TREI, DbContext.RSRV_ASTATE_TREI);
+            try
+            {
+                DbContext.BeginTrans();
+                blocks.InsertSafe(block);
+                if (writes.Count == 0) StateData.CreateGenesisWorldTrei(block);
+                if (writes.Count != 0) throw new BlockNotStoredException(0, "could not write the first block and its state");
+                DbContext.Commit();
+            }
+            catch
+            {
+                DbContext.Rollback("Creating the first block");
+                throw;
+            }
+        }
+
+        private static async Task StoreBlock(Block block, bool notifyCLI, bool createGenesis)
         {
             GenesisRules.RequireMatch(block);
             while(Globals.TreisUpdating)
@@ -924,6 +941,8 @@ namespace VerifiedXCore.Data
                 {
                     if (FailBlockInsertForTests?.Invoke() == true)
                         DbExtensions.NoteFailure(DbContext.RSRV_BLOCKS);
+                    else if (createGenesis)
+                        StoreGenesis(blocks, block);
                     else
                         await blocks.InsertSafeAsync(block);
                     if (writes.Count > 0)

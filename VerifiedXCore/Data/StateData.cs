@@ -21,7 +21,7 @@ namespace VerifiedXCore.Data
     public partial class StateData
     {
         
-        public static async Task CreateGenesisWorldTrei(Block block)
+        public static void CreateGenesisWorldTrei(Block block)
         {
             Services.GenesisRules.RequireMatch(block);
             var trxList = block.Transactions.ToList();
@@ -47,9 +47,9 @@ namespace VerifiedXCore.Data
             };
 
             var wTrei = DbContext.DB_WorldStateTrei.GetCollection<WorldTrei>(DbContext.RSRV_WSTATE_TREI);
-            await wTrei.InsertSafeAsync(worldTrei);
+            wTrei.InsertSafe(worldTrei);
             var aTrei = DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI);
-            await aTrei.InsertBulkSafeAsync(accStTrei);
+            aTrei.InsertBulkSafe(accStTrei);
         }
 
         /// <summary>

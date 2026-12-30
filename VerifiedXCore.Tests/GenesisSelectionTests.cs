@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Threading;
+using VerifiedXCore.Extensions;
 using System.Threading.Tasks;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -118,9 +121,67 @@ namespace VerifiedXCore.Tests
             Assert.False(BlockStaging.TryStageGossip(block, "source"));
             Assert.False(await BlockValidatorService.ValidateBlock(block, false));
             await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => BlockchainData.AddBlock(block));
-            await Assert.ThrowsAsync<BlockchainData.BlockNotStoredException>(() => StateData.CreateGenesisWorldTrei(block));
+            Assert.Throws<BlockchainData.BlockNotStoredException>(() => StateData.CreateGenesisWorldTrei(block));
             Assert.False(await StateData.UpdateTreis(block));
             Assert.Empty(StateData.GetAccountStateTrei().FindAll());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CreatingGenesis_CommitsBlockAndBalancesEvenWhenAStateWriteWaits(bool wait)
+        {
+            var payments = TransactionData.GenesisPayments().ToList();
+            Assert.NotEmpty(payments);
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var world = WorldTrei.GetWorldTrei();
+            // Hold the collection's write gate, without a database transaction, until the creator yields.
+            // A synchronous writer gets the gate at the timeout instead.
+            var hold = wait ? Task.Run(() => world.Command(() =>
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(2));
+            })) : Task.CompletedTask;
+            if (wait) Assert.True(held.Wait(TimeSpan.FromSeconds(10)));
+
+            var before = TransactionData.GenesisTransactionsCreated;
+            try
+            {
+                TransactionData.GenesisTransactionsCreated = false;
+                await Task.Factory.StartNew(() =>
+                {
+                    try
+                    {
+                        var writing = BlockchainData.InitializeChain();
+                        release.Set();
+                        writing.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+                        Assert.True(DbContext.DB.BeginTrans(), "The genesis transaction was left open on its starting thread.");
+                    }
+                    finally
+                    {
+                        // Roll back the probe and clean up even when the assertion failed.
+                        DbContext.Rollback("After creating genesis");
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+            finally
+            {
+                release.Set();
+                await hold;
+                TransactionData.GenesisTransactionsCreated = before;
+            }
+
+            var first = Globals.LastBlock;
+            Assert.Equal(0, first.Height);
+            Close();
+            Globals.ExpectedGenesisHash = first.Hash;
+            Open();
+            Assert.Equal(first.Hash, BlockchainData.GetBlockHashByHeight(0));
+            Assert.Equal(first.StateRoot, Assert.Single(WorldTrei.GetWorldTrei().FindAll()).StateRoot);
+            foreach (var payment in payments)
+                Assert.Equal(payment.Amount, StateData.GetSpecificAccountStateTrei(payment.ToAddress)?.Balance);
+            Assert.Empty(TransactionData.GetPool().FindAll());
         }
 
         [Fact]
