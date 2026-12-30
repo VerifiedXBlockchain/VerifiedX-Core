@@ -246,7 +246,7 @@ namespace VerifiedXCore.Data
         private Room Enter(string caller, bool write)
         {
             var here = _here ??= new();
-            if (here.Rooms == 0 && !_logMoveOver.IsSet) WaitForLogMove();
+            if (here.Rooms == 0 && !_logMoveOver.IsSet) WaitForLogMove(caller);
             Waiting? waiting = null;
             lock (_gate)
             {
@@ -303,13 +303,16 @@ namespace VerifiedXCore.Data
             Interlocked.Decrement(ref _waiting);
         }
 
-        /// <summary>Lets in who waits while there is room: a look-up inside another first, then those of the caller with the fewest rooms, in turn.</summary>
+        /// <summary>
+        /// Lets in who waits while there is room: a look-up inside another first, then those of the caller with the fewest rooms, in turn.
+        /// While the log is moved only the look-ups inside others (<see cref="MoveLogIfFarPast"/>); the rest once it is over.
+        /// </summary>
         private void LetIn()
         {
             while (_line.Count > 0)
             {
                 var next = _line.MinBy(w => (!w.Inner, _callers.GetValueOrDefault(w.Caller)))!;
-                if (_ofRequests >= Most(next.Caller, next.Inner)) return;
+                if (_ofRequests >= Most(next.Caller, next.Inner) || (!next.Inner && !_logMoveOver.IsSet)) return;
                 Leave(next);
                 Take(next.Caller);
                 next.Turn.SetResult(true);
@@ -382,7 +385,6 @@ namespace VerifiedXCore.Data
         private readonly ManualResetEventSlim _logMoveOver = new(true);
         private long _logHoldUntil, _nextLogHold;
         private int _logHolds;
-        private static int _heldForLog; // requests waiting for a log move, in every store
 
         /// <summary>The bytes in the store's log, whether requests are held for its move now, and how many times they were (tests).</summary>
         internal (long LogBytes, bool Holds, int Held) LogForTests => (_logLength?.Invoke() ?? 0, !_logMoveOver.IsSet, Volatile.Read(ref _logHolds));
@@ -436,6 +438,7 @@ namespace VerifiedXCore.Data
                 {
                     _nextLogHold = moved ? 0 : Environment.TickCount64 + LogMoveHoldMs;
                     _logMoveOver.Set();
+                    LetIn();
                 }
                 Services.NodeShutdown.EndStoreWrite();
             }
@@ -443,20 +446,22 @@ namespace VerifiedXCore.Data
 
         /// <summary>
         /// A request's new read or write waits while the log is moved, at most to the end of the hold, and goes on then, whatever was moved.
-        /// Each waits on a thread: past <see cref="MostWaiting"/> of them, in all stores, the next is refused as a full store refuses it.
+        /// Each waits on a thread and takes a place of those who wait for a room (<see cref="MostWaiting"/>, in all stores): with none left,
+        /// it is refused as a full store refuses it.
         /// </summary>
-        private void WaitForLogMove()
+        private void WaitForLogMove(string caller)
         {
             var left = Volatile.Read(ref _logHoldUntil) - Environment.TickCount64;
             if (left <= 0) return;
+            lock (_gate)
+                if (!HasPlaceInLine(caller)) throw new NoRoom();
             try
             {
-                if (Interlocked.Increment(ref _heldForLog) > MostWaiting) throw new NoRoom();
                 ContractRequestReads.Threads(1);
                 try { _logMoveOver.Wait((int)Math.Min(left, LogMoveHoldMs)); }
                 finally { ContractRequestReads.Threads(-1); }
             }
-            finally { Interlocked.Decrement(ref _heldForLog); }
+            finally { Interlocked.Decrement(ref _waiting); }
         }
 
         // ── The store ────────────────────────────────────────────────────────────────────────────

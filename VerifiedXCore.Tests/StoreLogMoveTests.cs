@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
     public class StoreLogMoveTests : CheckpointBlockApplyHarness
     {
         private readonly int _priorHold = StoreRoom.LogMoveHoldMs;
+        private readonly (int, int, int, int) _priorRoom = (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs);
         private readonly List<LiteDatabase> _fresh = new();
 
         public StoreLogMoveTests(ITestOutputHelper output) : base(output) { }
@@ -31,6 +32,8 @@ namespace VerifiedXCore.Tests
         {
             StoreRoom.OpenForTests = null;
             StoreRoom.LogMoveHoldMs = _priorHold;
+            (StoreRoom.MostOfRequests, StoreRoom.MostOfRequestsInAll, StoreRoom.MostWaiting, StoreRoom.RequestWaitMs) = _priorRoom;
+            StoreRoom.CalmForTests();
             _fresh.ForEach(s => s.Dispose());
             base.Dispose();
         }
@@ -264,6 +267,122 @@ namespace VerifiedXCore.Tests
             }
             Assert.InRange(room.LogForTests.LogBytes, 1, limit);
             Assert.Equal(0, room.LogForTests.Held);
+        }
+
+        /// <summary>A request's read that opens and stays open until <paramref name="goOn"/>, on a thread of its own; <paramref name="opened"/> once open.</summary>
+        private static Thread OpenRead(LiteDatabase store, string caller, ManualResetEventSlim? opened, ManualResetEventSlim goOn, List<Exception> failed)
+        {
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    using var request = StoreRoom.ForARequest(caller);
+                    using var reader = store.Execute("SELECT $ FROM rows WHERE _id < 10");
+                    reader.Read();
+                    opened?.Set();
+                    goOn.Wait(30_000);
+                    while (reader.Read()) { }
+                }
+                catch (Exception ex) { lock (failed) failed.Add(ex); }
+            }) { IsBackground = true };
+            thread.Start();
+            return thread;
+        }
+
+        /// <summary>
+        /// Requests that wait in line for a room when the hold begins are not let in while it lasts, as the rooms of those under way come free:
+        /// the log is moved first, then they go on.
+        /// </summary>
+        [Fact]
+        public void RequestsWaitingInLine_AreNotLetInWhileTheLogIsMoved()
+        {
+            StoreRoom.LogMoveHoldMs = 2_000;
+            StoreRoom.RequestWaitMs = 30_000;
+            StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 2;
+            StoreRoom.CalmForTests();
+            var (store, rows, room, limit) = Fresh();
+            var failed = new List<Exception>();
+            var release = new[] { new ManualResetEventSlim(), new ManualResetEventSlim() };
+            using var queuedGoOn = new ManualResetEventSlim(true);
+            var underWay = Enumerable.Range(0, 2).Select(i =>
+            {
+                var opened = new ManualResetEventSlim();
+                var thread = OpenRead(store, $"10.0.{i}.0/24", opened, release[i], failed);
+                Assert.True(opened.Wait(30_000));
+                return thread;
+            }).ToList();
+            var logAtOpen = new List<long>();
+            StoreRoom.OpenForTests = c => { lock (logAtOpen) logAtOpen.Add(room.LogForTests.LogBytes); Thread.Sleep(50); };
+            var queued = Enumerable.Range(0, 2).Select(i => OpenRead(store, $"10.0.{5 + i}.0/24", null, queuedGoOn, failed)).ToList();
+            var waited = Stopwatch.StartNew();
+            while (room.NowForTests.Waiting < 2 && waited.ElapsedMilliseconds < 30_000) Thread.Sleep(1);
+            Assert.Equal((2, 2), room.NowForTests);
+
+            var block = Task.Run(() =>
+            {
+                using var work = StoreRoom.ForABlock();
+                while (room.LogForTests.Held == 0) WriteLarge(rows);
+            });
+            while (!room.LogForTests.Holds && !block.IsCompleted) Thread.Sleep(1);
+            Assert.True(room.LogForTests.Holds);
+            // The reads under way end one after the other during the hold: the first one's room comes free while the second still reads.
+            release[0].Set();
+            Assert.True(underWay[0].Join(30_000));
+            Thread.Sleep(200);
+            release[1].Set();
+            Assert.True(underWay[1].Join(30_000));
+            Assert.True(block.Wait(30_000));
+            foreach (var thread in queued) Assert.True(thread.Join(30_000));
+            Assert.Empty(failed);
+            Assert.Equal(2, logAtOpen.Count);
+            Assert.All(logAtOpen, bytes => Assert.InRange(bytes, 0, limit)); // let in after the move
+        }
+
+        /// <summary>
+        /// Who waits for a log move takes a place of those who wait for a room, in all stores: with the places taken by a line in another
+        /// store, a request's new read during a hold is refused at once instead of holding one more thread.
+        /// </summary>
+        [Fact]
+        public void WaitingForALogMove_SharesThePlacesOfThoseWaitingForARoom()
+        {
+            StoreRoom.LogMoveHoldMs = 3_000;
+            StoreRoom.RequestWaitMs = 30_000;
+            StoreRoom.MostOfRequests = StoreRoom.MostOfRequestsInAll = 1;
+            StoreRoom.MostWaiting = 2;
+            StoreRoom.CalmForTests();
+            var failed = new List<Exception>();
+            using var goOn = new ManualResetEventSlim();
+            var (lineStore, _, lineRoom, _) = Fresh();
+            using var opened = new ManualResetEventSlim();
+            var threads = new List<Thread> { OpenRead(lineStore, "10.0.1.0/24", opened, goOn, failed) };
+            Assert.True(opened.Wait(30_000));
+            threads.AddRange(Enumerable.Range(0, 2).Select(i => OpenRead(lineStore, $"10.0.{2 + i}.0/24", null, goOn, failed)));
+            var waited = Stopwatch.StartNew();
+            while (lineRoom.NowForTests.Waiting < 2 && waited.ElapsedMilliseconds < 30_000) Thread.Sleep(1);
+            Assert.Equal(2, lineRoom.NowForTests.Waiting);
+
+            var (store, rows, room, limit) = Fresh();
+            using var openHere = new ManualResetEventSlim();
+            threads.Add(OpenRead(store, "10.0.4.0/24", openHere, goOn, failed));
+            Assert.True(openHere.Wait(30_000));
+            var block = Task.Run(() =>
+            {
+                using var work = StoreRoom.ForABlock();
+                while (room.LogForTests.Held == 0) WriteLarge(rows);
+            });
+            while (!room.LogForTests.Holds && !block.IsCompleted) Thread.Sleep(1);
+            Assert.True(room.LogForTests.Holds);
+            var asked = Stopwatch.StartNew();
+            LiteException? refused;
+            using (StoreRoom.ForARequest("10.0.9.0/24")) refused = Assert.ThrowsAny<LiteException>(() => rows.Count());
+            Assert.True(StateData.IsStoreFull(refused));
+            Assert.InRange(asked.ElapsedMilliseconds, 0, 1_000);
+            Assert.True(room.LogForTests.Holds);
+
+            goOn.Set();
+            Assert.True(block.Wait(30_000));
+            foreach (var thread in threads) Assert.True(thread.Join(30_000));
+            Assert.Empty(failed);
         }
     }
 }
