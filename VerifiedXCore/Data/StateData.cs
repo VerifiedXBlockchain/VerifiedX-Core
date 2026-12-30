@@ -2714,6 +2714,8 @@ namespace VerifiedXCore.Data
         /// From Globals.VoteTopicRulesHeight a new topic's system fields come from the chain, not its creator: no votes yet,
         /// owned by its sender, created at its transaction's time, and counted against the validators active at the block
         /// before. The creator's own values (a forged owner or tally, a chosen denominator) were stored as given.
+        /// From Globals.KeyHoldersBySeatHeight it is counted against the seats in force at its block, whatever heartbeats
+        /// the blocks before it carried.
         /// </summary>
         /// <summary>
         /// Whether a new topic's system fields are set by the apply at <paramref name="blockHeight"/>: from
@@ -2729,7 +2731,8 @@ namespace VerifiedXCore.Data
             topic.VoteNo = 0;
             topic.TopicOwnerAddress = tx.FromAddress;
             topic.TopicCreateDate = DateTimeOffset.FromUnixTimeSeconds(tx.Timestamp).UtcDateTime;
-            topic.ValidatorCount = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
+            var seats = blockHeight >= Globals.KeyHoldersBySeatHeight ? ValidatorSeats.SetInForceAt(blockHeight)?.Members.Count : null;
+            topic.ValidatorCount = seats ?? VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
         }
 
         /// <summary>

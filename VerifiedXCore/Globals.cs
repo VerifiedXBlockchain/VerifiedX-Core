@@ -1976,7 +1976,8 @@ namespace VerifiedXCore
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
         /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
         /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
+        /// holder that is no seat, and an S3C key's, counts as before. A new voting topic is counted against the seats in force
+        /// from this height too (StateData.NormalizeNewTopic). No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
