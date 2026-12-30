@@ -25,6 +25,28 @@ namespace VerifiedXCore.Services
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
 
+        private static readonly object CheckpointBeforeBlock = new();
+        private static bool _inCheckpointBeforeBlock, _lockKeptForExit;
+
+        /// <summary>
+        /// For an exit: the block lock, held to the end of the process, so that no block is under way and none begins. Its holder
+        /// may be in the checkpoint before a block, which waits for readers, with nothing of the block written: it then keeps the
+        /// lock for the exit and takes no block. False when neither came within <paramref name="left"/>.
+        /// </summary>
+        internal static async Task<bool> TakeBlockLockForExitAsync(Func<TimeSpan> left)
+        {
+            var look = TimeSpan.FromMilliseconds(50);
+            while (true)
+            {
+                var wait = left();
+                if (await ValidateBlockSemaphore.WaitAsync(wait < look ? wait : look)) return true;
+                lock (CheckpointBeforeBlock) if (_inCheckpointBeforeBlock || _lockKeptForExit) return _lockKeptForExit = true;
+                if (left() == TimeSpan.Zero) return false;
+            }
+        }
+
+        internal static void ResetBlockLockForExitForTests() { lock (CheckpointBeforeBlock) _lockKeptForExit = false; }
+
         /// <summary>FORK-FIX: Consecutive PREVHASH-MISMATCH detections at the same height trigger automatic fork recovery.</summary>
         private static long _prevHashMismatchHeight = -1;
         private static int _prevHashMismatchCount = 0;
@@ -974,7 +996,9 @@ namespace VerifiedXCore.Services
                 return false; // Silent drop — recovery is in rollback phase, not download phase
             }
 
-            await ValidateBlockSemaphore.WaitAsync();
+            // A request that brings the block is not waited for by an exit while it waits for the lock or holds it in the checkpoint
+            // before a block: the exit waits for the lock itself, and takes it over from that checkpoint.
+            using (RequestGate.AsideWhile()) await ValidateBlockSemaphore.WaitAsync();
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
             // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
             ConsensusCertificateVerifier.KeepReadFields(block);
@@ -983,6 +1007,7 @@ namespace VerifiedXCore.Services
             var stateDone = false; // set once the block's writes to the state, and the settlements due at it, were made or marked as missing
             var judgingContents = false; // while only what the block's hash covers is judged: its fields and its transactions
             Action? undoCarriedRecord = null; // set once the block's record replaces siblings, cleared once the block is taken
+            var lockKeptForExit = false;
 
             try
             {
@@ -1022,7 +1047,14 @@ namespace VerifiedXCore.Services
 
                 if (block?.Height % 150 == 0)
                 {
-                    await DbContext.CheckPoint();
+                    lock (CheckpointBeforeBlock) _inCheckpointBeforeBlock = true;
+                    try { using (RequestGate.AsideWhile()) await DbContext.CheckPointBeforeBlockAsync(); }
+                    finally
+                    {
+                        // Once the node is on its way out, the block is given up here and the lock kept for the exit.
+                        lock (CheckpointBeforeBlock) (_inCheckpointBeforeBlock, lockKeptForExit) = (false, _lockKeptForExit = _lockKeptForExit || NodeShutdown.Stopping);
+                    }
+                    if (lockKeptForExit) return false; // the exit holds the lock from here on, and nothing of this block is written
                 }
 
 
@@ -2418,10 +2450,10 @@ namespace VerifiedXCore.Services
 
                     // Roll the oldest snapshot slot forward every SnapshotCadence blocks so fork/crash
                     // recovery can restore from a near-tip snapshot instead of a full genesis replay.
-                    // Runs synchronously inside the block-processing path (no concurrent UpdateTreis);
-                    // typical cost is well under a second. Gated off during initial download/resync, but for the few anchors
+                    // On a synced node the block waits only for the copy's reads of the state to be opened; the rows are
+                    // copied off this path. Gated off during initial download/resync, but for the few anchors
                     // a node needs near its last final block (StateSnapshotService.AnchorDue).
-                    if (block.Height % StateSnapshotService.SnapshotCadence == 0
+                    if ((block.Height % StateSnapshotService.SnapshotCadence == 0 || StateSnapshotService.WorkDueAtThisBlock)
                         && !Globals.IsResyncing
                         && !BlockRollbackUtility.IsResetTreisRunning)
                     {
@@ -2481,7 +2513,7 @@ namespace VerifiedXCore.Services
                     try { undoCarriedRecord(); }
                     catch (Exception ex) { ErrorLogUtility.LogError($"[ValidateBlock] Could not undo the record of refused block {block.Height}: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
                 }
-                try { ValidateBlockSemaphore.Release(); } catch { }
+                if (!lockKeptForExit) try { ValidateBlockSemaphore.Release(); } catch { }
             }
                         
             return false;

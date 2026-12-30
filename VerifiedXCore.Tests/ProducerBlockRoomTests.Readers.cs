@@ -1000,8 +1000,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// 24 reserves' Recover()s carrying contract code, older than the owner's plain Recover() and two larger mints: the
-        /// Recover()s carrying code take their turn with the rest lane's readers, by what they pay for their reads, and the owner's
+        /// 24 reserves' Recover()s carrying contract code, older than the owner's plain Recover() and two larger mints. No node takes one in any more; those that
+        /// wait from before take their turn with the rest lane's readers, by what they pay for their reads, and the owner's
         /// Recover() and the mints are in the first block.
         /// </summary>
         [Fact]
@@ -1018,7 +1018,9 @@ namespace VerifiedXCore.Tests
                 {
                     var r = AReserve(10M);
                     var tx = Recover(r, signedAt: now, timestamp: now - 300 + i, code: HeavyBody(NewContractUid(), r.Address, 1, 13));
-                    Assert.True(await PeerTakes(tx), "a Recover() carrying code is taken");
+                    Assert.False(await PeerTakes(tx), "a Recover() carrying code is taken");
+                    Pooled(tx);
+                    MempoolEvictionUtility.NoteInserted(tx);
                     carrying.Add(tx);
                 }
                 var owners = Recover(AReserve());

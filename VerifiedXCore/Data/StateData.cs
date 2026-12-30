@@ -2072,7 +2072,8 @@ namespace VerifiedXCore.Data
         private static async Task MoveReserveBalancesDebitFirst(AccountStateTrei rsrv, AccountStateTrei? recovery, string recoveryAddress, string stateRoot,
             long height, LiteDB.ILiteCollection<AccountStateTrei> stDb, RecoveryTokens? named = null, bool keepLocked = false)
         {
-            if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)) return;
+            if (string.Equals(rsrv.Key, recoveryAddress, StringComparison.Ordinal)
+                || (height >= Globals.RecoverySameAccountHeight && recovery?.Id == rsrv.Id)) return;
             var credit = rsrv.Balance;
             List<TokenAccount>? tokens = recovery?.TokenAccounts;
             var left = new List<TokenAccount>();
@@ -2373,8 +2374,10 @@ namespace VerifiedXCore.Data
                             // Left only when its settlement is judged by the same rules (still covered, still stands): a row that
                             // fell due just before the activation block, settling under the older rules, was paid to its payee
                             // after the sweep below had moved the vBTC behind it (round 30).
+                            // From SignedReserveWaitHeight what still waits is the reserve's (TakesBack).
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
-                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
+                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)
+                                || (height >= Globals.SignedReserveWaitHeight && !x.Hash.StartsWith(HandoverHash, StringComparison.Ordinal))).ToList();
                     
                         using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
@@ -2711,6 +2714,8 @@ namespace VerifiedXCore.Data
         /// From Globals.VoteTopicRulesHeight a new topic's system fields come from the chain, not its creator: no votes yet,
         /// owned by its sender, created at its transaction's time, and counted against the validators active at the block
         /// before. The creator's own values (a forged owner or tally, a chosen denominator) were stored as given.
+        /// From Globals.KeyHoldersBySeatHeight it is counted against the seats in force at its block, whatever heartbeats
+        /// the blocks before it carried.
         /// </summary>
         /// <summary>
         /// Whether a new topic's system fields are set by the apply at <paramref name="blockHeight"/>: from
@@ -2726,7 +2731,8 @@ namespace VerifiedXCore.Data
             topic.VoteNo = 0;
             topic.TopicOwnerAddress = tx.FromAddress;
             topic.TopicCreateDate = DateTimeOffset.FromUnixTimeSeconds(tx.Timestamp).UtcDateTime;
-            topic.ValidatorCount = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
+            var seats = blockHeight >= Globals.KeyHoldersBySeatHeight ? ValidatorSeats.SetInForceAt(blockHeight)?.Members.Count : null;
+            topic.ValidatorCount = seats ?? VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
         }
 
         /// <summary>

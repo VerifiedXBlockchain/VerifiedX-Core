@@ -946,6 +946,7 @@ namespace VerifiedXCore.Data
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
                 Services.EvidenceWatcher.SawBlock(block, received);
+                Services.ReserveCallsLeftOut.SawBlock(block); // node-local: what it has not of this node's own block for its height
 
                 if (notifyCLI)
                 {

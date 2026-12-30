@@ -193,6 +193,30 @@ namespace VerifiedXCore.Tests
             return (payload, mined);
         }
 
+        [Fact]
+        public void AWithdrawalOnAnOlderRecord_LeavesTheWalletFieldsSavedMeanwhile()
+        {
+            var made = CreateLocalVault();
+            made.DKGProof = "earlier proof";
+            Assert.True(VBTCContractV2.GetDb().Update(made));
+            var (_, mined) = Announced("bcrt1announced");
+            VBTCContractV2.BeforeNoteWrittenForTests = uid =>
+            {
+                var scanned = VBTCContractV2.GetContract(uid)!;
+                scanned.Balance = 3M;
+                VBTCContractV2.SaveScannedBalance(scanned);
+                VBTCController.RecordCreationTx(uid, "creation", 123);
+            };
+            try { VerifiedXCore.Data.StateData.ApplyWithdrawalRequest(mined); }
+            finally { VBTCContractV2.BeforeNoteWrittenForTests = null; }
+
+            var saved = VBTCContractV2.GetContract(Vault)!;
+            Assert.Equal("mined-request", saved.ActiveWithdrawalRequestHash);
+            Assert.Equal(3M, saved.Balance);
+            Assert.Equal("creation", saved.CreateTxHash);
+            Assert.Equal(123L, saved.CreateTxTimestamp);
+        }
+
         /// <summary>
         /// A block notes a withdrawal in the wallet's record while another part of the node writes the vault's owner and its balance: the block
         /// writes what is the withdrawal's, and both of the others stay.

@@ -275,10 +275,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(recover), Pooled());
         }
 
-        private Transaction CallBack(string ofHash, int padding = 0) => Sign(new Transaction
+        private Transaction CallBack(string ofHash, int nonce = 0, int padding = 0) => Sign(new Transaction
         {
-            FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
-            Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = ofHash, Pad = new string('p', padding) }),
+            FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
+            Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = ofHash })[..^1] + new string(' ', padding) + "}",
         }, _vault);
 
         [Fact]
@@ -293,6 +293,27 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Sorted(callBack, recover), Pooled());
             var chosen = TransactionData.ClosingPasses(new List<Transaction> { callBack, recover });
             Assert.Equal(new[] { recover.Hash }, chosen.Select(x => x.Hash).ToArray());
+        }
+
+        /// <summary>Nor does it matter which of the two comes first, by whatever way: a CallBack() refused while a Recover() waits would be missing once that has lapsed, and a producer would leave it out.</summary>
+        [Theory]
+        [InlineData("a peer sent it")]
+        [InlineData("submitted signed")]
+        [InlineData("this node's own")]
+        public async Task ACallBackThatComesAfterItsReservesRecover_WaitsBesideIt(string way)
+        {
+            var recover = Recover(1);
+            Assert.True(await PeerTakes(recover));
+            var callBack = CallBack(PendingPayment('a'));
+            Assert.True(way switch
+            {
+                "a peer sent it" => await PeerTakes(callBack),
+                "submitted signed" => (await TransactionData.AdmitSubmitted(callBack, async () => await TransactionValidatorService.VerifyTX(callBack) is (false, var refused) ? refused : null)).Added,
+                _ => await TransactionData.AddToPool(callBack),
+            });
+            Assert.Equal(Sorted(callBack, recover), Pooled());
+            Assert.Equal(new[] { recover.Hash }, TransactionData.ClosingPasses(TransactionData.GetPool().FindAll().ToList()).Select(x => x.Hash).ToArray());
+            Assert.False(await PeerTakes(ReserveSend(2)));                                         // nothing else of the reserve
         }
 
         [Fact]

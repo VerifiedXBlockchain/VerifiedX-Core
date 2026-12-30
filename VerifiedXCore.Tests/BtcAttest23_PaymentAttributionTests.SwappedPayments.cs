@@ -140,12 +140,17 @@ namespace VerifiedXCore.Tests
         /// A withdrawal is held for its own payment, at a raise that did not come back, and an equal one is open on another coin. The equal one's
         /// payment, signed on the chain that was left too, settles that one though it is the younger; the first is settled by its own with its
         /// holders' word. Taken by the first, the older, it left the equal one fixed on a transaction its holders do not sign, and the
-        /// first one's payment owed to nobody.
+        /// first one's payment owed to nobody. The same in turns, with no closing's turn yet, the two payments in one Bitcoin block or in two.
         /// </summary>
-        [Fact]
-        public async Task AWithdrawalHeldForItsOwnPayment_LeavesAnEqualOnesPaymentToThatOne()
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AWithdrawalHeldForItsOwnPayment_LeavesAnEqualOnesPaymentToThatOne(bool inTurns, bool inOneBlock)
         {
             using var node = new Settling(Signers);
+            using var rules = inTurns ? ClosesInTurns(inTurns, units: 0) : null;
+            using var bookings = Bookings(true);
             var vault = await StoredChainWithAVaultTheValidatorsHold();
             await CoinArrives(vault.Address);
             await MineStored(Transfer(vault.Uid, 0.0001M));
@@ -163,9 +168,14 @@ namespace VerifiedXCore.Tests
             await node.HoldersSigned(vault.Uid, first, paysFirst);
             var (holder, owner) = (await Spendable(vault.Uid, _holder), await Spendable(vault.Uid, Minter));
 
-            await MineAndReport(paysFirst);
+            if (inOneBlock) await MineAndReport(paysFirst, paysEqual);
+            else
+            {
+                await MineAndReport(paysFirst);
+                Assert.Equal(VaultWithdrawalState.Held, Row(first, vault.Uid).State);
+                await MineAndReport(paysEqual);
+            }
             Assert.Equal(VaultWithdrawalState.Held, Row(first, vault.Uid).State);
-            await MineAndReport(paysEqual);
             PaidBy(paysEqual, equal, vault.Uid);
             Assert.NotNull(Read(await TheCarryBooks(node)).Raise);
             PaidBy(paysFirst, first, vault.Uid);
@@ -178,11 +188,15 @@ namespace VerifiedXCore.Tests
         /// be at the end of its wait, which then goes on for as long again. Of equal ones each is settled by the payment signed for it.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task TwoWithdrawalsFixedOnEachOthersCoins_AreEachPaidByTheirOwnPayment(bool equal)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task TwoWithdrawalsFixedOnEachOthersCoins_AreEachPaidByTheirOwnPayment(bool equal, bool inTurns)
         {
             using var node = new Settling(Signers);
+            using var rules = inTurns ? ClosesInTurns(inTurns, units: 0) : null;
+            using var bookings = Bookings(true);
             var vault = await StoredChainWithAVaultTheValidatorsHold();
             await CoinArrives(vault.Address);
             await MineStored(Transfer(vault.Uid, 0.0001M));                                       // the holder has 0.0006

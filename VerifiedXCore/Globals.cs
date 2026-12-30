@@ -1913,6 +1913,21 @@ namespace VerifiedXCore
         public static long MembershipRunFormHeight = long.MaxValue;
         public const long MembershipRunFormTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the row of each vault key recorded (a creation, a re-key, a key made on another branch) keeps whether its
+        /// vault is an S3C vault (Bitcoin.Attestation.VaultDepositScriptRow.S3C), as the apply that records it reads the vault, and the
+        /// keys' health count takes the class from there instead of reading each vault's contract (and, after a start, running its
+        /// code). The class is the vault's as recorded: its code cannot change once made, and a read that fails on one node no longer
+        /// changes what that node counts. A row recorded before
+        /// the height has none, and its vault is read as before. And from it the count goes through at most
+        /// Bitcoin.Attestation.BtcVaultKeys.HealthRowsPerBlock key rows a block (BtcVaultKeys.CountHealthSlice): begun in a block that
+        /// counted every key before, it goes on in the blocks after until it has counted every row, its place kept in the state; a
+        /// key is written, due or stranded, in the block that counts it. Below it a block counted every key ever recorded. Every node
+        /// of a network has it before the height: the rows it records and the place are committed. Unset (long.MaxValue) on mainnet
+        /// and testnet until the release that activates it.
+        /// </summary>
+        public static long KeyClassRecordedHeight = long.MaxValue;
+        public const long KeyClassRecordedTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -1963,7 +1978,8 @@ namespace VerifiedXCore
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
-        /// the validators no longer acknowledge it, or that makes blocks far too slowly (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// the validators no longer acknowledge it, that keeps a reserve account's CallBack() or Recover() out of them (ReserveCallsLeftOut, from <see cref="DrawByKeyHeight"/>),
+        /// or that makes blocks far too slowly or dates them far back (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
@@ -1986,7 +2002,8 @@ namespace VerifiedXCore
         /// in a public key ceremony, and takes part with it, though no recent block carries its heartbeat (UnlistedSeats). A seat that goes away is off its keys
         /// at the first change point 1,000 blocks after its last sign of life, once the others heard nothing from it for 1,100
         /// (SeatRollCallService.SilentForKeysBlocks), so up to a term later than before the height. A
-        /// holder that is no seat, and an S3C key's, counts as before. No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
+        /// holder that is no seat, and an S3C key's, counts as before. A new voting topic is counted against the seats in force
+        /// from this height too (StateData.NormalizeNewTopic). No earlier than EarlyTermEndHeight (and with it SeatRollCallHeight), MigrateFirstHeight,
         /// CeremonyLivenessHeight and SweepAndStepAgreeHeight. Unset (long.MaxValue) on every network.
         /// </summary>
         public static long KeyHoldersBySeatHeight = long.MaxValue;
@@ -2005,6 +2022,34 @@ namespace VerifiedXCore
         /// </summary>
         public static long RecoveryOverflowStaysHeight = long.MaxValue;
         public const long RecoveryOverflowStaysTestnetHeight = long.MaxValue;
+        /// <summary>From this height a recovery to the reserve's own account leaves its balances in place under any spelling.</summary>
+        public static long RecoverySameAccountHeight = long.MaxValue;
+        public const long RecoverySameAccountTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve's CallBack() in a block costs at most, and leaves its reserve at least (what it brings back included),
+        /// TransactionValidatorService.CallBackRest: enough for the Recover() that brings everything back. A mempool and a proposal hold
+        /// it to that at every height. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CallBackCostHeight = long.MaxValue;
+        public const long CallBackCostTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the draw of block makers goes by a validator's key and not by how it is written (ProofUtility.ComputeVrf): before, a key registered in
+        /// capitals was drawn otherwise than the same key in small letters. No block means anything else: its draw answer has always been judged by the key that signed it, in small letters. But casters on different
+        /// builds would name different makers for a height where such a key comes first, and could agree on none until they are: every caster needs the build before the height.
+        /// The electors hold a reserve's call that blocks leave out against a committee from here on too (ReserveCallsLeftOut), as each goes by that draw.
+        /// Unset (long.MaxValue) on every network.
+        /// </summary>
+        public static long DrawByKeyHeight = long.MaxValue;
+        public const long DrawByKeyTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
+        /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered
+        /// for as long as it waits. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
+        /// validator signs none dated long before it came (FinalityVoteService), so for the first 21 hours nothing settles.
+        /// (A vault that a recovery hands over later is no payment, and waits for its coins alone.) Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SignedReserveWaitHeight = long.MaxValue;
+        public const long SignedReserveWaitTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
@@ -2034,6 +2079,16 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
+        /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe
+        /// (BtcWithdrawals.ShareTurns), and closing the withdrawals whose coins another Bitcoin transaction spent
+        /// (BtcWithdrawals.CloseTurns). A report still settles every withdrawal it shows as paid in its own block. A
+        /// Bitcoin transaction that spends coins of several vaults is no withdrawal's payment from it. Before it, one block did all there
+        /// was of either, and such a transaction was taken for a payment in each of the vaults. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalWorkInTurnsHeight = long.MaxValue;
+        public const long WithdrawalWorkInTurnsTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,

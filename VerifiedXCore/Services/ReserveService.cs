@@ -32,10 +32,39 @@ namespace VerifiedXCore.Services
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb();
             if (rows == null) return true;
-            var due = ReserveTransactions.DueRows(rows, block.Timestamp);
+            var before = block.Timestamp;
+            var handovers = new List<ReserveTransactions>();
+            if (block.Height >= Globals.SignedReserveWaitHeight)
+            {
+                if (!ReserveTransactions.AnyDue(rows, before)) return true;
+                try { before = SettlesBefore(); }
+                catch (Exception ex) when (StateData.IsNodeLocalFault(ex))
+                {
+                    // The other nodes settle what is due now.
+                    StateTreiStatusService.SetIncompleteApply($"What settles after block {block.Height} could not be read on this node: {ex.Message}");
+                    return false;
+                }
+                // A vault that a recovery hands over waits for its coins, not for a time: it goes by the block's date, as below the height.
+                handovers = ReserveTransactions.HandoversDue(rows, block.Timestamp);
+            }
+            var due = ReserveTransactions.DueRows(rows, before);
+            due.AddRange(handovers.Where(row => row.ConfirmTimestamp >= before));
             if (due.Count == 0) return true;
             beforeFirst?.Invoke(block);
             return await StateData.UpdateTreiFromReserve(due, block);
+        }
+
+        /// <summary>
+        /// From Globals.SignedReserveWaitHeight a payment due before this time settles: the date of a checkpoint the validators signed, and the wait after it, once they signed
+        /// another one dated so long after the first. A block's date is its maker's word, and a validator signs none that is far from its own clock
+        /// (FinalityVoteService). A payment is due no sooner than the wait after its own block (ClockRules.ReserveUnlockTimeRefusal), so it was in the chain before the
+        /// first of the two. Nothing settles while there are no two such checkpoints.
+        /// </summary>
+        private static long SettlesBefore()
+        {
+            const long wait = ClockRules.ReserveWaitSeconds - LedgerIntegrityRules.BlockTimeMarginSeconds;
+            using var room = StoreRoom.ForABlock();
+            return Finality.SignedDateBefore(wait) is { } date ? date + wait : 0;
         }
 
         public static async Task RunUnlockWipe()

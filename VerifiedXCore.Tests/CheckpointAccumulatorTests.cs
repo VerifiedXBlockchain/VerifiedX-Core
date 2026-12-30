@@ -2756,9 +2756,8 @@ namespace VerifiedXCore.Tests
             var next = 0;
             var paired = new System.Collections.Generic.List<string>();
             long h = Gate + 1;
-            // LiteDB can store a write and then throw (its log checkpoint after the commit), and the Safe writers swallow that: an
-            // inserted row then has no id for the rollback below to find, and stays. A node counts such a write as an incomplete
-            // apply; so does this, rather than compare a state the history did not mean.
+            // A write the store failed, which the Safe writers swallow, leaves a state the history did not mean. A node counts such
+            // a write as an incomplete apply; so does this, rather than compare that state.
             using var lost = new DbExtensions.FailureScope(DbContext.RSRV_ASTATE_TREI, DbContext.RSRV_SCSTATE_TREI);
             while (h <= Gate + 60)
             {

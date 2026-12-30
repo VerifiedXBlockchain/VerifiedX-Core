@@ -47,7 +47,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // Which vault keys have too few holders left (plan 8.8). Every 100 blocks: an exit takes effect in less than
                 // an epoch, and a key must be found due while its old holders can still sign.
                 // And at RekeyDueTimeBackfillHeight itself, so a key already due has its time from that very block.
-                if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
+                // From KeyClassRecordedHeight a bounded part of the keys in each block of a count, the count begun in such a block.
+                if (vfxHeight >= Globals.KeyClassRecordedHeight)
+                    BtcVaultKeys.CountHealthSlice(vfxHeight, db, blockTimestamp);
+                else if (BtcVaultKeys.IsHealthCheckBlock(vfxHeight))
                     BtcVaultKeys.CheckHealth(vfxHeight, db, blockTimestamp);
                 if (vfxHeight == Globals.BridgeVoidKeepsLocksHeight)
                     VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.GiveBackVoidBlacklisted(); // locks blacklisted by voids before it
@@ -202,6 +205,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // RequiredThreshold is written as 51 by every creation route whatever the ceremony used.)
                     MinSigners = FrostDkgAttestation.ParseProof(vault.Feature.DKGProof)?.Threshold is > 0 and var attested
                         ? attested : FrostDkgAttestation.ThresholdFor(holders.Count, vault.Feature.RequiredThreshold),
+                    // Its class, kept from the height for the keys' health count (it reads the vault for a row without it).
+                    S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? vault.Feature.IsS3C : null,
                 }, db);
             }
             catch (Exception ex)
@@ -309,9 +314,30 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Coins confirmed again in another block: the row of a withdrawal fixed on many of them is read once, and their new heights
             // are written on it once, after the last of them.
             using var rowReads = BtcWithdrawals.RowReadsOnce(db);
+            // Group the spends once, but look up their backing only at the first output.
+            // An earlier transaction in this report can have created one of the inputs.
+            ILookup<(string Txid, string Vault), BtcCoinEffect>? inputs = null;
+            var fromBacking = new Dictionary<(string Txid, string Vault), bool>();
+            bool MadeFromBacking(BtcCoinEffect output)
+            {
+                var key = (output.Txid, output.SmartContractUID);
+                if (!fromBacking.TryGetValue(key, out var backed))
+                {
+                    inputs ??= outcome.Effects.Where(e => e.IsSpend).ToLookup(e => (e.Txid, e.SmartContractUID));
+                    backed = inputs[key].All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
+                    fromBacking.Add(key, backed);
+                }
+                CheckBackingForTests?.Invoke(backed, outcome.Effects
+                    .Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
+                    .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true));
+                return backed;
+            }
+
             var newHeights = new List<VaultCoinRow>();
+            using var together = new BtcAttestStore.CoinsTogether(db); // a report can write the coins of thousands of vaults
             foreach (var effect in outcome.Effects)
             {
+                together.Next();
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
                 if (effect.IsFreeze)
                 {
@@ -355,11 +381,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         created.RequiredDepthAtCredit = BtcAttestRules.Depth;
                     }
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
-                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(effect), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db, newHeights);
                 }
             }
+            together.Done();
             BtcAttestStore.NoteCoinHeights(newHeights, db);
 
             meta.TipHeight = outcome.NewTipHeight;
@@ -473,10 +500,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return output => made.Contains(output.Outpoint);
         }
 
-        /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
-        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>
-            effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
-                .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
+        /// <summary>Tests compare the saved answer with an independent read for every output.</summary>
+        internal static Action<bool, bool>? CheckBackingForTests;
 
         private static VaultCoinRow Clone(VaultCoinRow c) => new()
         {
@@ -484,7 +509,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
             CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget,
+            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
         };
     }
 }

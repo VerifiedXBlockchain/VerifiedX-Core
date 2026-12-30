@@ -187,7 +187,7 @@ namespace VerifiedXCore.Tests
                     var sig = VerifiedXCore.Services.SignatureService.CreateSignature($"{now}{recovery.Address}", recovery.Key, recovery.Pub);
                     await Admit(Made(key, reserve, "Reserve_Base", 0M, TransactionType.RESERVE, pad => pad == 0
                         ? new { Function = "Recover()", RecoveryAddress = recovery.Address, RecoverySigScript = sig, SignatureTime = now }
-                        : new { Function = "Recover()", RecoveryAddress = recovery.Address, RecoverySigScript = sig, SignatureTime = now, Pad = new string('p', pad) }, size, now - 3000 + i));
+                        : new { Function = "Recover()", RecoveryAddress = recovery.Address, RecoverySigScript = sig, SignatureTime = now, Tokens = new { Take = new[] { new string('p', pad) } } }, size, now - 3000 + i));
                 }
                 foreach (var size in Enumerable.Repeat(29_000, 13).Concat(Enumerable.Repeat(0, 40)))
                 {
