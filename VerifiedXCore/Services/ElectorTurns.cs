@@ -155,7 +155,7 @@ namespace VerifiedXCore.Services
                 CasterLogUtility.Log($"VREE: {taken switch { TermEndService.BranchTaken.All => "went over", TermEndService.BranchTaken.PartWay => $"came as far as block {Globals.LastBlock.Height} on the way", _ => "did not get over" }} from block {tipHeight} of this node to {height} {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
                 if (StateData.TimesTakenBack == times) return taken == TermEndService.BranchTaken.All || Failed(turn, tipHash);
                 if (taken == TermEndService.BranchTaken.All) return true;
-                if (taken == TermEndService.BranchTaken.PartWay && !ratified)
+                if (taken == TermEndService.BranchTaken.PartWay && !ratified && !Ratified(view)) // nor when it was ratified meanwhile
                 {
                     _onTheWayTo = Math.Max(height, _onTheWayTo);
                     return true;

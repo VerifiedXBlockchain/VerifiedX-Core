@@ -406,6 +406,24 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>The election is ratified on this node's block while it looks for where the elector's long branch parts, and the time is up on the way. It gets its own blocks back.</summary>
+        [Fact]
+        public async Task ATipWhoseElectionIsRatifiedMeanwhile_IsNotLeftForPartOfALongBranch()
+        {
+            var (mine, theirs, served) = await LongSplit(60);
+            NextTurnOf(8, 0);
+            var times = StateData.TimesTakenBack;
+            await Turn(new() { [8] = new(760, theirs[^1].Hash) }, served, asked: path =>
+            {
+                if (path.StartsWith("GetBlockHash/"))
+                    VreeElection.NoteRatified(new CasterMembershipRecord { ChangeType = VreeElection.EmergencyElectionChangeType, EpochHash = mine[^1].Hash, RecordHash = Hex(1), EffectiveFromHeight = 761 });
+                if (path == "GetBlock/720" && StateData.TimesTakenBack != times) _seconds += TermEndService.HeldSeconds;
+                return null;
+            });
+            Assert.NotEqual(times, StateData.TimesTakenBack);
+            Assert.Equal((760, mine[^1].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+        }
+
         /// <summary>A block far up the other branch is one no node can take. This node gets its own blocks back, more than it would keep in memory.</summary>
         [Theory]
         [InlineData(0)]
