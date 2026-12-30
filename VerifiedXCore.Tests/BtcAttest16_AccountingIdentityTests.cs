@@ -51,6 +51,8 @@ namespace VerifiedXCore.Tests
         private readonly List<string> _log = new();
         private readonly Dictionary<string, int> _done = new();
         private long _lostToForeignSpends;
+        /// <summary>The withdrawals on a coin another transaction spent are closed in turns (<see cref="Globals.WithdrawalWorkInTurnsHeight"/>): one at every third block, none at the others.</summary>
+        private bool _closesInTurns;
         /// <summary>Deposits a reorganisation dropped that have not confirmed again yet (they do, in the end).</summary>
         private readonly List<BtcTx> _notYetBack = new();
         /// <summary>Dropped transactions that spend a vault coin which was not back yet: Bitcoin confirms them again once it is.</summary>
@@ -99,6 +101,17 @@ namespace VerifiedXCore.Tests
             tx.Build();
             tx.Signature = VerifiedXCore.Services.SignatureService.CreateSignature(tx.Hash, signer.Key, signer.Pub);
             return tx;
+        }
+
+        private new Task Apply(long height, params VfxTx[] txs)
+        {
+            ShareOfTheClosings(height);
+            return BtcAttestTestBase.Apply(height, txs);
+        }
+
+        private void ShareOfTheClosings(long height)
+        {
+            if (_closesInTurns) BtcWithdrawals.CloseTurnUnitsForTests = height % 3 == 0 ? 1 : 0;
         }
 
         /// <summary>Mines a transaction if block validation accepts it; says whether it did.</summary>
@@ -240,7 +253,7 @@ namespace VerifiedXCore.Tests
             var others = BtcWithdrawals.HoldersOf(BtcAttestStore.Coin(pin.Inputs[0])!, null).Where(h => h.Ref != row.Ref).ToList();
             await MineAndReport(BtcTx.Parse(pin.TxHex, Network.Main));
             // A withdrawal that held one of the same coins (a takeover) lost to it, and is refunded.
-            foreach (var other in others)
+            if (await EverythingIsClosed()) foreach (var other in others)
             {
                 Assert.Equal(VaultWithdrawalState.Void, BtcAttestStore.Withdrawal(other.Ref)!.State);
                 Did("takeover decided", $"{other.Ref[..12]} refunded");
@@ -307,6 +320,24 @@ namespace VerifiedXCore.Tests
                 Did("bridge exit", $"{amount} from lock {theLock.LockId[..8]}");
         }
 
+        /// <summary>
+        /// Whether no withdrawal is left on a spent coin. In turns some are, after a report: half the time blocks pass until none is, with the
+        /// accounts checked at each, and half the time the run goes on meanwhile.
+        /// </summary>
+        private async Task<bool> EverythingIsClosed()
+        {
+            if (!_closesInTurns) return true;
+            if (_rng.Next(2) == 0) return BtcAttestStore.CoinsToClose(1).Count == 0;
+            for (var i = 0; BtcAttestStore.CoinsToClose(1).Count > 0; i++)
+            {
+                Assert.True(i < 60, Fail("a report", "a withdrawal on a spent coin is never closed"));
+                Did("waiting to be closed", "");
+                await Check("a withdrawal waits to be closed");
+                await Apply(Tip + 1);
+            }
+            return true;
+        }
+
         /// <summary>A pinned coin leaves in a transaction nobody pinned (signers that signed something else): most of it comes back to the vault, some is gone.</summary>
         private async Task ForeignSpend()
         {
@@ -322,7 +353,7 @@ namespace VerifiedXCore.Tests
                 ? Pay(spend, (_vault.Script, coin.ValueSats - gone), (Elsewhere(), 1))
                 : Pay(spend, (Elsewhere(), 1)));
             _lostToForeignSpends += coin.ValueSats - gone >= 600 ? gone : coin.ValueSats;
-            Assert.Equal(VaultWithdrawalState.Void, BtcAttestStore.Withdrawal(row.Ref)!.State);
+            if (await EverythingIsClosed()) Assert.Equal(VaultWithdrawalState.Void, BtcAttestStore.Withdrawal(row.Ref)!.State);
             Did(row.IsBridgeExit ? "exit part void" : "withdrawal void", $"{outpoint[..12]} spent by another transaction");
         }
 
@@ -395,7 +426,8 @@ namespace VerifiedXCore.Tests
                     Assert.True(BtcAttestStore.Withdrawal(holder)?.State == VaultWithdrawalState.Pinned, Fail(after, $"coin {coin.Outpoint} is held for {holder}, which is not pinned"));
             foreach (var row in Rows(VaultWithdrawalState.Pinned))
                 foreach (var outpoint in row.Pins.Where(p => !p.Dead).SelectMany(p => p.Inputs).Distinct())
-                    Assert.True(BtcAttestStore.Coin(outpoint) is { Status: VaultCoinStatus.Pinned or VaultCoinStatus.Orphaned } c && BtcWithdrawals.RefsOn(c).Contains(row.Ref), Fail(after, $"{row.Ref} does not hold its coin {outpoint}"));
+                    Assert.True(BtcAttestStore.Coin(outpoint) is { } c && BtcWithdrawals.RefsOn(c).Contains(row.Ref)
+                        && (c.Status is VaultCoinStatus.Pinned or VaultCoinStatus.Orphaned || (c.Status == VaultCoinStatus.Spent && c.HoldersToClose != null)), Fail(after, $"{row.Ref} does not hold its coin {outpoint}"));
 
             // Claims.
             var owner = await Spendable(Minter);
@@ -449,6 +481,29 @@ namespace VerifiedXCore.Tests
         [MemberData(nameof(Seeds))]
         public Task TheVaultsBitcoin_AlwaysEqualsEveryonesClaims(int seed) => Run(seed);
 
+        /// <summary>
+        /// The same with the withdrawals another transaction took the coins of closed one every third block: the vault's Bitcoin is everyone's claims at every
+        /// block in between too, whatever else happens meanwhile (a payment, a raise, a rewind), and a replay of the blocks ends the same.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Seeds))]
+        public async Task TheVaultsBitcoin_EqualsEveryonesClaims_WhileWithdrawalsWaitToBeClosed(int seed)
+        {
+            var prior = (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight, Globals.WithdrawalWorkInTurnsHeight);
+            try
+            {
+                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight, Globals.WithdrawalWorkInTurnsHeight) = (1, 1, 1, 1);
+                BtcWithdrawals.ShareTurnUnitsForTests = 1;
+                _closesInTurns = true;
+                await Replayed(seed);
+            }
+            finally
+            {
+                BtcWithdrawals.CloseTurnUnitsForTests = BtcWithdrawals.ShareTurnUnitsForTests = null;
+                (Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight, Globals.WithdrawalMatchBudgetHeight, Globals.WithdrawalWorkInTurnsHeight) = prior;
+            }
+        }
+
         private async Task Run(int seed)
         {
             _rng = new Random(seed);
@@ -500,6 +555,7 @@ namespace VerifiedXCore.Tests
             {
                 await Confirm();
                 await Check("confirm (winding down)");
+                if (_closesInTurns) await Apply(Tip + 1); // what waits to be closed is not confirmed by anything
             }
             Assert.True(Rows(VaultWithdrawalState.Pinned).Count == 0, Fail("winding down", "still pinned: " + string.Join(" | ", Rows(VaultWithdrawalState.Pinned).Select(r =>
                 $"{r.Ref[..12]} exit={r.IsBridgeExit} amount={r.AmountSats} pins=[{string.Join("; ", r.Pins.Select(p => $"{p.Txid[..8]} dead={p.Dead} release={p.IsRelease} rate={p.FeeRate} at={p.PinnedAtVfxHeight} inputs={string.Join(",", p.Inputs.Select(i => i[..8] + i[64..] + "=" + (BtcAttestStore.Coin(i)?.Status.ToString() ?? "none")))}"))}]"))));
@@ -549,12 +605,14 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(3)]
         [InlineData(5)]
-        public async Task ReplayingTheSameBlocks_RebuildsTheSameState_RowForRow(int seed)
+        public Task ReplayingTheSameBlocks_RebuildsTheSameState_RowForRow(int seed) => Replayed(seed);
+
+        private async Task Replayed(int seed)
         {
             await Run(seed);
             var live = EveryTable();
             var blocks = AppliedBlocks.ToList();
-            Assert.True(blocks.Count > 50);
+            Assert.True(_closesInTurns || blocks.Count > 50); // (the seeds of the plain replay are chosen to be long)
             Assert.NotEmpty(live["attestation/" + BtcAttestStore.Withdrawals]);
 
             BlockRollbackUtility.WipeChainDerivedState();
@@ -564,6 +622,7 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = new VerifiedXCore.Models.Block { Height = H1 - 2 };
             foreach (var block in blocks)
             {
+                ShareOfTheClosings(block.Height);
                 Assert.True(await StateData.UpdateTreis(block), $"block {block.Height} did not apply on replay");
                 Globals.LastBlock = block;
             }
