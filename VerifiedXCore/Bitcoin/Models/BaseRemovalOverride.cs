@@ -35,7 +35,8 @@ namespace VerifiedXCore.Bitcoin.Models
     /// is tied to without its event; it removes the same validators at the same height, and is taken for it.
     /// Written through the operator's own route, and by the node for a removal of validators that lost their seat that it signs by itself
     /// (BaseValidatorSyncService.Gone), naming all of them. The node judged that one as things stood when it signed, and the signature stays good
-    /// as long as the admin nonce does: proposed later than <see cref="ProposedBy"/>, it is not the proposal the node agreed to. Local key use, not chain state.
+    /// as long as the admin nonce does: proposed later than <see cref="ProposedBy"/>, by the time of the block that was in, it is not the proposal the
+    /// node agreed to. Local key use, not chain state.
     /// </summary>
     public class BaseRemovalOverride
     {
@@ -99,7 +100,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 var names = row.NotSigningOnBase ?? Array.Empty<string>();
                 if (!string.IsNullOrEmpty(row.BoundTo) && row.BoundTo == identity) { named = names; continue; }   // tied to this very proposal
 
-                var givesTheDigest = string.IsNullOrEmpty(row.BoundTo) && (row.ProposedBy <= 0 || pending.Eta - pending.Delay <= row.ProposedBy) && IsTheProposalSigned(row, at, chainId, pending, signedAt);
+                var givesTheDigest = string.IsNullOrEmpty(row.BoundTo) && IsTheProposalSigned(row, at, chainId, pending, signedAt);
                 if (proposedUnder is not { } nonce)
                 {
                     // Not proven either way: not vetoed while it is not known, unless it is the one that was pending at signing.
@@ -107,14 +108,15 @@ namespace VerifiedXCore.Bitcoin.Models
                     continue;
                 }
                 if (nonce < signedAt) continue;                               // an older proposal: not the one signed
-                if (nonce == signedAt && givesTheDigest)
+                var proposedAt = row.ProposedBy > 0 ? BaseRemovalProposal.ProposedAt(pending) : null;
+                if (nonce == signedAt && givesTheDigest && (proposedAt == null || proposedAt <= row.ProposedBy))
                 {
                     row.BoundTo = identity;
                     Rows.Update(row);
                     named = names;
                     continue;
                 }
-                Rows.Delete(row.Id);                                          // the signed nonce went elsewhere, or a later proposal is the pending one
+                Rows.Delete(row.Id);                                          // the signed nonce went elsewhere, or was used too late, or a later proposal is the pending one
             }
             return named;
         }
