@@ -15,12 +15,14 @@ namespace VerifiedXCore.Tests
         public async Task SweepTurn_CountsTheSameExitOnceForAllItsInputs()
         {
             var prior = BudgetHeights();
-            var height = Globals.SweepsInTurnHeight;
+            var heights = (Globals.SweepsInTurnHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight);
             try
             {
                 await Start();
                 BudgetFrom(true);
+                Globals.ReplacedKeyCoinsHeight = Globals.ExitPartTakeoverHeight = 1;
                 var retry = Next(retry: true);
+                while (retry < Tip + BtcAttestRules.StuckPinBlocks) retry += BtcAttestRules.TakeRetryBlocks;
                 Globals.SweepsInTurnHeight = retry;
                 const string last = "z-free";
                 using (StateWriteContext.WritingAt(Tip))
@@ -47,26 +49,35 @@ namespace VerifiedXCore.Tests
                                 ScriptHex = old, PinnedToRef = reference, Status = held ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent
                             }, null);
                         if (held)
+                        {
+                            const long amount = 50 * 70_000;
+                            var least = amount - BtcCanonicalWithdrawal.VSize(inputs.Count);
+                            Assert.False(BtcCanonicalWithdrawal.CanPayAtLeast(amount, 2, inputs.Count, least));
                             BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
                             {
                                 SmartContractUID = vault, Ref = reference!, RequestHash = $"{i:x64}", RequestVfxHeight = Tip,
                                 IsBridgeExit = true, State = VaultWithdrawalState.Pinned, FeeRate = 1,
-                                Pins = new() { new() { Inputs = inputs, Txid = $"{100 + i:x64}", FeeRate = 1, PinnedAtVfxHeight = Tip } }
+                                AmountSats = amount, MinPayoutShareSats = least, DestinationScriptHex = OutputKey(200 + i),
+                                Pins = new() { new() { Inputs = inputs, Txid = $"{100 + i:x64}", FeeRate = 1, PinnedAtVfxHeight = Tip, DestinationSats = least } }
                             });
+                        }
                     }
                 }
 
-                // Four fresh exits still hold their inputs. Four times 50 times 50 would spend
-                // the whole allowance before the fifth vault, which has one free coin.
+                // Each exit has stopped and cannot raise its fee. Counting its 50 inputs afresh for
+                // each of those inputs would use the whole allowance before the fifth vault.
                 await Apply(retry);
                 for (int i = 1; i <= 4; i++)
-                    Assert.True(Assert.Single(BtcAttestStore.WithdrawalsOf($"a-exit-{i}", VaultWithdrawalState.Pinned)).IsBridgeExit);
+                {
+                    var sweep = Assert.Single(BtcAttestStore.WithdrawalsOf($"a-exit-{i}", VaultWithdrawalState.Pinned).Where(r => r.IsSweep));
+                    Assert.Equal(50, Assert.Single(sweep.Pins).Inputs.Count);
+                }
                 Assert.True(Assert.Single(BtcAttestStore.WithdrawalsOf(last, VaultWithdrawalState.Pinned)).IsSweep);
                 Assert.Null(BtcAttestStore.GetMeta()!.Sweeps);
             }
             finally
             {
-                Globals.SweepsInTurnHeight = height;
+                (Globals.SweepsInTurnHeight, Globals.ReplacedKeyCoinsHeight, Globals.ExitPartTakeoverHeight) = heights;
                 RestoreBudgetHeights(prior);
             }
         }
@@ -107,20 +118,26 @@ namespace VerifiedXCore.Tests
                     {
                         StartedAt = sameRound ? start : start - BtcAttestRules.TakeRetryBlocks, AfterKey = sibling.SweepOrder!
                     }, db);
-                    BtcAttestStore.SaveCoin(Coin(2, VaultCoinStatus.Spent), first);
+                    var spent = Coin(2, VaultCoinStatus.Spent);
+                    BtcAttestStore.SaveCoin(spent, first);
                     Assert.Null(BtcAttestStore.NextSweepVault(null, db));
 
                     var meta = BtcAttestStore.GetMeta()!;
                     meta.Sweeps = new SweepPass { StartedAt = start, Continuing = true };
                     BtcAttestStore.SaveMeta(meta);
                     BtcAttestStore.SaveCoin(Coin(1, VaultCoinStatus.Unspent), null);
+                    // Both keys are eligible again. Restarting at the sibling would sweep it too soon.
+                    BtcAttestStore.SaveCoin(Coin(2, VaultCoinStatus.Unspent), spent);
+                    Assert.Equal(sibling.ScriptHex, BtcAttestStore.NextSweepKey(vault, null, db)!.ScriptHex);
                 }
                 CountedAttestStore.Install().Dispose();
+                string[] Swept() => BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned)
+                    .Select(r => r.SweepFromScriptHex!).OrderBy(s => s, StringComparer.Ordinal).ToArray();
                 await Apply(Next(retry: false));
-                Assert.Equal(sameRound ? 1 : 0, BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned).Count);
+                Assert.Equal(sameRound ? new[] { OutputKey(1) } : Array.Empty<string>(), Swept());
                 Assert.Null(BtcAttestStore.GetMeta()!.Sweeps);
                 await Apply(Next(retry: true));
-                Assert.Equal(OutputKey(1), Assert.Single(BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned)).SweepFromScriptHex);
+                Assert.Equal(new[] { OutputKey(1), OutputKey(2) }, Swept());
                 Assert.Null(BtcAttestStore.Total(vault).SweepPlace);
             }
             finally
