@@ -1,0 +1,503 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using LiteDB.Engine;
+using VerifiedXCore;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    /// <summary>
+    /// A slot rolled forward from the block path: the block waits only for the copy's reads of the state to be opened, and the copy
+    /// then holds the state as it stood at that block while later blocks go on. Rows are counted, not timed.
+    /// </summary>
+    public partial class StateSnapshotTests
+    {
+        /// <summary>Holds a roll on its own thread at one of its steps ("opened", a collection's tag once copied, "marking") until released.</summary>
+        private sealed class HeldRoll : IDisposable
+        {
+            public readonly ManualResetEventSlim Reached = new(false);
+            public readonly ManualResetEventSlim Release = new(false);
+
+            public HeldRoll(string step)
+            {
+                StateSnapshotService.RollStepForTests = at =>
+                {
+                    if (at != step) return;
+                    Reached.Set();
+                    Release.Wait(TimeSpan.FromSeconds(30));
+                };
+            }
+
+            public void WaitReached() => Assert.True(Reached.Wait(TimeSpan.FromSeconds(30)));
+
+            public void Dispose()
+            {
+                StateSnapshotService.RollStepForTests = null;
+                Release.Set();
+                try { StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
+            }
+        }
+
+        /// <summary>Every row of every collection of a slot, by collection.</summary>
+        private Dictionary<string, List<string>> SlotRows(int slotId) =>
+            _snap.GetCollectionNames().Where(n => n.StartsWith($"s{slotId}_", StringComparison.Ordinal)).OrderBy(n => n, StringComparer.Ordinal)
+                .ToDictionary(n => n, n => _snap.GetCollection(n).FindAll().Select(d => d.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToList());
+
+        /// <summary>How many rows differ between two reads of a slot: rows written, replaced or removed in between.</summary>
+        private static int RowsChanged(Dictionary<string, List<string>> before, Dictionary<string, List<string>> after) =>
+            before.Keys.Union(after.Keys).Sum(n =>
+            {
+                var a = before.TryGetValue(n, out var x) ? x : new List<string>();
+                var b = after.TryGetValue(n, out var y) ? y : new List<string>();
+                return a.Except(b).Count() + b.Except(a).Count();
+            });
+
+        /// <summary>Every live collection a slot copies, as it stands.</summary>
+        private Dictionary<string, List<string>> LiveState() =>
+            StateSnapshotService.SourceCollectionNames.Distinct().ToDictionary(c => c, LiveRows);
+
+        private SnapshotManifest Slot(int slotId) => StateSnapshotService.GetSlots().Single(x => x.SlotId == slotId);
+
+        private ILiteCollection<BsonDocument> TokenVotes() => DbContext.DB_Wallet!.GetCollection(DbContext.RSRV_TOKEN_VOTE);
+
+        private static BsonDocument TokenVote(string id) => new() { ["_id"] = id, ["Vote"] = "yes", ["Data"] = new string('v', 200) };
+
+        /// <summary>The block path's own cycle, as ValidateBlock calls it, at a block the store holds.</summary>
+        private async Task BlockAtCadence(long height)
+        {
+            _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(height));
+            await StateSnapshotService.UpdateDueCycleAsync(height, $"canon-{height}");
+        }
+
+        private async Task Synced(Func<Task> body)
+        {
+            var prior = Globals.IsChainSynced;
+            Globals.IsChainSynced = true;
+            try { await WithBlockStore(body); }
+            finally { Globals.IsChainSynced = prior; }
+        }
+
+        /// <summary>Three fine slots at 40, 50 and 60 and both anchor slots at 60, every one anchored, all copied here.</summary>
+        private async Task SlotsAt40To60()
+        {
+            SeedAccount("alice", 100m, stamp: 35);
+            for (var i = 0; i < 50; i++) TokenVotes().Insert(TokenVote("vote-" + i));
+            await AnchoredCycle(40);
+            await AnchoredCycle(50);
+            await AnchoredCycle(60);
+            await StateSnapshotService.UpdateAnchorCycleAsync(60, "canon-60", SnapshotManifest.AnchorSlot100);
+            await StateSnapshotService.UpdateAnchorCycleAsync(60, "canon-60", SnapshotManifest.AnchorSlot1000);
+        }
+
+        [Theory]
+        [InlineData("a tenth block")]
+        [InlineData("a hundredth block")]
+        [InlineData("a thousandth block")]
+        [InlineData("the end of a retake")]
+        public async Task TheBlocksOwnCycle_CopiesNoRow_AndTheSlotIsRolledToItsBlockOffThePath(string block)
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                long height;
+                int slotId;
+                switch (block)
+                {
+                    case "a tenth block": (height, slotId) = (70, Slot40()); break;
+                    case "a hundredth block": (height, slotId) = (100, SnapshotManifest.AnchorSlot100); break;
+                    case "a thousandth block": (height, slotId) = (1000, SnapshotManifest.AnchorSlot1000); break;
+                    default:
+                        slotId = Slot40();
+                        var manifest = SnapshotManifest.GetManifest()!;
+                        var broken = Slot(slotId);
+                        broken.Status = SnapshotSlotStatus.Invalid;
+                        manifest.Upsert(broken);
+                        await BlockAtCadence(70); // retakes it in the background and rolls the slot at 50 forward
+                        await RollDone();
+                        Assert.True(await StateSnapshotService.RebuildCopy!);
+                        height = 80;              // the next cycle finishes it
+                        break;
+                }
+                // Rows the cycle has to copy: a thousand accounts written since, and votes a slot copies whole.
+                for (var i = 0; i < 1_000; i++) SeedAccount("acct-" + i, i, stamp: height - 5);
+                SeedAccount("alice", 7m, stamp: height - 5);
+                for (var i = 50; i < 650; i++) TokenVotes().Insert(TokenVote("vote-" + i));
+
+                var before = SlotRows(slotId);
+                var (statusBefore, heightBefore) = (Slot(slotId).Status, Slot(slotId).Height);
+                using (var held = new HeldRoll("opened"))
+                {
+                    await BlockAtCadence(height);
+                    Assert.Equal(0, RowsChanged(before, SlotRows(slotId)));       // the block copied none
+                    Assert.Equal((statusBefore, heightBefore), (Slot(slotId).Status, Slot(slotId).Height));
+                    held.WaitReached();
+                }
+                await RollDone();
+
+                var slot = Slot(slotId);
+                Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
+                Assert.Equal(height, slot.Height);
+                Assert.Equal($"canon-{height}", slot.BlockHash);
+                Assert.Equal(7m, SlotBalance(slotId, "alice"));
+                Assert.Equal(999m, SlotBalance(slotId, "acct-999"));
+                Assert.Equal(650, _snap.GetCollection($"s{slotId}_tokenvote").Count());
+            });
+
+            int Slot40() => StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+        }
+
+        [Fact]
+        public async Task CollectionsCopiedWhole_AreNotCopiedByTheBlock()
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                var calledBack = _live.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK);
+                for (var i = 0; i < 3_000; i++)
+                {
+                    TokenVotes().Insert(TokenVote("whole-" + i));
+                    calledBack.Insert(new BsonDocument { ["_id"] = "cb-" + i, ["Hash"] = "h" + i });
+                }
+
+                var before = SlotRows(slotId);
+                using (var held = new HeldRoll("opened"))
+                {
+                    await BlockAtCadence(70);
+                    Assert.Equal(0, RowsChanged(before, SlotRows(slotId)));
+                    Assert.Equal(50, _snap.GetCollection($"s{slotId}_tokenvote").Count());
+                    Assert.Equal(0, _snap.GetCollection($"s{slotId}_rsrvtxcb").Count());
+                    held.WaitReached();
+                }
+                await RollDone();
+                Assert.Equal(3_050, _snap.GetCollection($"s{slotId}_tokenvote").Count());
+                Assert.Equal(3_000, _snap.GetCollection($"s{slotId}_rsrvtxcb").Count());
+            });
+        }
+
+        /// <summary>
+        /// The copy is held after the accounts and before the rest. Blocks then change rows it has copied and rows it has not: an account
+        /// paid again and one made, a contract deleted (a deletion record) and one made, a reserve send settled (a status record), votes
+        /// removed and added. The slot then holds the state at its own block, the same as the live state was when that block returned.
+        /// </summary>
+        [Fact]
+        public async Task ASlotRolledWhileBlocksGoOn_HoldsExactlyTheStateAtItsBlock()
+        {
+            await Synced(async () =>
+            {
+                StateWriteContext.SetHeight(35);
+                SmartContractStateTrei.SaveSmartContract(NewContract("sc:deleted-at-75"));
+                SmartContractStateTrei.SaveSmartContract(NewContract("sc:kept"));
+                StateWriteContext.Clear();
+                WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles-at-75")));
+                await SlotsAt40To60();
+                SeedAccount("alice", 50m, stamp: 65);
+                SeedAccount("bob", 5m, stamp: 65);
+                TokenVotes().Insert(TokenVote("vote-at-65"));
+
+                var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                Dictionary<string, List<string>> atBlock;
+                using (var held = new HeldRoll("astate"))
+                {
+                    await BlockAtCadence(70);
+                    atBlock = LiveState(); // nothing is written between the block's return and here
+                    held.WaitReached();
+
+                    // Meanwhile the slot is not used, and the older ones are.
+                    Assert.Equal(SnapshotSlotStatus.Updating, Slot(slotId).Status);
+                    Assert.Equal(60, StateSnapshotService.PickSlotForRestore(70)!.Height);
+
+                    // Block 75 while the copy is held.
+                    SeedAccount("alice", 1m, stamp: 75);
+                    SeedAccount("carol", 3m, stamp: 75);
+                    StateWriteContext.SetHeight(75);
+                    SmartContractStateTrei.DeleteSmartContract(NewContract("sc:deleted-at-75"));
+                    SmartContractStateTrei.SaveSmartContract(NewContract("sc:made-at-75"));
+                    StateWriteContext.Clear();
+                    Assert.True(await StateData.UpdateTreiFromReserve(ReserveRows().Find(x => x.Hash == "settles-at-75").ToList(), BlockAt(75)));
+                    TokenVotes().Delete("vote-1");
+                    TokenVotes().Insert(TokenVote("vote-at-75"));
+                    Assert.NotEqual(atBlock, LiveState());
+                }
+                Assert.True(await (Task<bool>)StateSnapshotService.RollCopy!);
+
+                var slot = Slot(slotId);
+                Assert.Equal(SnapshotSlotStatus.Valid, slot.Status);
+                Assert.Equal(70, slot.Height);
+                Assert.Equal(50m, SlotBalance(slotId, "alice"));
+                Assert.Equal("Pending", SlotReserveStatus(slotId, "settles-at-75"));
+
+                // Restored, the slot gives back the state at block 70, row for row.
+                foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                    _live.GetCollection(coll).DeleteAll();
+                Assert.True(StateSnapshotService.RestoreSlotToLive(slotId));
+                Assert.Equal(atBlock, LiveState());
+            });
+        }
+
+        [Theory]
+        [InlineData("astate")]
+        [InlineData("marking")]
+        public async Task ARollbackOrRestoreBelowARollsBlock_LeavesNoSlotAboveIt_AndTheRolledSlotUnusable(string heldAt)
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                SeedAccount("alice", 9m, stamp: 65);
+                var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                using (var held = new HeldRoll(heldAt))
+                {
+                    await BlockAtCadence(70);
+                    held.WaitReached();
+                    StateSnapshotService.InvalidateAbove(65); // as a rollback or a restore to 65 does
+                }
+                Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                var slot = Slot(slotId);
+                Assert.NotEqual(SnapshotSlotStatus.Valid, slot.Status);
+                Assert.NotEqual(slot, StateSnapshotService.PickSlotForRestore(1_000), new ManifestById());
+                Assert.All(StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid), x => Assert.True(x.Height <= 65));
+
+                // The next cycle retakes the slot.
+                await BlockAtCadence(80);
+                Assert.Equal(SnapshotSlotStatus.Updating, Slot(slotId).Status);
+                Assert.NotNull(StateSnapshotService.RebuildCopy);
+            });
+        }
+
+        /// <summary>
+        /// A rollback or a restore that begins while a slot is rolled forward waits for the roll (its recovery gate): the slot is then at
+        /// its block and usable, as when the block copied it itself, and a recovery to that block or above it starts from it.
+        /// </summary>
+        [Fact]
+        public async Task ARecoveryBeginningDuringARoll_WaitsForIt_AndFindsTheSlotAtItsBlock()
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                SeedAccount("alice", 9m, stamp: 65);
+                var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                SnapshotRestoreUtility.Recovery? recovery = null;
+                try
+                {
+                    using (var held = new HeldRoll("astate"))
+                    {
+                        await BlockAtCadence(70);
+                        held.WaitReached();
+                        var begin = Task.Run(SnapshotRestoreUtility.Recovery.TryBegin);
+                        Assert.False(SpinWait.SpinUntil(() => begin.IsCompleted, TimeSpan.FromMilliseconds(500))); // held with the roll
+                        Assert.False(StateSnapshotService.RollStopAskedForTests);
+                        held.Release.Set();
+                        recovery = await begin.WaitAsync(TimeSpan.FromSeconds(30));
+                        Assert.NotNull(recovery);
+                        Assert.True(StateSnapshotService.RollCopy!.IsCompleted);
+                    }
+                    Assert.True(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    Assert.Equal(SnapshotSlotStatus.Valid, Slot(slotId).Status);
+                    Assert.Equal(70, StateSnapshotService.PickSlotForRestore(72)!.Height);
+                    Assert.Equal(9m, SlotBalance(slotId, "alice"));
+                }
+                finally { recovery?.Dispose(); }
+            });
+        }
+
+        [Fact]
+        public async Task ACycleWhileARollIsUnderWay_IsSkipped_AndAnAnchorsTurnIsTakenByTheNextCycle()
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                List<(int, SnapshotSlotStatus, long)> Slots() => StateSnapshotService.GetSlots().Select(x => (x.SlotId, x.Status, x.Height)).ToList();
+                using (var held = new HeldRoll("astate"))
+                {
+                    await BlockAtCadence(70);
+                    held.WaitReached();
+                    var roll = StateSnapshotService.RollCopy;
+                    var during = Slots();
+                    await BlockAtCadence(80);   // one roll at a time
+                    await BlockAtCadence(100);  // the hundred-block slot's turn waits
+                    Assert.Same(roll, StateSnapshotService.RollCopy);
+                    Assert.Equal(during, Slots());
+                }
+                await RollDone();
+                SeedAccount("alice", 4m, stamp: 105);
+                await BlockAtCadence(110);      // takes that turn
+                await RollDone();
+                var anchor = Slot(SnapshotManifest.AnchorSlot100);
+                Assert.Equal(SnapshotSlotStatus.Valid, anchor.Status);
+                Assert.Equal(110, anchor.Height);
+                Assert.Equal(4m, SlotBalance(anchor.SlotId, "alice"));
+            });
+        }
+
+        /// <summary>
+        /// A roll that does not have its reads of the state when the block stops waiting for it leaves its slot as it was (a slot being
+        /// retaken keeps its background copy), and a later cycle rolls it, or finishes it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ARollWhoseReadsDoNotOpenInTime_LeavesItsSlotAsItWas_AndALaterCycleTakesIt(bool retake)
+        {
+            var prior = StateSnapshotService.HandOverMs;
+            try
+            {
+                await Synced(async () =>
+                {
+                    await SlotsAt40To60();
+                    var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                    long height = 70;
+                    if (retake)
+                    {
+                        var manifest = SnapshotManifest.GetManifest()!;
+                        var broken = Slot(slotId);
+                        broken.Status = SnapshotSlotStatus.Invalid;
+                        manifest.Upsert(broken);
+                        await BlockAtCadence(70);
+                        await RollDone();
+                        Assert.True(await StateSnapshotService.RebuildCopy!);
+                        height = 80;
+                    }
+                    SeedAccount("alice", 7m, stamp: height - 5);
+                    var before = SlotRows(slotId);
+                    var manifestBefore = (Slot(slotId).Status, Slot(slotId).Height);
+                    StateSnapshotService.HandOverMs = 100;
+                    using (var held = new HeldRoll("opening"))
+                    {
+                        await BlockAtCadence(height); // stops waiting after 100 ms
+                        held.WaitReached();
+                    }
+                    Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    Assert.Equal(0, RowsChanged(before, SlotRows(slotId)));
+                    Assert.Equal(manifestBefore, (Slot(slotId).Status, Slot(slotId).Height));
+                    if (retake) Assert.NotNull(StateSnapshotService.RebuildCopy); // its copy is kept
+
+                    StateSnapshotService.HandOverMs = prior;
+                    await BlockAtCadence(height + 10);
+                    await RollDone();
+                    Assert.Equal(SnapshotSlotStatus.Valid, Slot(slotId).Status);
+                    Assert.Equal(height + 10, Slot(slotId).Height);
+                    Assert.Equal(7m, SlotBalance(slotId, "alice"));
+                });
+            }
+            finally { StateSnapshotService.HandOverMs = prior; }
+        }
+
+        private sealed class ManifestById : IEqualityComparer<SnapshotManifest?>
+        {
+            public bool Equals(SnapshotManifest? x, SnapshotManifest? y) => x?.SlotId == y?.SlotId;
+            public int GetHashCode(SnapshotManifest? obj) => obj?.SlotId ?? 0;
+        }
+
+        [Fact]
+        public async Task AStopBeforeTheStoresClose_WaitsForARoll_WhichEndsItsReadsAndLeavesItsSlotUnusable()
+        {
+            await Synced(async () =>
+            {
+                await SlotsAt40To60();
+                SeedAccount("alice", 9m, stamp: 65);
+                var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                using (var held = new HeldRoll("astate"))
+                {
+                    await BlockAtCadence(70);
+                    held.WaitReached();
+                    var stop = Task.Run(StateSnapshotService.StopRebuild); // the first step of closing the stores
+                    SpinWait.SpinUntil(() => StateSnapshotService.RollStopAskedForTests, TimeSpan.FromSeconds(30));
+                    Assert.True(StateSnapshotService.RollStopAskedForTests);
+                    Assert.False(stop.IsCompleted); // it waits for the roll
+                    held.Release.Set();
+                    await stop.WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.True(StateSnapshotService.RollCopy!.IsCompleted);
+                }
+                Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                Assert.Equal(SnapshotSlotStatus.Updating, Slot(slotId).Status);
+
+                // No read of the roll's is left open on the store: its log moves.
+                SeedAccount("alice", 10m, stamp: 75);
+                Assert.True(StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(_live)));
+            });
+        }
+
+        /// <summary>A checkpoint of a store a roll reads from (as the block path makes every 150 blocks) does not wait for that read.</summary>
+        [Fact]
+        public async Task ACheckpointOfAStoreARollReads_DoesNotWaitForIt_AndTheSlotHoldsTheBlocksVotes()
+        {
+            var walletPath = Path.Combine(Path.GetTempPath(), $"snap_wallet_{Guid.NewGuid():N}.db");
+            var wallet = new LiteDatabase(new StoreRoom(new LiteEngine(new EngineSettings { Filename = walletPath })));
+            var priorWallet = DbContext.DB_Wallet;
+            DbContext.DB_Wallet = wallet;
+            try
+            {
+                await Synced(async () =>
+                {
+                    await SlotsAt40To60();
+                    TokenVotes().Insert(TokenVote("vote-at-65"));
+                    var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                    using (var held = new HeldRoll("astate")) // before the votes are copied: the wallet store's read is held
+                    {
+                        await BlockAtCadence(70);
+                        held.WaitReached();
+                        TokenVotes().Insert(TokenVote("vote-at-75"));
+                        var checkpoint = Task.Run(() => wallet.Checkpoint());
+                        Assert.True(checkpoint.Wait(TimeSpan.FromSeconds(10)), "the checkpoint waited for the roll's read");
+                    }
+                    await RollDone();
+                    Assert.Equal(SnapshotSlotStatus.Valid, Slot(slotId).Status);
+                    Assert.Equal(51, _snap.GetCollection($"s{slotId}_tokenvote").Count());
+                    Assert.True(StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(wallet))); // with the roll's read ended, the log moves
+                });
+            }
+            finally
+            {
+                DbContext.DB_Wallet = priorWallet;
+                try { StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
+                wallet.Dispose();
+                try { File.Delete(walletPath); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Ordinary blocks from 40 to 110, every cycle waited for: the fine slots end at 70, 80 and 90, and the hundred-block slot,
+        /// copied whole from 100 in the background, is finished at 110, as when each cycle copied in the block. Each holds the
+        /// state at its height.
+        /// </summary>
+        [Fact]
+        public async Task OrdinaryBlocks_LeaveValidSlotsAtTheSameHeights_EachHoldingItsBlocksState()
+        {
+            await Synced(async () =>
+            {
+                var states = new Dictionary<long, Dictionary<string, List<string>>>();
+                for (long height = 31; height <= 110; height++)
+                {
+                    SeedAccount("alice", height, stamp: height);
+                    if (height % 7 == 0) TokenVotes().Insert(TokenVote("vote-" + height));
+                    if (height % StateSnapshotService.SnapshotCadence != 0) continue;
+                    await BlockAtCadence(height);
+                    states[height] = LiveState();
+                    await RollDone();
+                    if (StateSnapshotService.RebuildCopy is { } copy) await copy.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+
+                var valid = StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid).ToList();
+                Assert.Equal(new long[] { 70, 80, 90 }, valid.Where(x => x.SlotId <= SnapshotManifest.SlotCount).Select(x => x.Height).OrderBy(h => h));
+                Assert.Equal(110, valid.Single(x => x.SlotId == SnapshotManifest.AnchorSlot100).Height);
+                foreach (var slot in valid.OrderBy(x => x.Height))
+                {
+                    foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                        _live.GetCollection(coll).DeleteAll();
+                    Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                    Assert.Equal(states[slot.Height], LiveState());
+                }
+            });
+        }
+    }
+}

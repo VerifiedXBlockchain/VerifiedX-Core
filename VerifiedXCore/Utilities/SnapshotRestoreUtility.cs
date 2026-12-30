@@ -25,7 +25,9 @@ namespace VerifiedXCore.Utilities
             internal static Recovery? TryBegin()
             {
                 var recovery = new Recovery();
-                return Interlocked.CompareExchange(ref _active, recovery, null) == null ? recovery : null;
+                if (Interlocked.CompareExchange(ref _active, recovery, null) != null) return null;
+                StateSnapshotService.StopRoll(letFinish: true); // a slot being rolled forward is finished first, from the state it read
+                return recovery;
             }
 
             internal Task<bool> RestoreAsync(long targetHeight, bool manageFlags, bool askedByOperator = false) =>

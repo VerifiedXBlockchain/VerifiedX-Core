@@ -530,7 +530,48 @@ namespace VerifiedXCore.Data
         public bool DropIndex(string collection, string name) => Write(() => _store.DropIndex(collection, name));
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
-        public int Checkpoint() => _store.Checkpoint();
+        public int Checkpoint()
+        {
+            // A checkpoint waits for every open read, and new reads wait behind it: one held open here is never waited for.
+            // What was committed is on disk in the log all the same.
+            lock (_heldReadGate)
+            {
+                if (_heldReads == 0) return _store.Checkpoint();
+                WaitForLog();
+                return MoveLogIfIdle(this) ? 1 : 0;
+            }
+        }
+
+        private readonly object _heldReadGate = new();
+        private int _heldReads;
+
+        /// <summary>
+        /// Begins a read on this thread that stays open across queries, each collection read as it was when first touched
+        /// (StateSnapshotService). Until <see cref="EndHeldRead"/>, a checkpoint of the store moves its log only when no read is
+        /// open, and does not wait for this one.
+        /// </summary>
+        internal static bool BeginHeldRead(LiteDatabase db)
+        {
+            if (EngineAtExit(db) is not StoreRoom room) return db.BeginTrans();
+            lock (room._heldReadGate)
+            {
+                room._heldReads++;
+                var began = false;
+                try { return began = db.BeginTrans(); }
+                finally { if (!began) room._heldReads--; }
+            }
+        }
+
+        /// <summary>Ends a read begun with <see cref="BeginHeldRead"/>, on the same thread.</summary>
+        internal static void EndHeldRead(LiteDatabase db)
+        {
+            try { db.Rollback(); }
+            finally
+            {
+                if (EngineAtExit(db) is StoreRoom room)
+                    lock (room._heldReadGate) room._heldReads--;
+            }
+        }
 
         // Only at exit. The bundled engine uses TryCheckpoint after a commit.
         // Its public Checkpoint can wait a full minute behind a single reader.

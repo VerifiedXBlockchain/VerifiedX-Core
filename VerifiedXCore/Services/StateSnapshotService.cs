@@ -25,6 +25,8 @@ namespace VerifiedXCore.Services
     /// - From the block path, a slot that must be retaken whole (empty, invalid, left mid-cycle, or its anchor block
     ///   replaced) is copied by a background task while blocks go on; a later cycle brings it to its own block by the
     ///   rows changed since the copy began, so no block waits for a whole copy.
+    /// - From the block path, a slot is also rolled forward off it: the block only waits for a read of every store to be
+    ///   opened, and the copy reads the state as it stood at that block while later blocks go on (<see cref="HandOver"/>).
     /// - Crash safety without transactions: a slot is marked Updating (checkpointed) BEFORE data
     ///   is written and marked Valid with its new height (checkpointed) as the LAST step. A crash
     ///   mid-cycle leaves that slot Updating (= unusable, rebuilt by full copy next cycle) while
@@ -272,16 +274,19 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static void InvalidateAbove(long height)
         {
-            Interlocked.Increment(ref _stateGeneration); // a slot being rebuilt read state this call is replacing
-            var col = SnapshotManifest.GetManifest();
-            if (col == null) return;
-            foreach (var slot in GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid && x.Height > height))
+            lock (Marking) // a roll marks its slot either before this (and it is invalidated here) or not at all
             {
-                slot.Status = SnapshotSlotStatus.Invalid;
-                slot.UpdatedUtc = DateTime.UtcNow;
-                col.Upsert(slot);
+                Interlocked.Increment(ref _stateGeneration); // a slot being rebuilt or rolled read state this call is replacing
+                var col = SnapshotManifest.GetManifest();
+                if (col == null) return;
+                foreach (var slot in GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid && x.Height > height))
+                {
+                    slot.Status = SnapshotSlotStatus.Invalid;
+                    slot.UpdatedUtc = DateTime.UtcNow;
+                    col.Upsert(slot);
+                }
+                DropDeletionRecordsAbove(height);
             }
-            DropDeletionRecordsAbove(height);
         }
 
         /// <summary>
@@ -353,9 +358,15 @@ namespace VerifiedXCore.Services
         private static Task UpdateCycleAsync(long height, string? blockHash, bool rebuildInBackground, Rotation? rotation)
         {
             // An anchor cycle that went to finishing another slot is this cycle's work instead.
-            if (rebuildInBackground && !_isSnapshotting && Interlocked.Exchange(ref _anchorPending, 0) is var pendingAnchor && pendingAnchor != 0)
+            if (rebuildInBackground && !_isSnapshotting && !RollUnderWay && Interlocked.Exchange(ref _anchorPending, 0) is var pendingAnchor && pendingAnchor != 0)
                 return UpdateAnchorCycleAsync(height, blockHash, pendingAnchor, true, rotation, deferred: true);
             if (_isSnapshotting) return Task.CompletedTask;
+            if (RollUnderWay)
+            {
+                // One roll at a time: the slots stay as they are until a later cycle.
+                LogUtility.Log($"[Snapshot] Skipped cycle at {height}: the slot rolled forward at an earlier block is still being copied.", "StateSnapshotService");
+                return Task.CompletedTask;
+            }
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null)
             {
@@ -397,7 +408,6 @@ namespace VerifiedXCore.Services
             _isSnapshotting = true;
             try
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
                 // A slot copied in the background since an earlier cycle is finished first: that is this cycle's work.
                 var manifests = rotation?.Slots ?? GetSlots();
                 if (rebuildInBackground && FinishRebuild(height, blockHash, manifests))
@@ -435,32 +445,12 @@ namespace VerifiedXCore.Services
                     if (anchor != null) StartRebuild(anchor, height);
                 }
                 var previousHeight = slot.Height;
-
-                MarkSlot(slot, SnapshotSlotStatus.Updating, previousHeight, slot.BlockHash);
-
-                foreach (var spec in Specs)
+                Roll(new SlotRoll
                 {
-                    if (fullCopy || !spec.DiffTracked)
-                        FullCopy(spec, slot.SlotId);
-                    else
-                        DiffCopy(spec, slot.SlotId, previousHeight);
-                }
-
-                // Anchor the slot to the block it was taken at so restore can detect a snapshot
-                // taken on a fork branch (see VerifySlotAnchor). Best-effort when the caller
-                // didn't pass the hash — a null anchor just means restore skips the hash check.
-                var anchorHash = blockHash;
-                if (anchorHash == null)
-                {
-                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
-                }
-                MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
-                PruneTombstones(manifests);
-
-                sw.Stop();
-                LogUtility.Log(
-                    $"[Snapshot] Slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {sw.ElapsedMilliseconds} ms.",
-                    "StateSnapshotService");
+                    Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = previousHeight, FullCopy = fullCopy,
+                    WithdrawalRebuildsBefore = rebuildsBefore, Prune = true,
+                    Done = ms => $"[Snapshot] Slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {ms} ms.",
+                }, rebuildInBackground);
             }
             catch (Exception ex)
             {
@@ -555,6 +545,11 @@ namespace VerifiedXCore.Services
         private static Task UpdateAnchorCycleAsync(long height, string? blockHash, int anchorSlotId, bool rebuildInBackground, Rotation? rotation, bool deferred = false)
         {
             if (_isSnapshotting) return Task.CompletedTask;
+            if (RollUnderWay)
+            {
+                if (rebuildInBackground) Volatile.Write(ref _anchorPending, anchorSlotId); // taken by the first cycle after the roll
+                return Task.CompletedTask;
+            }
             if (height < MinSnapshotHeight) return Task.CompletedTask;
             if (DbContext.DB_Snapshot == null) return Task.CompletedTask;
             if (Globals.TreisUpdating) return Task.CompletedTask;
@@ -568,7 +563,6 @@ namespace VerifiedXCore.Services
             _isSnapshotting = true;
             try
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
                 var col = SnapshotManifest.GetManifest();
                 if (col == null) return Task.CompletedTask;
                 var manifests = rotation?.Slots ?? GetSlots();
@@ -611,28 +605,12 @@ namespace VerifiedXCore.Services
                     return Task.CompletedTask;
                 }
                 var previousHeight = slot.Height;
-
-                MarkSlot(slot, SnapshotSlotStatus.Updating, previousHeight, slot.BlockHash);
-
-                foreach (var spec in Specs)
+                Roll(new SlotRoll
                 {
-                    if (fullCopy || !spec.DiffTracked)
-                        FullCopy(spec, slot.SlotId);
-                    else
-                        DiffCopy(spec, slot.SlotId, previousHeight);
-                }
-
-                var anchorHash = blockHash;
-                if (anchorHash == null)
-                {
-                    try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
-                }
-                MarkSlot(slot, RebuildOverlapped(height, rebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
-
-                sw.Stop();
-                LogUtility.Log(
-                    $"[Snapshot] ANCHOR slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {sw.ElapsedMilliseconds} ms.",
-                    "StateSnapshotService");
+                    Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = previousHeight, FullCopy = fullCopy,
+                    WithdrawalRebuildsBefore = rebuildsBefore,
+                    Done = ms => $"[Snapshot] ANCHOR slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {ms} ms.",
+                }, rebuildInBackground);
             }
             catch (Exception ex)
             {
@@ -716,7 +694,7 @@ namespace VerifiedXCore.Services
                 Store = DbContext.DB_Snapshot,
                 WithdrawalRebuildsBefore = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RebuildsStarted,
             };
-            rebuild.Copy = Task.Run(() => CopyStampedCollections(rebuild));
+            rebuild.Copy = OffTheBlock(() => CopyStampedCollections(rebuild));
             _rebuild = rebuild;
             LogUtility.Log($"[Snapshot] Slot {slot.SlotId} is being retaken in the background from height {height}.", "StateSnapshotService");
         }
@@ -730,6 +708,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static void StopRebuild()
         {
+            StopRoll();
             var rebuild = _rebuild;
             if (rebuild == null) return;
             Interlocked.Increment(ref _stateGeneration);
@@ -744,6 +723,8 @@ namespace VerifiedXCore.Services
         /// <summary>Tests: forgets a rebuild left by an earlier test's stores.</summary>
         internal static void ForgetRebuildForTests()
         {
+            StopRoll();
+            _roll = null;
             _rebuild = null;
             _anchorPending = 0;
         }
@@ -854,26 +835,250 @@ namespace VerifiedXCore.Services
                 return false;
             }
 
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            foreach (var spec in Specs)
+            if (!Roll(new SlotRoll
             {
-                if (spec.DiffTracked)
-                    DiffCopy(spec, slot.SlotId, rebuild.BaseHeight);
-                else
-                    FullCopy(spec, slot.SlotId);
-            }
-            var anchorHash = blockHash;
-            if (anchorHash == null)
-            {
-                try { anchorHash = BlockchainData.StoredBlockHashAt(height); } catch { }
-            }
-            MarkSlot(slot, RebuildOverlapped(height, rebuild.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid, height, anchorHash);
-            PruneTombstones(manifests);
-            LogUtility.Log($"[Snapshot] Slot {slot.SlotId} retaken from height {rebuild.BaseHeight} and finished at {height} in {sw.ElapsedMilliseconds} ms.", "StateSnapshotService");
+                Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = rebuild.BaseHeight,
+                WithdrawalRebuildsBefore = rebuild.WithdrawalRebuildsBefore, Prune = true,
+                Done = ms => $"[Snapshot] Slot {slot.SlotId} retaken from height {rebuild.BaseHeight} and finished at {height} in {ms} ms.",
+            }, offTheBlock: true))
+                _rebuild = rebuild; // its copy is kept: a later cycle finishes it
             return true;
         }
 
+        // ── Rolling a slot forward off the block path ─────────────────────────────────────────
+
+        /// <summary>
+        /// A slot brought to the state at <see cref="Height"/>: the rows changed since <see cref="SinceHeight"/> (every row for a whole
+        /// copy) and the small collections whole, then marked. From the block path this runs on a thread of its own (<see cref="HandOver"/>).
+        /// </summary>
+        private sealed class SlotRoll
+        {
+            public SnapshotManifest Slot = null!;
+            public List<SnapshotManifest> Manifests = null!;
+            public long Height;
+            public string? BlockHash;
+            public long SinceHeight;
+            public bool FullCopy;
+            public long WithdrawalRebuildsBefore;
+            /// <summary>Drops the deletion records no slot needs any more, once the slot is marked.</summary>
+            public bool Prune;
+            public Func<long, string> Done = _ => "";
+
+            // Off the block path only.
+            public LiteDatabase? Store;
+            public int Generation;
+            public volatile bool StopAsked;
+            /// <summary>The last deletion record and reserve status change when the reads were opened: later ones are of later blocks.</summary>
+            public long DeletionsThrough = long.MaxValue, StatusChangesThrough = long.MaxValue;
+            /// <summary>0 while the reads are being opened, 1 once the roll has them, 2 when it was given up before that.</summary>
+            public int Handover;
+            public Task Copy = Task.CompletedTask;
+
+            public bool Stopped => Store != null && (StopAsked || Generation != Volatile.Read(ref _stateGeneration)
+                || !ReferenceEquals(Store, DbContext.DB_Snapshot) || DbBackgroundWork.CloseRequested);
+        }
+
+        private static volatile SlotRoll? _roll;
+        [ThreadStatic] private static SlotRoll? _rollHere;
+        /// <summary>Held while a slot is marked valid after a roll, and while slots are invalidated: no roll marks state that was replaced meanwhile.</summary>
+        private static readonly object Marking = new();
+
+        /// <summary>How long a block waits at most for a roll to have its reads; past it the slot is left as it was until a later cycle. (Tests change it.)</summary>
+        internal static int HandOverMs = 2_000;
+
+        /// <summary>The copy of the slot being rolled forward off the block path, the last one if none is (tests wait on it).</summary>
+        internal static Task? RollCopy => _roll?.Copy;
+
+        private static bool RollUnderWay => _roll is { } roll && !roll.Copy.IsCompleted;
+
+        /// <summary>Whether the roll under way was told to stop (tests).</summary>
+        internal static bool RollStopAskedForTests => _roll?.StopAsked == true;
+
+        /// <summary>Test seam: runs on a roll's thread with "opening" and "opened", then each collection's tag once it is copied, then "marking".</summary>
+        internal static Action<string>? RollStepForTests;
+
+        /// <summary>A copy on a thread of its own, not one of the pool's: a block waits for a roll to begin, so it must not queue behind other work.</summary>
+        private static Task<bool> OffTheBlock(Func<bool> work) =>
+            Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        /// <summary>False when a roll off the block path did not begin: the slot is as it was.</summary>
+        private static bool Roll(SlotRoll roll, bool offTheBlock)
+        {
+            if (offTheBlock) return HandOver(roll);
+            CopySlot(roll, null);
+            return true;
+        }
+
+        /// <summary>
+        /// Starts the roll on a thread of its own and waits only until that thread has begun a read of every store the slot is copied
+        /// from, each collection touched, and noted the last deletion and status records: the copy then holds the state as it stood at
+        /// this block, while later blocks go on. A copy from the snapshot store itself is made here, as its writes would join that read.
+        /// </summary>
+        private static bool HandOver(SlotRoll roll)
+        {
+            if (DbContext.DB_Snapshot is not { } store || Specs.Any(s => ReferenceEquals(s.SourceDb(), store)))
+            {
+                CopySlot(roll, null);
+                return true;
+            }
+            roll.Store = store;
+            roll.Generation = Volatile.Read(ref _stateGeneration);
+            var opened = new ManualResetEventSlim(false);
+            roll.Copy = OffTheBlock(() => RollOffTheBlock(roll, opened));
+            _roll = roll;
+            if (!opened.Wait(HandOverMs)) Interlocked.CompareExchange(ref roll.Handover, 2, 0);
+            if (Volatile.Read(ref roll.Handover) == 1) return true;
+            LogUtility.Log($"[Snapshot] Slot {roll.Slot.SlotId} was not rolled to height {roll.Height}: its copy did not have its reads of the state within {HandOverMs} ms.", "StateSnapshotService");
+            return false;
+        }
+
+        private static bool RollOffTheBlock(SlotRoll roll, ManualResetEventSlim opened)
+        {
+            var held = new List<LiteDatabase>();
+            var entered = DbBackgroundWork.TryEnter(); // the stores' close waits for it, and it stops when that begins
+            _rollHere = roll;
+            try
+            {
+                if (!entered) return false;
+                RollStepForTests?.Invoke("opening");
+                // Each collection is read as it stood when the read first touched it: all of them now, while the block waits.
+                foreach (var spec in Specs)
+                {
+                    if (spec.SourceDb() is not { } db) continue;
+                    if (!held.Contains(db))
+                    {
+                        if (!StoreRoom.BeginHeldRead(db)) return false;
+                        held.Add(db);
+                    }
+                    db.GetCollection(spec.SourceColl).FindById(BsonValue.MinValue);
+                }
+                roll.DeletionsThrough = StateTombstone.GetTombstones()?.Query().OrderByDescending(x => x.Id).Select(x => x.Id).FirstOrDefault() ?? 0;
+                roll.StatusChangesThrough = ReserveStatusChange.GetChanges()?.Query().OrderByDescending(x => x.Id).Select(x => x.Id).FirstOrDefault() ?? 0;
+                if (Interlocked.CompareExchange(ref roll.Handover, 1, 0) != 0) return false;
+                opened.Set();
+                RollStepForTests?.Invoke("opened");
+                CopySlot(roll, held);
+                if (DbContext.DB_vBTC is { } vaults) KeepVaultRecordsSmall(vaults); // with every read ended, as its writes would join one
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                LogUtility.Log($"[Snapshot] Roll of slot {roll.Slot.SlotId} to height {roll.Height} stopped: the state was replaced or the stores close. The slot is retaken.", "StateSnapshotService");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // The slot stays Updating and is retaken whole by a later cycle.
+                ErrorLogUtility.LogError($"[Snapshot] Roll of slot {roll.Slot.SlotId} to height {roll.Height} failed: {ex}", "StateSnapshotService.RollOffTheBlock");
+                return false;
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref roll.Handover, 2, 0);
+                opened.Set();
+                foreach (var db in held)
+                {
+                    try { StoreRoom.EndHeldRead(db); } catch { }
+                }
+                _rollHere = null;
+                if (entered) DbBackgroundWork.Leave();
+            }
+        }
+
+        /// <summary>On a roll's thread: stops it once the state was replaced, or it was asked to stop. Its slot is left unusable.</summary>
+        private static void StopIfAsked()
+        {
+            if (_rollHere is { Stopped: true }) throw new OperationCanceledException("The snapshot roll was stopped.");
+        }
+
+        private static void CopySlot(SlotRoll roll, List<LiteDatabase>? held)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var slot = roll.Slot;
+            StopIfAsked();
+            MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
+
+            for (var i = 0; i < Specs.Length; i++)
+            {
+                var spec = Specs[i];
+                StopIfAsked();
+                if (roll.FullCopy || !spec.DiffTracked)
+                    FullCopy(spec, slot.SlotId);
+                else
+                    DiffCopy(spec, slot.SlotId, roll.SinceHeight);
+                if (held == null) continue;
+                // A store no later collection is copied from is let go: its checkpoints need not wait for the rest.
+                foreach (var db in held.Where(db => !Specs.Skip(i + 1).Any(s => ReferenceEquals(s.SourceDb(), db))).ToList())
+                {
+                    held.Remove(db);
+                    StoreRoom.EndHeldRead(db);
+                }
+                RollStepForTests?.Invoke(spec.Tag);
+            }
+
+            // Anchor the slot to the block it was taken at so restore can detect a snapshot
+            // taken on a fork branch (see VerifySlotAnchor). Best-effort when the caller
+            // didn't pass the hash — a null anchor just means restore skips the hash check.
+            var anchorHash = roll.BlockHash;
+            if (anchorHash == null)
+            {
+                try { anchorHash = BlockchainData.StoredBlockHashAt(roll.Height); } catch { }
+            }
+            var status = RebuildOverlapped(roll.Height, roll.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid;
+            if (held != null) RollStepForTests?.Invoke("marking");
+            lock (Marking)
+            {
+                StopIfAsked();
+                MarkSlot(slot, status, roll.Height, anchorHash);
+            }
+            if (roll.Prune) PruneTombstones(roll.Manifests);
+            LogUtility.Log(roll.Done(sw.ElapsedMilliseconds), "StateSnapshotService");
+        }
+
+        /// <summary>
+        /// Before the stores close: a roll under way is told to stop (its slot is retaken later) and waited for, so none of its reads is
+        /// left open. Before a rollback or a restore it is let finish (<paramref name="letFinish"/>): its slot then holds its block's
+        /// state, which the recovery keeps or invalidates as any other slot.
+        /// </summary>
+        internal static void StopRoll(bool letFinish = false)
+        {
+            var roll = _roll;
+            if (roll == null || roll.Copy.IsCompleted) return;
+            if (!letFinish) roll.StopAsked = true;
+            try
+            {
+                if (!roll.Copy.Wait(TimeSpan.FromSeconds(30)))
+                    ErrorLogUtility.LogError($"[Snapshot] Roll of slot {roll.Slot.SlotId} did not stop within 30 s.", "StateSnapshotService.StopRoll");
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Snapshot] Roll of slot {roll.Slot.SlotId} ended with {ex.Message}.", "StateSnapshotService.StopRoll"); }
+        }
+
+        /// <summary>The deletion records a copy applies: on a roll's thread only those there were when its reads were opened.</summary>
+        private sealed class DeletionRecords
+        {
+            private readonly ILiteCollection<StateTombstone> _all;
+            private readonly long _through;
+            public DeletionRecords(ILiteCollection<StateTombstone> all, long through) => (_all, _through) = (all, through);
+            public IEnumerable<StateTombstone> Find(System.Linq.Expressions.Expression<Func<StateTombstone, bool>> predicate) =>
+                _all.Find(predicate).Where(x =>
+                {
+                    StopIfAsked();
+                    return x.Id <= _through;
+                });
+        }
+
+        private static DeletionRecords? DeletionRecordsForThisCopy() =>
+            StateTombstone.GetTombstones() is { } all ? new DeletionRecords(all, _rollHere?.DeletionsThrough ?? long.MaxValue) : null;
+
         // ── Copy primitives (raw BSON so schema changes never break the snapshot layer) ──────
+
+        private static void KeepVaultRecordsSmall(LiteDatabase sourceDb)
+        {
+            if (_smallVaultRecords == sourceDb) return;
+            _smallVaultRecords = null; // the next one looks again when there was anything to do
+            try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
+        }
 
         private static void FullCopy(SnapColl spec, int slotId)
         {
@@ -881,12 +1086,9 @@ namespace VerifiedXCore.Services
             if (sourceDb == null || DbContext.DB_Snapshot == null) return;
 
             // An earlier build's records are whole texts. A slot can be taken before the start pass, or after a restore brought them back.
-            if (spec.Tag == VaultRecordsTag && _smallVaultRecords != sourceDb)
-            {
-                _smallVaultRecords = null; // the next one looks again when there was anything to do
-                try { if (VBTCContractV2.KeepAllBounded()) _smallVaultRecords = sourceDb; }
-                catch (Exception ex) { ErrorLogUtility.LogError($"The wallet's vault records go into the snapshot as they are: {ex.Message}", "StateSnapshotService.FullCopy()"); }
-            }
+            // A roll does this once its reads are ended: a write on its thread would join its read of the store.
+            if (spec.Tag == VaultRecordsTag && _rollHere == null)
+                KeepVaultRecordsSmall(sourceDb);
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
@@ -895,7 +1097,7 @@ namespace VerifiedXCore.Services
             if (spec.Tag == VaultRecordsTag)
             {
                 EmptyVaultRecords(dest);
-                FillInPages(source, dest, static () => false);
+                FillInPages(source, dest, static () => _rollHere is { Stopped: true });
                 return;
             }
 
@@ -907,6 +1109,7 @@ namespace VerifiedXCore.Services
                 batch.Add(doc);
                 if (batch.Count >= 2000)
                 {
+                    StopIfAsked();
                     dest.Insert(batch);
                     batch.Clear();
                 }
@@ -929,7 +1132,7 @@ namespace VerifiedXCore.Services
 
             // Deletions first: a key deleted and re-created inside the window has a fresh record
             // in the diff below; applying tombstones after the upsert would wrongly remove it.
-            var tombstones = StateTombstone.GetTombstones();
+            var tombstones = DeletionRecordsForThisCopy();
             if (tombstones != null && spec.KeyField != null && spec.TombstoneTag != null)
             {
                 foreach (var ts in tombstones.Find(x => x.SourceColl == spec.TombstoneTag && x.Height > sinceHeight))
@@ -937,7 +1140,10 @@ namespace VerifiedXCore.Services
             }
 
             foreach (var doc in source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
+            {
+                StopIfAsked();
                 dest.Upsert(doc);
+            }
 
             // Finality votes are pruned from below (Finality.PruneVotesBelow) with no tombstone: a vote the slot holds under
             // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot
@@ -953,8 +1159,9 @@ namespace VerifiedXCore.Services
         private static void CopyReserveStatusChanges(int slotId, long sinceHeight)
         {
             if (DbContext.DB_Snapshot == null || ReserveStatusChange.GetChanges() == null) return;
+            var through = _rollHere?.StatusChangesThrough ?? long.MaxValue; // later ones are of later blocks
             var changes = DbContext.DB_Snapshot.GetCollection(DbContext.RSRV_RESERVE_STATUS_CHANGES)
-                .Find(DbQuery.GT("Height", sinceHeight)).ToList()
+                .Find(DbQuery.GT("Height", sinceHeight)).Where(x => x["_id"].AsInt64 <= through).ToList()
                 .OrderBy(x => x["Height"].AsInt64).ThenBy(x => x["_id"].AsInt64);
             var statuses = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag));
             foreach (var change in changes)

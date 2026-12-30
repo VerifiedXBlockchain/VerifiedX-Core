@@ -2403,8 +2403,8 @@ namespace VerifiedXCore.Services
 
                     // Roll the oldest snapshot slot forward every SnapshotCadence blocks so fork/crash
                     // recovery can restore from a near-tip snapshot instead of a full genesis replay.
-                    // Runs synchronously inside the block-processing path (no concurrent UpdateTreis);
-                    // typical cost is well under a second. Gated off during initial download/resync, but for the few anchors
+                    // On a synced node the block waits only for the copy's reads of the state to be opened; the rows are
+                    // copied off this path. Gated off during initial download/resync, but for the few anchors
                     // a node needs near its last final block (StateSnapshotService.AnchorDue).
                     if (block.Height % StateSnapshotService.SnapshotCadence == 0
                         && !Globals.IsResyncing
