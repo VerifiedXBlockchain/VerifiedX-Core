@@ -47,8 +47,7 @@ namespace VerifiedXCore.Tests
             }
             finally
             {
-                stop.Cancel();
-                await RefusedTransactionPlacesTests.End(sending);
+                await RefusedTransactionPlacesTests.End(sending, stop);
             }
         }
     }

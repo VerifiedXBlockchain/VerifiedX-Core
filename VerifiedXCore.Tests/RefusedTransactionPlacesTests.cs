@@ -79,8 +79,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Waits for the calls still open once their senders have stopped: each gets a place at once.</summary>
-        internal static async Task End(Task sending)
+        internal static async Task End(Task sending, CancellationTokenSource? stop = null)
         {
+            stop?.Cancel();
             while (!sending.IsCompleted)
             {
                 foreach (var peer in Globals.MessageLocks.Values)
@@ -130,16 +131,18 @@ namespace VerifiedXCore.Tests
             await Start();
             var refused = Payment(Funded(), 1_000M);
             using var stop = new CancellationTokenSource();
-            var answers = 0;
+            var (answers, others) = (0, 0);
             var watch = Stopwatch.StartNew();
 
-            var sending = Keep(OpenCalls, "172.29.0.2", c => Send(hub, c, refused), a => { Assert.Equal("TFVP", a); Interlocked.Increment(ref answers); }, stop.Token);
-            await Task.Delay(MessageLock.RefusedPlaceMs + 2_000);
-            var (judged, took) = (Volatile.Read(ref answers), watch.ElapsedMilliseconds);
-            stop.Cancel();
-
-            Assert.InRange(judged, Places, Places * (int)(1 + took / MessageLock.RefusedPlaceMs));
-            await End(sending);
+            var sending = Keep(OpenCalls, "172.29.0.2", c => Send(hub, c, refused), a => { if (a != "TFVP") Interlocked.Increment(ref others); Interlocked.Increment(ref answers); }, stop.Token);
+            try
+            {
+                await Task.Delay(MessageLock.RefusedPlaceMs + 2_000);
+                var (judged, took) = (Volatile.Read(ref answers), watch.ElapsedMilliseconds);
+                Assert.InRange(judged, Places, Places * (int)(1 + took / MessageLock.RefusedPlaceMs));
+            }
+            finally { await End(sending, stop); }
+            Assert.Equal(0, others);
             Assert.False(Globals.BannedIPs.ContainsKey("172.29.0.2"));
         }
 
@@ -175,10 +178,11 @@ namespace VerifiedXCore.Tests
             await Start();
             var refused = Payment(Funded(), 1_000M);
             var caller = Caller("172.29.0.6");
+            var calls = Array.Empty<Task<string>>();
             if (block) await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
             try
             {
-                var calls = Enumerable.Range(0, OpenCalls).Select(_ => Task.Run(() => Send("node", caller, refused))).ToArray();
+                calls = Enumerable.Range(0, OpenCalls).Select(_ => Task.Run(() => Send("node", caller, refused))).ToArray();
                 await Until(() => calls.Count(c => c.IsCompleted) >= Places, 10);
                 var watch = Stopwatch.StartNew();
                 ExitBegins();
@@ -190,6 +194,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 if (block) BlockValidatorService.ValidateBlockSemaphore.Release();
+                await End(Task.WhenAll(calls));
                 NodeShutdown.ResetForTests();
             }
         }
@@ -210,7 +215,8 @@ namespace VerifiedXCore.Tests
             var good = Payment(Funded(), 1M);
             using var stop = new CancellationTokenSource();
             var answers = 0;
-            Task sending;
+            var sending = Task.CompletedTask;
+            var locked = true;
             await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
             try
             {
@@ -218,12 +224,16 @@ namespace VerifiedXCore.Tests
                 await Task.Delay(MessageLock.RefusedPlaceMs + 3_000);
                 Assert.Equal(Places, Volatile.Read(ref answers));
                 Assert.Equal("ATMP", await Send("node", Caller("172.29.0.5"), good));
-            }
-            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
 
-            await Until(() => Volatile.Read(ref answers) > Places, 5);
-            stop.Cancel();
-            await End(sending);
+                BlockValidatorService.ValidateBlockSemaphore.Release();
+                locked = false;
+                await Until(() => Volatile.Read(ref answers) > Places, 5);
+            }
+            finally
+            {
+                if (locked) BlockValidatorService.ValidateBlockSemaphore.Release();
+                await End(sending, stop);
+            }
         }
     }
 }
