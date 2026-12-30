@@ -3349,8 +3349,11 @@ namespace VerifiedXCore.Services
                                             // timestamp must be before the unlock time (with the margin): after a halt
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
-                                            // admission, so that a call-back past its time is not sent.
-                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
+                                            // admission, so that a call-back past its time is not sent. From
+                                            // SignedReserveWaitHeight a payment waits past that time for the checkpoints
+                                            // that settle it, and is its sender's until then: pending is all it takes.
+                                            if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) < Globals.SignedReserveWaitHeight
+                                                && ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");

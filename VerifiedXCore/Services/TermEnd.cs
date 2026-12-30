@@ -147,6 +147,13 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal const long DatedBackSeconds = 3_600;
 
+        /// <summary>
+        /// A validator signs no checkpoint dated longer than this before it came (FinalityVoteService). Long enough that a committee whose checkpoints are not signed for it is
+        /// always held to account: no block since the last checkpoint, at most twice <see cref="SlowBlocks"/> below, is dated later than this one, so either each was dated more than
+        /// <see cref="DatedBackSeconds"/> before it came, or half of them took more than <see cref="SlowSeconds"/>.
+        /// </summary>
+        internal const long UnsignedSeconds = DatedBackSeconds + 2 * SlowSeconds;
+
         /// <summary>How far back each of the last <see cref="SlowBlocks"/> blocks was dated at the least as this node took it, or null when it did not note that of each of them.</summary>
         internal static long? LastBlocksDatedBack(long tip) => VreeElection.DatedBackBy(tip - SlowBlocks + 1, tip);
 

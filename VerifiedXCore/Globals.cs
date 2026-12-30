@@ -2005,6 +2005,14 @@ namespace VerifiedXCore
         public static long CallBackCostHeight = long.MaxValue;
         public const long CallBackCostTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
+        /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered
+        /// for as long as it waits. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
+        /// validator signs none dated long before it came (FinalityVoteService), so for the first 21 hours nothing settles. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long SignedReserveWaitHeight = long.MaxValue;
+        public const long SignedReserveWaitTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
         /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin

@@ -59,6 +59,9 @@ namespace VerifiedXCore.Models
             return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
         }
 
+        /// <summary>Whether a pending row's unlock time is before <paramref name="before"/>.</summary>
+        internal static bool AnyDue(LiteDB.ILiteCollection<ReserveTransactions> col, long before) => col.Exists(DbQuery.LT(DueIndexExpression, before));
+
         public static LiteDB.ILiteCollection<ReserveTransactions>? GetReserveTransactionsDb()
         {
             try

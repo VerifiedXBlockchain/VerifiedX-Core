@@ -40,6 +40,67 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A committee whose checkpoints are each dated a second too far back to be signed, and every other block as late as that allows. At whatever pace its blocks come, there is proof against it
+        /// at every tip after its first 25 blocks and the checkpoint that follows: for the dates at each of them, or for the pace at a checkpoint or half way to it.
+        /// </summary>
+        [Theory]
+        [InlineData(1, 1)]
+        [InlineData(12, 12)]
+        [InlineData(1, 71)]
+        [InlineData(71, 71)]
+        [InlineData(60, 90)]
+        [InlineData(1, 300)]
+        public async Task ACommitteeWhoseCheckpointsAreNotSigned_IsAlwaysHeldToAccount(int fastest, int slowest)
+        {
+            await NetworkThatEndsTerms();
+            const int epoch = 50;                                                                  // the longest there is on any network
+            var random = new Random(fastest * 1_000 + slowest);
+            var (from, at) = ((Globals.LastBlock.Height / epoch + 1) * epoch, 5_000_000L);
+            FollowedTo(from, at);
+            var came = new List<long> { at };
+            for (var i = 0; i < 10 * epoch; i++) came.Add(at += random.Next(fastest, slowest + 1));
+            var term = new CasterMembershipRecord { EffectiveFromHeight = from + 1 };
+            await WithPeers(() =>
+            {
+                for (var i = 1; i <= 10 * epoch; i++) VreeElection.NoteArrival(from + i, came[i], came[(i + epoch - 1) / epoch * epoch] - TermEnd.UnsignedSeconds - 1);
+                for (var c = 2 * epoch; c <= 10 * epoch; c += epoch)
+                {
+                    Assert.Equal(TermEnd.UnsignedSeconds + 1, VreeElection.DatedBackBy(from + c, from + c));
+                    bool Proof(int block) => TermEnd.ProofAgainst(from + block, term) != null;
+                    Assert.True(Enumerable.Range(c - epoch + 1, epoch).All(Proof) || Proof(c) || Proof(c - epoch / 2), $"no proof up to checkpoint {c / epoch}");
+                    if (slowest <= 71) Assert.True(Enumerable.Range(c - epoch + 1, epoch).All(Proof));
+                }
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>
+        /// Six of ten vote and four do not, so finality stands still. The four are named and suspended for it, unless the checkpoints were dated so far back as they came that a validator may not have
+        /// signed them.
+        /// </summary>
+        [Theory]
+        [InlineData(3_600, true, 6)]
+        [InlineData(3_601, true, 10)]
+        [InlineData(7_200, true, 10)]
+        [InlineData(7_200, false, 6)]
+        public async Task SeatsThatDoNotSignCheckpointsDatedFarBack_AreNotSuspendedForIt(long back, bool rule, int seated)
+        {
+            var prior = Globals.SignedReserveWaitHeight;
+            try
+            {
+                await Network(10, Start);
+                Globals.SignedReserveWaitHeight = rule ? Start : long.MaxValue;
+                await Carry(60, 61, _seats);
+                await Carry(61, 62, _seats);
+                for (var height = Globals.LastBlock.Height + 1; height <= 1_200; height++) VreeElection.NoteArrival(height, 5_000_000L + 12 * height, 5_000_000L + 12 * height - back);
+                await RunTerm(_seats.Take(6).ToList(), _seats.Skip(6).ToList(), Voting.Stopped, 63, 1_200);
+                await Through(1_200);
+                Assert.Equal(seated, Seated(_seats));
+            }
+            finally { Globals.SignedReserveWaitHeight = prior; }
+        }
+
+        /// <summary>
         /// The chain's dates stand while its blocks come every twelve seconds and carry every vote. The electors end the committee's term, its blocks
         /// count up to the end and none after it, and the committee they elect there, whose blocks are dated right, takes over.
         /// </summary>
