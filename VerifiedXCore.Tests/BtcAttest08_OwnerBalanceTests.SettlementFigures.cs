@@ -17,7 +17,8 @@ namespace VerifiedXCore.Tests
         private async Task WithSettlementRules(bool off, Func<Task> check)
         {
             var prior = (Globals.PathAuditRulesHeight, Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime,
-                Globals.PathAuditRulesBlockTime, Globals.VaultLedgerHeight, Globals.VaultFeesBookedHeight, Globals.BlockWriteLimitHeight);
+                Globals.PathAuditRulesBlockTime, Globals.VaultLedgerHeight, Globals.VaultFeesBookedHeight, Globals.BlockWriteLimitHeight,
+                Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight);
             var wasOff = VaultFigureReads.OffForTests;
             var callback = StateData.SettleRowForTests;
             try
@@ -35,7 +36,8 @@ namespace VerifiedXCore.Tests
             finally
             {
                 (Globals.PathAuditRulesHeight, Globals.PathAuditRulesTimesHeight, Globals.PathAuditRulesPriorBlockTime,
-                    Globals.PathAuditRulesBlockTime, Globals.VaultLedgerHeight, Globals.VaultFeesBookedHeight, Globals.BlockWriteLimitHeight) = prior;
+                    Globals.PathAuditRulesBlockTime, Globals.VaultLedgerHeight, Globals.VaultFeesBookedHeight, Globals.BlockWriteLimitHeight,
+                    Globals.VaultAccountingV3Height, Globals.SweepAndStepAgreeHeight) = prior;
                 StateData.SettleRowForTests = callback;
                 VaultFigureReads.OffForTests = wasOff;
             }
@@ -206,14 +208,24 @@ namespace VerifiedXCore.Tests
             WithSettlementRules(off, async () =>
             {
                 var vault = await CreateVault(Tip + 1);
-                await Deposit(vault.Script, 1_000_000);
+                await Deposit(vault.Script, 2_000_000);
+                // A free coin under the retired key needs a sweep. An open lock raises its fee ceiling.
+                Globals.VaultAccountingV3Height = Globals.SweepAndStepAgreeHeight = 1;
+                var old = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                old.RetiredAtVfxHeight = Tip;
+                BtcAttestStore.SaveScript(old);
+                var address = NewTaprootAddress();
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                {
+                    SmartContractUID = vault.Uid, Generation = old.Generation + 1, CreatedAtVfxHeight = Tip,
+                    ScriptHex = ScriptOf(address).ToHex(), DepositAddress = address
+                });
                 using var block = VaultFigureReads.Open();
-                BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
-                var before = VaultFigureReads.ReadsInScope;
+                var size = BtcCanonicalWithdrawal.VSize(1);
+                Assert.Equal(size * BtcWithdrawals.SweepMaxFeeRate, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1));
                 await Apply(Tip + 1, Transfer(vault.Uid, 0.001M), BridgeLock(vault.Uid, 0.002M), Transfer(vault.Uid, 0.003M));
                 var reads = VaultFigureReads.ReadsInScope;
-                BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip);
-                Assert.True(VaultFigureReads.ReadsInScope > before);
+                Assert.Equal(size * BtcCanonicalWithdrawal.MaxFeeRate, BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip));
                 Assert.Equal(reads + 1, VaultFigureReads.ReadsInScope);
                 Assert.Equal(0.002M, Assert.Single(VBTCBridgeLockState.OpenLocksOf(vault.Uid)).RemainingAmount);
                 var after = SmartContractStateTrei.GetSmartContractState(vault.Uid)!;

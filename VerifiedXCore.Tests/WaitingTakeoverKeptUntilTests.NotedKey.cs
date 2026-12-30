@@ -167,6 +167,25 @@ namespace VerifiedXCore.Tests
             Assert.Contains(noted, p => p.Says.CoinsKeyScriptHex == null && p.Coins.Count == 2);
             Compare();
 
+            // A miss fills the first group. In the next, an unnoted hit must beat a noted hit
+            // on both price and deadline, even though the latter needs no coin read.
+            var singles = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned)
+                .Where(r => !r.IsBridgeExit && r.Pins.Count == 1 && r.Pins[0].Inputs.Count == 1 && r.CoinSats is { Count: 1 } && r.CoinSats[0] > 0).ToList();
+            var miss = singles.First(r => r.CoinsKeyScriptHex == first);
+            var matches = singles.Where(r => r.CoinsKeyScriptHex == current).Take(2).ToList();
+            Assert.Equal(2, matches.Count);
+            matches[0].CoinSats = null;
+            var competing = new[] { miss, matches[0], matches[1] };
+            for (int i = 0; i < competing.Length; i++)
+            {
+                competing[i].Pins[0].FeeRate = i + 1;
+                competing[i].Pins[0].PinnedAtVfxHeight = Base + 1 - i;
+            }
+            var candidates = competing.Select(FixedWithdrawal.Of).ToList();
+            Assert.Equal(2, BtcWithdrawals.LowestRateWaitedFor(vault, candidates, Base + 150));
+            Assert.Equal(Base + StuckBlocks + BtcAttestRules.TakeRetryBlocks,
+                BtcWithdrawals.KeptForTakeoverUntil(WaitingFor(vault), candidates, Base + 150));
+
             // Force the boundary after each possible row in a run of misses. The sorted
             // inputs are stable for ties. A hit before a later fee or deadline wins.
             var originals = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Pinned);
