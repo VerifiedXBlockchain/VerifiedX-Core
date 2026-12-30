@@ -245,7 +245,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var meta = BtcAttestStore.GetMeta(db);
             if (meta == null) return 0;
             var now = meta.EventsThroughHeight + BtcAttestRules.Depth;
-            var reading = new Reading(db);                                                  // each block, each transaction, read once
+            var reading = new Reading(db);                                                  // each block, and what each vault spent, read once
             var stranded = new Dictionary<string, bool>(StringComparer.Ordinal);
             long young = 0;
             // Only this vault's recent coins are read (indexed by vault and height), not every vault's.

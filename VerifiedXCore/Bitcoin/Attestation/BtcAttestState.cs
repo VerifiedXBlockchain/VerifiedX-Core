@@ -644,7 +644,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
-            coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
+            coins.EnsureIndex(x => x.SpentByTxid); // the coins one transaction spent
             coins.EnsureIndex(x => x.LastModifiedHeight);
             // A vault's recent coins are read without every other vault's.
             try { coins.EnsureIndex(CoinVaultCreatedIndexName, CoinVaultCreatedIndexExpression); }

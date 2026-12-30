@@ -310,6 +310,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // are written on it once, after the last of them.
             using var rowReads = BtcWithdrawals.RowReadsOnce(db);
             var newHeights = new List<VaultCoinRow>();
+            var fromBacking = new Dictionary<(string, string), bool>(); // each transaction's coins of a vault are read once, not again for each of its outputs
             foreach (var effect in outcome.Effects)
             {
                 var existing = BtcAttestStore.Coin(effect.Outpoint, db);
@@ -355,7 +356,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         created.RequiredDepthAtCredit = BtcAttestRules.Depth;
                     }
                     created.BacksNothing = vfxHeight >= Globals.CoinBacksHeight
-                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, db), vfxHeight);
+                        && !BtcVaultKeys.Backs(created, BtcAttestStore.ScriptRowOfCoin(created, db), created.VaultMade && MadeFromBacking(outcome.Effects, effect, fromBacking, db), vfxHeight);
                     created.Status = BtcWithdrawals.SetHolders(created, db) ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent;
                     BtcAttestStore.SaveCoin(created, existing, db, newHeights);
                 }
@@ -473,9 +474,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return output => made.Contains(output.Outpoint);
         }
 
-        /// <summary>Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing nothing).</summary>
-        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, LiteDatabase? db) =>
-            effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
+        /// <summary>
+        /// Whether every coin of <paramref name="output"/>'s vault that its transaction spent backed (none was credited as backing
+        /// nothing). Kept in <paramref name="known"/>: a transaction's spends come before its outputs, so all of them get one answer.
+        /// </summary>
+        private static bool MadeFromBacking(IEnumerable<BtcCoinEffect> effects, BtcCoinEffect output, Dictionary<(string, string), bool> known, LiteDatabase? db) =>
+            known.TryGetValue((output.Txid, output.SmartContractUID), out var backed) ? backed
+            : known[(output.Txid, output.SmartContractUID)] = effects.Where(e => e.IsSpend && e.Txid == output.Txid && e.SmartContractUID == output.SmartContractUID)
                 .All(e => BtcAttestStore.Coin(e.Outpoint, db)?.BacksNothing != true);
 
         private static VaultCoinRow Clone(VaultCoinRow c) => new()

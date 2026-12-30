@@ -491,7 +491,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return 0M;
             var paidBy = row.SettledTxid.ToLowerInvariant() + ":";
             var meta = Attestation.BtcAttestStore.GetMeta();
-            var waits = new Attestation.BtcDepositMaturity.Reading(null); // what that transaction spent, read once for all of its outputs
+            var waits = new Attestation.BtcDepositMaturity.Reading(null); // what the companion spent of late, read once for all of that transaction's outputs
             // Only that transaction's outputs are read: a range of the outpoint index, not the companion's whole history.
             var sats = Attestation.BtcAttestStore.Db.GetCollection<Attestation.VaultCoinRow>(Attestation.BtcAttestStore.Coins)
                 .Find(DbQuery.StartsWith("_id", paidBy))
