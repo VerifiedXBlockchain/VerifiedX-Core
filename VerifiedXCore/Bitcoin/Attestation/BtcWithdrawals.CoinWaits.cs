@@ -118,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// At a block's start, before the other held rows: the turns of the vaults whose rows wait for coin reads, one row of each, while the
         /// block has room (<see cref="CoinReadsAllowance"/>). The first has its turn whatever the block's start has counted; the next ones until
-        /// their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their ids, from the one after the last that had a turn
+        /// one of them finds no room or their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their ids, from the one after the last that had a turn
         /// (<see cref="AttestationMetaRow.CoinTurnsAfter"/>), so each has one before any has its second, however many rows it holds, how long it has held them
         /// and what is asked or cancelled meanwhile; of a vault's rows the longest held is first. While a vault still waits for its turn no new request
         /// of such a vault is read in the block. Returns whether a held row is still to wait: its vault had no turn and is not read.
@@ -145,10 +145,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A large vault's row is matched to its kept payments first: another of its rows may have been.
                 if (held.MatchMark is not { Void: false, Pass: 0 } && Matchable(held, vfxHeight) && IsLargeVault(vault, vfxHeight, db)) continue;
                 if (waits.OfMany >= CoinReadsAllowanceNow || had.Count > 0 && start.StartWork >= until) { left = true; break; }
-                had.Add(last = vault);
                 done.Add(held.Ref);
                 BeginRowReads();
-                TryHeld(held, drawn: had.Count == 1, start, vfxHeight, db);
+                TryHeld(held, drawn: had.Count == 0, start, vfxHeight, db);
+                // Held back again before a coin was read, by what the vaults before it left: no turn, so it is first in the next block, which has room for it.
+                if (had.Count > 0 && !waits.Counted(vault) && HeldSince(held) != null) { left = true; break; }
+                had.Add(last = vault);
             }
             if (last != after && BtcAttestStore.GetMeta(db) is { } meta)
             {
