@@ -518,6 +518,8 @@ namespace VerifiedXCore.Data
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
+                // And each vault's keys, read once per vault while none is written (VaultKeyCheckReads).
+                using var vaultKeys = Bitcoin.Attestation.VaultKeyCheckReads.Open();
                 try { applied = await UpdateTreisCore(block); }
                 finally
                 {
@@ -561,6 +563,9 @@ namespace VerifiedXCore.Data
                 // AddBlock waits while this is set, so a throw anywhere in the apply must still clear it.
                 StateWriteContext.Clear();
                 Globals.TreisUpdating = false;
+                // What the block's matching read of vaults' kept payments and withdrawals is let go with the block (node-local memory only).
+                Bitcoin.Attestation.KeptPaymentsCache.BlockEnded();
+                Bitcoin.Attestation.BtcWithdrawals.PayoutRows.BlockEnded();
             }
         }
 
@@ -1451,6 +1456,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
@@ -2370,6 +2376,7 @@ namespace VerifiedXCore.Data
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
                                 || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
                     
+                        using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
                             await TakeBackWaiting(rTX, stateRoot, height, blockTimestamp, keepTransfersPending);
                     }
@@ -5037,7 +5044,7 @@ namespace VerifiedXCore.Data
                 if (tx.FromAddress != tx.ToAddress)
                     return;
                 // An exit on watched vaults is completed by the Bitcoin report that shows its last transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
                 var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var baseBurnTxHash = jobj["BaseBurnTxHash"]?.ToObject<string>();
@@ -5087,7 +5094,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
                 // An exit on watched vaults is failed by rule, never by a transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
 
                 // For each failed allocation: restore the partial unlock and blacklist the lock. From

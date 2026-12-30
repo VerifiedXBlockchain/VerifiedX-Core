@@ -114,21 +114,38 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch { return new List<string>(); }
         };
 
-        private static (HashSet<string> Holders, int Keys, DateTime At)? _recorded;
+        private sealed record Recorded(long Store, long Version, long Commit, bool AwaitingCommit, int Keys, HashSet<string> Holders, DateTime At);
+        private static volatile Recorded? _recorded;
         private static readonly TimeSpan RecordedFor = TimeSpan.FromMinutes(10);
 
-        /// <summary>The holders of every recorded vault key, current or retired: worked out again when a key is added, or every ten minutes.</summary>
+        /// <summary>The holders of every recorded vault key, current or retired. Refresh on a write or every ten minutes.</summary>
         public static HashSet<string> RecordedHolders()
         {
-            var scripts = BtcAttestStore.Db?.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
-            var keys = scripts?.Count() ?? 0;
+            // Even Count reads every index definition, including the vault generation index. Read the
+            // stamps first so a write or commit during this lookup makes the next one check again.
+            var db = BtcAttestStore.Db;
+            var store = db == null ? 0 : BtcAttestStore.StoreKey(db);
+            var version = BtcAttestStore.ScriptsVersion;
+            var commit = BtcAttestStore.Commits;
             var cached = _recorded;
-            if (cached != null && cached.Value.Keys == keys && DateTime.UtcNow - cached.Value.At < RecordedFor) return cached.Value.Holders;
+            if (cached != null && (cached.Store != store || cached.Version != version || DateTime.UtcNow - cached.At >= RecordedFor))
+                cached = null;
+            if (cached?.Commit == commit) return cached.Holders;
+
+            var scripts = db?.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            var keys = scripts?.Count() ?? 0;
+            // A new write stamp can be visible before its rows. Read them once after the next commit
+            // even for a replacement at the same count. Later unrelated commits only need the count.
+            if (cached != null && !cached.AwaitingCommit && cached.Keys == keys)
+            {
+                _recorded = cached with { Commit = commit };
+                return cached.Holders;
+            }
             var holders = new HashSet<string>(StringComparer.Ordinal);
             if (scripts != null)
                 foreach (var key in scripts.FindAll())
                     holders.UnionWith(BtcVaultKeys.HoldersToKeep(BtcVaultKeys.Holders(key)));
-            _recorded = (holders, keys, DateTime.UtcNow);
+            _recorded = new Recorded(store, version, commit, cached == null, keys, holders, DateTime.UtcNow);
             return holders;
         }
 

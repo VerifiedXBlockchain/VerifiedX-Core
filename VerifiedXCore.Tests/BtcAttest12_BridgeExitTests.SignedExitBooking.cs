@@ -87,20 +87,49 @@ namespace VerifiedXCore.Tests
             await Report(_btc.Mine(second));
             await Mine(ExitBooking(burn, vault, paid));
             var booking = ExitBooking(burn, vault, second.GetHash().ToString());
-            async Task<long> ReadsWith(int open)
+            using var counts = CountedAttestStore.Install();
+            async Task<(long Figures, long Rows)> ReadsWith(int open, bool smallAmount = false)
             {
                 for (var i = BtcAttestStore.WithdrawalsOf(vault, VaultWithdrawalState.Waiting).Count; i < open; i++)
                 {
                     var row = JsonConvert.DeserializeObject<VaultWithdrawalRow>(JsonConvert.SerializeObject(Part(burn, vault)))!;
                     (row.Ref, row.State, row.Pins, row.SettledTxid, row.MinPayoutShareSats) = ($"{i:D6}|{vault}", VaultWithdrawalState.Waiting, new(), null, 399_999); // which that payment does not reach
+                    if (smallAmount) (row.MinPayoutShareSats, row.AmountSats) = (0, 390_000);
                     BtcAttestStore.SaveWithdrawal(row);
                 }
                 await Verify(booking, Tip + 1);
                 var reads = BtcWithdrawals.OwnerFigureReads;
+                var rows = counts.Documents(BtcAttestStore.Withdrawals);
                 Assert.Contains("nothing equal to it is open", (await Verify(booking, Tip + 1)).Why);
-                return BtcWithdrawals.OwnerFigureReads - reads;
+                return (BtcWithdrawals.OwnerFigureReads - reads, counts.Documents(BtcAttestStore.Withdrawals) - rows);
             }
-            Assert.Equal(await ReadsWith(1), await ReadsWith(60));
+            var one = await ReadsWith(1);
+            var sixty = await ReadsWith(60);
+            Assert.Equal(one.Figures, sixty.Figures);
+            Assert.True(one.Rows > 0);
+            Assert.Equal(one.Rows, sixty.Rows);
+
+            // These pass the minimum and reach the vault figures, but the payment exceeds what each is owed.
+            var first = await ReadsWith(61, smallAmount: true);
+            var all = await ReadsWith(120, smallAmount: true);
+            Assert.True(first.Figures > 0);
+            Assert.Equal(first.Figures, all.Figures);
+            Assert.True(all.Rows > first.Rows);
+
+            // Equal payouts, with a younger request first by reference and an age tie behind it.
+            foreach (var (name, height) in new[] { ("c", Tip), ("b", Tip), ("a", Tip + 1) })
+            {
+                var row = Part(burn, vault);
+                (row.Ref, row.State, row.Pins, row.SettledTxid) = ($"{name}|{vault}", VaultWithdrawalState.Waiting, new(), null);
+                (row.RequestVfxHeight, row.MinPayoutShareSats, row.AmountSats) = (height, 395_000, 400_000);
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+            string? Recipient() => BtcWithdrawals.OwedInstead(Part(burn, vault),
+                BtcAttestStore.Payment(second.GetHash().ToString(), vault)!, Tip + 1, null)?.Ref;
+            Assert.Equal($"b|{vault}", Recipient());
+            using var reopened = CountedAttestStore.Install();
+            Assert.Equal($"b|{vault}", Recipient());
+            Assert.Equal(0, reopened.OverlappingQueries);
         }
 
         /// <summary>
@@ -216,6 +245,33 @@ namespace VerifiedXCore.Tests
             Assert.False((await Verify(With(d => d["More"] = "x"), Tip + 1)).Ok);
             await Mine(With(_ => { }));
             Assert.True(Record(burn).IsComplete);
+        }
+
+        [Theory]
+        [InlineData(395_000, true)]
+        [InlineData(395_001, false)]
+        public async Task AnExitBookingAgreesWithTheOutputWalkAcrossActivation(long least, bool meetsShare)
+        {
+            using var rules = new ExitRules();
+            using var node = new Carrying(this);
+            var (vault, _, burn, paid) = await AnExitPaidOnAnotherCoin(5_000, least);
+            var booking = ExitBooking(burn, vault, paid);
+            var activation = Tip + 2;
+            using var height = new Heights().At(activation, nameof(Globals.SignedExitPaymentSettlesHeight));
+            var previous = BtcWithdrawals.PaymentIndexOffForTests;
+            try
+            {
+                foreach (var at in new[] { activation - 1, activation })
+                {
+                    BtcWithdrawals.PaymentIndexOffForTests = true;
+                    var walk = await Verify(booking, at);
+                    BtcWithdrawals.PaymentIndexOffForTests = false;
+                    var indexed = await Verify(booking, at);
+                    Assert.Equal(walk, indexed);
+                    Assert.Equal(at == activation && meetsShare, indexed.Item1);
+                }
+            }
+            finally { BtcWithdrawals.PaymentIndexOffForTests = previous; }
         }
 
         /// <summary>A payment below the least its holder agreed to is not booked, whoever vouches for it; at it, it is.</summary>

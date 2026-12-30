@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// the validator balance, one not), and helpers that go through the node's own entry points:
     /// TransactionValidatorService.VerifyTX to judge a transaction and StateData.UpdateTreis to apply a block.
     /// </summary>
-    public abstract class BtcAttestTestBase : IDisposable
+    public abstract partial class BtcAttestTestBase : IDisposable
     {
         /// <summary>The recording height (H1) these tests run with.</summary>
         protected const long H1 = 100;
@@ -137,6 +137,12 @@ namespace VerifiedXCore.Tests
             var keptWrong = GiveBackLocksOracle.StopAndTell();
             keptWrong.AddRange(KeptInShortWrongly());
             try { DbContext.CloseDB(); } catch { }
+            KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
+            (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);
+            // Tests only: a rule of the large vaults' matching left out for a whole run (VFX_LARGE_RULE_OFF), to show which tests fail without it.
+            BtcWithdrawals.LargeRuleOffForTests = Environment.GetEnvironmentVariable("VFX_LARGE_RULE_OFF");
+            (BtcWithdrawals.LargeTurnsForTests, BtcWithdrawals.LargeTurnReadsAfreshForTests, BtcWithdrawals.LargeVaultUnitsForTests) = (null, false, null);
+            (BtcWithdrawals.CheckFixesAgainstKeptForTests, BtcWithdrawals.OnClosingForTests) = (false, null);
             StateWriteContext.Clear();
             BtcChainRules.OverrideForTests = null;
             BtcAttestRules.DepthOverride = null;
@@ -184,9 +190,23 @@ namespace VerifiedXCore.Tests
         protected static async Task Apply(long height, params VfxTx[] txs)
         {
             var block = new VfxBlock { Height = height, Hash = $"b{height}", StateRoot = "root" + height, Timestamp = TimeUtil.GetTime(), Transactions = txs.ToList() };
-            Assert.True(await StateData.UpdateTreis(block));
+            RecordedBlocks?.Add((block, SettingsNow()));
+            if (!await StateData.UpdateTreis(block)) Assert.True(false, WhyTheApplyFailed(height));
             Globals.LastBlock = block;
             AppliedBlocks.Add(block);
+            if (RecordedBlocks != null) RecordedStates.Add(StateAsText());
+        }
+
+        /// <summary>What the node logged while the block at <paramref name="height"/> failed to apply (its error log is written in the background).</summary>
+        private static string WhyTheApplyFailed(long height)
+        {
+            System.Threading.Thread.Sleep(500);
+            var log = Path.Combine(Globals.CustomPath ?? "", "RBX", "Databases", "errorlog.txt");
+            var lines = File.Exists(log) ? File.ReadAllLines(log).Where(l => l.Length > 0).TakeLast(6).Select(l => l.Length > 600 ? l[..600] : l) : new[] { "no error log" };
+            // The whole log kept beside the test's files: the first fault of the block is often not among the last lines.
+            var kept = Path.Combine(Path.GetTempPath(), $"apply-failed-{height}-{Guid.NewGuid():N}.log");
+            if (File.Exists(log)) File.Copy(log, kept);
+            return $"block {height} did not apply; node-local fault {StateData.LastApplyHadNodeLocalFault}; whole error log in {kept}; error log ends:\n{string.Join("\n", lines)}";
         }
 
         /// <summary>Block validation's verdict on a transaction of the block at <paramref name="height"/>.</summary>
@@ -231,7 +251,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The block at the recording height: the Bitcoin view starts and the first signer set is stored.</summary>
-        protected static Task Start() => Apply(H1);
+        /// <summary>The other rules for withdrawals and exits Marigold runs, from block 1; returns what puts them back.</summary>
+        protected static Action MarigoldExitRulesFromOne()
+        {
+            var names = "ExitShareGivenBackHeight ExitReopenFromVoidingBlockHeight ShownPaymentHoldsItsCoinsHeight RewindMustDivergeHeight VaultShortfallSharedFromStartHeight VaultFiguresHeight SharedCoinReplacementHeight VaultBlockTotalExactHeight TakeoverPayoutBoundHeight CoinBacksHeight DepthAtCreditHeight ReplacedKeyCoinsHeight VaultFeesBookedHeight SweepRateRingHeight RekeyFloorStepHeight ExpiredExitRefundHeight HeldRowsTurnHeight WithdrawalOwnScriptAttributionHeight StoredReadOncePerBlockHeight BridgeGiveBackMinimumHeight BackingFourInputsHeight VaultRemainderMinimumHeight ExitPartRefundHeight ExitPartUnpaidRefundHeight ExitPartTakeoverHeight".Split(' ');
+            var back = new List<Action>();
+            foreach (var name in names)
+            {
+                var field = typeof(Globals).GetField(name);
+                var property = typeof(Globals).GetProperty(name);
+                if (field != null) { var was = field.GetValue(null); field.SetValue(null, 1L); back.Add(() => field.SetValue(null, was)); }
+                else if (property != null) { var was = property.GetValue(null); property.SetValue(null, 1L); back.Add(() => property.SetValue(null, was)); }
+                else throw new InvalidOperationException(name);
+            }
+            return () => back.ForEach(b => b());
+        }
+
+        protected static Task Start()
+        {
+            BtcWithdrawals.LargeRuleOffForTests = Environment.GetEnvironmentVariable("VFX_LARGE_RULE_OFF"); // tests only: see Dispose
+            return Apply(H1);
+        }
 
         /// <summary>What <paramref name="work"/> returns, and how many signature checks it ran (each held up by <paramref name="slowBy"/>).</summary>
         protected static async Task<(T Result, int Checks)> CountingChecks<T>(Func<Task<T>> work, int slowBy = 0)

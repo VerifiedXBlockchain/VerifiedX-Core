@@ -1049,8 +1049,17 @@ namespace VerifiedXCore.Services
             }
             finally
             {
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // the vault keys are among the rows copied
-                VBTCBridgeLockState.NoteChanged(); // and the bridge locks: what is read from them is read again
+                // The copied rows changed even if a local table could not be rebuilt.
+                try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(); }
+                finally
+                {
+                    try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(); }
+                    finally
+                    {
+                        try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); }
+                        finally { VBTCBridgeLockState.NoteChanged(); }
+                    }
+                }
             }
         }
 
