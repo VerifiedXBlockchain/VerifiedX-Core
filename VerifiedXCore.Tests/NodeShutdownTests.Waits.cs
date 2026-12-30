@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB;
+using VerifiedXCore.Data;
+using VerifiedXCore.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class NodeShutdownTests
+    {
+        private static Task<bool> UntilAsync(Func<bool> condition, int ms = 10_000) => Task.Run(async () =>
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!condition()) { if (clock.ElapsedMilliseconds > ms) return false; await Task.Delay(10); }
+            return true;
+        });
+
+        /// <summary>
+        /// The checkpoint before every 150th block holds the block lock while it waits for a reader of a store to leave, with nothing
+        /// of the block written. An exit then does not wait for it: the shutdown is marked clean, and the block is not taken.
+        /// </summary>
+        [Fact]
+        public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock()
+        {
+            await Start();
+            await Apply(149);
+            var block = NextBlock(null, null, Transfer());
+            Assert.Equal(0, block.Height % 150);
+            var rows = DbContext.DB_Peers.GetCollection("at_exit");
+            rows.Insert(new BsonDocument { ["_id"] = 1 });
+            rows.Insert(new BsonDocument { ["_id"] = 2 });
+
+            using var release = new ManualResetEventSlim();
+            var reading = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reader = Task.Factory.StartNew(() =>
+            {
+                using var cursor = DbContext.DB_Peers.GetCollection("at_exit").FindAll().GetEnumerator();
+                Assert.True(cursor.MoveNext());
+                reading.SetResult(true);
+                Assert.True(release.Wait(60_000));
+            }, TaskCreationOptions.LongRunning);
+            Task<bool>? applying = null;
+            try
+            {
+                await Task.WhenAny(reading.Task, reader).WaitAsync(TimeSpan.FromSeconds(10));
+                if (reader.IsCompleted) await reader;
+                applying = Task.Run(() => BlockValidatorService.ValidateBlock(Relayed(block), false));
+                Assert.True(await UntilAsync(() => BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0));
+                Assert.NotSame(applying, await Task.WhenAny(applying, Task.Delay(500)));   // in its checkpoint, waiting for the reader
+
+                NodeShutdown.Limit = TimeSpan.FromSeconds(3);
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended(15);
+                Assert.True(_markAtTheEnd);
+                Assert.False(applying.IsCompleted);
+            }
+            finally { release.Set(); }
+            await reader;
+            Assert.False(await applying!.WaitAsync(TimeSpan.FromSeconds(90)));
+            Assert.Equal(149, Tip);
+            Assert.Null(BlockchainData.GetBlockByHeight(150));
+            Assert.Equal(0M, ReceivedIn(_filesAtTheEnd));
+            Assert.Equal(0, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);   // the exit's, to the end of the process
+        }
+
+        [Fact]
+        public async Task TheCheckpointBeforeA150thBlock_StillRuns_AndTheBlockIsTaken()
+        {
+            await Start();
+            await Apply(149);
+            var checkpoints = 0;
+            DbContext.DB_Peers = WatchedStore.InPlaceOf(DbContext.DB_Peers, DbContext.RSRV_DB_PEERS_NAME, (call, _) =>
+            {
+                if (call == "Checkpoint") Interlocked.Increment(ref checkpoints);
+            });
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+            Assert.Equal(150, Tip);
+            Assert.Equal(1, checkpoints);
+            Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
+        }
+
+        /// <summary>
+        /// A move of a store's log cannot stop halfway, and one of several GB outlasts the exit on any disk. A log above the size an
+        /// exit moves is left to the next start, which moves every log, as a busy store's is: the shutdown is marked clean. Here the
+        /// size is lowered, and the disk so slow that a log of a few MB outlasts the exit. A log below it is moved as before.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ALogAboveTheSizeAnExitMoves_IsLeftToTheNextStart_AndTheShutdownIsClean(bool large)
+        {
+            using var file = new DataFile();
+            using var peers = file.Open();
+            var saved = DbContext.DB_Peers;
+            var priorMost = NodeShutdown.MostLogMovedAtExit;
+            DbContext.DB_Peers = peers;
+            try
+            {
+                var rows = peers.GetCollection("rows");
+                for (var i = 2; i < 66; i++) rows.Insert(new BsonDocument { ["_id"] = i, ["text"] = new string('a', 16_000) });
+                peers.WaitForLog();
+                var room = Assert.IsType<StoreRoom>(StoreRoom.EngineAtExit(peers));
+                var logBytes = room.LogForTests.LogBytes;
+                Assert.InRange(logBytes, 1L << 20, 8L << 20);                                  // under the engine's own limit: not moved yet
+
+                NodeShutdown.MostLogMovedAtExit = large ? 512L << 10 : 16L << 20;
+                NodeShutdown.Limit = TimeSpan.FromSeconds(3);
+                var moved = 0;
+                file.BeforeWrite = () => { if (Interlocked.Increment(ref moved) == 1 && large) Thread.Sleep(5_000); }; // a disk too slow for it
+                Pay(7M);
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended(20);
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(!large, moved > 0);
+                Assert.Equal(7M, ReceivedIn(_filesAtTheEnd));
+                if (large) Assert.Equal(logBytes, room.LogForTests.LogBytes);                  // the whole log, for the next start
+                Assert.Equal(64, rows.Count());
+            }
+            finally
+            {
+                file.BeforeWrite = null;
+                NodeShutdown.MostLogMovedAtExit = priorMost;
+                DbContext.DB_Peers = saved;
+            }
+        }
+    }
+}

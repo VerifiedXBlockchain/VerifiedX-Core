@@ -432,6 +432,7 @@ namespace VerifiedXCore.Data
                 while (!(moved = _logLength() <= limit || _moveLog!() != 0) && Environment.TickCount64 < Volatile.Read(ref _logHoldUntil))
                     Thread.Sleep(1);
             }
+            catch (Exception ex) { NoteMoveFailed(ex); } // the commit before it is in the log: the write is not failed for it
             finally
             {
                 lock (_gate)
@@ -442,6 +443,58 @@ namespace VerifiedXCore.Data
                 }
                 Services.NodeShutdown.EndStoreWrite();
             }
+        }
+
+        // A commit is in the log once the engine took it; the engine then moves the log into the data file, as MoveLogIfFarPast does.
+        // A move that fails (a full or failing disk) takes nothing of the commit back: the log keeps it, and the next move or the next
+        // start puts it in the data file. So a write is not reported failed for it, and a write outside a transaction is made in one
+        // of its own, so that what it returns is known when the move after its commit fails.
+
+        private long _moveFailedLogged = -60_000;
+
+        private void NoteMoveFailed(Exception ex)
+        {
+            var now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref _moveFailedLogged) < 60_000) return;
+            Interlocked.Exchange(ref _moveFailedLogged, now);
+            ErrorLogUtility.LogError($"A store's log could not be moved into its data file. Its commits stay in the log; the next move or start puts them there. {ex.Message}", "StoreRoom.MoveLog()");
+        }
+
+        /// <summary>Whether <paramref name="ex"/>, thrown by a commit, came from the move of the log after it: the commit is in.</summary>
+        private bool MoveFailedAfterCommit(Exception ex)
+        {
+            if (_moveLog == null || _inTransaction!()) return false; // the commit itself failed: its transaction is still open
+            var move = _moveLog.Method.MethodHandle;
+            if (!new System.Diagnostics.StackTrace(ex).GetFrames().Any(f => f.GetMethod() is { } m && m.MethodHandle == move)) return false;
+            NoteMoveFailed(ex);
+            return true;
+        }
+
+        private T OwnTransaction<T>(Func<T> write)
+        {
+            if (_moveLog == null || _inTransaction!() || !_store.BeginTrans()) return write(); // it joins what this thread has open
+            T written;
+            try { written = write(); }
+            catch
+            {
+                RollBackOwn();
+                throw;
+            }
+            try { _store.Commit(); }
+            catch (Exception ex)
+            {
+                // Asked once the engine's own cleanup ran (not in a filter): its locks are given back by then.
+                if (MoveFailedAfterCommit(ex)) return written;
+                RollBackOwn();
+                throw;
+            }
+            return written;
+        }
+
+        private void RollBackOwn()
+        {
+            try { _store.Rollback(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"A write's transaction could not be rolled back: {ex.Message}", "StoreRoom.OwnTransaction()"); }
         }
 
         /// <summary>
@@ -578,12 +631,30 @@ namespace VerifiedXCore.Data
         public bool Commit() => Moved(End(_store.Commit));
         public bool Rollback() => End(_store.Rollback);
 
+        /// <summary>Test seam: runs once a commit or rollback has ended the engine's transaction, before it returns.</summary>
+        internal static Action? TransactionEndedForTests;
+
         private bool End(Func<bool> transaction)
         {
             Services.NodeShutdown.BeginStoreWrite();
             try
             {
-                var ended = transaction();
+                bool ended;
+                try
+                {
+                    ended = transaction();
+                    TransactionEndedForTests?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    if (!MoveFailedAfterCommit(ex))
+                    {
+                        // Ended all the same: what this thread writes next is not of this transaction.
+                        if (_inTransaction != null && !_inTransaction()) EndPendingWrite();
+                        throw;
+                    }
+                    ended = true;
+                }
                 EndPendingWrite();
                 return ended;
             }
@@ -626,12 +697,12 @@ namespace VerifiedXCore.Data
             return Moved(written);
         }
 
-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Insert(collection, docs, autoId));
-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => _store.Update(collection, docs));
-        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => _store.UpdateMany(collection, transform, predicate));
-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Upsert(collection, docs, autoId));
-        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => _store.Delete(collection, ids));
-        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => _store.DeleteMany(collection, predicate));
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Insert(collection, docs, autoId)));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => OwnTransaction(() => _store.Update(collection, docs)));
+        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.UpdateMany(collection, transform, predicate)));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Upsert(collection, docs, autoId)));
+        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => OwnTransaction(() => _store.Delete(collection, ids)));
+        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.DeleteMany(collection, predicate)));
         public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
         public bool RenameCollection(string name, string newName) => Change(name, () => _store.RenameCollection(name, newName), newName);
         public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Moved(Write(() => _store.EnsureIndex(collection, name, expression, unique)));
@@ -647,6 +718,9 @@ namespace VerifiedXCore.Data
         internal static ILiteEngine EngineAtExit(LiteDatabase db) =>
             typeof(LiteDatabase).GetField("_engine", PrivateField)?.GetValue(db) as ILiteEngine
                 ?? throw new MissingFieldException("LiteDatabase", "_engine");
+
+        /// <summary>The bytes in the log of one of this node's stores, as its engine counts them; 0 for any other engine.</summary>
+        internal static long LogBytes(ILiteEngine engine) => engine is StoreRoom { _logLength: { } length } ? length() : 0;
 
         internal static bool MoveLogIfIdle(ILiteEngine engine)
         {
