@@ -3989,11 +3989,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
                 var next = Services.VBTCService.NextBlockHeight;
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(next);
-                var (keyUid, coordinator) = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.PrepareMove(
+                var (keyUid, coordinator, wait) = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.PrepareMove(
                     VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NextKeyHex(key), payload.OwnerAddress, key.MoveRequestedAtVfxHeight, signedStarts,
                     () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress));
                 if (keyUid == null)
-                    return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                    return JsonConvert.SerializeObject(new { Success = false, Message = wait ? "A move just started. Prepare again in a second." : CoordinatorKeysFull });
                 var startTimestamp = TimeUtil.GetTime();
                 var sessionId = RawCeremonySessionId(payload.OwnerAddress, next, coordinator);
                 return JsonConvert.SerializeObject(new
@@ -4027,25 +4027,11 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid start signature" });
                 if (!SignatureService.VerifySignature(payload.OwnerAddress, $"{payload.SessionId}.{payload.OwnerAddress}.{payload.ShareDistributionTimestamp}", payload.ShareDistributionSignature))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid share distribution signature" });
-                VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKey? coordinator = null;
-                if (VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(Services.VBTCService.NextBlockHeight))
-                {
-                    coordinator = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Peek(payload.CeremonyId);
-                    if (coordinator == null)
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "No coordinator key is waiting for this ceremony: call PrepareS3CVaultMoveRaw again (a key is kept for an hour)." });
-                    if (string.IsNullOrEmpty(payload.DelegationSignature) || !SignatureService.VerifySignature(payload.OwnerAddress,
-                            VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.DelegationMessage(VerifiedXCore.Services.ConsensusMessageFormatter.NetworkName, payload.CeremonyId, coordinator.Address),
-                            payload.DelegationSignature))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "Invalid delegation signature" });
-                    if (!VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, coordinator))
-                        return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
-                }
-                else VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.TakeUnsignedMove(payload.CeremonyId);
                 var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
                 {
                     SessionId = payload.SessionId, StartSignature = payload.StartSignature, StartTimestamp = payload.StartTimestamp,
                     ShareDistributionSignature = payload.ShareDistributionSignature, ShareDistributionTimestamp = payload.ShareDistributionTimestamp,
-                    DelegationSignature = coordinator == null ? null : payload.DelegationSignature, Coordinator = coordinator,
+                    DelegationSignature = payload.DelegationSignature,
                 }, payload.CeremonyId);
                 return JsonConvert.SerializeObject(ok ? new { Success = true, Message = "Re-key submitted: the vault's new key is recorded when it is mined.", Hash = result } : new { Success = false, Message = result, Hash = (string?)null });
             }

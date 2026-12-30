@@ -217,14 +217,14 @@ namespace VerifiedXCore.Tests
                     var fresh = Prepare();
                     Assert.True((bool)fresh["Success"]!);
                     Assert.NotEqual(held, (string)fresh["CeremonyId"]!);
-                    if (!signed) FrostCoordinatorKeys.TakeUnsignedMove(held);
+                    if (!signed) FrostCoordinatorKeys.TakeMove(held, null, DateTime.UtcNow);
                     held = (string)fresh["CeremonyId"]!;
                 }
             }
             finally
             {
                 if (held != null && FrostCoordinatorKeys.Peek(held) is { } coordinator) FrostCoordinatorKeys.Claim(held, coordinator);
-                if (held != null && !signed) FrostCoordinatorKeys.TakeUnsignedMove(held);
+                if (held != null && !signed) FrostCoordinatorKeys.TakeMove(held, null, DateTime.UtcNow);
                 (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight, FrostCoordinatorKeys.MaxPending) = prior;
             }
         }
@@ -275,7 +275,8 @@ namespace VerifiedXCore.Tests
                 var again = Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(payload));
                 Assert.Equal(keyUid, (string)again["CeremonyId"]!);
                 var run = Newtonsoft.Json.Linq.JObject.Parse(await api.ExecuteS3CVaultMoveRaw(execute));
-                Assert.Null(FrostCoordinatorKeys.Peek(keyUid));
+                var waiting = Assert.IsType<FrostCoordinatorKey>(FrostCoordinatorKeys.Peek(keyUid));
+                Assert.True(FrostCoordinatorKeys.Claim(keyUid, waiting));
                 Assert.False((bool)run["Success"]!);
                 Assert.Contains("cannot be reached", (string)run["Message"]!);
             }
