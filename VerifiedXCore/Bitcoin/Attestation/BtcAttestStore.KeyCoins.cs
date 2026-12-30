@@ -248,26 +248,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             var history = _freeSets.GetValue(d, _ => new());
-            // The oldest key has two marks. Take them from one view, including when a coin
-            // gains its script. Never end a transaction the caller already had open.
-            var reading = d.BeginTrans();
-            try
+            var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
+            (long Named, long Early, long Count, long Sats) Marks()
             {
-                var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
                 var named = rows.FindById(KeyCoinId(vault, script));
                 var early = first ? rows.FindById(KeyCoinId(vault, null)) : null;
-                var count = (named?.FreeCount ?? 0) + (early?.FreeCount ?? 0);
-                var sats = (named?.FreeSats ?? 0) + (early?.FreeSats ?? 0);
-                bool Agrees(FreeSet found) => count == found.Count && sats == found.Values.Total;
-                long keyMark = named?.FreeMark ?? 0, earlyMark = early?.FreeMark ?? 0;
-                var set = VaultFigureReads.OffForTests ? null : history.Find(vault, script, first, keyMark, earlyMark);
-                if (set == null || !Agrees(set))
-                    set = new FreeSet(FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
-                if (!VaultFigureReads.OffForTests && Agrees(set))
-                    history.Sets.Set((vault, script, first, keyMark, earlyMark), set);
-                return set;
+                return (named?.FreeMark ?? 0, early?.FreeMark ?? 0,
+                    (named?.FreeCount ?? 0) + (early?.FreeCount ?? 0), (named?.FreeSats ?? 0) + (early?.FreeSats ?? 0));
             }
-            finally { if (reading) d.Commit(); }
+
+            // LiteDB takes a snapshot per collection on first use. A trade can leave the count and
+            // sum unchanged but move the marks between opening KeyCoins and opening Coins. Check
+            // both marks in a fresh view. Never end a caller's transaction or share a reader's load.
+            var own = d.BeginTrans();
+            try
+            {
+                var marks = Marks();
+                for (int attempt = 1; ; attempt++)
+                {
+                    bool Agrees(FreeSet found) => marks.Count == found.Count && marks.Sats == found.Values.Total;
+                    var set = VaultFigureReads.OffForTests ? null : history.Find(vault, script, first, marks.Named, marks.Early);
+                    if (set == null || !Agrees(set))
+                        set = new FreeSet(FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
+
+                    if (own)
+                    {
+                        own = false;
+                        if (!d.Commit()) return set;
+                        own = d.BeginTrans();
+                        if (!own) return set;
+                        var now = Marks();
+                        if (marks != now)
+                        {
+                            if (attempt == 3) return set; // a busy writer: give this read its answer without keeping it
+                            marks = now;
+                            continue;
+                        }
+                    }
+                    else if (!StoreRoom.WritingOnThisThread(d)) return set;
+
+                    if (!VaultFigureReads.OffForTests && Agrees(set))
+                        history.Sets.Set((vault, script, first, marks.Named, marks.Early), set);
+                    return set;
+                }
+            }
+            finally { if (own) d.Commit(); }
         }
 
         private static void RefreshKeyCoins(LiteDatabase db, VaultDepositScriptRow key)
