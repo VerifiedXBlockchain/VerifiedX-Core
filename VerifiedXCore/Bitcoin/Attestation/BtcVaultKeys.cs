@@ -200,7 +200,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// code does not change once it is made), otherwise as the vault reads. Null when there is no vault to read.
         /// </summary>
         private static bool? ClassOf(VaultDepositScriptRow key, HealthCount? count) =>
-            !ReadEveryVaultForTests && key.S3C is { } kept ? kept : FeatureOf(key, count)?.IsS3C;
+            count != null ? count.ClassOf(key) : !ReadEveryVaultForTests && key.S3C is { } kept ? kept : FeatureOf(key, null)?.IsS3C;
 
         internal static long HealthVaultReadsForTests => Interlocked.Read(ref _healthVaultReads);
         private static long _healthVaultReads;
@@ -224,7 +224,36 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var uid = key.SmartContractUID;
                 if (_features.TryGetValue(uid, out var feature)) return feature;
                 Interlocked.Increment(ref _healthVaultReads);
-                return _features[uid] = VBTCChainView.GetVault(uid)?.Feature;
+                if (!RecordsClass) return _features[uid] = VBTCChainView.GetVault(uid)?.Feature;
+                // What a block writes on a row is not taken from a read that failed on this node alone: the block fails here instead.
+                var vault = VBTCChainView.FromState(SmartContractStateTrei.GetSmartContractHeader(uid)?.WithoutLedger(), out var failed);
+                if (failed) throw new VerifiedXCore.Data.NodeStateFaultException($"Vault {uid}'s contract could not be read for its key's class at block {_height}.");
+                return _features[uid] = vault?.Feature;
+            }
+
+            /// <summary>
+            /// Set by the count from Globals.KeyClassRecordedHeight (<see cref="CountHealthSlice"/>): a row recorded before the height whose
+            /// vault is read for its class keeps the class from then on (<see cref="ClassRecorded"/>, written in the block), so each such
+            /// vault is read once.
+            /// </summary>
+            public bool RecordsClass { get; init; }
+            /// <summary>The rows whose class this count read and set, to be written in its block.</summary>
+            public List<VaultDepositScriptRow> ClassRecorded { get; } = new();
+
+            /// <summary>
+            /// Whether the key's vault is an S3C vault: as the key's row keeps it (recorded from Globals.KeyClassRecordedHeight; a vault's
+            /// code does not change once it is made), otherwise as the vault reads. Null when there is no vault to read.
+            /// </summary>
+            public bool? ClassOf(VaultDepositScriptRow key)
+            {
+                if (!ReadEveryVaultForTests && key.S3C is { } kept) return kept;
+                var read = Feature(key)?.IsS3C;
+                if (RecordsClass && key.S3C == null && read is { } known)
+                {
+                    key.S3C = known;
+                    ClassRecorded.Add(key);
+                }
+                return read;
             }
 
             private readonly long _height;
@@ -278,8 +307,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return _classMatters[address] = matters;
             }
 
-            /// <summary>Whether the key's vault is an S3C vault (<see cref="ClassOf(VaultDepositScriptRow, HealthCount?)"/>).</summary>
-            public bool? ClassOf(VaultDepositScriptRow key) => BtcVaultKeys.ClassOf(key, this);
 
             /// <summary>
             /// Whether <paramref name="key"/> counts as an S3C vault's, from Globals.CeremonyLivenessHeight (below it the class changes
@@ -485,7 +512,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = RowsAfter(pass.After ?? "", db);
             var last = rows.Count <= RowsPerBlock;
             if (!last) rows.RemoveAt(rows.Count - 1);
-            var judge = new HealthJudge(vfxHeight, db, blockTimestamp);
+            var judge = new HealthJudge(vfxHeight, db, blockTimestamp, recordsClass: true);
             judge.Stagger = pass.Pick;
             if (!under && last && judge.Rooms is { } every)
             {
@@ -502,6 +529,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // What the next count picks, from these keys as this block left them: one it made due holds the pick back.
             if (judge.Rooms is { } rooms)
                 foreach (var key in rows.Where(k => k.RetiredAtVfxHeight == 0)) Seen(pass, key, rooms, judge.Count, vfxHeight);
+            // A row recorded before the height whose vault was read for its class keeps it: written in this block, among its rows.
+            foreach (var key in judge.Count.ClassRecorded) BtcAttestStore.SaveScript(key, db);
             pass.At = vfxHeight;
             if (last)
             {
@@ -543,11 +572,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // falls due in it, from Globals.ReplacedKeyCoinsHeight. Worked out once, only if a key falls due.
             private List<string>? _eligibleNow;
 
-            public HealthJudge(long height, LiteDatabase? db, long timestamp)
+            public HealthJudge(long height, LiteDatabase? db, long timestamp, bool recordsClass = false)
             {
                 (_height, _db, _timestamp) = (height, db, timestamp);
                 Rooms = SeatRooms.For(height, db);
-                Count = new HealthCount(height, db);
+                Count = new HealthCount(height, db) { RecordsClass = recordsClass };
             }
 
             private List<string> EligibleNow() => _eligibleNow ??= FrostDkgAttestation.Canonical(FrostDkgAttestation.EligibleSet(false, _height,
