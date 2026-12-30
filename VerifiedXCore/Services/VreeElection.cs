@@ -1550,6 +1550,8 @@ namespace VerifiedXCore.Services
             [LiteDB.BsonId] public long Id { get; set; }
             /// <summary>This node's clock as it stored the block.</summary>
             public long At { get; set; }
+            /// <summary>The block's own time.</summary>
+            public long? Made { get; set; }
         }
 
         private static LiteDB.ILiteCollection<BlockArrival>? Arrivals() => DbContext.DB_Config?.GetCollection<BlockArrival>(ArrivalCollection);
@@ -1561,7 +1563,7 @@ namespace VerifiedXCore.Services
         /// that took it while catching up reads the stall as undecided, and a peer reporting a height far past this node cannot
         /// make it so. At most the evidence window is kept.
         /// </summary>
-        /// <param name="made">The block's own time. Read only while this node may be behind since its start (<see cref="StartedUnsure"/>).</param>
+        /// <param name="made">The block's own time, noted beside it (<see cref="DatedBackBy"/>). Read here only while this node may be behind since its start (<see cref="StartedUnsure"/>).</param>
         internal static void NoteArrival(long height, long at, long? made = null)
         {
             if (height < 0 || !FollowingTheChain(height)) return;
@@ -1574,7 +1576,7 @@ namespace VerifiedXCore.Services
             {
                 var arrivals = Arrivals();
                 if (arrivals == null) return;
-                arrivals.Upsert(new BlockArrival { Id = height, At = at });
+                arrivals.Upsert(new BlockArrival { Id = height, At = at, Made = made });
                 if (height % 64 == 0) arrivals.DeleteMany(x => x.Id < height - SlashingEvidence.WindowBlocks - 2);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Noting when block {height} came: {ex.Message}", "VreeElection.NoteArrival()"); }
@@ -1620,15 +1622,22 @@ namespace VerifiedXCore.Services
         /// How long this node waited for the blocks after <paramref name="from"/> up to <paramref name="to"/>, by its own clock and with no one wait counted
         /// for more than <paramref name="most"/> seconds. Null when it did not note when every one of them came, the one at <paramref name="from"/> included.
         /// </summary>
-        internal static long? WaitedFor(long from, long to, long most)
+        internal static long? WaitedFor(long from, long to, long most) =>
+            NotedFor(from, to) is { } noted ? noted.Zip(noted.Skip(1), (one, next) => Math.Clamp(next.At - one.At, 0, most)).Sum() : null;
+
+        /// <summary>
+        /// How many seconds before this node took it, by its own clock, each of the blocks from <paramref name="from"/> to <paramref name="to"/> was dated, at the
+        /// least. Null when it did not note when every one of them came and of when it was.
+        /// </summary>
+        internal static long? DatedBackBy(long from, long to) =>
+            NotedFor(from, to) is { } noted && noted.All(a => a.Made != null) ? noted.Min(a => a.At - a.Made!.Value) : null;
+
+        /// <summary>What this node noted of the blocks from <paramref name="from"/> to <paramref name="to"/>, in their order, or null when one is missing.</summary>
+        private static List<BlockArrival>? NotedFor(long from, long to)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord();
-            try
-            {
-                var at = Arrivals()?.Find(DbQuery.Between("_id", from, to)).OrderBy(a => a.Id).Select(a => a.At).ToList();
-                return at?.Count == to - from + 1 ? at.Zip(at.Skip(1), (one, next) => Math.Clamp(next - one, 0, most)).Sum() : null;
-            }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when blocks {from} to {to} came: {ex.Message}", "VreeElection.WaitedFor()"); return null; }
+            try { return Arrivals()?.Find(DbQuery.Between("_id", from, to)).OrderBy(a => a.Id).ToList() is { } noted && noted.Count == to - from + 1 ? noted : null; }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reading when blocks {from} to {to} came: {ex.Message}", "VreeElection.NotedFor()"); return null; }
         }
 
         /// <summary>

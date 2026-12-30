@@ -19,7 +19,7 @@ namespace VerifiedXCore.Services
     /// <summary>
     /// The early end of a committee's term: the network side of <see cref="TermEnd"/>. Electors that hold the proof collect the others'
     /// signatures and send the order to every elector and to the committee. Every node, wallets too, asks a few seats for
-    /// one while finality stands still or blocks come slowly, goes back to the end of the term when its chain is past it, and waits there for the block
+    /// one while finality stands still, blocks come slowly or are dated far back, goes back to the end of the term when its chain is past it, and waits there for the block
     /// that carries the election. Nothing here decides what a block means.
     /// </summary>
     public static class TermEndService
@@ -180,7 +180,7 @@ namespace VerifiedXCore.Services
         public static string? Take(TermEndOrder? order)
         {
             if (!TermEnd.Keep(order, out var refusal)) return refusal;
-            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, or made blocks far too slowly. {(TermEnd.Standing() != null ? "An election follows there." : "This node goes over to the chain with the election once a seat has it.")}";
+            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, made blocks far too slowly, or dated them far back. {(TermEnd.Standing() != null ? "An election follows there." : "This node goes over to the chain with the election once a seat has it.")}";
             CasterLogUtility.Log($"TERM-END: {note}", "VREE");
             ConsoleWriterService.Output($"[Validators] {note}");
             return null;
@@ -203,18 +203,18 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether the electors may be ending a term because blocks come too slowly: this node waited half as long for the last ones as one
-        /// that signs, or cannot say, and from then on for as many blocks as an order signed there leaves the committee. It can make them on time
-        /// once it knows of the order, and a node that heard of none would go on with it past the end.
+        /// Whether the electors may be ending a term because blocks come too slowly or are dated far back: this node waited half as long for the last
+        /// ones as one that signs, or took them half as long after their dates, or cannot say, and from then on for as many blocks as an order signed there
+        /// leaves the committee. It can make them on time, and date them right, once it knows of the order, and a node that heard of none would go on with it past the end.
         /// </summary>
         private static bool MayBeSlow(long tip)
         {
-            if (!(TermEnd.LastBlocksTook(tip) <= TermEnd.SlowSeconds / 2)) _slowThrough = TermEnd.EndsAtFor(tip);
+            if (!(TermEnd.LastBlocksTook(tip) <= TermEnd.SlowSeconds / 2) || TermEnd.LastBlocksDatedBack(tip) > TermEnd.DatedBackSeconds / 2) _slowThrough = TermEnd.EndsAtFor(tip);
             return tip <= _slowThrough;
         }
 
         /// <summary>
-        /// While finality stands still, blocks come slowly, or an order waits for its election: asks a few seats for the order they hold, and for the
+        /// While finality stands still, blocks come slowly or are dated far back, or an order waits for its election: asks a few seats for the order they hold, and for the
         /// block that carried an election on their chain since the order's checkpoint: at the end of the term, or before it where the
         /// committee stopped earlier. That branch is the chain, whatever this node's peers go on with. Also after this node
         /// gave the order up.

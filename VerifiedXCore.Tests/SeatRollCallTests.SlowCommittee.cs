@@ -309,15 +309,15 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A chain that is on time, and nodes that are not: cut off for a while, again and again, or slower at taking blocks than the chain is at
-        /// making them, and faster again later. Whenever one waited long enough to call the committee slow, it is so far behind that
-        /// it does not sign.
+        /// making them, and faster again later. Whenever one waited long enough to call the committee slow, or took its last blocks long enough after their
+        /// dates, it is so far behind that it does not sign.
         /// </summary>
         [Fact]
         public async Task OnAChainThatIsOnTime_NoNodeEverCallsTheCommitteeSlow()
         {
             await NetworkThatEndsTerms();
             var random = new Random(1_200);
-            var (looksSlow, closest) = (0, long.MaxValue);
+            var (looksSlow, looksDatedBack, closest) = (0, 0, long.MaxValue);
             for (var run = 0; run < 12; run++)
             {
                 const int blocks = 1_200;                                                          // those the node takes, of a chain that goes on
@@ -333,10 +333,12 @@ namespace VerifiedXCore.Tests
                 }
                 var rows = DbContext.DB_Config!.GetCollection<VreeElection.BlockArrival>(VreeElection.ArrivalCollection);
                 rows.DeleteAll();
-                rows.InsertBulk(arrivals.Select((a, i) => new VreeElection.BlockArrival { Id = i + 1, At = a }));
+                rows.InsertBulk(arrivals.Select((a, i) => new VreeElection.BlockArrival { Id = i + 1, At = a, Made = made[i] }));
                 for (var i = TermEnd.SlowBlocks; i < blocks; i += 3)
                 {
-                    if (!(TermEnd.LastBlocksTook(i + 1) > TermEnd.SlowSeconds)) continue;
+                    var longAgo = TermEnd.LastBlocksDatedBack(i + 1) > TermEnd.DatedBackSeconds;   // it takes them long after they were made
+                    if (longAgo) looksDatedBack++;
+                    if (!longAgo && !(TermEnd.LastBlocksTook(i + 1) > TermEnd.SlowSeconds)) continue;
                     var network = made.Count(m => m <= arrivals[i]);                               // the height of a peer that is on time
                     Assert.NotEqual(made.Length, network);
                     looksSlow++;
@@ -344,7 +346,7 @@ namespace VerifiedXCore.Tests
                     await WithPeers(Each(network, 5), () => { Assert.True(P2P.P2PClient.MayBeBehind(i + 1, TermEnd.SlowBlocks)); return Task.CompletedTask; });
                 }
             }
-            Assert.True(looksSlow > 100, $"{looksSlow} times");
+            Assert.True(looksSlow > 100 && looksDatedBack > 100, $"{looksSlow} times, {looksDatedBack} of them for the dates");
             Assert.True(closest > 3 * TermEnd.SlowBlocks, $"{closest} blocks behind at the least");
         }
 
