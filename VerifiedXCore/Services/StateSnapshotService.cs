@@ -335,16 +335,32 @@ namespace VerifiedXCore.Services
         // On anchor heights a fine cycle can take the anchor's turn. Both decisions belong to the same block.
         private sealed record Rotation(List<SnapshotManifest> Slots, int? Kept);
 
+        /// <summary>
+        /// The block path's snapshot work (BlockValidatorService), off the path on every node: the block waits only for a copy's reads
+        /// to be opened. A node that catches up takes no fine cycle, so a slot copied in the background is finished, and an anchor's
+        /// turn that found a copy under way is taken, at its next block.
+        /// </summary>
         internal static Task UpdateDueCycleAsync(long height, string? blockHash)
         {
-            if (height % SnapshotCadence != 0)
-                return Globals.IsChainSynced && FinishDueAtThisBlock ? FinishCaughtUp(height, blockHash) : Task.CompletedTask;
-            var anchor = AnchorDue(height, out var rotation);
-            if (!anchor.HasValue) return Task.CompletedTask;
-            if (anchor.Value != 0)
-                return UpdateAnchorCycleAsync(height, blockHash, anchor.Value, Globals.IsChainSynced, rotation);
-            return Globals.IsChainSynced ? UpdateCycleAsync(height, blockHash, true, rotation) : Task.CompletedTask;
+            if (height % SnapshotCadence == 0)
+            {
+                var anchor = AnchorDue(height, out var rotation);
+                if (!anchor.HasValue) return Task.CompletedTask;
+                if (anchor.Value != 0)
+                    return UpdateAnchorCycleAsync(height, blockHash, anchor.Value, true, rotation);
+                if (Globals.IsChainSynced) return UpdateCycleAsync(height, blockHash, true, rotation);
+            }
+            if (FinishDueAtThisBlock) return FinishCaughtUp(height, blockHash);
+            if (PendingAnchorDueAtThisBlock && Interlocked.Exchange(ref _anchorPending, 0) is var pending && pending != 0)
+                return UpdateAnchorCycleAsync(height, blockHash, pending, true, null, deferred: true);
+            return Task.CompletedTask;
         }
+
+        /// <summary>Whether the block path has snapshot work at a block that is not a cycle's (BlockValidatorService).</summary>
+        internal static bool WorkDueAtThisBlock => FinishDueAtThisBlock || PendingAnchorDueAtThisBlock;
+
+        private static bool PendingAnchorDueAtThisBlock =>
+            !Globals.IsChainSynced && Volatile.Read(ref _anchorPending) != 0 && !RollUnderWay && !_isSnapshotting;
 
         /// <summary>
         /// Per-cadence roll-forward, called synchronously from the block commit path (inside the
@@ -603,6 +619,8 @@ namespace VerifiedXCore.Services
                 var fullCopy = NeedsFullCopy(slot);
                 if (fullCopy && rebuildInBackground)
                 {
+                    // A node that catches up has no fine cycle to retake it later: its turn waits for the copy under way.
+                    if (_rebuild != null && !Globals.IsChainSynced) Volatile.Write(ref _anchorPending, anchorSlotId);
                     StartRebuild(slot, height);
                     return Task.CompletedTask;
                 }
@@ -629,21 +647,39 @@ namespace VerifiedXCore.Services
         /// One-time full copy into a slot when no usable slot exists (first run after upgrade, or
         /// right after a successful ResetTreis so the genesis-replay work is never repeated).
         /// Gated on StateTreiStatus being synced. No-op when a usable slot already exists.
+        /// Startup can be taking blocks already, so the block lock is held only to choose the slot and to hand its finish over: the slot
+        /// is copied in pages in the background from the tip, then finished from reads opened at the tip of that moment, so the slot and
+        /// its anchor describe the same block.
         /// </summary>
         public static async Task BootstrapAsync()
         {
-            // Startup can be taking blocks already. The slot and its anchor must describe the same tip.
+            if (DbContext.DB_vBTC is { } vaults) KeepVaultRecordsSmall(vaults); // before the copy, as a write would join a held read
             var gate = BlockValidatorService.ValidateBlockSemaphore;
+            Task<bool>? copy;
             await gate.WaitAsync();
             try
             {
                 if (HasValidSlot()) return;
                 var tip = Globals.LastBlock;
-                if (tip.Height < MinSnapshotHeight) return;
-                LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {tip.Height}...", "StateSnapshotService");
-                await UpdateCycleAsync(tip.Height, tip.Hash);
+                if (tip.Height < MinSnapshotHeight || _isSnapshotting || RollUnderWay || DbContext.DB_Snapshot == null) return;
+                if (Globals.TreisUpdating || StateTreiStatusService.GetStatus() is { IsSynced: false } || WithdrawalStoreBeingRebuilt(tip.Height)) return;
+                if (_rebuild is { } left && left.Copy.IsCompleted && RebuildIsStale(left)) _rebuild = null; // of stores no longer open
+                if (_rebuild == null) // otherwise the slot being retaken is the one finished here
+                {
+                    var slot = GetSlots().FirstOrDefault(x => x.SlotId <= SnapshotManifest.SlotCount && !IsUsable(x));
+                    if (slot == null) return;
+                    LogUtility.Log($"[Snapshot] Bootstrapping first snapshot slot at height {tip.Height}...", "StateSnapshotService");
+                    StartRebuild(slot, tip.Height);
+                }
+                copy = _rebuild?.Copy;
             }
             finally { gate.Release(); }
+            if (copy == null || !await copy) return;
+
+            await gate.WaitAsync();
+            try { await FinishCaughtUp(Globals.LastBlock.Height, Globals.LastBlock.Hash, anyRebuild: true); }
+            finally { gate.Release(); }
+            if (RollCopy is { } roll) await roll;
         }
 
         // ── Rebuilds off the block path ──────────────────────────────────────────────────────
@@ -746,6 +782,7 @@ namespace VerifiedXCore.Services
                 try { rebuild.Store.Checkpoint(); } catch { }
                 BackgroundCopyDoneForTests?.Invoke(rebuild.SlotId);
                 LogUtility.Log($"[Snapshot] Slot {rebuild.SlotId} copied in the background in {sw.ElapsedMilliseconds} ms; the next cycle finishes it.", "StateSnapshotService");
+                FinishAtOnceWhileCatchingUp(rebuild);
                 return true;
             }
             catch (Exception ex)
@@ -825,14 +862,14 @@ namespace VerifiedXCore.Services
         /// began, the small collections whole) and marks it valid. A copy that failed or overlapped a replacement of the state
         /// is dropped, and the slot is retaken again. True when a slot was finished.
         /// </summary>
-        private static bool FinishRebuild(long height, string? blockHash, List<SnapshotManifest> manifests)
+        private static bool FinishRebuild(long height, string? blockHash, List<SnapshotManifest> manifests, SlotRebuild? copiedNow = null)
         {
             var rebuild = _rebuild;
-            if (rebuild == null || !rebuild.Copy.IsCompleted) return false;
+            if (rebuild == null || (copiedNow == null ? !rebuild.Copy.IsCompleted : !ReferenceEquals(rebuild, copiedNow))) return false;
             _rebuild = null;
 
             var slot = manifests.FirstOrDefault(x => x.SlotId == rebuild.SlotId);
-            var copied = rebuild.Copy.Status == TaskStatus.RanToCompletion && rebuild.Copy.Result;
+            var copied = copiedNow != null || (rebuild.Copy.Status == TaskStatus.RanToCompletion && rebuild.Copy.Result);
             if (!copied || RebuildIsStale(rebuild) || slot == null || slot.Status != SnapshotSlotStatus.Updating || height < rebuild.BaseHeight)
             {
                 LogUtility.Log($"[Snapshot] Background copy of slot {rebuild.SlotId} from height {rebuild.BaseHeight} was dropped; the slot is retaken again.", "StateSnapshotService");
@@ -1088,21 +1125,43 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Between cycles: a block finishes a slot caught up in pages, from its own held reads, and does nothing else.</summary>
-        private static Task FinishCaughtUp(long height, string? blockHash)
+        private static Task FinishCaughtUp(long height, string? blockHash, bool anyRebuild = false, SlotRebuild? copiedNow = null)
         {
+            if (!anyRebuild && copiedNow == null && !FinishDueAtThisBlock) return Task.CompletedTask;
             if (_isSnapshotting || RollUnderWay || DbContext.DB_Snapshot == null || Globals.TreisUpdating) return Task.CompletedTask;
             if (StateTreiStatusService.GetStatus() is { IsSynced: false } || WithdrawalStoreBeingRebuilt(height)) return Task.CompletedTask;
             _isSnapshotting = true;
-            try { FinishRebuild(height, blockHash, GetSlots()); }
+            try { FinishRebuild(height, blockHash, GetSlots(), copiedNow); }
             catch (Exception ex) { ErrorLogUtility.LogError($"[Snapshot] Finishing a caught-up slot at height {height} failed: {ex}", "StateSnapshotService.FinishCaughtUp"); }
             finally { _isSnapshotting = false; }
             return Task.CompletedTask;
         }
 
         /// <summary>
-        /// A slot caught up in pages waits for its exact copy: the next block applied hands it over, whatever its height (BlockValidatorService).
+        /// On a node that catches up, a slot copied in the background is finished as soon as its copy ends, if no block was taken
+        /// meanwhile and none is being taken: it then holds the state at the block it was due at, as when that block copied it. The block
+        /// lock is taken only if free, and held only for the hand-over of the finish. Otherwise the node's next block finishes it.
         /// </summary>
-        internal static bool FinishDueAtThisBlock => _rebuild is { CaughtUp: true } rebuild && rebuild.Copy.IsCompleted && !RollUnderWay && !_isSnapshotting;
+        private static void FinishAtOnceWhileCatchingUp(SlotRebuild rebuild)
+        {
+            if (Globals.IsChainSynced || RebuildIsStale(rebuild)) return;
+            var gate = BlockValidatorService.ValidateBlockSemaphore;
+            if (!gate.Wait(0)) return;
+            try
+            {
+                if (Globals.LastBlock is { } tip && tip.Height == rebuild.BaseHeight)
+                    FinishCaughtUp(tip.Height, tip.Hash, copiedNow: rebuild);
+            }
+            catch (Exception ex) { ErrorLogUtility.LogError($"[Snapshot] Slot {rebuild.SlotId} could not be finished at once: {ex.Message}", "StateSnapshotService.FinishAtOnceWhileCatchingUp"); }
+            finally { gate.Release(); }
+        }
+
+        /// <summary>
+        /// A slot caught up in pages, or on a node that catches up any slot copied in the background, waits for its exact copy: the next
+        /// block applied hands it over, whatever its height (BlockValidatorService).
+        /// </summary>
+        internal static bool FinishDueAtThisBlock => _rebuild is { } rebuild && (rebuild.CaughtUp || !Globals.IsChainSynced)
+            && rebuild.Copy.IsCompleted && !RollUnderWay && !_isSnapshotting;
 
         /// <summary>On a roll's thread: stops it once the state was replaced, or it was asked to stop. Its slot is left unusable.</summary>
         private static void StopIfAsked()

@@ -1135,6 +1135,8 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(height - 1);
             var (taken, step) = await Takes(RealBlock(Office));
             Assert.True(taken, step);
+            StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); // copied off the block path, and finished at its block
+            StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30));
             Assert.Equal(slot, StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Sum(s => s.Height)); // no other one
         }
 

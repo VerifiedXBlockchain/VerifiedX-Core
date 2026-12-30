@@ -464,6 +464,125 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// A node still catching up at its start takes a due anchor slot from the finality enforce height. Copied whole, the slot is
+        /// retaken in the background: the block's own call returns while the copy is under way. When the copy ends and no block came
+        /// meanwhile, it is finished at once at the block it was due at; when one came, that node's next block finishes it from held reads
+        /// opened at that block, which copy no row on the block's thread. Either way the slot holds exactly its block's state.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ANodeCatchingUpAtStart_TakesADueAnchorSlotOffItsBlockPath_AtItsBlockOrTheNext(bool blockMeanwhile)
+        {
+            var (priorEnforce, priorTip) = (Globals.FinalityEnforceHeight, Globals.LastBlock);
+            try
+            {
+                await Synced(async () =>
+                {
+                    await SlotsAt40To60();
+                    var manifest = SnapshotManifest.GetManifest()!;
+                    var anchor = Slot(SnapshotManifest.AnchorSlot100);
+                    anchor.Status = SnapshotSlotStatus.Invalid; // due: it is taken whole
+                    manifest.Upsert(anchor);
+                    for (var i = 0; i < 2_000; i++) SeedAccount("at-95-" + i, i, stamp: 95);
+                    Globals.FinalityEnforceHeight = 50;
+                    Globals.IsChainSynced = false;
+                    Assert.Equal(SnapshotManifest.AnchorSlot100, StateSnapshotService.AnchorDue(100));
+
+                    Task<bool> copy;
+                    Dictionary<string, List<string>> atBlock;
+                    using (var heldCopy = new HeldCopy())
+                    {
+                        Globals.LastBlock = BlockAt(100);
+                        await BlockAtCadence(100);
+                        atBlock = LiveState();
+                        copy = StateSnapshotService.RebuildCopy!;
+                        Assert.NotNull(copy);
+                        Assert.False(copy.IsCompleted);                                    // the block did not wait for it
+                        Assert.NotEqual(SnapshotSlotStatus.Valid, Slot(SnapshotManifest.AnchorSlot100).Status);
+                        heldCopy.WaitCopied();
+                        if (blockMeanwhile)
+                        {
+                            SeedAccount("at-101", 1m, stamp: 101);
+                            SeedAccount("at-95-0", 500m, stamp: 101);
+                            Globals.LastBlock = BlockAt(101);
+                            _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(101));
+                        }
+                    }
+                    Assert.True(await copy);
+                    long at = 100;
+                    if (blockMeanwhile)
+                    {
+                        Assert.Equal(SnapshotSlotStatus.Updating, Slot(SnapshotManifest.AnchorSlot100).Status);
+                        var before = SlotRows(SnapshotManifest.AnchorSlot100);
+                        using (var held = new HeldRoll("opened"))
+                        {
+                            Assert.True(StateSnapshotService.WorkDueAtThisBlock);
+                            await StateSnapshotService.UpdateDueCycleAsync(101, "canon-101");
+                            atBlock = LiveState();
+                            Assert.Equal(0, RowsChanged(before, SlotRows(SnapshotManifest.AnchorSlot100))); // the block copied none
+                            held.WaitReached();
+                        }
+                        at = 101;
+                    }
+                    await RollDone();
+                    var slot = Slot(SnapshotManifest.AnchorSlot100);
+                    Assert.Equal((SnapshotSlotStatus.Valid, at, $"canon-{at}"), (slot.Status, slot.Height, slot.BlockHash));
+                    foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                        _live.GetCollection(coll).DeleteAll();
+                    Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                    Assert.Equal(atBlock, LiveState());
+                });
+            }
+            finally { (Globals.FinalityEnforceHeight, Globals.LastBlock) = (priorEnforce, priorTip); }
+        }
+
+        /// <summary>
+        /// The first slot at start is copied with the block lock free: blocks go on meanwhile. The lock is taken only to choose the slot
+        /// and to open the reads that finish it, and the slot holds the state at the block it was finished at, with that block's anchor.
+        /// </summary>
+        [Fact]
+        public async Task Bootstrap_CopiesTheFirstSlotWithTheBlockLockFree_AndTheSlotHoldsItsBlocksState()
+        {
+            var priorTip = Globals.LastBlock;
+            try
+            {
+                await WithBlockStore(async () =>
+                {
+                    for (var i = 0; i < 1_200; i++) SeedAccount("acct-" + i, i, stamp: 35);
+                    Globals.LastBlock = BlockAt(40);
+                    _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(40));
+                    var gate = BlockValidatorService.ValidateBlockSemaphore;
+                    Task bootstrap;
+                    using (var heldCopy = new HeldCopy())
+                    {
+                        bootstrap = Task.Run(StateSnapshotService.BootstrapAsync);
+                        heldCopy.WaitCopied();
+                        Assert.Equal(1, gate.CurrentCount); // not held while it copies
+                        Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(10)));
+                        try
+                        {
+                            // A block meanwhile.
+                            SeedAccount("acct-0", 1_000m, stamp: 41);
+                            Globals.LastBlock = BlockAt(41);
+                            _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(41));
+                        }
+                        finally { gate.Release(); }
+                    }
+                    await bootstrap.WaitAsync(TimeSpan.FromSeconds(30));
+                    var atBlock = LiveState();
+                    var slot = Assert.Single(StateSnapshotService.GetSlots().Where(x => x.Status == SnapshotSlotStatus.Valid));
+                    Assert.Equal((41L, "canon-41"), (slot.Height, slot.BlockHash));
+                    foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                        _live.GetCollection(coll).DeleteAll();
+                    Assert.True(StateSnapshotService.RestoreSlotToLive(slot.SlotId));
+                    Assert.Equal(atBlock, LiveState());
+                });
+            }
+            finally { Globals.LastBlock = priorTip; }
+        }
+
         private sealed class ManifestById : IEqualityComparer<SnapshotManifest?>
         {
             public bool Equals(SnapshotManifest? x, SnapshotManifest? y) => x?.SlotId == y?.SlotId;

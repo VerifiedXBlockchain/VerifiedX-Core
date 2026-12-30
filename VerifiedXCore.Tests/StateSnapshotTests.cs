@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
         private readonly string _snapPath;
         private readonly LiteDatabase _live;
         private readonly LiteDatabase _snap;
+        private readonly bool _priorSynced = Globals.IsChainSynced;
 
         public StateSnapshotTests()
         {
@@ -56,6 +57,7 @@ namespace VerifiedXCore.Tests
             DbContext.DB_Snapshot = _snap;
 
             Globals.TreisUpdating = false;
+            Globals.IsChainSynced = true; // the cycles here are a synced node's; one that catches up says so
             Globals.LastBlock = new Block { Height = 100 };
             StateWriteContext.Clear();
 
@@ -70,6 +72,7 @@ namespace VerifiedXCore.Tests
             StateSnapshotService.RollStepForTests = null;
             try { StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); } catch { }
             StateSnapshotService.ForgetRebuildForTests(); // a roll under way is stopped and waited for first
+            Globals.IsChainSynced = _priorSynced;
             try { _live.Dispose(); } catch { }
             try { _snap.Dispose(); } catch { }
             DbContext.DB_AccountStateTrei = null;

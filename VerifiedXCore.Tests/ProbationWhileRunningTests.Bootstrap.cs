@@ -13,7 +13,7 @@ namespace VerifiedXCore.Tests
     public partial class ProbationWhileRunningTests
     {
         [Fact]
-        public async Task Bootstrap_TheNextBlockWaitsForTheFirstCopy_AndRollbackGivesTheRebuiltState()
+        public async Task Bootstrap_TheNextBlockGoesOnDuringTheFirstCopy_TheSlotHoldsItsBlock_AndRollbackGivesTheRebuiltState()
         {
             await Start();
             StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
@@ -35,36 +35,40 @@ namespace VerifiedXCore.Tests
             using var resume = new ManualResetEventSlim();
             DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
             {
-                if (method == "DeleteMany" && name?.EndsWith("_astate", StringComparison.Ordinal) == true
+                if (method == "Insert" && name?.EndsWith("_astate", StringComparison.Ordinal) == true
                     && copying.TrySetResult(true) && !resume.Wait(timeout)) throw new TimeoutException("First slot copy did not resume.");
             });
 
             var bootstrap = Task.Run(StateSnapshotService.BootstrapAsync);
-            Task<bool> next;
-            bool held;
+            bool free, taken;
             try
             {
+                // The copy is held: the block lock is free, and the next block is taken meanwhile.
                 await copying.Task.WaitAsync(timeout);
-                held = BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0;
-                next = TakeABlock(tx);
-                held &= !next.IsCompleted && Globals.LastBlock.Height == tip.Height;
+                free = BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 1;
+                taken = await TakeABlock(tx).WaitAsync(timeout);
             }
             finally
             {
                 resume.Set();
                 await bootstrap.WaitAsync(timeout);
             }
-            Assert.True(await next.WaitAsync(timeout));
-            Assert.True(held);
+            Assert.True(free);
+            Assert.True(taken);
             Assert.Equal(tip.Height + 1, Globals.LastBlock.Height);
             Assert.True(StateData.GetSpecificAccountStateTrei(Minter.Address)!.Balance < 100M);
-            var slot = StateSnapshotService.PickVerifiedSlotForRestore(tip.Height);
+            // Finished from reads opened at the tip it found then: the block taken meanwhile, and its anchor.
+            var slot = StateSnapshotService.PickVerifiedSlotForRestore(Globals.LastBlock.Height);
             Assert.NotNull(slot);
-            Assert.Equal((tip.Height, tip.Hash), (slot!.Height, slot.BlockHash));
+            Assert.Equal((Globals.LastBlock.Height, Globals.LastBlock.Hash), (slot!.Height, slot.BlockHash));
+            var inSlot = DbContext.DB_Snapshot.GetCollection($"s{slot.SlotId}_astate").FindOne("$.Key = @0", Minter.Address);
+            Assert.Equal(StateData.GetSpecificAccountStateTrei(Minter.Address)!.Balance, inSlot["Balance"].AsDecimal);
+            // One block more, taken back: the slot takes the node back to the block it holds.
+            var atSlot = (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.GetSpecificAccountStateTrei(Minter.Address)!.Balance);
+            await TakeBlocks(1);
             Assert.True(await BlockRollbackUtility.RollbackBlocks(1));
-            Assert.Equal((tip.Height, tip.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(atSlot, (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.GetSpecificAccountStateTrei(Minter.Address)!.Balance));
             var restored = AccountsAtTip();
-            Assert.Equal(100M, StateData.GetSpecificAccountStateTrei(Minter.Address)!.Balance);
 
             await Rebuild();
             Assert.Equal(AccountsAtTip(), restored);
