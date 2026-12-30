@@ -104,6 +104,37 @@ namespace VerifiedXCore.Tests
             finally { Globals.CoinBacksHeight = prior; }
         }
 
+        /// <summary>One payment spends coins of two vaults and pays both: what it spent of one vault decides for that vault's outputs only.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OnePaymentOfTwoVaults_BacksEachByWhatItSpentOfThatVault(bool backingFirst)
+        {
+            var prior = Globals.CoinBacksHeight;
+            try
+            {
+                Globals.CoinBacksHeight = 1;
+                var (vault, old, stillHere) = await ReKeyedWithCoinsUnderTheOldKey();
+                var other = await CreateVault(Tip + 1, keyHolders: stillHere);
+                var backing = await Deposit(other.Script, 100_000);
+                var none = await Deposit(ScriptOf(old), 100_000);
+
+                var toOther = new[] { (other.Script, 49_000L), (other.Script, 48_000L) };
+                var toOld = new[] { (ScriptOf(old), 47_000L), (ScriptOf(old), 46_000L) };
+                var payment = Pay(new[] { new NBitcoin.OutPoint(backing.GetHash(), 0), new NBitcoin.OutPoint(none.GetHash(), 0) },
+                    (backingFirst ? toOther.Concat(toOld) : toOld.Concat(toOther)).ToArray());
+                await Report(_btc.Mine(payment));
+
+                var made = Enumerable.Range(0, 4).Select(i => BtcAttestStore.Coin(BtcAttestStore.OutpointKey(payment.GetHash().ToString(), i))!).ToList();
+                Assert.All(made, coin => Assert.True(coin.VaultMade));
+                Assert.Equal(2, made.Count(coin => coin.SmartContractUID == other.Uid));
+                Assert.All(made, coin => Assert.Equal(coin.SmartContractUID == vault, coin.BacksNothing));
+                Assert.Equal((97_000, 0), (BtcVaultKeys.BackingSats(other.Uid), BtcVaultKeys.UnbackedSats(other.Uid)));
+                Assert.Equal((200_000, 93_000), (BtcVaultKeys.BackingSats(vault), BtcVaultKeys.UnbackedSats(vault)));
+            }
+            finally { Globals.CoinBacksHeight = prior; }
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
