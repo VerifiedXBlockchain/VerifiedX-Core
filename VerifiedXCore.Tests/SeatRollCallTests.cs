@@ -33,7 +33,7 @@ namespace VerifiedXCore.Tests
         private const long Start = 600, Term = 600;
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
-        private readonly Block _priorLastBlock = Globals.LastBlock;
+        private readonly Block _priorLastBlock = Globals.LastBlock, _priorOwnBlock = Globals.NextValidatorBlock;
         private readonly (string?, bool, long) _priorNode = (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.LastBlockAddedTimestamp);
         private readonly Func<IEnumerable<string>> _priorWaiting = SeatRollCallService.WaitingLife;
         private readonly Func<string, string, Task<string?>> _priorPost = FinalityVoteService.Post;
@@ -53,6 +53,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight,
             Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight, Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height,
             Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight, Globals.FinalityLeastVotesHeight, Globals.VreeRungReplaceHeight, Globals.FinalityVotersRenewedHeight,
+            Globals.DrawByKeyHeight,
         };
 
         private static void Write(long[] v)
@@ -60,7 +61,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEnforceHeight, Globals.FinalityEpochBlocks, Globals.SeatPopulationHeight, Globals.SeatRolesHeight, Globals.SeatChangePointBlocks) = (v[0], v[1], v[2], v[3], v[4], v[5]);
             (Globals.ValidatorBondHeight, Globals.BitcoinAttestationRecordHeight, Globals.SeatSuspendBlocks, Globals.SeatSuspendedExitBlocks, Globals.TrustModelRepairHeight, Globals.SeatReturnsUnpacedHeight) = (v[6], v[7], v[8], v[9], v[10], v[11]);
             (Globals.CeremonyLivenessHeight, Globals.DrawnCommitteeHeight, Globals.VrfSeedHeight, Globals.CommitteeSeedDeadlineBlocks, Globals.SeatRollCallHeight) = (v[12], v[13], v[14], v[15], v[16]);
-            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height, Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight, Globals.FinalityLeastVotesHeight, Globals.VreeRungReplaceHeight, Globals.FinalityVotersRenewedHeight) = (v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25]);
+            if (v.Length > 17) (Globals.VreeActivationHeight, Globals.CertEnforceHeight, Globals.CommitmentFormatV3Height, Globals.EarlyTermEndHeight, Globals.MembershipChainHeight, Globals.MembershipUncarriedReplaceHeight, Globals.FinalityLeastVotesHeight, Globals.VreeRungReplaceHeight, Globals.FinalityVotersRenewedHeight, Globals.DrawByKeyHeight) = (v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25], v[26]);
         }
 
         public SeatRollCallTests(ITestOutputHelper output)
@@ -77,7 +78,7 @@ namespace VerifiedXCore.Tests
         {
             ResetCaches();
             try { DbContext.CloseDB(); } catch { }
-            Globals.LastBlock = _priorLastBlock;
+            (Globals.LastBlock, Globals.NextValidatorBlock) = (_priorLastBlock, _priorOwnBlock);
             (Globals.ValidatorAddress, Globals.IsChainSynced, Globals.LastBlockAddedTimestamp) = _priorNode;
             SeatRollCallService.WaitingLife = _priorWaiting;
             (FinalityVoteService.Post, FinalityVoteService.LocalKey, FinalityVotePool.IsVoter) = (_priorPost, _priorKey, _priorIsVoter);

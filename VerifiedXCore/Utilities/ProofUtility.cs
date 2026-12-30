@@ -573,6 +573,7 @@ namespace VerifiedXCore.Utilities
         /// The VRF: a deterministic function of public data. Every node computes the same (VRF number,
         /// proof hash) for (publicKey, height, prevHash); casters compute proofs for every eligible
         /// validator themselves. Shared by creation and verification so the two cannot drift.
+        /// From Globals.DrawByKeyHeight one key is one draw, however it is written (<see cref="AccountData.KeyInSmallLetters"/>).
         /// </summary>
         public static (uint VrfNumber, string ProofHash) ComputeVrf(string publicKey, long blockHeight, string prevBlockHash)
         {
@@ -580,7 +581,7 @@ namespace VerifiedXCore.Utilities
             var third = VrfSeed.ThirdInput(blockHeight, prevBlockHash);
             if (third == null)
                 return (0, "");
-            string seed = publicKey + blockHeight.ToString() + third;
+            string seed = (blockHeight >= Globals.DrawByKeyHeight ? AccountData.KeyInSmallLetters(publicKey) : publicKey) + blockHeight.ToString() + third;
             byte[] combinedBytes = Encoding.UTF8.GetBytes(seed);
             using (SHA256 sha256 = SHA256.Create())
             {

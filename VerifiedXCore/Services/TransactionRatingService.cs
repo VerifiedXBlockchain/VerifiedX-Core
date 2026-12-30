@@ -306,7 +306,7 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// A reserve calls a payment back once: a second CallBack() of a payment is rated F while one waits. No other call of a
+        /// A reserve calls a payment back once: a second CallBack() of a payment is rated F while one waits (<see cref="AnotherWaits"/>). No other call of a
         /// reserve depends on its waiting ones. Which payment each of them calls back is read once while it waits
         /// (SameBlockDebitGuard.WaitingReserveCalls), so the rating does not grow with what they carry.
         /// </summary>
@@ -329,12 +329,23 @@ namespace VerifiedXCore.Services
             : ConsensusData.TextOf(tx.Data, "Hash") is not { Length: > 0 } payment ? "A CallBack() names the payment it calls back."
             : AnotherWaits(tx, SameBlockDebitGuard.CallBackOf(payment)) ? "A CallBack() of this payment is already waiting to be mined." : null;
 
-        /// <summary>Whether another waiting transaction of the reserve makes this <paramref name="callBack"/>.</summary>
-        private static bool AnotherWaits(Transaction tx, string callBack)
+        /// <summary>How much longer than a waiting CallBack() of the payment another is good for that takes its place.</summary>
+        internal const long OutlastsBySeconds = 60;
+
+        /// <summary>
+        /// Whether another waiting transaction of the reserve makes this <paramref name="callBack"/>, and <paramref name="tx"/> does not take its place. One made a minute
+        /// later or more does, whichever came first: kept out by one about to lapse, a call would be missing from a block that others had it for.
+        /// </summary>
+        private static bool AnotherWaits(Transaction tx, string callBack) =>
+            TransactionData.GetPool() is { } pool && OthersCallingBack(tx, pool, callBack).Any(waits => tx.Timestamp < waits.Timestamp + OutlastsBySeconds);
+
+        /// <summary>The waiting CallBack()s, other than <paramref name="tx"/>, of the payment that it calls back.</summary>
+        internal static List<Transaction> OthersCallingBack(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, string? callBack = null)
         {
-            var pool = TransactionData.GetPool();
-            return pool != null && TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE)
-                .Any(waiting => SameBlockDebitGuard.WaitingReserveCalls.Of(waiting, pool).Contains(callBack));
+            callBack ??= SameBlockDebitGuard.CallBackOf(ConsensusData.TextOf(tx.Data, "Hash"));
+            return TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.RESERVE)
+                .Where(waiting => SameBlockDebitGuard.WaitingReserveCalls.Of(waiting, pool).Contains(callBack))
+                .Select(waiting => pool.FindById(waiting.Id)).Where(waiting => waiting != null).ToList();
         }
 
         private static async Task<TransactionRating> ADNRRating(Transaction tx)

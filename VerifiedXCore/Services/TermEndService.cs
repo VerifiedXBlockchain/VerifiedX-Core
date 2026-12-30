@@ -19,7 +19,7 @@ namespace VerifiedXCore.Services
     /// <summary>
     /// The early end of a committee's term: the network side of <see cref="TermEnd"/>. Electors that hold the proof collect the others'
     /// signatures and send the order to every elector and to the committee. Every node, wallets too, asks a few seats for
-    /// one while finality stands still or blocks come slowly, goes back to the end of the term when its chain is past it, and waits there for the block
+    /// one now and then, and more often while finality stands still, blocks come slowly or are dated far back, goes back to the end of the term when its chain is past it, and waits there for the block
     /// that carries the election. Nothing here decides what a block means.
     /// </summary>
     public static class TermEndService
@@ -32,6 +32,11 @@ namespace VerifiedXCore.Services
         private const int MaxHeightBytes = 64;
         /// <summary>How often a node asks for orders while there may be one, and how many seats, drawn at random.</summary>
         internal const long PullSeconds = 30;
+        /// <summary>
+        /// How often while nothing says so: that a committee leaves a reserve's call out of blocks only validators see (<see cref="ReserveCallsLeftOut"/>).
+        /// A node the order did not reach is then a few blocks past the end of the term, not on the old committee's branch for good.
+        /// </summary>
+        internal const long QuietPullSeconds = 120;
         internal const int PullFrom = 3;
         /// <summary>The electors collect in turn by their rank at the checkpoint: this many at once, the next ones this much later.</summary>
         internal const int CollectorsAtOnce = 5;
@@ -47,7 +52,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static long HeldSeconds = 120;
 
-        private static long _nextPull, _nextCollect, _nextRewind, _provenSince = -1, _slowThrough = -1;
+        private static long _nextPull, _nextQuietPull, _nextCollect, _nextRewind, _provenSince = -1, _slowThrough = -1;
         private static volatile Mine? _mine;
         /// <summary>The last time this node was taken back for a branch (<see cref="TakeBranchBelowAsync"/>): the block below the elected one there, how far back, and when.</summary>
         private sealed record WentBack(string For, long Height, long At);
@@ -59,7 +64,8 @@ namespace VerifiedXCore.Services
         internal static void ResetForTests()
         {
             TermEnd.ResetForTests();
-            _nextPull = _nextCollect = _nextRewind = 0;
+            _nextPull = _nextQuietPull = _nextCollect = _nextRewind = 0;
+            ReserveCallsLeftOut.ResetForTests();
             _provenSince = _slowThrough = -1;
             _mine = null;
             _wentBack = null;
@@ -74,6 +80,7 @@ namespace VerifiedXCore.Services
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered) return;
             await AtTheEndAsync();
+            if (!string.IsNullOrEmpty(Globals.ValidatorAddress)) await ReserveCallsLeftOut.PassOnAsync();
             await PullAsync();
             if (!DbBackgroundWork.CloseRequested) await CollectAsync();
         }
@@ -180,7 +187,7 @@ namespace VerifiedXCore.Services
         public static string? Take(TermEndOrder? order)
         {
             if (!TermEnd.Keep(order, out var refusal)) return refusal;
-            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes out of blocks, or made blocks far too slowly. {(TermEnd.Standing() != null ? "An election follows there." : "This node goes over to the chain with the election once a seat has it.")}";
+            var note = $"two thirds of the electors ended this committee's term before block {order!.EndsAt} (checkpoint {order.Checkpoint}): it kept finality votes or a reserve account's call out of blocks, made blocks far too slowly, or dated them far back. {(TermEnd.Standing() != null ? "An election follows there." : "This node goes over to the chain with the election once a seat has it.")}";
             CasterLogUtility.Log($"TERM-END: {note}", "VREE");
             ConsoleWriterService.Output($"[Validators] {note}");
             return null;
@@ -203,18 +210,19 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether the electors may be ending a term because blocks come too slowly: this node waited half as long for the last ones as one
-        /// that signs, or cannot say, and from then on for as many blocks as an order signed there leaves the committee. It can make them on time
-        /// once it knows of the order, and a node that heard of none would go on with it past the end.
+        /// Whether the electors may be ending a term because blocks come too slowly or are dated far back: this node waited half as long for the last
+        /// ones as one that signs, or took them half as long after their dates, or cannot say, and from then on for as many blocks as an order signed there
+        /// leaves the committee. It can make them on time, and date them right, once it knows of the order, and a node that heard of none would go on with it past the end.
         /// </summary>
         private static bool MayBeSlow(long tip)
         {
-            if (!(TermEnd.LastBlocksTook(tip) <= TermEnd.SlowSeconds / 2)) _slowThrough = TermEnd.EndsAtFor(tip);
+            if (!(TermEnd.LastBlocksTook(tip) <= TermEnd.SlowSeconds / 2) || TermEnd.LastBlocksDatedBack(tip) > TermEnd.DatedBackSeconds / 2) _slowThrough = TermEnd.EndsAtFor(tip);
             return tip <= _slowThrough;
         }
 
         /// <summary>
-        /// While finality stands still, blocks come slowly, or an order waits for its election: asks a few seats for the order they hold, and for the
+        /// While finality stands still, blocks come slowly or are dated far back, or an order waits for its election, and now and then without any of it
+        /// (<see cref="QuietPullSeconds"/>): asks a few seats for the order they hold, and for the
         /// block that carried an election on their chain since the order's checkpoint: at the end of the term, or before it where the
         /// committee stopped earlier. That branch is the chain, whatever this node's peers go on with. Also after this node
         /// gave the order up.
@@ -226,7 +234,8 @@ namespace VerifiedXCore.Services
             _nextPull = now + PullSeconds;
             var tip = Globals.LastBlock.Height;
             var waiting = TermEnd.Unanswered();
-            if (!MayBeSlow(tip) && waiting.Count == 0 && !(Finality.LastFinal() is { } final && FinalityVote.EpochOf(tip) - final.Epoch >= Globals.FinalityCensorshipEpochs)) return;
+            if (!MayBeSlow(tip) && waiting.Count == 0 && !(Finality.LastFinal() is { } final && FinalityVote.EpochOf(tip) - final.Epoch >= Globals.FinalityCensorshipEpochs) && now < _nextQuietPull) return;
+            _nextQuietPull = now + QuietPullSeconds;
             var seats = SeatIps(tip + 1);
             await AskAsync(seats);
             if (waiting.Count == 0) return;

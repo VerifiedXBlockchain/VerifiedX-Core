@@ -40,7 +40,7 @@ namespace VerifiedXCore.Tests
                 new MembershipChain.ChainRow { Id = Start, BlockHash = Hex(Start), IsRun = true, Records = new List<CasterMembershipRecord> { office } });
             (Globals.MembershipChainHeight, Globals.MembershipAnchorRecordHash) = (Start, office.RecordHash);
             MembershipChain.ResetForTests();
-            Globals.EarlyTermEndHeight = ruleFrom;
+            (Globals.EarlyTermEndHeight, Globals.DrawByKeyHeight) = (ruleFrom, 1);
             TermEnd.Seconds = () => _seconds;
             await Apply(Globals.LastBlock.Height + 1, _seats.Select((s, i) => Life(s, ip: AddressOf(i))).ToArray());
             Assert.Equal(office.RecordHash, MembershipChain.RecordFor(Globals.LastBlock.Height + 1)?.RecordHash);
@@ -150,8 +150,8 @@ namespace VerifiedXCore.Tests
             };
         }
 
-        /// <summary>The next block as its producer serves it, certified by three of <paramref name="committee"/>.</summary>
-        private Block RealBlock(List<Seat> committee, CasterMembershipRecord? record = null, long? made = null)
+        /// <summary>The next block as its producer serves it, with these transactions, certified by three of <paramref name="committee"/>.</summary>
+        private Block RealBlock(List<Seat> committee, CasterMembershipRecord? record = null, long? made = null, params Transaction[] carried)
         {
             if (record == null && made == null) TipMade(12);
             var (height, prev) = (Globals.LastBlock.Height + 1, Globals.LastBlock.Hash);
@@ -160,8 +160,8 @@ namespace VerifiedXCore.Tests
             reward.Build();
             var block = new Block
             {
-                Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = made ?? TimeUtil.GetTime(), NumOfTx = 1, Validator = producer.Address,
-                ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash, ChainRefId = BlockchainData.ChainRef, Transactions = new List<Transaction> { reward },
+                Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = made ?? TimeUtil.GetTime(), NumOfTx = 1 + carried.Length, Validator = producer.Address,
+                ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash, ChainRefId = BlockchainData.ChainRef, Transactions = carried.Prepend(reward).ToList(),
             };
             block.MerkleRoot = block.MerkleRootOf();
             block.Hash = block.GetBlockHash();
@@ -336,17 +336,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(("", true, "an order ends this term already"), (then.Signature, then.OrderStands, then.Refusal));
         }
 
-        /// <summary>The term's own rotation opens at 1,140: no order ends a term after that, and the last one that may ends it at 1,132.</summary>
+        /// <summary>
+        /// The term lapses at 1,200 and the next committee takes over at 1,212. The last order that may ends the term at 1,162, when its rotation has opened: a node that has it too
+        /// late still sees three rungs of the election, and has asked for it, before the next committee begins on its own branch.
+        /// </summary>
         [Fact]
-        public async Task ATermWhoseRotationIsNear_IsNotEndedEarly()
+        public async Task ATermWhoseNextCommitteeIsNear_IsNotEndedEarly()
         {
             await NetworkThatEndsTerms();
-            Assert.Equal(1_140, VreeElection.RotationOpensAt(VreeElection.TermOf(MembershipChain.RecordFor(700), MembershipChain.BySeqAt(700))!));
-            await RunCommittee(Opens(110), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.True(TermEndService.AnswerSignature(1_100).Signature.Length > 0);
-            await RunCommittee(Opens(111), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.Equal("the term's own rotation opens before", TermEndService.AnswerSignature(1_110).Refusal);
-            Assert.Equal("the term's own rotation opens before its end", TermEndService.Take(Order(1_110, Outside.Take(4))));
+            var term = VreeElection.TermOf(MembershipChain.RecordFor(700), MembershipChain.BySeqAt(700))!;
+            Assert.Equal((1_140, 1_200), (VreeElection.RotationOpensAt(term), term.LapseHeight));
+            Assert.True(12 * (TermEnd.BlocksBeforeTheNext - ForkChoiceUtility.MAX_REORG_DEPTH) >= VreeElection.ElectSeconds + 2 * VreeElection.RungSeconds + TermEndService.PullSeconds);
+            await RunCommittee(Opens(113), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.True(TermEndService.AnswerSignature(1_130).Signature.Length > 0);
+            await RunCommittee(Opens(114), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.Equal("the next committee takes over soon", TermEndService.AnswerSignature(1_140).Refusal);
+            Assert.Equal("the next committee takes over soon after its end", TermEndService.Take(Order(1_140, Outside.Take(4))));
+            Assert.Null(TermEndService.Take(Order(1_130, Outside.Take(4))));
         }
 
         /// <summary>

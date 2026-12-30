@@ -286,7 +286,7 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[] { "report", "rekey", "heartbeat", "recover" }, sized.Take(4).Select(t => t.Hash));
             // The rest fills what the lane left of the same 1 MB, so the block is within the size a peer takes a broadcast
-            // block at (1,179,648 characters, P2PClient and NodeDataProcessor); a reserve CallBack() is not in the lane.
+            // block at (1,179,648 characters, P2PClient and NodeDataProcessor); a reserve's CallBack() with this much text is not in the lane.
             Assert.InRange(sized.Sum(t => JsonConvert.SerializeObject(t).Length), 1_000_000, 1_053_818);
             Assert.True(sized.Skip(4).Any());
             Assert.False(MempoolSizeUtility.InPriorityLane(pool.Single(t => t.Hash == "callback")));

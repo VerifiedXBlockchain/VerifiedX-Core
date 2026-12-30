@@ -270,6 +270,28 @@ namespace VerifiedXCore.Tests
             Assert.Equal(sent, Recorded());
         }
 
+        /// <summary>The wallet of a reserve with next to nothing left takes a payment back that brings enough with it, and says why it does not take back one that does not.</summary>
+        [Theory]
+        [InlineData("5", true)]
+        [InlineData("0.0000001", false)]
+        public async Task ACallBackOfAReserveWithLittleLeft_IsSent_WhenItBringsEnoughBack(string amount, bool sent)
+        {
+            await ConnectPeer();
+            var row = StateData.GetSpecificAccountStateTrei(_address)!;
+            row.Balance = 0.0100001M;
+            StateData.GetAccountStateTrei().UpdateSafe(row);
+            var payment = new string('c', 64);
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture),
+                TransactionType = TransactionType.TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
+            });
+            var answer = JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+            Assert.True(sent == (bool)answer["Success"]!, (string?)answer["Message"]);
+            if (!sent) Assert.Contains("leaves its Reserve Account at least 0.01 VFX", (string)answer["Message"]!);
+            Assert.Equal(sent ? 1 : 0, TransactionData.GetPool().Count(x => x.FromAddress == _address));
+        }
+
         /// <summary>One whose payment gets another CallBack() into the mempool while it is made: the mempool refuses it, and it is not recorded or sent.</summary>
         [Fact]
         public async Task ACallBackTheMempoolRefuses_IsSaidNotToBeSent()

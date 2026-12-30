@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
     /// unset, and the next start restores the state as after a crash. An ordinary stop is clean and causes no restore.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class NodeShutdownTests : MembershipChainTestBase
+    public partial class NodeShutdownTests : MembershipChainTestBase
     {
         private readonly V _receiver = NewKey();
         private readonly bool _priorTimers = Globals.StopAllTimers;
