@@ -190,7 +190,15 @@ namespace VerifiedXCore.Tests
                 finally { VaultFigureReads.OffForTests = false; }
             }
 
-            int found = 0, afterItsOwn = 0, shared = 0, awaited = 0;
+            // By trying every held row left on every payment.
+            T ByWalking<T>(Func<T> read) => Cold(() =>
+            {
+                BtcWithdrawals.PaymentIndexOffForTests = true;
+                try { return read(); }
+                finally { BtcWithdrawals.PaymentIndexOffForTests = false; }
+            });
+
+            int found = 0, afterItsOwn = 0, shared = 0, awaited = 0, cutShort = 0;
             void Compare()
             {
                 foreach (var payment in payments.Values.OrderBy(_ => draw.Next()).Take(5).ToList())
@@ -206,9 +214,19 @@ namespace VerifiedXCore.Tests
                 foreach (var uid in new[] { vault.Uid, second.Uid })
                 {
                     var actual = BtcWithdrawals.FullAwaited(uid, height, null);
-                    var expected = Cold(() => BtcWithdrawals.FullAwaited(uid, height, null));
+                    var expected = ByWalking(() => BtcWithdrawals.FullAwaited(uid, height, null));
                     Assert.Equal(Text(expected), Text(actual));
                     awaited += expected.Payments.Count;
+                    // Ended by a limit part of the way, it has counted the same, and leaves nothing behind for the next.
+                    var (allowance, units, work) = (draw.Next(4) == 0 ? draw.Next(3) : long.MaxValue, draw.Next(4) == 0 ? draw.Next(60) : long.MaxValue, draw.Next(1 + (int)expected.Work));
+                    string Limited()
+                    {
+                        var read = new BtcWithdrawals.AwaitedRead(height, null);
+                        var whole = read.Read(uid, null, allowance, units, work);
+                        if (!whole) cutShort++;
+                        return $"{whole} {Text(read)}";
+                    }
+                    Assert.Equal(ByWalking(Limited), Limited());
                 }
             }
 
@@ -237,6 +255,7 @@ namespace VerifiedXCore.Tests
             Assert.True(afterItsOwn > 5, $"only {afterItsOwn} were owed to one held for a payment of its own");
             Assert.True(shared > 20, $"only {shared} left a share unpaid");
             Assert.True(awaited > 40, $"only {awaited} payments were waited for");
+            Assert.True(cutShort > 100, $"only {cutShort} matches were ended by a limit");
         }
 
         /// <summary>Requests of a vault that a payment each was signed for: with <paramref name="ofPaid"/>, all signed for one that another payment settled.</summary>
@@ -341,7 +360,10 @@ namespace VerifiedXCore.Tests
             finally { RestoreBudgetHeights(limits); }
         }
 
-        /// <summary>Bookings, requests and cancels of one block on a vault with held withdrawals: those are read once for its check and once for its apply, however many transactions it has.</summary>
+        /// <summary>
+        /// Bookings, requests and cancels of one block on a vault with held withdrawals: those are read once for its check and once for its
+        /// apply, and so is each payment they may wait for, however many transactions the block has.
+        /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -354,7 +376,7 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 BudgetFrom(true);
-                async Task<long> With(int each)
+                async Task<(long Held, long Payments)> With(int each)
                 {
                     var (uid, _, books) = await PaymentsToBook(each, ofPaid: false);
                     var waiting = Enumerable.Range(0, each).Select(_ => Request(uid, 21_000, 2)).ToArray();
@@ -369,13 +391,17 @@ namespace VerifiedXCore.Tests
                     var txs = books.Concat(Enumerable.Range(0, each).Select(_ => Request(uid, 20_000, 2))).Concat(waiting.Where(r => Row(r, uid).State is VaultWithdrawalState.Waiting).Select(r => CancelOf(uid, r.Hash))).ToArray();
                     KeptPaymentsCache.ForgetAll();
                     using var counts = CountedAttestStore.Install();
+                    var unpacked = BtcWithdrawals.HeldMatch.PaymentsUnpackedForTests;
                     await JudgedThenApplied(Next(retry: false), txs);
-                    return counts.Documents(BtcAttestStore.Withdrawals) / held; // whole reads of the held ones
+                    // Whole reads of the held ones, and of the payments there are.
+                    return (counts.Documents(BtcAttestStore.Withdrawals) / held, (BtcWithdrawals.HeldMatch.PaymentsUnpackedForTests - unpacked) / held);
                 }
                 var one = await With(1);
                 var many = await With(8);
-                Assert.InRange(one, 2, 4);
-                Assert.InRange(many, 2, 6); // and a few rows of each transaction's own
+                Assert.InRange(one.Held, 2, 4);
+                Assert.InRange(many.Held, 2, 6); // and a few rows of each transaction's own
+                Assert.InRange(one.Payments, 2, 3);
+                Assert.InRange(many.Payments, 2, 3);
             }
             finally { RestoreBudgetHeights(limits); }
         }

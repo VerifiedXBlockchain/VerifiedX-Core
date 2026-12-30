@@ -538,18 +538,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public void Remove(string reference)
             {
                 if (!_byRef.Remove(reference, out var point)) return;
+                if (point.At < 0) _since.Remove(point);
+                if (point.Live) TakeOut(point);
+                else _taken.Remove(point); // and not put back
+            }
+
+            /// <summary>The points out of the running until <see cref="PutBack"/>.</summary>
+            private readonly HashSet<Point> _taken = new();
+
+            /// <summary>Takes a row out of the running until <see cref="PutBack"/>: a match gives each row one payment, and is made again and again over the same rows.</summary>
+            public void Take(string reference)
+            {
+                if (!_byRef.TryGetValue(reference, out var point) || !point.Live) return;
+                TakeOut(point);
+                _taken.Add(point);
+            }
+
+            private void TakeOut(Point point)
+            {
                 point.Live = false;
-                if (point.At < 0) { _since.Remove(point); return; }
+                if (point.At < 0) return; // looked at one by one
                 Update(0, _tree.Length, point.At);
                 if (_live != null)
                     for (int i = point.Rank + 1; i < _live.Length; i += i & -i) _live[i]--;
+            }
+
+            /// <summary>Puts every row taken with <see cref="Take"/> back in the running.</summary>
+            public void PutBack()
+            {
+                if (_taken.Count == 0) return;
+                foreach (var point in _taken) point.Live = true;
+                _taken.Clear();
+                UpdateAll(0, _tree.Length);
+                if (_live != null) CountLive();
             }
 
             // Allocate the reference order and its live prefix counts only for searches
             // that also have to reproduce the charge of the ordered walk.
             private Point[]? _ordered;
             private int[]? _live;
-            public int Count => _byRef.Count;
+            public int Count => _byRef.Count - _taken.Count;
 
             public int CountBefore(long height, string reference)
             {
@@ -559,12 +587,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _ordered = new Point[_tree.Length];
                     _live = new int[_tree.Length + 1];
                     foreach (var point in _tree) _ordered[point.Rank] = point;
-                    for (int i = 1; i <= _tree.Length; i++)
-                    {
-                        if (_ordered[i - 1].Live) _live[i]++;
-                        var parent = i + (i & -i);
-                        if (parent < _live.Length) _live[parent] += _live[i];
-                    }
+                    CountLive();
                 }
                 bool Before(Point point) => point.Height != height ? point.Height < height : string.CompareOrdinal(point.Ref, reference) < 0;
                 int lo = 0, hi = _ordered.Length;
@@ -576,8 +599,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 var count = 0;
                 for (; lo > 0; lo -= lo & -lo) count += _live![lo];
-                foreach (var added in _since) if (Before(added)) count++;
+                foreach (var added in _since) if (added.Live && Before(added)) count++;
                 return count;
+            }
+
+            private void CountLive()
+            {
+                Array.Clear(_live!, 0, _live!.Length);
+                for (int i = 1; i < _live.Length; i++)
+                {
+                    if (_ordered![i - 1].Live) _live[i]++;
+                    var parent = i + (i & -i);
+                    if (parent < _live.Length) _live[parent] += _live[i];
+                }
             }
 
             private static bool Older(Point a, Point b) =>
@@ -628,7 +662,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 (_minLowest[middle], _maxLowest[middle], _minHighest[middle], _maxHighest[middle], _minFloor[middle], _maxFloor[middle]) =
                     (p.Lowest, p.Lowest, p.Highest, p.Highest, p.Floor, p.Floor);
                 _minReplacement[middle] = _maxReplacement[middle] = p.ReplacementFloor;
-                var oldest = p.Live ? middle : -1;
                 foreach (var (lo, hi) in new[] { (from, middle), (middle + 1, to) })
                 {
                     if (lo >= hi) continue;
@@ -638,10 +671,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _minFloor[middle] = Math.Min(_minFloor[middle], _minFloor[c]); _maxFloor[middle] = Math.Max(_maxFloor[middle], _maxFloor[c]);
                     _minReplacement[middle] = Math.Min(_minReplacement[middle], _minReplacement[c]);
                     _maxReplacement[middle] = Math.Max(_maxReplacement[middle], _maxReplacement[c]);
-                    if (_oldest[c] >= 0 && (oldest < 0 || _tree[_oldest[c]].Rank < _tree[oldest].Rank)) oldest = _oldest[c];
                 }
+                GatherOldest(from, to, middle);
+            }
+
+            /// <summary>Its oldest live point alone: the bounds are of all its points, live or not.</summary>
+            private void GatherOldest(int from, int to, int middle)
+            {
+                var oldest = _tree[middle].Live ? middle : -1;
+                if (from < middle) oldest = OlderOf(oldest, _oldest[(from + middle) / 2]);
+                if (middle + 1 < to) oldest = OlderOf(oldest, _oldest[(middle + 1 + to) / 2]);
                 _oldest[middle] = oldest;
             }
+
+            private int OlderOf(int a, int b) => b >= 0 && (a < 0 || _tree[b].Rank < _tree[a].Rank) ? b : a;
 
             private void Update(int from, int to, int at)
             {
@@ -649,7 +692,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var middle = (from + to) / 2;
                 if (at < middle) Update(from, middle, at);
                 else if (at > middle) Update(middle + 1, to, at);
-                Gather(from, to, middle);
+                GatherOldest(from, to, middle);
+            }
+
+            private void UpdateAll(int from, int to)
+            {
+                if (from >= to) return;
+                var middle = (from + to) / 2;
+                UpdateAll(from, middle);
+                UpdateAll(middle + 1, to);
+                GatherOldest(from, to, middle);
             }
 
             /// <summary>The oldest live row that accepts an output of <paramref name="output"/> sats paid with a fee that makes it <paramref name="amount"/>; null for none.</summary>

@@ -21,6 +21,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// reaches, not one the step started either. Elsewhere such a reader may share the operation's: whoever comes while another
         /// thread is at them reads for itself (<see cref="Enter"/>).</para>
         ///
+        /// <para>What the held rows wait for changes with nearly every booking. What that is worked out from does not, and is kept with them (<see cref="HeldMatch"/>).</para>
+        ///
         /// <para>The rows are copies without their transactions, never changed and never saved (<see cref="WithdrawalsInShort"/>).</para>
         /// </summary>
         internal sealed class PayoutRows
@@ -49,6 +51,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public readonly Dictionary<string, (AtAddress At, OpenRow Row)> ByRef = new(StringComparer.Ordinal);
                 /// <summary>The held ones of <see cref="Open"/> by the payment they are held for: it is read once for all of them.</summary>
                 public readonly Dictionary<string, HashSet<OpenRow>> ByPayment = new(StringComparer.Ordinal);
+                /// <summary>What <see cref="Awaited"/> is worked out from (<see cref="HeldMatch"/>), for the <see cref="Held"/> there are; and the units its payments are counted as.</summary>
+                public HeldMatch? Match;
+                public int MatchUnits;
                 public int Kept;
             }
 
@@ -121,6 +126,39 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 finally { rows.Leave(); }
             }
 
+            /// <summary>
+            /// What <paramref name="ask"/> makes of the match of the vault's held rows to the payments of <paramref name="set"/>. It is kept while
+            /// the operation keeps the rows, and made anew for any other than those it keeps.
+            /// </summary>
+            public static T WithMatch<T>(string vault, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts, long vfxHeight, LiteDatabase? db,
+                Func<HeldMatch, T> ask)
+            {
+                if (Kept(vfxHeight, db) is { } rows && rows.Enter())
+                    try
+                    {
+                        if (rows.Of(vault, vfxHeight, db) is { } kept && ReferenceEquals(kept.HeldNow, held)) return ask(rows.MatchOf(kept, held, set, ownScripts));
+                    }
+                    finally { rows.Leave(); }
+                return ask(new HeldMatch(held, set, ownScripts, vfxHeight));
+            }
+
+            // A claim or a drop changes a payment within its set; any other write of one makes another set.
+            private HeldMatch MatchOf(OfVault kept, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts)
+            {
+                if (kept.Match is { } match && ReferenceEquals(match.Set, set) && match.OwnScripts.SetEquals(ownScripts)) return match;
+                DropMatch(kept);
+                (kept.Match, kept.MatchUnits) = (new HeldMatch(held, set, ownScripts, _height), SizeOf(set));
+                Count(kept, kept.MatchUnits);
+                return kept.Match;
+            }
+
+            private void DropMatch(OfVault kept)
+            {
+                if (kept.Match == null) return;
+                Count(kept, -kept.MatchUnits);
+                (kept.Match, kept.MatchUnits) = (null, 0);
+            }
+
             private OfVault? Of(string vault, long vfxHeight, LiteDatabase? db)
             {
                 var store = db ?? BtcAttestStore.Db;
@@ -170,6 +208,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void TakeHeld(OfVault kept, VaultWithdrawalRow row)
             {
                 DropHeld(kept, row.Ref);
+                DropMatch(kept);
                 kept.HeldNow = null;
                 kept.Held![row.Ref] = row;
                 if (!string.IsNullOrEmpty(row.DestinationScriptHex)) kept.HeldAt[row.DestinationScriptHex] = kept.HeldAt.GetValueOrDefault(row.DestinationScriptHex) + 1;
@@ -180,6 +219,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (!kept.Held!.Remove(reference, out var was)) return false;
                 kept.HeldNow = null;
+                kept.Match?.Remove(was);
                 if (!string.IsNullOrEmpty(was.DestinationScriptHex) && --kept.HeldAt[was.DestinationScriptHex] == 0) kept.HeldAt.Remove(was.DestinationScriptHex);
                 Count(kept, -1);
                 return true;
@@ -348,6 +388,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (!Follows(write) || _vaults.Count == 0 || !ReferenceEquals(store, _store) || !_vaults.TryGetValue(VaultKeyOf(store, vault), out var kept)) return;
                 kept.Awaited.Clear();
+                DropMatch(kept);
                 foreach (var row in kept.ByPayment.Values.SelectMany(g => g)) row.ItsPaymentIsKept = null;
             }
 

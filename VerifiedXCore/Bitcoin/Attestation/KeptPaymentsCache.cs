@@ -579,7 +579,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // The query that supplied the set is already closed. A payment found
         // under several scripts is unpacked once, in Bitcoin height and txid
         // order. Only exact destinations enter the assignment step count.
-        internal static IEnumerable<int> OpenPayers(KeptSet set, IEnumerable<string> destinations)
+        internal static IEnumerable<int> OpenPayers(KeptSet set, IEnumerable<string> destinations) => PayersInOrder(set, destinations, openOnly: true);
+
+        /// <summary>Which of the set's payments at <paramref name="places"/> are neither claimed nor dropped now.</summary>
+        internal static bool[] OpenAmong(KeptSet set, int[] places)
+        {
+            lock (Gate) return Array.ConvertAll(places, at => set.Payments[at] is { Dropped: false, ClaimedByRef: null });
+        }
+
+        internal static IEnumerable<int> PayersInOrder(KeptSet set, IEnumerable<string> destinations, bool openOnly = false)
         {
             var selected = new HashSet<int>();
             lock (Gate)
@@ -587,7 +595,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 IndexOf(set);
                 foreach (var script in destinations)
                     foreach (var at in PayersOf(set, TryBytes(script), script).Keys)
-                        if (set.Payments[at] is { Dropped: false, ClaimedByRef: null }) selected.Add(at);
+                        if (!openOnly || set.Payments[at] is { Dropped: false, ClaimedByRef: null }) selected.Add(at);
             }
             if (selected.Count < set.Payments.Count / 8)
                 return selected.OrderBy(at => set.Payments[at].BitcoinHeight).ThenBy(at => set.Payments[at].Txid, StringComparer.Ordinal);

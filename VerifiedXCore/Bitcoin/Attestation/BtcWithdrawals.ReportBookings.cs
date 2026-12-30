@@ -36,7 +36,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var set = PaymentsSeenSince(_vault, _vfxHeight - BtcAttestRules.RememberedPaymentBlocks, _vfxHeight, _db);
                     var bookings = new ReportBookings(version, set, new AwaitedRead(_vfxHeight, _db));
-                    if (!bookings.Read.Match(_vault, _db, held, OwnScripts, set, long.MaxValue, long.MaxValue, bookings.Assigned.Add))
+                    if (!bookings.Read.Match(new HeldMatch(held, set, OwnScripts, _vfxHeight), long.MaxValue, long.MaxValue, bookings.Assigned.Add))
                         throw new InvalidOperationException("Unlimited report payment lookup stopped.");
                     _bookings = bookings;
                 }
