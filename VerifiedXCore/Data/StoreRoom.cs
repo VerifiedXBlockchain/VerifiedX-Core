@@ -750,8 +750,13 @@ namespace VerifiedXCore.Data
             {
                 try
                 {
-                    _store.BeginTrans();
-                    lock (Held) Held.Add(this);
+                    // Inside DbBackgroundWork, which closing the stores waits for; none is held once they close.
+                    if (!DbBackgroundWork.Run(() =>
+                        {
+                            _store.BeginTrans();
+                            lock (Held) Held.Add(this);
+                        }))
+                        Volatile.Write(ref _held, 0);
                 }
                 catch (Exception ex)
                 {
