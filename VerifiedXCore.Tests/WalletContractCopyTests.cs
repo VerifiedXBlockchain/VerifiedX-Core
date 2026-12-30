@@ -2342,6 +2342,66 @@ namespace VerifiedXCore.Tests
             Assert.Equal(chainFeature.DKGProof, (string)details["Contract"]!["DKGProof"]!);
         }
 
+        [Fact]
+        public async Task DetailsWithoutARecord_KeepTheProofAgainAfterItMakesRoomForOthers()
+        {
+            var uid = NewUid();
+            var body = PaddedVault(uid, 2, 8);
+            State(uid, body);
+            var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            Assert.True(VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid)!.ProofInShort);
+            for (int i = 0; i < 8; i++)
+            {
+                var other = NewUid();
+                State(other, PaddedVault(other, 2, 8));
+                Assert.True(VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(other)!.ProofInShort);
+            }
+
+            var reads = 0;
+            SmartContractMain.DecompileForTests = code => { if (code == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    var details = JObject.Parse(await api.GetContractDetails(uid));
+                    Assert.Equal(new string('p', 1024 * 256), (string)details["Contract"]!["DKGProof"]!);
+                }
+                Assert.Equal(1, reads);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ADepositAddressAndItsDetails_ReuseTheProofOfTheSameCode(bool local)
+        {
+            LocalOwner();
+            var uid = NewUid();
+            var body = PaddedVault(uid, 2, 8);
+            State(uid, body);
+            var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+            if (local) await VBTCContractV2.SaveSmartContract(SmartContractMain.GenerateSmartContractInMemory(body), null, _owner);
+            var vault = VerifiedXCore.Bitcoin.Services.VBTCChainView.GetVault(uid)!;
+            Assert.True(vault.ProofInShort);
+            var reads = 0;
+            SmartContractMain.DecompileForTests = code => { if (code == body) Interlocked.Increment(ref reads); };
+            try
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    var deposit = JObject.Parse(await api.GetMPCDepositAddress(uid));
+                    Assert.True((bool)deposit["Success"]!, (string?)deposit["Message"]);
+                    Assert.Equal(vault.Feature.DepositAddress, (string)deposit["DepositAddress"]!);
+                    Assert.Equal(new string('p', 1024 * 256), (string)deposit["DKGProof"]!);
+                    var details = JObject.Parse(await api.GetContractDetails(uid));
+                    Assert.Equal((string)deposit["DKGProof"]!, (string)details["Contract"]!["DKGProof"]!);
+                }
+                Assert.Equal(0, reads);
+            }
+            finally { SmartContractMain.DecompileForTests = null; }
+        }
+
         /// <summary>
         /// A vault whose code repeats its validators and pads its proof is shown alike by a node with a record of it and by one without: the
         /// details and the deposit address with the contract's own proof, and its validators in the order the record keeps them.

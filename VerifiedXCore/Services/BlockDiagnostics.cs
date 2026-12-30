@@ -12,6 +12,7 @@ namespace VerifiedXCore.Services
     public static class BlockDiagnostics
     {
         public const int MaxEntries = 200;
+        internal static string Quoted(string? text) => Models.TokenAccount.Cut(text ?? "", 1024);
 
         public class RollbackEntry
         {
@@ -36,8 +37,8 @@ namespace VerifiedXCore.Services
         {
             _rollbacks.Enqueue(new RollbackEntry
             {
-                Location = location ?? "",
-                Message = message ?? "",
+                Location = Quoted(location),
+                Message = Quoted(message),
                 TimeUtc = DateTime.UtcNow
             });
             while (_rollbacks.Count > MaxEntries)
@@ -49,7 +50,7 @@ namespace VerifiedXCore.Services
             _rejections.Enqueue(new BlockRejectionEntry
             {
                 Height = height,
-                Validator = validator ?? "",
+                Validator = Quoted(validator),
                 Hash = string.IsNullOrEmpty(hash) ? "" : hash[..Math.Min(16, hash.Length)],
                 LastRollbackTag = MostRecentRollbackTag(),
                 TimeUtc = DateTime.UtcNow

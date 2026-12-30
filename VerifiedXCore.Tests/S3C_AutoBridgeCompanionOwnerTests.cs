@@ -106,6 +106,18 @@ namespace VerifiedXCore.Tests
             Assert.False(Marked);
         }
 
+        [Fact]
+        public void DiscoveryDuringATransfer_LeavesTheCompanionUsableByTheNewOwner()
+        {
+            const string newOwner = "xNewOwner";
+            OnChain(newOwner, OwnKey, Deposit);
+            Assert.Null(S3CAutoBridgeService.DiscoverCompanion(Requester, S3C));
+            Assert.True(Marked);
+            Assert.True(VBTCContractV2.SetOwner(Companion, newOwner));
+            Assert.False(Marked);
+            Assert.Equal(Companion, S3CAutoBridgeService.DiscoverCompanion(newOwner, S3C)?.SmartContractUID);
+        }
+
         /// <summary>
         /// The requester transferred the companion to another address of this wallet while its bridge waited for it: no Bitcoin goes there for
         /// the requester any more, and the new owner's record is not marked, so the new owner can use it.
