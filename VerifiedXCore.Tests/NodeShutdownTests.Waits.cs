@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LiteDB;
@@ -42,6 +43,7 @@ namespace VerifiedXCore.Tests
         [InlineData(false, "settings")]
         public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock(bool byRequest, string readIn)
         {
+            using var waits = CheckpointWaits(TimeSpan.FromMinutes(1));                       // so that the exit comes while it waits
             await Start();
             await Apply(149);
             var block = NextBlock(null, null, Transfer());
@@ -157,6 +159,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task TheCheckpointBeforeA150thBlock_DoesNotWaitForASnapshotsHeldRead_AndTheCommitIsOnDisk()
         {
+            using var waits = CheckpointWaits(TimeSpan.FromMinutes(1));                       // what it would wait for any other reader
             await Start();
             await Apply(149);
             var rows = DbContext.DB_Peers.GetCollection("snapshot_read");
@@ -190,6 +193,58 @@ namespace VerifiedXCore.Tests
             {
                 release.Set();
                 await snapshot;
+            }
+        }
+
+        private sealed class Restore : IDisposable
+        {
+            private readonly Action _undo;
+            public Restore(Action undo) => _undo = undo;
+            public void Dispose() => _undo();
+        }
+
+        private static IDisposable CheckpointWaits(TimeSpan wait)
+        {
+            var prior = DbContext.CheckPointBeforeBlockWait;
+            DbContext.CheckPointBeforeBlockWait = wait;
+            return new Restore(() => DbContext.CheckPointBeforeBlockWait = prior);
+        }
+
+        /// <summary>
+        /// Peers can keep a few reads of a store open one after another with no gap between them (block serving). The checkpoint before
+        /// a 150th block waits for a gap with the block lock held: no longer than its short limit over all stores, and the block is taken.
+        /// </summary>
+        [Fact]
+        public async Task TheCheckpointBeforeA150thBlock_BesideSteadyReaders_HoldsTheBlockNoLongerThanItsShortLimit()
+        {
+            await Start();
+            await Apply(149);
+            var rows = DbContext.DB.GetCollection("steady_reads");
+            for (var i = 0; i < 20; i++) rows.Insert(new BsonDocument { ["_id"] = i });
+            DbContext.DB.WaitForLog();
+            using var stop = new CancellationTokenSource();
+            var readers = Enumerable.Range(0, 6).Select(n => Task.Factory.StartNew(() =>
+            {
+                Thread.Sleep(n);
+                while (!stop.IsCancellationRequested)
+                {
+                    using var cursor = DbContext.DB.GetCollection("steady_reads").FindAll().GetEnumerator();
+                    cursor.MoveNext();
+                    Thread.Sleep(6);
+                }
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            try
+            {
+                await Task.Delay(200);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Transfer())), false));
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"{clock.Elapsed}");
+                Assert.Equal(150, Tip);
+            }
+            finally
+            {
+                stop.Cancel();
+                await Task.WhenAll(readers);
             }
         }
 

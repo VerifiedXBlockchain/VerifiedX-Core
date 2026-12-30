@@ -854,18 +854,22 @@ namespace VerifiedXCore.Data
             DB_Snapshot.Dispose();
         }
 
-        /// <summary>How long the checkpoint before a block waits for a store's readers, as the engine's lock would.</summary>
-        internal static TimeSpan CheckPointBeforeBlockWait = TimeSpan.FromMinutes(1);
+        /// <summary>
+        /// How long the checkpoint before a block waits for readers, over all stores together; the block lock is held meanwhile. Past
+        /// it each store is tried once more, and a log left is moved after a later commit or by the request hold (StoreRoom.MoveLogIfFarPast).
+        /// </summary>
+        internal static TimeSpan CheckPointBeforeBlockWait = TimeSpan.FromMilliseconds(300);
 
         /// <summary>
         /// The checkpoint before every 150th block: each store's log is moved once no reader holds the store. It never waits for the
-        /// store's exclusive lock, which would hold the store's new reads behind it, and it stops once the node is on its way out.
+        /// store's exclusive lock, which would hold the store's new reads behind it, it waits for readers no longer than
+        /// <see cref="CheckPointBeforeBlockWait"/> in all, and it stops once the node is on its way out.
         /// </summary>
         internal static async Task CheckPointBeforeBlockAsync()
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             foreach (var (_, db) in Stores())
             {
-                var clock = System.Diagnostics.Stopwatch.StartNew();
                 while (!Services.NodeShutdown.Stopping)
                 {
                     // A snapshot's held read is not waited for: the store's commits are put on disk in its log, and its log is moved if it
