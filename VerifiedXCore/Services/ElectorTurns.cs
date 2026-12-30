@@ -174,19 +174,21 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The heights of an elector's branch from the one after the last common block up to <paramref name="height"/>, the lowest first, each with its hash when it is short. Of a long
         /// one only the last has its hash, and the place where it parts from this node's chain is known by a few hashes in between (GetBlockHash): a wrong answer leads to a block that does
-        /// not follow on this node's, and nothing is taken back for that. Null when the elector does not say, or does not give the block it named, or they part at <paramref name="kept"/> or below it.
+        /// not follow on this node's, and nothing is taken back for that. Null when the elector does not say in time, or does not give the block it named, or they part at <paramref name="kept"/> or below it.
         /// </summary>
         private static async Task<List<(long Height, string? Hash)>?> BranchAsync(long height, string hash, long kept, string ip)
         {
             async Task<bool?> SameAt(long at) =>
                 await ForkDetectionService.GetPeerHashAtHeightAsync(ip, at) is { Length: > 0 } its ? its == BlockchainData.GetBlockHashByHeight(at) : null;
 
+            var began = TermEnd.Seconds();
             var (same, other) = (kept, height - NamedBlocks);
             if (other <= kept || await SameAt(other) != false)
                 return (await TermEndService.BranchDownAsync(height, hash, kept, ip))?.Select(b => (b.Height, (string?)b.Hash)).ToList();
             if (await TermEndService.NamedAsync(ip, height, hash) == null || await SameAt(kept) != true) return null;
             while (other - same > 1)
             {
+                if (DbBackgroundWork.CloseRequested || TermEnd.Seconds() - began >= TermEndService.BranchSeconds) return null;
                 var middle = same + (other - same) / 2;
                 if (await SameAt(middle) is not { } common) return null;
                 if (common) same = middle; else other = middle;

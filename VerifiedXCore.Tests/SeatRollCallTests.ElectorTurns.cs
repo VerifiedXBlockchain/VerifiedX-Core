@@ -461,13 +461,15 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// An elector says that its branch parts from this node's further up than it does, or at the last final block, or stops saying where, or this node cannot keep its own
-        /// blocks for the way back. Nothing is taken back, and the rest of the turn is left to other repairs.
+        /// An elector says that its branch parts from this node's further up than it does, or at the last final block, or stops saying where, or says it so slowly that the time for it is up,
+        /// or this node is stopped while it asks, or cannot keep its own blocks for the way back. Nothing is taken back, and the rest of the turn is left to other repairs.
         /// </summary>
         [Theory]
         [InlineData("further up")]
         [InlineData("at the last final block")]
         [InlineData("not said")]
+        [InlineData("said too slowly")]
+        [InlineData("this node is stopped")]
         [InlineData("own blocks not kept")]
         public async Task ALongBranchThatCannotBeTaken_TakesNothingBack(string how)
         {
@@ -475,17 +477,25 @@ namespace VerifiedXCore.Tests
             NextTurnOf(8, 0);
             var began = ElectorTurns.Now();
             var (times, asked, final) = (StateData.TimesTakenBack, 0, Finality.FinalThrough()!.Value);
+            var closing = Task.CompletedTask;
             if (how == "own blocks not kept") Directory.CreateDirectory(ElectorTurns.OwnBlocksFile);
             await Turn(new() { [8] = new(1_020, theirs[^1].Hash) }, served, asked: path =>
             {
                 if (!path.StartsWith("GetBlockHash/")) return null;
                 var height = long.Parse(path[13..]);
                 asked++;
+                if (how == "said too slowly" && asked == 3) _seconds += TermEndService.BranchSeconds;
+                if (how == "this node is stopped" && asked == 3)
+                {
+                    closing = Task.Run(() => { using (DbBackgroundWork.BeginClose()) { } });
+                    Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.CloseRequested, 5_000));
+                }
                 return how == "further up" && height is > 700 and < 800 ? JsonConvert.SerializeObject(new { mine[(int)height - 701].Hash, Validator = "", Height = height, Committed = true })
                     : how == "at the last final block" && height == final ? JsonConvert.SerializeObject(new { Hash = Hex(1), Validator = "", Height = height, Committed = true })
                     : how == "not said" && height < 900 ? "0" : null;
             });
-            Assert.True(asked > 1);
+            await closing;
+            Assert.InRange(asked, 2, how is "said too slowly" or "this node is stopped" ? 3 : 20);
             Assert.Equal((times, mine[^1].Hash), (StateData.TimesTakenBack, Globals.LastBlock.Hash));
             ElectorTurns.Now = () => began + 100;
             Assert.False(ElectorTurns.Decide());
