@@ -36,7 +36,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>Request body of <c>valapi/Validator/SignValidatorUpdate</c>.</summary>
         public class ValidatorUpdateSignRequest
         {
-            /// <summary>ADD or REMOVE (validators), CASTERS, or CANCEL (a pending removal that names a live member); on V6 CHANGE, CANCEL, EJECTED (<see cref="Ejected"/>) or SEAT (<see cref="SeatAhead"/>).</summary>
+            /// <summary>ADD or REMOVE (validators), CASTERS, or CANCEL (a pending removal that names a live member); on V6 CHANGE, CANCEL, EJECTED (<see cref="Ejected"/>), GONE (<see cref="Gone"/>) or SEAT (<see cref="SeatAhead"/>).</summary>
             public string Action { get; set; } = "";
             /// <summary>The batch, in the order it is sent (for CASTERS, the casters added).</summary>
             [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)] public string[] TargetAddresses { get; set; } = Array.Empty<string>();
@@ -132,15 +132,16 @@ namespace VerifiedXCore.Bitcoin.Services
             if (string.IsNullOrEmpty(Globals.ValidatorAddress)) return (null, "Not a validator");
             if (!BaseBridgeService.IsBridgeConfigured) return (null, "Base bridge not configured");
             var action = (req.Action ?? "").Trim().ToUpperInvariant();
-            if (action is not ("ADD" or "REMOVE" or "CASTERS" or "CANCEL" or "CHANGE" or Ejected)) return (null, "Unsupported action");
+            if (action is not ("ADD" or "REMOVE" or "CASTERS" or "CANCEL" or "CHANGE" or Ejected or Gone)) return (null, "Unsupported action");
             // V6 (Globals.BaseBridgeV6Height, TM-B2): one change of the list to the seats, judged at the seats' change point;
-            // and the removal of seats ejected by evidence, judged at once (B4).
+            // and the removal of seats ejected by evidence, judged at once (B4), or of validators that lost their seat, when the change does not go.
             if (VbtcbTypedData.ExpectedVersion((Globals.LastBlock?.Height ?? 0) + 1) == VbtcbTypedData.MessageVersionV6)
                 return action == "CHANGE" ? await AuthorizeChangeV6Async(req, leftOutSigned, here)
                     : action == "CANCEL" ? await AuthorizeCancelV6Async(req)
                     : action == Ejected ? await AuthorizeEjectedRemovalV6Async(req)
+                    : action == Gone ? await AuthorizeGoneRemovalV6Async(req)
                     : (null, "From the V6 height the Base list changes by CHANGE only.");
-            if (action is "CHANGE" or Ejected) return (null, $"{action} is the V6 contract's message.");
+            if (action is "CHANGE" or Ejected or Gone) return (null, $"{action} is the V6 contract's message.");
             var casters = action == "CASTERS";
             var cancel = action == "CANCEL";
 
@@ -435,6 +436,54 @@ namespace VerifiedXCore.Bitcoin.Services
                     : $"Not the removal this node proposes for the ejected seats ({own.Length} named)");
             return (new Authorized(VbtcbTypedData.ProposeRemovalDigestV6(targets, height, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress),
                 Ejected, null, height, view.AdminNonce.ToString()), "");
+        }
+
+        /// <summary>
+        /// The V6 proposeRemoval of validators that lost their seat, signed without the operator where the change that takes them off does not
+        /// get its two thirds (<see cref="BaseSignerSetPolicy.GoneRemovalOf"/>): TargetAddresses are the validators it removes, ascending, and
+        /// VfxBlockHeight the seats' change point.
+        /// </summary>
+        public const string Gone = "GONE";
+
+        internal const string NotThisRemovalReason = "Not the removal of validators without a seat that this node proposes itself";
+
+        /// <summary>
+        /// A V6 removal this node signs by itself, only at the request of a validator on the contract: exactly the validators it would name
+        /// itself (<see cref="BaseSignerSetPolicy.GoneRemovalOf"/>) at the seats' change point and the contract's admin nonce, while
+        /// neither a removal nor a validator change stands on the contract. Nothing here changes what a block may hold.
+        /// </summary>
+        private static async Task<(Authorized? Ok, string Reason)> AuthorizeGoneRemovalV6Async(ValidatorUpdateSignRequest req)
+        {
+            var tip = Globals.LastBlock?.Height ?? -1;
+            var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
+            if (changePoint < 0 || req.VfxBlockHeight != changePoint) return (null, "VfxBlockHeight is not the seats' current change point");
+            if (BaseSignerSetPolicy.BeforeTheFirstChangeV6(changePoint)) return (null, "The list is first changed at the change point after the V6 height");
+            if (BaseBridgeAttestationService.NotReadyToAttest() is { } notReady) return (null, notReady);
+            var view = await SignerViewForSigningAsync(req.AdminNonce);
+            if (view == null) return (null, "Could not read the Base contract");
+            if (view.MessageVersion != VbtcbTypedData.MessageVersionV6) return (null, $"{Gone} is the V6 contract's message");
+            if (req.AdminNonce != view.AdminNonce.ToString()) return (null, "Admin nonce is not the contract's");
+            // Before the chain is read: a request from outside the contract costs this node nothing more.
+            if (!RequestedByMember(req, view)) return (null, "The removal is signed only at the request of a validator on the contract");
+            var myBase = ValidatorEthKeyService.DeriveBaseAddressFromAccount(Globals.ValidatorAddress) ?? "";
+            if (!view.Validators.Contains(myBase, StringComparer.OrdinalIgnoreCase)) return (null, "Only a validator on the contract signs a removal");
+            var (pending, standing) = (await PendingForSigningAsync(), await PendingChangeForSigningAsync());
+            if (pending == null || standing == null) return (null, "Could not read the Base contract");
+            if (RemovalStands(pending, TimeUtil.GetTime())) return (null, "A removal is already pending on the contract");
+            if (standing.Stands(TimeUtil.GetTime())) return (null, "A validator change is pending on the contract");
+
+            var contacts = BaseSignerSetPolicy.SeatContactsV6(tip);
+            var target = BaseSignerSetPolicy.TargetV6(changePoint, tip + 1, contacts);
+            if (target == null) return (null, "No seats are kept");
+            if (BaseSignerSetPolicy.DrawSeedV6(changePoint, view.AdminNonce) is not { } drawSeed) return (null, "The change point has no seed yet");
+            var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, null, contacts);
+            var rule = view.SeatSignatures ? BaseSignerSetPolicy.BySignaturesV6.Of(change, target, view.Validators, drawSeed, null, contacts) : null;
+            var targets = (req.TargetAddresses ?? Array.Empty<string>()).Select(t => (t ?? "").Trim().ToLowerInvariant()).ToArray();
+            if (rule == null || targets.Length == 0 || (req.RemoveAddresses?.Length ?? 0) > 0
+                || !targets.SequenceEqual(BaseSignerSetPolicy.GoneRemovalOf(tip, change, rule, view.Validators), StringComparer.Ordinal))
+                return (null, NotThisRemovalReason);
+            return (new Authorized(VbtcbTypedData.ProposeRemovalDigestV6(targets, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress),
+                Gone, null, changePoint, view.AdminNonce.ToString()), "");
         }
 
         /// <summary>Whether a pending removal stops another being proposed, as V6's proposeRemoval judges it: one proposed from V5, not lapsed.</summary>
@@ -1109,7 +1158,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// V6 (TM-B2): when it is this validator's turn at the seats' change point, a change that is due is run
         /// (executeValidatorChange, which anyone may send once the delay is over); with none pending, the change to the seats
         /// is proposed with 2/3 of the validators' signatures and each added validator's own, all in ascending signer order.
-        /// The validators alone sign: there are no casters.
+        /// The validators alone sign: there are no casters. Where the change does not get its two thirds, a majority takes off those that lost
+        /// their seat (<see cref="BaseSignerSetPolicy.GoneRemovalOf"/>); a removal that names only such ones is carried out here too.
         /// </summary>
         private static async Task SyncV6Async(long tip)
         {
@@ -1145,6 +1195,16 @@ namespace VerifiedXCore.Bitcoin.Services
             if (pendingRemoval == null) return;
             var alsoLeaving = RemovalStands(pendingRemoval, TimeUtil.GetTime()) ? pendingRemoval.Validators : null;
             var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving, contacts);
+            // One already off the contract is left out by executeRemoval. One this node would veto is not carried out.
+            if (alsoLeaving is { Count: > 0 } && alsoLeaving.Select(v => (v ?? "").Trim().ToLowerInvariant()).All(v => change.Leavers.Contains(v) || !members.Contains(v)))
+            {
+                if (pendingRemoval.VfxBlockHeight is { } proposedAt) EjectedProposalSeen(alsoLeaving, proposedAt, pendingRemoval.ReadAtBaseBlocks?.Highest + 1);
+                if (TimeUtil.GetTime() >= pendingRemoval.Eta && LiveTargetOf(pendingRemoval, tip, view.AdminNonce, view.Validators, null) == null)
+                {
+                    await SubmitAsync("executeRemoval", Array.Empty<object>(), BaseBridgeService.CONTRACT_ABI_V6);
+                    return;
+                }
+            }
             if (change.Empty) return;
             var add = change.Add.ToArray();
             var remove = change.Remove.ToArray();
@@ -1153,8 +1213,11 @@ namespace VerifiedXCore.Bitcoin.Services
 
             if (view.SeatSignatures)
             {
-                await SendV6ChangeWithSeatsAsync(changePoint, view, members, ipOf, myBase, nonce, change, alsoLeaving, drawSeed,
-                    BaseSignerSetPolicy.BySignaturesV6.Of(change, target, view.Validators, drawSeed, alsoLeaving, contacts));
+                var rule = BaseSignerSetPolicy.BySignaturesV6.Of(change, target, view.Validators, drawSeed, alsoLeaving, contacts);
+                if (await SendV6ChangeWithSeatsAsync(changePoint, view, members, ipOf, myBase, nonce, change, alsoLeaving, drawSeed, rule) || rule == null || alsoLeaving != null) return;
+                var gone = BaseSignerSetPolicy.GoneRemovalOf(tip, change, rule, view.Validators);
+                if (gone.Length > 0 && EjectedRemovalMayBeProposed(gone, changePoint, tip, pendingRemoval.ReadAtBaseBlocks?.Lowest))
+                    await ProposeRemovalV6Async(Gone, gone, changePoint, $"without a seat at change point {changePoint}", view, members, ipOf, myBase);
                 return;
             }
 
@@ -1226,8 +1289,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <paramref name="rule"/> says who goes and who leaves with them, by which of them are there (<see cref="SeatHereDigest"/>) and
         /// which signed ahead of time (<see cref="SeatAhead"/>). What the validators know of that and this node does not, they hand back too.
         /// When enough have signed a change and others hand back more for it, it is worked out again first; if that is not signed, the signed one goes.
+        /// False when none was sent.
         /// </summary>
-        private static async Task SendV6ChangeWithSeatsAsync(long changePoint, BaseBridgeService.SignerView view, List<string> members,
+        private static async Task<bool> SendV6ChangeWithSeatsAsync(long changePoint, BaseBridgeService.SignerView view, List<string> members,
             Dictionary<string, string> ipOf, string myBase, string nonce, BaseSignerSetPolicy.ChangeV6 change, IReadOnlyList<string>? alsoLeaving, string drawSeed,
             BaseSignerSetPolicy.BySignaturesV6? rule)
         {
@@ -1258,7 +1322,7 @@ namespace VerifiedXCore.Bitcoin.Services
             {
                 var handedBack = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var shown = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                if (await SendAsync(adding, removing, handedBack, shown)) return;
+                if (await SendAsync(adding, removing, handedBack, shown)) return true;
                 var more = More(handedBack, shown);
                 if (more.Count == 0) break;
                 foreach (var a in more)
@@ -1275,11 +1339,11 @@ namespace VerifiedXCore.Bitcoin.Services
             if (signedChange is { } signedOne)
             {
                 await SubmitAsync("proposeValidatorChange", signedOne.Call, BaseBridgeService.CONTRACT_ABI_V6);
-                return;
+                return true;
             }
             if (adding.Length < full.Length)
                 LogUtility.Log($"[BaseValidatorSync] V6 change at {changePoint}: {seats.Count} of {full.Length} new validators signed their seat{(rule == null ? "" : $" ({here.Count} are there now)")}, {adding.Length} may go; the others wait.", "BaseValidatorSyncService");
-            if (rule == null && adding.Length > 0 && adding.Length < full.Length) await SendAsync(Array.Empty<string>(), change.Remove.ToArray(), null, null);
+            return rule == null && adding.Length > 0 && adding.Length < full.Length && await SendAsync(Array.Empty<string>(), change.Remove.ToArray(), null, null);
 
             // The new validators of whom the others handed back a signature this node does not hold.
             List<string> More(IReadOnlyDictionary<string, string> handedBack, IReadOnlyDictionary<string, string> shown) =>
@@ -1561,11 +1625,20 @@ namespace VerifiedXCore.Bitcoin.Services
             if (tip < height + BaseSignerSetPolicy.EjectionRemovalDepth + (long)turn * SubmitTurnBlocks) return;
             if (!EjectedRemovalMayBeProposed(names, height, tip, pending.ReadAtBaseBlocks?.Lowest)) return;
 
-            var nonce = view.AdminNonce.ToString();
             var ipOf = AddressesOf(view, height, tip);
             foreach (var (_, c) in BaseSignerSetPolicy.SeatContactsV6(tip))
                 if (BaseSignerSetPolicy.BaseAddressOf(c.PublicKey).ToLowerInvariant() is { Length: > 0 } b && !string.IsNullOrEmpty(c.IPAddress))
                     ipOf.TryAdd(b, c.IPAddress);
+            await ProposeRemovalV6Async(Ejected, names, height, $"ejected by block {height}", view, members, ipOf, myBase);
+        }
+
+        /// <summary>
+        /// Proposes the V6 removal of <paramref name="names"/> at <paramref name="height"/> once a majority of the validators has signed it, each by
+        /// its own judgment of <paramref name="action"/>. <paramref name="why"/> goes in the log.
+        /// </summary>
+        private static async Task ProposeRemovalV6Async(string action, string[] names, long height, string why, BaseBridgeService.SignerView view, List<string> members,
+            Dictionary<string, string> ipOf, string myBase)
+        {
             // vBTCb.sol _validatorMajority(): a strict majority, and never fewer than MIN_REQUIRED_SIGNATURES (2).
             var majority = Math.Max(2, view.Validators.Count / 2 + 1);
             bool Majority(IEnumerable<string> signed)
@@ -1574,13 +1647,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 return view.Validators.Count(set.Contains) >= majority;
             }
             var digest = VbtcbTypedData.ProposeRemovalDigestV6(names, height, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-            var sigs = await CollectAsync(Ejected, names, height, nonce, members, ipOf, myBase, view, digest, null, Majority);
+            var sigs = await CollectAsync(action, names, height, view.AdminNonce.ToString(), members, ipOf, myBase, view, digest, null, Majority);
             if (!Majority(sigs.Keys))
             {
-                LogUtility.Log($"[BaseValidatorSync] Removal of {names.Length} ejected seat(s) (block {height}): {view.Validators.Count(sigs.ContainsKey)}/{majority} validator signatures.", "BaseValidatorSyncService");
+                LogUtility.Log($"[BaseValidatorSync] Removal of {names.Length} validator(s) {why}: {view.Validators.Count(sigs.ContainsKey)}/{majority} validator signatures.", "BaseValidatorSyncService");
                 return;
             }
-            LogUtility.Log($"[BaseValidatorSync] Proposing the removal of {names.Length} seat(s) ejected by block {height}.", "BaseValidatorSyncService");
+            LogUtility.Log($"[BaseValidatorSync] Proposing the removal of {names.Length} validator(s) {why}.", "BaseValidatorSyncService");
             var (proposed, landedIn) = await SubmitPlacedAsync("proposeRemoval", new object[]
             {
                 names.ToList(), new System.Numerics.BigInteger(height), BaseMintV6.InSignerOrder(sigs).Select(HexBytes).ToList(),
@@ -1591,7 +1664,8 @@ namespace VerifiedXCore.Bitcoin.Services
         // ── Proposing an ejected seats' removal again ─────────────────────────────────────────────────────────────
         // Kept in memory, not on disk: a restart forgets it, so a node proposes a vetoed removal once more after a restart and
         // then waits again. That costs one proposal's gas a restart; a stored record would need a schema of its own and would
-        // outlive the reorganisations and contract changes that make it stale. The change point ends it either way.
+        // outlive the reorganisations and contract changes that make it stale. The change point ends it either way. The removal of
+        // validators without a seat (Gone) is held back the same way; its height is the change point, so each one starts anew.
 
         /// <summary>The first wait before a removal of ejected seats that went away uncarried is proposed again; it doubles each time.</summary>
         public static readonly TimeSpan EjectedRetryFirstWait = TimeSpan.FromHours(6);
@@ -1675,7 +1749,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     attempt.GoneFromBlock = null;
                     attempt.GoneUncarried++;
                     attempt.NotBefore = now + EjectedRetryFirstWait * Math.Pow(2, Math.Min(attempt.GoneUncarried - 1, 10));
-                    LogUtility.Log($"[BaseValidatorSync] The removal of {names.Count} seat(s) ejected by block {height} went away without being carried out ({attempt.GoneUncarried} time(s)); proposing it again from {attempt.NotBefore:u} unless a change point removes them first.", "BaseValidatorSyncService");
+                    LogUtility.Log($"[BaseValidatorSync] The removal of {names.Count} validator(s) named at block {height} went away without being carried out ({attempt.GoneUncarried} time(s)); proposing it again from {attempt.NotBefore:u} unless a change point removes them first.", "BaseValidatorSyncService");
                 }
                 if (attempt.GoneUncarried == 0) return true;
                 if (VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip) > height) return false;

@@ -629,7 +629,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// what needs 2/3 of the list, on one that then does not hold without the other seats that are not on it (<see cref="HoldsWithout"/>).
         /// By itself, or once the standing validator change that removes <paramref name="changeRemoves"/> and seats
         /// <paramref name="changeAdds"/> has run. The loops' own change takes such a validator off with the new ones that make up for it.
-        /// Those it names do not count as missing: they are gone for good, by whoever signs for it.
+        /// Those it names do not count as missing: they are gone for good, by whoever signs for it. One that lost its seat by silence signs
+        /// nothing on the list either, so without it no fewer of the others can refuse than with it.
         /// </summary>
         public static bool WeakensTheList(long tip, IReadOnlyCollection<string> contract, IReadOnlyCollection<string> removes, IEnumerable<string>? changeRemoves, IEnumerable<string>? changeAdds)
         {
@@ -637,12 +638,42 @@ namespace VerifiedXCore.Bitcoin.Services
             if (FloorV6(changePoint) == null) return false;
             static HashSet<string> Set(IEnumerable<string>? of) => (of ?? Enumerable.Empty<string>()).Select(a => (a ?? "").Trim().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
             var (now, off) = (Set(contract), Set(removes));
-            var seats = SeatsAt(changePoint, SeatContactsV6(tip));
+            var contacts = SeatContactsV6(tip);
+            var seats = SeatsAt(changePoint, contacts);
+            var silent = new Lazy<HashSet<string>>(() => LostBySilenceV6(contacts));
             return new[] { now, now.Except(Set(changeRemoves)).Union(Set(changeAdds)).ToHashSet(StringComparer.Ordinal) }.Any(list =>
             {
                 var left = list.Except(off).ToHashSet(StringComparer.Ordinal);
-                return left.Count / 3 < list.Count / 3 && !HoldsWithout(left.Count, seats.Count(s => !left.Contains(s) && !off.Contains(s)));
+                return left.Count / 3 < list.Count / 3 && !HoldsWithout(left.Count, seats.Count(s => !left.Contains(s) && !off.Contains(s)))
+                    && left.Count / 3 < list.Count / 3 - list.Count(a => off.Contains(a) && silent.Value.Contains(a));
             });
+        }
+
+        /// <summary>
+        /// The Base addresses of those that lost their seat by silence (<see cref="VerifiedXCore.Services.ValidatorSeats.LostBySilence"/>), by the
+        /// key <paramref name="contacts"/> give or, once those no longer reach back to it, the one of their last sign of life.
+        /// </summary>
+        private static HashSet<string> LostBySilenceV6(IReadOnlyDictionary<string, (string PublicKey, string IPAddress)> contacts)
+        {
+            var rows = VerifiedXCore.Services.ValidatorSeats.AllRows().Where(VerifiedXCore.Services.ValidatorSeats.LostBySilence).ToList();
+            var keys = OwnKeysOf(rows.Where(r => !contacts.ContainsKey(r.Address)).ToList());
+            return rows.Select(r => keys.TryGetValue(r.Address, out var key) ? BaseAddressOf(key).ToLowerInvariant() : BaseOf(r.Address, contacts))
+                .Where(IsAddress).ToHashSet(StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// The validators a majority of the list takes off by itself at <paramref name="tip"/> (the contract's proposeRemoval), ascending: those that
+        /// <paramref name="change"/> would take off with no new validator beside them, by its <paramref name="rule"/>. The change needs two
+        /// thirds of the list. With more than a third of it gone for good, or fewer and a few that refuse, it never gets them, and nor does any
+        /// mint or refund, until those gone are off. The change goes first: it has the first third of the change point's blocks. Where the
+        /// list would be easier to block without all of them (<see cref="WeakensTheList"/>), only those that lost their seat by silence.
+        /// The node proposes this list and signs no other.
+        /// </summary>
+        public static string[] GoneRemovalOf(long tip, ChangeV6 change, BySignaturesV6 rule, IReadOnlyCollection<string> contract)
+        {
+            if (tip < change.ChangePoint + Globals.SeatChangePointBlocks / 3) return Array.Empty<string>();
+            var names = rule.Goes(Array.Empty<string>()).Remove.Intersect(change.Leavers, StringComparer.Ordinal).ToArray();
+            return names.Length > 0 && WeakensTheList(tip, contract, names, null, null) ? names.Where(LostBySilenceV6(SeatContactsV6(tip)).Contains).ToArray() : names;
         }
 
         /// <summary>
