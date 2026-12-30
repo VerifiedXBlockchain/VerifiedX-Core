@@ -453,7 +453,8 @@ namespace VerifiedXCore.Bitcoin.Services
         /// neither a removal nor a validator change stands on the contract. It notes that it agreed to this very removal
         /// (<see cref="VerifiedXCore.Bitcoin.Models.BaseRemovalOverride"/>) and does not veto it later, if it is proposed right away. One of them that comes back in the contract's delay is
         /// a new seat, and as with a change it goes off and comes on anew: were the removal cancelled for it, a few that
-        /// take turns to come back would keep those gone for good on the list. Nothing here changes what a block may hold.
+        /// take turns to come back would keep those gone for good on the list. It vetoes it only where so many are back that the
+        /// list would be easier to block without them (<see cref="LiveTargetOf(BaseBridgeService.PendingRemoval, long, System.Numerics.BigInteger, IReadOnlyCollection{string}, PendingChangeV6)"/>). Nothing here changes what a block may hold.
         /// </summary>
         private static async Task<(Authorized? Ok, string Reason)> AuthorizeGoneRemovalV6Async(ValidatorUpdateSignRequest req)
         {
@@ -595,7 +596,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// that went dark. A validator this node's operator named as not signing on Base, when signing this very proposal,
         /// is not counted (BaseRemovalOverride, which tells that proposal from any other by the digest signed and the admin
         /// nonce the pending removal was proposed under): the node does not veto what its operator approved, for that
-        /// validator; nor what it signed by itself for validators that lost their seat (<see cref="Gone"/>). <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
+        /// validator; nor what it signed by itself for validators that lost their seat (<see cref="Gone"/>), unless the list is easier to block without those of them that are back. <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
         /// From V5, also the first caster a caster replacement would seat that is not in the current caster record. Null
         /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
@@ -619,6 +620,11 @@ namespace VerifiedXCore.Bitcoin.Services
                     pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending));
                 if (pending.Validators.FirstOrDefault(v => kept.Contains((v ?? "").Trim().ToLowerInvariant()) && !overridden.Contains((v ?? "").Trim().ToLowerInvariant())) is { } keptSeat)
                     return keptSeat;
+                // What this node signed by itself it takes back once so many of those it names are back that the list would be easier to block
+                // without them: a group could then keep them off it.
+                var back = overridden.Count == 0 || contractValidators == null ? new List<string>() : VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.For(BaseBridgeService.ContractAddress,
+                    BaseBridgeService.BaseChainId, pending, adminNonce, BaseRemovalProposal.ProposedUnder(pending), byItself: true).Where(kept.Contains).ToList();
+                if (back.Count > 0 && BaseSignerSetPolicy.WeakensTheList(tip, contractValidators!, pending.Validators.ToList(), changeRemoves, added, back)) return back[0];
                 // From the Base list rule a removal that would leave fewer than the floor on the contract is cancelled too, or a list
                 // that fewer can block and that does not hold without the seats missing from it (BaseSignerSetPolicy.WeakensTheList),
                 // as the changes this node signs never do (an ejected seat's removal is left to run; so is what the operator named).

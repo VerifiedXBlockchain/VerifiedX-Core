@@ -2941,6 +2941,38 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Four of thirteen refuse everything, and two of the others lost their seat. Both are back before the removal the other seven proposed is carried
+        /// out: the list has nine again that sign, as many as it needs. Without the two the four could refuse to put them on it again, so the seven
+        /// veto what they signed, and the changes that two thirds sign keep the list whole.
+        /// </summary>
+        [Fact]
+        public async Task ARemovalWhoseValidatorsAreBack_IsVetoed_WhereAGroupCouldKeepThemOff()
+        {
+            Set("SeatSuspendedExitBlocks", 6 * Day);
+            var seats = New(13);
+            await Start(seats);
+            var (dark, group) = (seats.Take(2).ToList(), seats.TakeLast(4).ToList());
+            var (live, honest) = (seats.Skip(2).ToList(), seats.Skip(2).SkipLast(4).ToList());
+            await SilentFrom(dark, live);
+            Down(dark.Concat(group));
+            while (dark.Any(v => Row(v).State != SeatState.Out)) await NextChangePoint(live);
+            await Loops(honest, hours: 0.9);
+            Assert.Equal(new[] { "proposeRemoval" }, _contract.Calls);
+            Assert.Equal(Bases(dark), _contract.Removal!.Value.Validators);
+            Down(group);
+            for (var day = 0; day < 6 || day < 12 && _contract.Eta != 0; day++)
+            {
+                _contract.Pass(TimeSpan.FromHours(21));
+                await NextChangePoint(seats);
+                for (var calls = -1; calls != _contract.Calls.Count;) { calls = _contract.Calls.Count; await Loops(honest.Concat(dark), hours: 0.9); }
+            }
+            Assert.Contains("cancelled 4", _contract.Calls);
+            Assert.DoesNotContain("executeRemoval", _contract.Calls);
+            Assert.True(Bases(seats).ToHashSet().SetEquals(_contract.Validators), $"{_contract.Validators.Count}: {string.Join(", ", _contract.Calls)}");
+            Assert.True(Independent(group));
+        }
+
+        /// <summary>
         /// The signatures for that removal stay good while the contract's admin nonce stands. Held back until one it names is there again, it is
         /// vetoed as any removal of a validator that counts; proposed right away, it is not.
         /// </summary>

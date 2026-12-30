@@ -82,15 +82,15 @@ namespace VerifiedXCore.Bitcoin.Models
         /// pending proposal is not one the operator signed with names (see the class remarks). <paramref name="adminNonce"/>
         /// is the contract's now; <paramref name="proposedUnder"/> is the nonce the pending removal was proposed under,
         /// null while that is not known (BaseRemovalProposal: found by the veto loop, never read here). A record is removed
-        /// only once it is proven dead.
+        /// only once it is proven dead. With <paramref name="byItself"/>, only those of a proposal this node signed by itself, not at its operator's word.
         /// </summary>
         public static IReadOnlyCollection<string> For(string? contract, long chainId, BaseBridgeService.PendingRemoval pending,
-            BigInteger adminNonce, BigInteger? proposedUnder)
+            BigInteger adminNonce, BigInteger? proposedUnder, bool byItself = false)
         {
             var at = Norm(contract);
             var identity = BaseRemovalProposal.IdentityOf(contract, pending);
             IReadOnlyCollection<string> named = Array.Empty<string>();
-            foreach (var row in Rows.Find(r => r.Contract == at).ToList())
+            foreach (var row in Rows.Find(r => r.Contract == at).ToList().Where(r => !byItself || r.ProposedBy > 0))
             {
                 if (!BigInteger.TryParse(row.AdminNonce, out var signedAt)) { Rows.Delete(row.Id); continue; }
                 // The signature is unused so far. (A cancellation signed while the contract reads this nonce or a lower

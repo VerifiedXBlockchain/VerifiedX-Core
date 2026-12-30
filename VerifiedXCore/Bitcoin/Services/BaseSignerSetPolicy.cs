@@ -630,9 +630,11 @@ namespace VerifiedXCore.Bitcoin.Services
         /// By itself, or once the standing validator change that removes <paramref name="changeRemoves"/> and seats
         /// <paramref name="changeAdds"/> has run. The loops' own change takes such a validator off with the new ones that make up for it.
         /// Those it names do not count as missing: they are gone for good, by whoever signs for it. One that lost its seat by silence signs
-        /// nothing on the list either, so without it no fewer of the others can refuse than with it.
+        /// nothing on the list either, so without it no fewer of the others can refuse than with it. Those of them in <paramref name="back"/> are not
+        /// gone for good: they have a seat again and are missing like any other.
         /// </summary>
-        public static bool WeakensTheList(long tip, IReadOnlyCollection<string> contract, IReadOnlyCollection<string> removes, IEnumerable<string>? changeRemoves, IEnumerable<string>? changeAdds)
+        public static bool WeakensTheList(long tip, IReadOnlyCollection<string> contract, IReadOnlyCollection<string> removes, IEnumerable<string>? changeRemoves, IEnumerable<string>? changeAdds,
+            IReadOnlyCollection<string>? back = null)
         {
             var changePoint = VerifiedXCore.Services.ValidatorSeats.ChangePointAtOrBelow(tip);
             if (FloorV6(changePoint) == null) return false;
@@ -644,7 +646,7 @@ namespace VerifiedXCore.Bitcoin.Services
             return new[] { now, now.Except(Set(changeRemoves)).Union(Set(changeAdds)).ToHashSet(StringComparer.Ordinal) }.Any(list =>
             {
                 var left = list.Except(off).ToHashSet(StringComparer.Ordinal);
-                return left.Count / 3 < list.Count / 3 && !HoldsWithout(left.Count, seats.Count(s => !left.Contains(s) && !off.Contains(s)))
+                return left.Count / 3 < list.Count / 3 && !HoldsWithout(left.Count, seats.Count(s => !left.Contains(s) && !off.Contains(s)) + off.Count(s => back?.Contains(s) == true && !left.Contains(s)))
                     && left.Count / 3 < list.Count / 3 - list.Count(a => off.Contains(a) && silent.Value.Contains(a));
             });
         }
