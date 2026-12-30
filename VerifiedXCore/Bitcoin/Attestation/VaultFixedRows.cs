@@ -9,7 +9,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// their number of steps only where a coin is looked for among theirs. Every other row is opened when asked for. In the order of their
     /// references, whatever order the store gives them in. Never changes once handed out: <see cref="KeptFixedRows"/> changes a copy.
     /// </summary>
-    internal sealed class VaultFixedRows
+    internal sealed partial class VaultFixedRows
     {
         private Row[] _rows;
         private readonly Dictionary<string, int> _sweptKeys;
@@ -18,6 +18,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests only: every sweep is opened, as one whose coins are not noted yet is.</summary>
         internal static bool SumNothingForTests;
+        internal static Action? OpenedForTests;
 
         private VaultFixedRows(Row[] rows, int count, Dictionary<string, int> sweptKeys) => (_rows, Count, _sweptKeys) = (rows, count, sweptKeys);
 
@@ -93,6 +94,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>A row as it is now in place of what it was: fixed (<paramref name="now"/>), or no longer among them. Before these are handed out only.</summary>
         internal void Set(string reference, FixedWithdrawal? now)
         {
+            _payments = null;
             var at = PlaceOf(reference);
             if (at >= 0) Remove(at);
             if (now != null) Insert(at >= 0 ? at : ~at, Pack(now));
@@ -135,7 +137,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Transactions += sign * Math.Max(1, opened.Says.Transactions);
             CoinsNamed += sign * opened.Says.CoinsNamed;
             Bytes += sign * row.Bytes;
-            if (!row.Summed) return;
+            // Allow for a payment's position or its prefix sums, even if each payment has a key of its own.
+            if (!row.Summed)
+            {
+                Bytes += sign * (opened.IsSweep ? 8L : 224L + 16L * opened.Coins.Count);
+                return;
+            }
             _sweepFees += sign * opened.Says.NewestFeeSats;
             _sweepFeesAtCeiling += sign * Math.Max(opened.Says.NewestFeeSats, BtcWithdrawals.SweepFeeAtCeiling(opened.NewestCoins.Count, opened.Says.CoinSats!.Sum()));
             var key = opened.Says.CoinsKeyScriptHex!;
@@ -263,6 +270,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             public FixedWithdrawal Open()
             {
+                OpenedForTests?.Invoke();
                 using var read = Rest();
                 var coins = _coins < 0 ? ReadTexts(read) : new List<string>(_coins);
                 for (var at = 0; at < _coins * PackedCoin.Size; at += PackedCoin.Size)

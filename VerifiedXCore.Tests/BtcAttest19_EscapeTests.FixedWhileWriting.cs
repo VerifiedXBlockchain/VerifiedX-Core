@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
@@ -9,6 +10,59 @@ namespace VerifiedXCore.Tests
 {
     public partial class BtcAttest19_EscapeTests
     {
+        [Fact]
+        public void NotedCoinsAndFreeCoinsGiveTheSameSweepsAsOneSortedList()
+        {
+            var random = new Random(712);
+            const long rate = BtcWithdrawals.SweepFeeRate;
+            for (int i = 0; i < 250; i++)
+            {
+                long Value() => random.Next(3) == 0 ? 580 : random.Next(100, 50_000);
+                var noted = Enumerable.Range(0, random.Next(201)).Select(_ => Value()).ToList();
+                var other = Enumerable.Range(0, random.Next(151)).Select(_ => Value())
+                    .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).ToList();
+                var key = new VaultFixedRows.ByKey();
+                foreach (var sats in noted) key.Add(false, sats);
+                key.Finish();
+                var expected = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other), rate).ToArray();
+                Assert.Equal(expected, key.Sweeps(other).ToArray());
+            }
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(64)]
+        public async Task ASecondFeeReadUsesThePaymentsByKey(int free)
+        {
+            using var heights = new FixedRowHeights();
+            await Start();
+            var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+            var first = BtcAttestStore.ScriptRowForVault(uid)!;
+            FixedOnOneCoinEach(uid, 117, false, "paid");
+            SeedCoins(uid, first.ScriptHex, free, i => 601 + 187 * i, (c, _) => c.CreatedInHeight = 3_000, tag: "loose");
+            ReplaceTheKey(uid);
+            long Fees(bool summed) => BtcWithdrawals.ReadSweepFeesAhead(uid, null, Tip + 1, useTotals: summed);
+            void Check(int withoutNotes)
+            {
+                var each = Fees(false);
+                Assert.True(each > 0);
+                Assert.Equal(each, Fees(true));
+                var opened = 0;
+                VaultFixedRows.OpenedForTests = () => opened++;
+                try { Assert.Equal(each, Fees(true)); }
+                finally { VaultFixedRows.OpenedForTests = null; }
+                Assert.Equal(withoutNotes, opened);
+            }
+            Check(0);
+            FixedOnOneCoinEach(uid, 2, false, "late", noted: false);
+            Check(2);
+            var row = BtcAttestStore.Withdrawal("paid0|" + uid)!;
+            row.State = VaultWithdrawalState.Waiting;
+            BtcAttestStore.SaveWithdrawal(row);
+            Check(2);
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

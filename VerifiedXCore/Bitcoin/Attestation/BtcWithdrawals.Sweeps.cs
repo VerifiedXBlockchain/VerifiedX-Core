@@ -273,7 +273,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Of the sweeps whose coins are noted only what all of them come to. Below the height the order the store gives the rows in matters.
             var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
             var all = movableOnly ? KeptFixedRows.Of(scUID, db) : null;
-            var fixedRows = (all?.NotSummed() ?? FixedWithdrawal.OfVault(scUID, db)).Where(r => r.Pays != null).ToList();
+            var sums = atCeiling && useTotals && !VaultFixedRows.SumNothingForTests ? all?.PaymentsByKey() : null;
+            // Two spellings of a script can resolve to the same key. Combine those coins in the original walk.
+            if (sums != null && sums.Keys.Keys.Any(s => KeyOfScript(s) is { } key && key.ScriptHex != s)) sums = null;
+            var heldByKey = new Dictionary<string, VaultFixedRows.ByKey>(StringComparer.Ordinal);
+            if (sums != null)
+                foreach (var (script, part) in sums.Keys)
+                    if (Moves(KeyOfScript(script)))
+                    {
+                        if (part.Exit) exitHeld.Add(script);
+                        if (part.Count > 0) heldByKey.Add(script, part);
+                    }
+            var remaining = sums == null ? all?.NotSummed() ?? FixedWithdrawal.OfVault(scUID, db) : all!.Others(sums);
+            var fixedRows = remaining.Where(r => r.Pays != null).ToList();
             fees += all?.SweepFees(atCeiling) ?? 0;
             // What the coins they spend are worth, from their rows where it is noted: every one read, a vault of many took seconds.
             var coinsOfFixed = CoinsOfFixed(fixedRows.Select(r => (r, atCeiling ? r.NewestCoins : r.NewestCoins.Take(1))), db, out _, script => Moves(KeyOfScript(script)));
@@ -353,14 +365,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var script = key.ScriptHex;
                     if (key.FreeCount == 0 || key.Stranded || !(key.Retired || (currentDue && script == current.ScriptHex))) continue;
                     var held = toMove.GetValueOrDefault(script);
-                    var count = key.FreeCount + (held?.Count ?? 0);
+                    var noted = heldByKey.GetValueOrDefault(script);
+                    var count = key.FreeCount + (held?.Count ?? 0) + (noted?.Count ?? 0);
                     // MovableSweeps sorts the coins to split them into groups. For one group
                     // only its count and total enter the fee and the minimum output check.
                     if (count <= BtcCanonicalWithdrawal.MaxInputs && !sweeping.Contains(script))
                     {
-                        var sats = key.FreeSats + (held?.Sum() ?? 0);
+                        var sats = key.FreeSats + (held?.Sum() ?? 0) + (noted?.Total ?? 0);
                         if (BtcCanonicalWithdrawal.VSize((int)count) * SweepFeeRate <= sats - BtcCanonicalWithdrawal.DustSats)
                             fees += SweepFee(script, (int)count, sats);
+                        heldByKey.Remove(script);
                         toMove.Remove(script);
                         continue;
                     }
@@ -378,6 +392,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     || (db ?? BtcAttestStore.Db).Collation.Compare(key.SmartContractUID, scUID) != 0)) continue;
                 if (Moves(key))
                     Add(key!.ScriptHex, coin.ValueSats);
+            }
+            foreach (var (script, noted) in heldByKey)
+            {
+                toMove.Remove(script, out var other);
+                foreach (var (inputs, sats) in noted.Sweeps(other)) fees += SweepFee(script, inputs, sats);
             }
             foreach (var (script, values) in toMove)
             {
