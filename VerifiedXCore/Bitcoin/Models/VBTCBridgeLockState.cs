@@ -192,7 +192,7 @@ namespace VerifiedXCore.Bitcoin.Models
         {
             if (string.IsNullOrWhiteSpace(lockId) || DbContext.DB_VBTCWithdrawalRequests == null) return null; // no store at all holds nothing
             // A store that cannot be read throws: "no such lock" is an answer only from a store read in full.
-            return NodeStateFaultException.OnRead("the bridge locks", () => GetCollection().FindOne(x => x.LockId == lockId.Trim()));
+            return NodeStateFaultException.OnRead("the bridge locks", () => DbContext.DB_VBTCWithdrawalRequests.GetCollection<VBTCBridgeLockState>(CollectionName).FindOne(x => x.LockId == lockId.Trim()));
         }
 
         /// <summary>
