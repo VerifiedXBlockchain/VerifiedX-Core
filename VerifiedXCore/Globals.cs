@@ -1893,6 +1893,15 @@ namespace VerifiedXCore
         public static long BlockWriteLimitHeight = long.MaxValue;
         public const long BlockWriteLimitTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the records of a block's membership run hold nothing beside what they need
+        /// (Services.MembershipRecordForm.RunRefusal): each signature entry is a valid one by somebody who may sign that record, once
+        /// each, no signed text is longer than MembershipRecordForm.MaxTextChars, and the record a chain starts from, whose hash is
+        /// pinned, has no signatures. The block's hash covers a run's signatures, so whatever a producer adds to them stays with every
+        /// node. Every node of a network has it before the height. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long MembershipRunFormHeight = long.MaxValue;
+        public const long MembershipRunFormTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -1943,7 +1952,7 @@ namespace VerifiedXCore
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
-        /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// the validators no longer acknowledge it, or that makes blocks far too slowly (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
@@ -2914,7 +2923,13 @@ namespace VerifiedXCore
         public static bool IsCrafting = false;
         public static bool IsResyncing = false;
         public static bool TestURL = false;
-        public static bool StopAllTimers = false;
+        /// <summary>Set for the length of a rollback, restore or resync, and for good once the node is on its way out.</summary>
+        public static bool StopAllTimers
+        {
+            get => _stopAllTimers || Services.NodeShutdown.Begun;
+            set => _stopAllTimers = value;
+        }
+        private static volatile bool _stopAllTimers;
         public static bool DatabaseCorruptionDetected = false;
         public static bool RemoteCraftLock = false;
         public static bool IsChainSynced = false;

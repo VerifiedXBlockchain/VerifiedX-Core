@@ -99,6 +99,7 @@ namespace VerifiedXCore.Data
                         CarryOwnerPosition(sc, to);
                         (sc.OwnerAddress, sc.NextOwner, sc.IsLocked) = (to, null, false);
                         await WriteContractStateAsync(contracts, sc);
+                        RecordFollowsOwner(sc.SmartContractUID, to, block.Height);
                     });
                 case ReserveRecovery.Parts.Tokens:
                     // A reserve cannot pause, mint or hand a token contract on: without this its owner's powers were stuck for good (round 28).
@@ -175,6 +176,7 @@ namespace VerifiedXCore.Data
             while (r.Part != ReserveRecovery.Parts.Done && left > 0)
             {
                 var (found, all) = Next(r, left, block);
+                using var vaultFigures = r.Part == ReserveRecovery.Parts.Waiting ? VaultFigureReads.Open(settling: true) : null;
                 foreach (var part in found)
                 {
                     // What a row's data makes throw does so on every node: that one stays where it is, and the others go on.

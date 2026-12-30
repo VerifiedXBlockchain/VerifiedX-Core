@@ -119,6 +119,7 @@ namespace VerifiedXCore.Tests
             public readonly ConcurrentQueue<(string Holder, bool Manifest)> Round2 = new();
             private readonly Dictionary<string, string> _own;
             private readonly bool _refuse;
+            public HttpStatusCode Refusal = HttpStatusCode.Forbidden, WholeSet = HttpStatusCode.OK;
             public ManifestTrouble(bool refuse) { _refuse = refuse; _own = AddressOf.Values.ToDictionary(a => a, _ => FrostSigningMalformedCommitmentTests.Commitment()); }
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -133,7 +134,8 @@ namespace VerifiedXCore.Tests
                 {
                     var manifest = request.Headers.TryGetValues(FrostRound2Delivery.FormHeader, out var form) && form.Single() == FrostRound2Delivery.ManifestForm;
                     Round2.Enqueue((me, manifest));
-                    if (manifest && _refuse) return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"Success\":false}") };
+                    if (manifest && _refuse) return new HttpResponseMessage(Refusal) { Content = new StringContent("{\"Success\":false}") };
+                    if (WholeSet != HttpStatusCode.OK) return new HttpResponseMessage(WholeSet) { Content = new StringContent("{\"Success\":false}") };
                     if (manifest) await Task.Delay(TimeSpan.FromSeconds(5), ct);       // longer than the manifest's part of the window
                     body = new { Success = true, ShareGenerated = true, SignatureShare = FrostTestShares.Of(me), SessionId = session };
                 }
@@ -167,6 +169,31 @@ namespace VerifiedXCore.Tests
                 Assert.Empty(outcome.Withholders ?? new List<string>());
             }
             finally { (FrostRound2Delivery.SigningManifestThresholdBytes, FrostMPCService.ManifestShareOfRound2) = prior; }
+        }
+
+        /// <summary>
+        /// Signers that could not give their share just now say so to the manifest (503). The whole set that follows is refused in another way,
+        /// as their nonce is used up: what they said first is what is noted.
+        /// </summary>
+        [Fact]
+        public async Task ASignerThatSaysToItsManifestThatItCannotSignJustNow_IsNotedForThat()
+        {
+            var prior = FrostRound2Delivery.SigningManifestThresholdBytes;
+            FrostRound2Delivery.SigningManifestThresholdBytes = 1;
+            try
+            {
+                var handler = new ManifestTrouble(refuse: true) { Refusal = HttpStatusCode.ServiceUnavailable, WholeSet = HttpStatusCode.Conflict };
+                FrostMPCService.SigningHttpForTests = new HttpClient(handler);
+                Globals.FrostFFIAvailable = true;
+                var outcome = await FrostMPCService.CoordinateSigningCeremony(new string('a', 64), KeyUid, Holders("xA", "xB", "xC", "xD"), 51);
+
+                var picked = handler.Round2.Select(r => r.Holder).Distinct().OrderBy(h => h, StringComparer.Ordinal).ToList();
+                Assert.Equal(2, picked.Count);
+                Assert.Equal(FrostCeremonyFailureCode.Round2SharesWithheld, outcome.FailureCode);
+                Assert.Equal(picked, outcome.Withholders);
+                Assert.Equal(picked, outcome.UnavailableHolders);
+            }
+            finally { FrostRound2Delivery.SigningManifestThresholdBytes = prior; }
         }
 
         /// <summary>The first signer answers its manifest at once; the second's manifest hangs. Its whole set must still have time.</summary>

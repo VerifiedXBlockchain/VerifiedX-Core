@@ -1,5 +1,6 @@
 ﻿using VerifiedXCore.Commands;
 using VerifiedXCore.Models;
+using VerifiedXCore.Services;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -55,27 +56,32 @@ namespace VerifiedXCore.Utilities
             }
         }
 
+        /// <summary>
+        /// Starts the node again: with this process's id in the user's VFX-Restart variable, the new process waits until this
+        /// one has ended (Program.Main). Throws, with the variable cleared, when it could not be started.
+        /// </summary>
+        private static void StartNext()
+        {
+            var path = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly()!.Location)!, "VerifiedXCore.exe");
+            NodeShutdown.SetRestartVariable(Environment.ProcessId.ToString());
+            try { if (Process.Start(new ProcessStartInfo(path)) == null) throw new InvalidOperationException($"{path} did not start"); }
+            catch
+            {
+                NodeShutdown.SetRestartVariable(null);
+                throw;
+            }
+        }
+
         public static async Task ClientRestart()
         {
             var shutDownDelay = Task.Delay(2000);
             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.ClientRestart()");
+            var timers = Globals.StopAllTimers;
             Globals.StopAllTimers = true;
             await shutDownDelay;
-            while (Globals.TreisUpdating)
-            {
-                await Task.Delay(300);
-                //waiting for treis to stop
-            }
-            await Settings.InitiateShutdownUpdate();
             await BaseCommandServices.ConsensusNodeInfo();
-
-            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-            var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);   
-            var path = exeLocation + @"VerifiedXCore.exe";
-            ProcessStartInfo info = new ProcessStartInfo(path);
-            Process.Start(info);
-
-            Environment.Exit(0);
+            await NodeShutdown.ExitAsync(0, "restart", StartNext);
+            Globals.StopAllTimers = timers; // still here: the restart could not be started
         }
 
         public static async Task AdjAutoRestart()
@@ -100,25 +106,12 @@ namespace VerifiedXCore.Utilities
                         {
                             var shutDownDelay = Task.Delay(2000);
                             LogUtility.Log("Send exit has been called. Closing Wallet.", "WindowsUtilities.AdjAutoRestart()");
+                            var timers = Globals.StopAllTimers;
                             Globals.StopAllTimers = true;
                             await shutDownDelay;
-                            while (Globals.TreisUpdating)
-                            {
-                                await Task.Delay(300);
-                                //waiting for treis to stop
-                            }
-
                             await BaseCommandServices.ConsensusNodeInfo();
-                            await Settings.InitiateShutdownUpdate();
-                            
-                            Environment.SetEnvironmentVariable("VFX-Restart", "1", EnvironmentVariableTarget.User);
-                            var exeLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
-
-                            var path = exeLocation + @"VerifiedXCore.exe";
-                            ProcessStartInfo info = new ProcessStartInfo(path);
-                            Process.Start(info);
-
-                            Environment.Exit(0);
+                            await NodeShutdown.ExitAsync(0, "restart", StartNext);
+                            Globals.StopAllTimers = timers; // still here: the restart could not be started
                         }
                     }
                     finally

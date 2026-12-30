@@ -38,6 +38,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
              Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight, Globals.VaultLedgerHeight, Globals.V2TransferMultiHeight);
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly int _priorReadAgain = CheckpointAccumulator.ReadAgainBudget;
         private readonly (int Large, int WhereMet) _priorLines = (CheckpointAccumulator.LargeRowWork, CheckpointAccumulator.FoldWhereMetWork);
         private readonly long _priorApplied = StateData.StateAppliedThrough;
         private readonly Block _priorLast = Globals.LastBlock;
@@ -91,6 +92,7 @@ namespace VerifiedXCore.Tests
             try { WorldTrei.GetWorldTrei().Insert(new WorldTrei { VaultLedgerMovedHeight = 500, StateRoot = "" }); }
             finally { StateWriteContext.Clear(); }
             StateData.NoteStateAppliedThrough(Gate - 1);
+            CheckpointAccumulator.ReadAgainBudget = 0;                      // a row a fold misses is not taken in by the re-read
             Globals.LastBlock = NewBlock(Gate - 1);
         }
 
@@ -100,6 +102,7 @@ namespace VerifiedXCore.Tests
             StateData.BlockStartStepForTests = null;
             CheckpointAccumulator.FoldForTests = null;
             CheckpointAccumulator.FoldBudget = _priorBudget;
+            CheckpointAccumulator.ReadAgainBudget = _priorReadAgain;
             (CheckpointAccumulator.LargeRowWork, CheckpointAccumulator.FoldWhereMetWork) = _priorLines;
             StateData.NoteStateAppliedThrough(_priorApplied);
             try { DbContext.CloseDB(); } catch { }

@@ -157,6 +157,7 @@ namespace VerifiedXCore.Tests
             await chain.Mine();
             (decimal, int) Wallet() => (AccountData.GetSingleAccount(owner.Address)!.Balance, TransactionData.GetAll().Find(t => t.FromAddress == owner.Address).Count());
             var (paid, shown) = (new List<Transaction>(), new List<(decimal, int)>());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
             try
             {
                 chain.OnTip = () => { if (paid.Count > 0 && chain.Waiting().Count > 0) shown.Add(Wallet()); };
@@ -164,11 +165,8 @@ namespace VerifiedXCore.Tests
                 {
                     if (attempt != 2) return;
                     Assert.Equal((9M, 2), Wallet());
-                    while (BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.Count == 0) chain.Drop(1);
-                    var fee = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!.Transactions.ToList();
-                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                    var fee = await chain.RollBackFeeBlock();
                     Assert.Equal((10M, 0), Wallet());
-                    chain.Mined.Clear();
                     (paid, chain.LeftOutOf) = (fee, 5);
                 }));
                 Assert.True(run.Result != null, run.Error);
@@ -177,7 +175,11 @@ namespace VerifiedXCore.Tests
                 Assert.All(shown, wallet => Assert.Equal((9M, 2), wallet));
                 Assert.Equal((9M, 2), Wallet());
             }
-            finally { FrostMPCService.AttemptRunnerForTests = null; }
+            finally
+            {
+                FrostMPCService.AttemptRunnerForTests = null;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+            }
         }
 
         /// <summary>A dropped fee that no block takes again is waited for as long as one just sent. Then the creation goes on as one whose fee was not paid, and says so; no other fee is sent.</summary>
@@ -455,7 +457,8 @@ namespace VerifiedXCore.Tests
         /// The owner was outbid with a fee it paid 35 blocks before, and pays the rest to a higher one. Once the first counts no more, what is left is less than a
         /// place's price. The creation has its places by then, and one validator has room later: it is asked with each new block for as long as the rest
         /// counts, not until the attempts are used up in the same block. Where it never has room, the creation ends with the rest: what its owner pays for an ordinary
-        /// transfer meanwhile keeps no place.
+        /// transfer meanwhile keeps no place. There a block comes only when the creation waits for one: the attempts left once the rest counts no more are made one
+        /// after another, and how many blocks a steady miner made meanwhile went by the machine's load.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -465,7 +468,8 @@ namespace VerifiedXCore.Tests
             FrostSessionStorage.DkgPriorityFeePerPlace = 1M;
             var owner = NewKey();
             Holds(owner.Address, 20M);
-            using var chain = new Miner(owner.Address) { Steadily = true };
+            using var chain = new Miner(owner.Address) { Steadily = hasRoomInTime };
+            if (!hasRoomInTime) FrostMPCService.BlocksPassForTests = async blocks => { for (; blocks > 0; blocks--) await chain.Mine(); };
             await chain.Mine(true, SignedFee(owner, 1M).ToArray());
             for (var i = 0; i < 34; i++) await chain.Mine();
             var (askedAt, begun, signed) = (new List<long>(), Globals.LastBlock.Height, SignedFee(owner, 1.5M));
@@ -498,13 +502,13 @@ namespace VerifiedXCore.Tests
                 if (!hasRoomInTime)
                 {
                     Assert.True(transfer);
-                    Assert.InRange(askedAt.Last() - begun, 45, 55);                          // the rest was mined in the first block or two, and counts in fifty
+                    Assert.Equal(49, askedAt.Last() - begun);                                // the rest was mined in the first block and counts in fifty: the last wait ends one before
                     return;
                 }
                 Assert.Equal(1.5M, chain.Paid);
                 Assert.Equal(askedAt.Skip(1).Distinct(), askedAt.Skip(1));
             }
-            finally { FrostMPCService.AttemptRunnerForTests = null; }
+            finally { (FrostMPCService.AttemptRunnerForTests, FrostMPCService.BlocksPassForTests) = (null, null); }
         }
 
         /// <summary>

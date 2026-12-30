@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
         private long _withTransactions;
         private long _keyPaymentQueries;
         private long _keyLinksWritten;
+        internal Action? CoinRead;
         public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
         private int _openReaders;
         private int _overlaps;
@@ -30,6 +31,7 @@ namespace VerifiedXCore.Tests
         public int OverlappingQueries => Volatile.Read(ref _overlaps);
         private readonly ConcurrentDictionary<string, int> _scriptReads = new(StringComparer.Ordinal);
         public int DistinctScripts => _scriptReads.Count;
+        internal string? LastKeyLinkEnd;
         public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
 
         private CountedAttestStore() { }
@@ -63,6 +65,7 @@ namespace VerifiedXCore.Tests
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
             Interlocked.Exchange(ref _keyLinksWritten, 0);
             Interlocked.Exchange(ref _overlaps, 0);
+            LastKeyLinkEnd = null;
             _scriptReads.Clear();
             _queries.Clear();
             _documents.Clear();
@@ -71,8 +74,9 @@ namespace VerifiedXCore.Tests
         public void Dispose() { }
 
         /// <summary>Forwards every call to the real engine; counts Query and the documents its reader returns.</summary>
-        public class CountingEngine : DispatchProxy
+        public class CountingEngine : DispatchProxy, ILogWait
         {
+            public void WaitForLog() => ((ILogWait)_inner).WaitForLog();
             private ILiteEngine _inner = null!;
             private CountedAttestStore _counts = null!;
 
@@ -96,6 +100,7 @@ namespace VerifiedXCore.Tests
                     Interlocked.Add(ref _counts._keyLinksWritten, result is int changes ? Math.Max(1, changes) : 1);
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
+                    if (collection == BtcAttestStore.Coins) _counts.CoinRead?.Invoke();
                     if (Interlocked.Increment(ref _counts._openReaders) > 1) Interlocked.Increment(ref _counts._overlaps);
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
                     if (collection == BtcAttestStore.PaymentKeyScripts && args[1] is LiteDB.Query query)
@@ -103,6 +108,7 @@ namespace VerifiedXCore.Tests
                             if (test.Source.Contains("BETWEEN", StringComparison.OrdinalIgnoreCase))
                             {
                                 Interlocked.Increment(ref _counts._keyPaymentQueries);
+                                _counts.LastKeyLinkEnd = test.Parameters["1"].AsString;
                                 var from = test.Parameters["0"].AsString; // later pages append a transaction ID
                                 _counts._scriptReads.AddOrUpdate(from[..from.IndexOf('|')], 1, (_, n) => n + 1);
                                 break;

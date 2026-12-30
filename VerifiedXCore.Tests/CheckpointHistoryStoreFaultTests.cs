@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using LiteDB;
 using LiteDB.Engine;
 using VerifiedXCore.Data;
@@ -25,20 +24,35 @@ namespace VerifiedXCore.Tests
         public void AnInsertThatWasStoredThenThrew_IsLeftBehindByTheTestsRollback_AndOnlyTheWholeBuildMoves()
         {
             using var fixture = new CheckpointAccumulatorTests();
+            var original = DbContext.DB_AccountStateTrei;
+            using var data = new CheckpointData();
+            using var log = new MemoryStream();
+            using var db = new LiteDatabase(new StoreRoom(new LiteEngine(new EngineSettings { DataStream = data, LogStream = log })), original.Mapper);
+            DbContext.DB_AccountStateTrei = db;
+            try { CheckHistory(data); }
+            finally { DbContext.DB_AccountStateTrei = original; }
+        }
+
+        private static void CheckHistory(CheckpointData data)
+        {
             const long c = 640;
             void Start(long h) { using (StateWriteContext.WritingAt(h)) CheckpointCommitment.OnBlockStart(new Block { Height = h }); }
             Start(c + 1);
             var stored = CheckpointCommitment.At(c)!;
             Assert.Equal(CheckpointCommitment.Compute(c, stored.Previous).Commitment, stored.Commitment);
 
-            // Block c + 1 adds an account. LiteDB's log checkpoint after the commit throws the message its writer race throws.
+            // Block c + 1 adds an account. Fail the data file flush in the checkpoint after the log commit.
             var db = DbContext.DB_AccountStateTrei;
             var trei = StateData.GetAccountStateTrei();
             var added = new AccountStateTrei { Key = "xNew", Balance = 5M };
             int lost;
             using (var scope = new DbExtensions.FailureScope(DbContext.RSRV_ASTATE_TREI))
             {
-                using (StateWriteContext.WritingAt(c + 1)) ThrowAfterTheNextCommit(db, () => trei.InsertSafe(added));
+                db.CheckpointSize = 1;
+                db.Checkpoint();
+                data.FailNextFlush = true;
+                using (StateWriteContext.WritingAt(c + 1)) trei.InsertSafe(added);
+                Assert.True(data.Failed);
                 lost = scope.Count;
             }
             Assert.Equal(1, lost);                                               // a node counts it: the block's apply is incomplete (UpdateTreis)
@@ -56,23 +70,21 @@ namespace VerifiedXCore.Tests
             Assert.Equal(CheckpointCommitment.Compute(c, stored.Previous).Commitment, stored.Commitment);      // the kept value was right
         }
 
-        /// <summary>Makes LiteDB's own check in DiskWriterQueue.Wait fail at the checkpoint after the next commit: a page queued with a writer said to be running.</summary>
-        private static void ThrowAfterTheNextCommit(LiteDatabase db, Action write)
+        private sealed class CheckpointData : MemoryStream
         {
-            const BindingFlags f = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-            object Get(object o, string n) => o.GetType().GetField(n, f)?.GetValue(o) ?? o.GetType().GetProperty(n, f)!.GetValue(o)!;
-            var engine = Get(db, "_engine");
-            if (engine is StoreRoom) engine = Get(engine, "_store");
-            var queue = Get(Get(engine, "_disk"), "Queue");
-            queue.GetType().GetMethod("Wait")!.Invoke(queue, null);
-            System.Threading.SpinWait.SpinUntil(() => (int)Get(queue, "_running") == 0);
-            var running = queue.GetType().GetField("_running", f)!;
-            var pragmas = Get(Get(engine, "_header"), "Pragmas");
-            var size = pragmas.GetType().GetField("<Checkpoint>k__BackingField", f)!;
-            var before = size.GetValue(pragmas);
-            running.SetValue(queue, 1); size.SetValue(pragmas, 1);              // the writer that finished late still holds the flag
-            try { write(); }
-            finally { size.SetValue(pragmas, before); running.SetValue(queue, 0); queue.GetType().GetMethod("Run")!.Invoke(queue, null); }
+            public bool FailNextFlush;
+            public bool Failed { get; private set; }
+
+            public override void Flush()
+            {
+                if (FailNextFlush)
+                {
+                    FailNextFlush = false;
+                    Failed = true;
+                    throw new IOException("Test checkpoint data flush failed");
+                }
+                base.Flush();
+            }
         }
     }
 }

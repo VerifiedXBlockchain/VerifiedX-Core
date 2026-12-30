@@ -86,9 +86,9 @@ namespace VerifiedXCore.Services
                 var account = AccountData.GetLocalValidator();
                 if (account?.GetPrivKey != null && !string.IsNullOrEmpty(Globals.ValidatorAddress) && prevSet.Contains(Globals.ValidatorAddress))
                 {
-                    if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight))
+                    if (CasterMembershipStore.SigningRefusal(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight) is { } signingRefusal)
                     {
-                        CasterLogUtility.Log($"MEMBERSHIP: rotation aborted — already signed a DIFFERENT caster set at seq {candidate.RecordSeq} (equivocation guard).", "MEMBERSHIP");
+                        CasterLogUtility.Log($"MEMBERSHIP: refused rotation at seq {candidate.RecordSeq} — {signingRefusal}.", "MEMBERSHIP");
                         return false;
                     }
                     var selfSig = SignatureService.CreateSignature(payload, account.GetPrivKey, account.PublicKey);
@@ -400,6 +400,12 @@ namespace VerifiedXCore.Services
         {
             if (request?.Candidate == null)
                 return null;
+            // Whoever asks chose the texts, and every node would keep them: none is signed that no proposer writes.
+            if (MembershipRecordForm.LongText(request.Candidate) is { } tooLong)
+            {
+                CasterLogUtility.Log($"MEMBERSHIP: REFUSED to sign seq {request.Candidate.RecordSeq}: {tooLong}.", "MEMBERSHIP");
+                return null;
+            }
             // An election or rotation is never signed here (the electorate signs it, VreeService), and every one was refused
             // below. From the V2 height it is refused first: its text is built only from a record known to be in its grammar.
             if (ElectionTextV2.AppliesTo(request.Candidate))
@@ -501,9 +507,9 @@ namespace VerifiedXCore.Services
             if (!headSet.Contains(Globals.ValidatorAddress)) return null;
 
             // Equivocation guard: never sign two different caster SETS at the same seq.
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight))
+            if (CasterMembershipStore.SigningRefusal(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight) is { } signingRefusal)
             {
-                CasterLogUtility.Log($"MEMBERSHIP: REFUSED double-sign at seq {candidate.RecordSeq} (different caster set). Proposer={request.ProposerAddress}", "MEMBERSHIP");
+                CasterLogUtility.Log($"MEMBERSHIP: refused rotation at seq {candidate.RecordSeq} — {signingRefusal}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                 return null;
             }
 
@@ -553,9 +559,9 @@ namespace VerifiedXCore.Services
 
             var account = AccountData.GetLocalValidator();
             if (account?.GetPrivKey == null) return null;
-            if (!CasterMembershipStore.TryMarkSigned(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash))
+            if (CasterMembershipStore.SigningRefusal(candidate.RecordSeq, candidate.RecordHash, CasterMembershipStore.ComputeCasterSetHash(candidate), candidate.EffectiveFromHeight, candidate.PrevRecordHash) is { } signingRefusal)
             {
-                CasterLogUtility.Log($"MEMBERSHIP: REFUSED bootstrap-reset double-sign at seq {candidate.RecordSeq}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
+                CasterLogUtility.Log($"MEMBERSHIP: refused bootstrap reset at seq {candidate.RecordSeq} — {signingRefusal}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                 return null;
             }
             var payload = CasterMembershipStore.CanonicalPayload(candidate);
@@ -587,9 +593,9 @@ namespace VerifiedXCore.Services
             if (account?.GetPrivKey == null)
                 return null;
 
-            if (!CasterMembershipStore.TryMarkSigned(0, candidate.RecordHash, candidate.RecordHash /* genesis identity stays the full hash */, candidate.EffectiveFromHeight))
+            if (CasterMembershipStore.SigningRefusal(0, candidate.RecordHash, candidate.RecordHash /* genesis identity stays the full hash */, candidate.EffectiveFromHeight) is { } signingRefusal)
             {
-                CasterLogUtility.Log($"MEMBERSHIP: REFUSED genesis double-sign (different hash at seq 0). Proposer={request.ProposerAddress}", "MEMBERSHIP");
+                CasterLogUtility.Log($"MEMBERSHIP: refused genesis at seq 0 — {signingRefusal}. Proposer={request.ProposerAddress}", "MEMBERSHIP");
                 return null;
             }
 

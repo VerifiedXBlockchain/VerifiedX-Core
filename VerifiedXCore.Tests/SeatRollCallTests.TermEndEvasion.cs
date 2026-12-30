@@ -701,6 +701,114 @@ namespace VerifiedXCore.Tests
             finally { Globals.SlashBurnHeight = burns; }
         }
 
+        /// <summary>The last block both branches have is a change point: the seats that sign above it are those it set.</summary>
+        [Fact]
+        public async Task ACommonBlockThatChangedTheSeats_CountsTheNewOnes()
+        {
+            var (theirs, _, _) = await TwoBranches(781);
+            Globals.SeatChangePointBlocks = 150;
+            var (sets, all) = (DbContext.DB_BtcAttest.GetCollection<SeatSetRow>(ValidatorSeats.SetsCollection), _seats.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList());
+            var signers = theirs[782].MembershipRecord!.Signatures.Select(s => s.SignerAddress).ToList();
+            foreach (var (since, before) in new[] { (all, all.Except(signers).ToList()), (all.Except(signers).ToList(), all) })
+            {
+                sets.Upsert(new SeatSetRow { ChangePointHeight = 600, Members = before, Reference = all.Count });
+                sets.Upsert(new SeatSetRow { ChangePointHeight = 750, Members = since, Reference = all.Count });
+                Assert.Equal(since == all, VreeElection.SignedForItsParent(theirs[782], 750));
+            }
+        }
+
+        /// <summary>
+        /// While this node goes over to the elected branch from a seat, a peer brings it the same blocks, the elected one too. It keeps them, and its state is taken back once and not twice.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnElectedBlockThatCameMeanwhile_IsNotGoneBackFor(bool meanwhile)
+        {
+            var (theirs, _, _) = await TwoBranches(781);
+            var (order, before, taken, asked) = (TermEnd.Standing()!, StateData.TimesTakenBack, false, 0);
+            await WithSeats(async _ => taken = await TermEndService.TakeElectedAsync(order, theirs[782], AddressOf(6)), (_, path, _) =>
+            {
+                if (!path.StartsWith("GetBlock/") || !theirs.TryGetValue(long.Parse(path[9..]), out var block)) return "0";
+                if (block.Height == 780 && ++asked == 2 && meanwhile)
+                    for (var h = 780L; h <= 782; h++)
+                        Assert.True(BlockValidatorService.ValidateBlock(JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(theirs[h]))!, false).GetAwaiter().GetResult());
+                return JsonConvert.SerializeObject(block);
+            });
+            Assert.Equal((true, 782L, theirs[782].Hash), (taken, Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(1, StateData.TimesTakenBack - before);
+        }
+
+        /// <summary>
+        /// A node that waits at the end of a term is started again days later, and counts as synced though its peers are far ahead (TermEnd.StillWaits). The blocks it takes while it catches up
+        /// say nothing of how fast the committee makes them: it notes no time of theirs, and notes them again from the first block that is as fresh as a synced node's. A node that is at its
+        /// peers' height notes them however old the committee dates its blocks.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANodeStartedBehind_NotesNoTimesBeforeItHasCaughtUp(bool behind)
+        {
+            await OrderStands(781);
+            Assert.True(TermEnd.StillWaits());
+            var (record, refusals) = ElectedAtTheTip(Outside);
+            Assert.True(record != null, string.Join(" | ", refusals));
+            TipMade(1_500);
+            var tip = Globals.LastBlock;
+            await using (var run = new StartupSyncCheckTests.SyncRun(781, 1_500, testNet: Globals.IsTestNet, waitSeconds: 3_600))
+            {
+                Globals.LastBlock = tip;
+                await run.Set(5_000, 5_000);
+                run.Start();
+                Assert.True(await run.Synced(TimeSpan.FromSeconds(30)));
+            }
+            Globals.LastBlock = tip;
+            var peers = new[] { "10.0.1.1", "10.0.1.2" };
+            foreach (var ip in peers) Globals.Nodes[ip] = new NodeInfo { NodeIP = ip, NodeHeight = behind ? 5_000 : 782 };
+            try
+            {
+                foreach (var (made, noted) in new[] { (900L, !behind), (890L, !behind), (30L, true), (20L, true) })
+                {
+                    var block = RealBlock(MembersOf(record!), Globals.LastBlock.Height == 781 ? record : null, TimeUtil.GetTime() - made);
+                    var (taken, step) = await Takes(block);
+                    Assert.True(taken, step);
+                    Assert.Equal(noted, VreeElection.ArrivalAt(block.Height) != null);
+                }
+            }
+            finally { foreach (var ip in peers) Globals.Nodes.TryRemove(ip, out _); }
+        }
+
+        /// <summary>
+        /// At the block that ends the term the store does not say once what is final. The order stands for the next one that asks, so the ended committee's block is refused, and the time this node
+        /// has waited does not begin again.
+        /// </summary>
+        [Fact]
+        public async Task AReadThatFailsOnce_DoesNotLiftTheOrderForTheTip()
+        {
+            await OrderStands(780, snapshots: true);
+            Assert.NotNull(TermEnd.Standing());
+            (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
+            await Apply(781);
+            Finality.AcceptedFinalReadFailsForTests = true;
+            try { Assert.Null(TermEnd.Standing()); } finally { Finality.AcceptedFinalReadFailsForTests = false; }
+            Assert.NotNull(TermEnd.Standing());
+            Assert.False((await Takes(RealBlock(Office))).Taken);
+            Assert.Equal((781, Hex(781)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+
+            Assert.True(TermEnd.StillWaits());
+            _seconds += TermEnd.WaitsSeconds - 1;
+            Finality.AcceptedFinalReadFailsForTests = true;
+            try
+            {
+                typeof(TermEnd).GetField("_found", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, null);                 // as at a tip nobody asked about yet
+                Assert.False(TermEnd.StillWaits());
+            }
+            finally { Finality.AcceptedFinalReadFailsForTests = false; }
+            Assert.True(TermEnd.StillWaits());
+            _seconds += 1;
+            Assert.False(TermEnd.StillWaits());
+        }
+
         /// <summary>
         /// Two electors slashed on the electors' branch alone leave five there in a network of twelve seats, and four ratify. A node that does not
         /// know of the slashes asks for no more than that, in a larger network for a third of its seats, or less where fewer can ratify.
@@ -831,6 +939,9 @@ namespace VerifiedXCore.Tests
 
         // ── Nodes that could not go back, or were left alone ────────────────────────────────────────────────
 
+        /// <summary>The seats that have an order vote for no checkpoint past the end.</summary>
+        private Func<long, IEnumerable<Seat>> UpTo(long end) => target => FinalityVote.HeightOf(target) < end ? _seats : Enumerable.Empty<Seat>();
+
         /// <summary>A node that caught up through the standstill, or stopped being synced in it, has a snapshot to go back by to the end of the term.</summary>
         [Theory]
         [InlineData(700, 760)]
@@ -844,7 +955,7 @@ namespace VerifiedXCore.Tests
             var due = new List<(FinalityVotePool.Received Vote, long At)>();
             if (checkpoint == 760) await RunCommittee(Opens(71) + 5, _ => _seats, Honest, Slots, due: due);
             var end = TermEnd.EndsAtFor(checkpoint);
-            await RunCommittee(end + 48, _ => _seats, Dishonest(Carrying.EveryOther), Slots, due: due);
+            await RunCommittee(end + 48, UpTo(end), Dishonest(Carrying.EveryOther), Slots, due: due);
             Globals.IsChainSynced = true;
             Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
             await TermEndService.AtTheEndAsync();
@@ -871,7 +982,7 @@ namespace VerifiedXCore.Tests
                 await NetworkThatEndsTerms();
                 (Globals.ValidatorAddress, VreeService.LocalKey) = ("", () => ("", null, ""));
                 Plan plan = (target, votes, tip) => movesOn && target == 63 ? votes.Select(v => (v, 675L)) : Dishonest(Carrying.EveryOther)(target, votes, tip);
-                await RunCommittee(840, _ => _seats, plan, tip =>
+                await RunCommittee(840, UpTo(782), plan, tip =>
                 {
                     if (tip == 674) Assert.Equal(610, Finality.FinalThrough());
                     if (tip < 700) { Snapshots(tip); return; }
@@ -932,9 +1043,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// However late an order reaches a node, and whatever became final below the end meanwhile, the node goes back to the end of the term. From there it can go over
+        /// However late an order reaches a node, and whatever became final below the end meanwhile, the node can go back to the end of the term. From there it can go over
         /// to any branch that parts at the order's checkpoint or at the last final block, but never below that one. The committee carries the votes it held back in
-        /// the first block after the end.
+        /// the first block after the end. Where they make it look as if finality never stood still, a node more than ten blocks past the end goes back only for an election.
         /// </summary>
         [Theory]
         [InlineData(10, 71, 735, 750, 76, 795)]
@@ -955,6 +1066,11 @@ namespace VerifiedXCore.Tests
             await Blocks(learntAt, syncedUpTo);
             Assert.Null(TermEndService.Take(Order(checkpoint, Outside.Take(4))));
             await TermEndService.AtTheEndAsync();
+            if (learntAt >= end + 10 && end / blocks - later < 6)
+            {
+                Assert.Equal(learntAt, Globals.LastBlock.Height);
+                Assert.True(await SnapshotRestoreUtility.TryRestoreAsync(end - 1));                // as it does for the elected block
+            }
             Assert.Equal((end - 1, Hex(end - 1)), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
 
             var final = later * blocks;

@@ -256,11 +256,11 @@ namespace VerifiedXCore.Bitcoin.Services
         }
 
         /// <summary>Records that the vault on chain under a companion's UID is not this wallet's, so it is never used again.</summary>
-        private static void MarkTaken(VBTCContractV2 c)
+        internal static void MarkTaken(VBTCContractV2 c)
         {
             if (c.TakenByAnotherVault) return;
             c.TakenByAnotherVault = true;
-            VBTCContractV2.UpdateContract(c);
+            if (!VBTCContractV2.SaveCompanionTaken(c)) return;
             var onChain = VBTCChainView.GetVault(c.SmartContractUID);
             ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {c.SmartContractUID} is not the one this wallet created "
                 + $"(owner {onChain?.OwnerAddress ?? "?"}, expected {c.OwnerAddress}; key {onChain?.Feature.FrostGroupPublicKey ?? "?"}, expected {c.FrostGroupPublicKey}). "
@@ -281,18 +281,22 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static VBTCContractV2? DiscoverCompanion(string requester, string s3cUID, out string? newlyTaken)
         {
             newlyTaken = null;
-            var linked = VBTCContractV2.GetContractsByOwner(requester)?
-                .Where(c => !c.IsS3C && c.LinkedContractUID == s3cUID && !string.IsNullOrEmpty(c.SmartContractUID) && !c.TakenByAnotherVault).ToList();
-            if (linked == null || linked.Count == 0) return null;
             var now = TimeUtil.GetTime();
-            var states = linked.ToDictionary(c => c, c => StateOf(c, now));
-            foreach (var c in linked.Where(c => states[c] == CompanionState.Taken))
+            VBTCContractV2? onChain = null, pending = null;
+            foreach (var c in VBTCContractV2.GetContractsByOwner(requester))
             {
-                MarkTaken(c);
-                newlyTaken ??= c.SmartContractUID;
+                if (c.IsS3C || c.LinkedContractUID != s3cUID || string.IsNullOrEmpty(c.SmartContractUID) || c.TakenByAnotherVault) continue;
+                switch (StateOf(c, now))
+                {
+                    case CompanionState.Taken:
+                        MarkTaken(c);
+                        newlyTaken ??= c.SmartContractUID;
+                        break;
+                    case CompanionState.OnChain: onChain ??= c; break;
+                    case CompanionState.Pending: pending ??= c; break;
+                }
             }
-            return linked.FirstOrDefault(c => states[c] == CompanionState.OnChain)
-                ?? linked.FirstOrDefault(c => states[c] == CompanionState.Pending);
+            return onChain ?? pending;
         }
 
         /// <summary>
@@ -383,7 +387,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     if (obj["NotTheExpectedVault"]?.ToObject<bool>() == true)
                     {
                         var local = VBTCContractV2.GetContract(companionScUID);
-                        if (local != null) MarkTaken(local);
+                        // Judged by the record as it is now: a vault transferred meanwhile is its new owner's, in the record too.
+                        if (local != null) { if (StateOf(local, TimeUtil.GetTime()) == CompanionState.Taken) MarkTaken(local); }
                         else ErrorLogUtility.LogError($"[S3C AutoBridge] The vault on chain under companion {companionScUID} is not owned by {requester}; no Bitcoin is sent to it.", "S3CAutoBridgeService.WaitForCompanionOnChain");
                         return null;
                     }

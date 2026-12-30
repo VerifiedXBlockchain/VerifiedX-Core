@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 long Fees() => BtcWithdrawals.SweepFeesAhead(uid, null, Tip);
-                using var scope = VaultFigureReads.Open();
+                using var scope = VaultFigureReads.Open(settling: true);
                 var withoutLock = Fees();
                 Assert.Equal(BtcCanonicalWithdrawal.VSize(1) * BtcWithdrawals.SweepMaxFeeRate, withoutLock);
                 var young = BtcDepositMaturity.YoungSats(uid);

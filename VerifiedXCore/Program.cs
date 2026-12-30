@@ -36,6 +36,25 @@ namespace VerifiedXCore
 {
     class Program
     {
+        // Only the operator's explicit revertblock and rebuildstate request can take this route.
+        internal static async Task RevertAndRebuild(long targetHeight)
+        {
+            Console.WriteLine($"[REVERT] No snapshot covers height {targetHeight} — rebuildstate passed, running full revert + genesis replay...");
+            // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight);
+            StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
+
+            var deletedBlocks = BlockRollbackUtility.DropBlocksAbove(targetHeight);
+
+            var revertBlockchain = Blockchain.GetBlockchain();
+            var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > targetHeight) ?? 0;
+            DbContext.DB_Blockchain.Checkpoint();
+
+            Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {targetHeight}. Rebuilding state from genesis (this may take a long time)...");
+            var resetResult = await BlockRollbackUtility.ResetTreis();
+            Console.WriteLine($"[REVERT] State rebuild {(resetResult ? "succeeded" : "FAILED")}. Continuing normal startup...");
+        }
+
         #region Main
         static async Task Main(string[] args)
         {
@@ -109,6 +128,8 @@ namespace VerifiedXCore
             }
 
 
+            NodeShutdown.HandleSignals();
+
             // Start monitoring service if warden_monitoring is enabled
             if (Globals.IsWardenMonitoring)
             {
@@ -138,10 +159,12 @@ namespace VerifiedXCore
 
             var isRestarted = Environment.GetEnvironmentVariable("VFX-Restart", EnvironmentVariableTarget.User);
             var isUpdated = Environment.GetEnvironmentVariable("VFX-Updated", EnvironmentVariableTarget.User);
-            if (isRestarted == "1")
+            if (int.TryParse(isRestarted, out var before) && before > 0)
             {
                 Console.WriteLine("Restarted Detected!");
                 Environment.SetEnvironmentVariable("VFX-Restart", null, EnvironmentVariableTarget.User);
+                // Longer than the one before can take to end. The port below is not enough: which one the node uses is not read yet.
+                if (before > 1) NodeShutdown.WaitForTheOneBefore(before, NodeShutdown.HardLimit + TimeSpan.FromSeconds(30)); // 1: an older build's value
                 bool exit = false;
                 while(!exit)
                 {
@@ -477,22 +500,7 @@ namespace VerifiedXCore
                     }
                     else if (rebuildStateRequested)
                     {
-                        Console.WriteLine($"[REVERT] No snapshot covers height {revertToHeight.Value} — rebuildstate passed, running full revert + genesis replay...");
-                        // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
-                        VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
-                        StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
-
-                        var revertBlocks = Block.GetBlocks();
-                        var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        DbContext.DB.Checkpoint();
-
-                        var revertBlockchain = Blockchain.GetBlockchain();
-                        var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
-
-                        Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {revertToHeight.Value}. Rebuilding state from genesis (this may take a long time)...");
-                        var resetResult = await BlockRollbackUtility.ResetTreis();
-                        Console.WriteLine($"[REVERT] State rebuild {(resetResult ? "succeeded" : "FAILED")}. Continuing normal startup...");
+                        await RevertAndRebuild(revertToHeight.Value);
                     }
                     else
                     {
@@ -526,6 +534,7 @@ namespace VerifiedXCore
             await VFXLogging.ClearElmah();
             StartupService.SetBlockHeight(); //sets current block height
             StartupService.SetLastBlock(); //puts last known block into memory
+            await StartupService.FinishLastBlockAsync(); //its state and settlements, when the last run ended before them
             // Heal an empty consensus-read withdrawal store from chain data (fire-and-forget;
             // merge-only and idempotent, so it is safe alongside live block processing).
             _ = VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MaybeAutoRebuildOnStartupAsync();
@@ -1140,6 +1149,11 @@ namespace VerifiedXCore
             if (!string.IsNullOrWhiteSpace(command))
             {
                 string commandResult = "";
+                if (NodeShutdown.Begun)
+                {
+                    Console.WriteLine("The node is closing.");
+                    return;
+                }
                 if (command.Contains(","))
                 {
                     var splitCommand = command.Split(',');
@@ -1153,26 +1167,11 @@ namespace VerifiedXCore
 
                 if (commandResult == "_EXIT")
                 {
-                    Globals.StopAllTimers = true;
                     Console.WriteLine("Closing and Exiting Wallet Application.");
-                    while (Globals.TreisUpdating)
-                    {
-                        await Task.Delay(100);
-                        //waiting for treis to stop
-                    }
-
-                    await Settings.InitiateShutdownUpdate();
-                    
-                    // Use exit code 99 to signal intentional user exit to warden
                     if (Globals.IsWardenMonitoring)
-                    {
                         Console.WriteLine("Signaling warden to stop...");
-                        Environment.Exit(99);
-                    }
-                    else
-                    {
-                        Environment.Exit(0);
-                    }
+                    // Use exit code 99 to signal intentional user exit to warden
+                    await NodeShutdown.ExitAsync(Globals.IsWardenMonitoring ? 99 : 0, "exit command");
                 }
 
                 Console.WriteLine(commandResult);
@@ -1246,7 +1245,7 @@ namespace VerifiedXCore
                             // CHURN-FIX: remember the eviction so ConnectToPeers does not re-dial this
                             // same lagging node 10 seconds later (a -1 height means the probe failed,
                             // which gets a shorter cooldown than confirmed lag).
-                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0);
+                            PeerConnectionBackoff.MarkLagEvicted(node.NodeIP, probeFailed: node.NodeHeight < 0, node.NodeHeight);
                             await P2PClient.RemoveNode(node);
                         }
                     }

@@ -14,24 +14,28 @@ namespace VerifiedXCore.Services
             try
             {
                 await RunLock.WaitAsync();
-                var latestBlockTime = Globals.LastBlock.Timestamp;
-                var rTXDb = ReserveTransactions.GetReserveTransactionsDb();
-                if (rTXDb != null)
-                {
-                    var reserveTxList = ReserveTransactions.DueRows(rTXDb, latestBlockTime); // due rows only (round 34)
-                    if (reserveTxList.Count() > 0)
-                    {
-                        // Awaited so RunLock actually covers the work — a fire-and-forget here let
-                        // the next block's Run() re-select still-Pending rows and double-apply them
-                        // (which for vBTC transfers would mint ledger entries).
-                        await StateData.UpdateTreiFromReserve(reserveTxList, Globals.LastBlock);
-                    }
-                }
+                // Keep the lock through settlement so the next block cannot take the same pending rows.
+                await SettleDue(Globals.LastBlock, BlockApplyRecord.Settling);
             }
             finally
             {
                 RunLock.Release();
             }
+        }
+
+        /// <summary>
+        /// Settle after every block, live or replayed. Recover() can leave a vault handover pending
+        /// without a delayed send. Only the due index tells us which rows to try for this block.
+        /// </summary>
+        /// <param name="beforeFirst">Runs before the first row is settled, when any is due.</param>
+        internal static async Task<bool> SettleDue(Block block, Action<Block>? beforeFirst = null)
+        {
+            var rows = ReserveTransactions.GetReserveTransactionsDb();
+            if (rows == null) return true;
+            var due = ReserveTransactions.DueRows(rows, block.Timestamp);
+            if (due.Count == 0) return true;
+            beforeFirst?.Invoke(block);
+            return await StateData.UpdateTreiFromReserve(due, block);
         }
 
         public static async Task RunUnlockWipe()

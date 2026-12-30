@@ -460,7 +460,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // each of the run's sessions ends. A run that goes on without them and signs, or that is given up at its
             // deadline, names them too: the next transaction's run would lose a session to each of them again.
             void NoteSession(FrostCeremonyOutcome session) => HoldersLeftOut.Note(
-                session.Withholders.Concat(session.InvalidShareHolders).Concat(session.UnreadableCommitmentHolders), reachable, needed, me);
+                session.Withholders.Concat(session.InvalidShareHolders).Concat(session.UnreadableCommitmentHolders), reachable, needed, me, session.UnavailableHolders);
 
             var result = CeremonyForTests != null
                 ? await CeremonyForTests(signers, threshold)

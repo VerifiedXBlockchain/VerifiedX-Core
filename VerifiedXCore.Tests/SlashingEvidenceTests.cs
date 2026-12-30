@@ -74,6 +74,7 @@ namespace VerifiedXCore.Tests
             StateData.TxApplyForTests = null;
             RestoreFinalityGlobals();
             RestoreCapGlobals();
+            RestoreSetHashGlobals();
             base.Dispose();
         }
 
@@ -1260,7 +1261,11 @@ namespace VerifiedXCore.Tests
             var reversals = 0;
             BlockRollbackUtility.ReverseTxForTests = _ => { if (++reversals == 2) throw new IOException("injected second reversal"); };
             try { Assert.False(await BlockRollbackUtility.RollbackBlocksFast(1)); }
-            finally { BlockRollbackUtility.ReverseTxForTests = null; }
+            finally
+            {
+                BlockRollbackUtility.ReverseTxForTests = null;
+                SnapshotRestoreUtility.ClearStateDestroyed();
+            }
             Assert.Equal(2, reversals);
             Assert.Equal(tip, Tip);
             Assert.Equal(recorded, Image());
@@ -1409,6 +1414,27 @@ namespace VerifiedXCore.Tests
             var afterEvidence = scans;
             Assert.NotNull(VreeElection.EpochForStall(Tip, Globals.LastBlock.Hash, committee));
             Assert.Equal(afterEvidence, scans);   // the live epoch is still cached
+        }
+
+        /// <summary>
+        /// Evidence is checked twice as it is applied when the first check refuses it. One that this node refused for want of memory, and took a
+        /// moment later, was put down to evidence earlier in the block: the offence went unrecorded here alone, in a block applied in full.
+        /// </summary>
+        [Fact]
+        public async Task ElectionEvidence_ReadWithoutMemory_DoesNotCountAsAppliedInFull()
+        {
+            await StartTheChain(3);
+            await Advance(12);
+            var stall = Tip - 2;
+            ElectionsFrom(stall);
+            var evidence = TwoRecords(Signers[1], Election(stall + 1, Epoch1, 0, "xC1", "xC2", "xC3"), Election(stall + 1, Epoch1, 0, "xC1", "xC2", "xC4"));
+            Assert.Null(await Refusal(evidence));
+
+            var block = new Block { Height = Tip + 1, Hash = "short", StateRoot = "short", Timestamp = TimeUtil.GetTime(), Transactions = new List<Transaction> { Sent(Signers[0], evidence) } };
+            var applied = true;
+            Assert.Equal(1, await RawSendWaitingOverspendTests.OutOfMemoryIn("ElectionRecord", async () => applied = await StateData.UpdateTreis(block), only: 1));
+            Assert.Empty(SlashingEvidence.RowsFor(Signers[1].Address));
+            Assert.False(applied);
         }
 
         // ── Routes ──────────────────────────────────────────────────────────────────────────────────

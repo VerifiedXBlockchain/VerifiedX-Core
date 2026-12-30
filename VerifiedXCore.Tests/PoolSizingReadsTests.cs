@@ -170,8 +170,9 @@ namespace VerifiedXCore.Tests
             }
 
             var waiting = pool.FindAll().ToList();
+            Assert.All(waiting, row => Assert.Null(CandidateFacts.Known(row)));
             Assert.Equal(recover.Hash, Assert.Single(waiting, MempoolSizeUtility.InPriorityLane).Hash);
-            Assert.Equal("adnr|new-name", TransactionData.ClaimOf(waiting.Single(x => x.Hash == name.Hash)));
+            Assert.Equal("adnr|new-name", CandidateFacts.Of(waiting.Single(x => x.Hash == name.Hash)).NameClaim);
             Assert.Contains("Recover()", SameBlockDebitGuard.WaitingReserveCalls.Of(recover));
             Assert.Null(ConsensusData.TextOf("{\"Function\":", "Function")); // Data that does not read is no fault of this node's
         }
@@ -197,7 +198,7 @@ namespace VerifiedXCore.Tests
                 var before = MempoolSizeUtility.ReserveCalls.ReadsForTests;
                 for (var i = 1; i <= 3; i++)
                 {
-                    var callBack = Tx(1_000 + i, TransactionType.RESERVE, $"{{{New()},\"Function\":\"CallBack()\"}}");
+                    var callBack = Tx(1_000 + i, TransactionType.RESERVE, $"{{{New()},\"Function\":\"CallBack()\",\"Hash\":\"{i:x64}\"}}");
                     callBack.Fee = 1M;
                     Assert.False(MempoolEvictionUtility.TryAdmitAndInsert(callBack, pool, out var reason));
                     Assert.Contains("maximum size", reason);

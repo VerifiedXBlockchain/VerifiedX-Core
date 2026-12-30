@@ -177,6 +177,16 @@ namespace VerifiedXCore.Tests
         // ── The rule ────────────────────────────────────────────────────────────────────────────────────────
 
         [Fact]
+        public async Task ARemovalWaitsForItsRecordBeforeTheSignatureLeaves()
+        {
+            var casters = new[] { _me, _seed2, _seed3 };
+            Contract(40, new[] { _me, _seed2, _seed3, _gone }, casters);
+            var result = await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC,
+                () => Ask("REMOVE", new[] { _gone.Base }, Epoch, 40));
+            SignedBy(_me, result, VbtcbTypedData.RemoveValidatorsDigest(new[] { _gone.Base }, Epoch, 40, 8453, Proxy));
+        }
+
+        [Fact]
         public void IncumbentsStay_TheDepartedGo_NeverBelowThree()
         {
             var contract = Addresses(5).ToList();

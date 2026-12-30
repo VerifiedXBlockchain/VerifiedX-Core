@@ -99,29 +99,59 @@ namespace VerifiedXCore.Trillium
         private static readonly TwoGenerationCache<string, TransactionReads> Transactions = new(16_384, StringComparer.Ordinal);
 
         /// <summary>
-        /// The units a block's producer counts for a transaction this node accepted (LedgerIntegrityRules.BlockReadRefusal), and
-        /// whether the code read for it can answer otherwise later (LedgerIntegrityRules.ReadsCodeThatCanChange), by its hash.
+        /// What this node counted for a transaction it accepted: the <paramref name="Units"/> a block's producer counts for it
+        /// (LedgerIntegrityRules.BlockReadRefusal), and whether the code read for it can answer otherwise later
+        /// (LedgerIntegrityRules.ReadsCodeThatCanChange). <paramref name="Carried"/>: the units of the bodies it carries alone, null when
+        /// not known, or when their code can answer otherwise later. <paramref name="Code"/>: the digest of the stored code it was judged
+        /// with (LedgerIntegrityRules.StoredCodeDigest), null when not known. <paramref name="Height"/>: the block it was judged for.
         /// </summary>
-        private static readonly TwoGenerationCache<string, (long Units, bool CanChange)> BlockUnits = new(16_384, StringComparer.Ordinal);
+        internal sealed record Judged(long Units, bool CanChange, long? Carried = null, string? Code = null, long Height = 0);
 
-        internal static void NoteBlockUnits(string hash, long units, bool codeCanChange) => BlockUnits.Set(hash, (units, codeCanChange));
+        /// <summary>What this node counted for the transactions it accepted, by hash.</summary>
+        private static readonly TwoGenerationCache<string, Judged> BlockUnits = new(16_384, StringComparer.Ordinal);
+
+        internal static void NoteBlockUnits(string hash, long units, bool codeCanChange) => BlockUnits.Set(hash, new(units, codeCanChange));
+
+        /// <summary>
+        /// <paramref name="tx"/> was judged for the block at <paramref name="height"/>, with the stored code <paramref name="code"/>, and counts
+        /// <paramref name="units"/>, <paramref name="carried"/> of them for the bodies it carries.
+        /// </summary>
+        internal static void NoteBlockUnits(Transaction tx, long height, long units, long? carried, string? code) =>
+            BlockUnits.Set(tx.Hash, new(units, LedgerIntegrityRules.ReadsCodeThatCanChange(tx, height),
+                carried is { } own && !LedgerIntegrityRules.CarriesCodeThatCanChange(tx) ? own : null, code, height));
+
+        /// <summary>What this node counted for the transaction <paramref name="hash"/> when it judged it last; null when it has not (it restarted).</summary>
+        internal static Judged? JudgedBefore(string? hash) => hash != null && BlockUnits.TryGet(hash, out var known) ? known : null;
+
+        /// <summary>
+        /// The units of the bodies the transaction <paramref name="hash"/> carries, as they count at <paramref name="height"/>; null when not
+        /// known, also when they were counted on the other side of Globals.ContractTextReadCountHeight, where a body counts for other reads.
+        /// </summary>
+        internal static long? CarriedUnitsOf(string? hash, long height) =>
+            JudgedBefore(hash) is { Carried: { } carried } known
+            && known.Height >= Globals.ContractTextReadCountHeight == height >= Globals.ContractTextReadCountHeight ? carried : null;
+
+        /// <summary>Whether the contract the transaction <paramref name="hash"/> names has other code now (<paramref name="codeNow"/>, its digest) than it was judged with.</summary>
+        internal static bool CodeReplaced(string? hash, string codeNow) => JudgedBefore(hash) is { Code: { } judgedWith } && judgedWith != codeNow;
 
         /// <summary>The units a block's producer counts for the transaction <paramref name="hash"/>; null when this node has not counted them (it restarted).</summary>
-        internal static long? BlockUnitsOf(string? hash) => hash != null && BlockUnits.TryGet(hash, out var known) ? known.Units : null;
+        internal static long? BlockUnitsOf(string? hash) => JudgedBefore(hash)?.Units;
 
         /// <summary>Whether the code read for the transaction <paramref name="hash"/> can answer otherwise later than it did; taken as so when this node has not read it.</summary>
-        internal static bool CodeCanChange(string? hash) => hash == null || !BlockUnits.TryGet(hash, out var known) || known.CanChange;
+        internal static bool CodeCanChange(string? hash) => JudgedBefore(hash)?.CanChange ?? true;
 
         private readonly Transaction _tx;
+        private readonly long _height;
         private readonly ContractReadWork _work;
+        private string? _code;
         private long _charged;
         private long _state;
         private bool _entered;
         private bool _holdsPlace;
 
-        private ContractAdmissionReads(Transaction tx)
+        private ContractAdmissionReads(Transaction tx, long height)
         {
-            _tx = tx;
+            (_tx, _height) = (tx, height);
             _work = ContractReadWork.BeginAdmission();
         }
 
@@ -138,8 +168,11 @@ namespace VerifiedXCore.Trillium
                 || VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType)) return null;
             vaultChecks = LedgerIntegrityRules.VaultChecksToRead(tx).Count > 0;
             return vaultChecks || LedgerIntegrityRules.MayReadContractCode(tx, height) || LedgerIntegrityRules.DispatchReadsContractCode(tx, height)
-                ? new ContractAdmissionReads(tx) : null;
+                ? new ContractAdmissionReads(tx, height) : null;
         }
+
+        /// <summary>The transaction was accepted: what it counts is kept for this node's producer, with the code it was judged with, as read before its reads began.</summary>
+        public void NoteAccepted(long units, long carried) => NoteBlockUnits(_tx, _height, units, carried, _code);
 
         /// <summary>Waits for a place to read in, held until <see cref="Leave"/>. Throws NodeStateFaultException when there is none, or the sender's allowance is used up.</summary>
         public async Task EnterAsync()
@@ -159,6 +192,7 @@ namespace VerifiedXCore.Trillium
             _holdsPlace = true;
             try { WithinAllowance(); }
             catch { Leave(); throw; }
+            _code ??= LedgerIntegrityRules.StoredCodeDigest(SmartContractDeployBinding.ReadPayload(_tx.Data, _height).ContractUID);
             _entered = true;
         }
 
@@ -187,7 +221,7 @@ namespace VerifiedXCore.Trillium
         /// </summary>
         public static async Task<string?> FreezeRefusalAsync(ContractAdmissionReads? reads, Transaction tx, IReadOnlyList<string> unread, long height)
         {
-            using var own = reads == null ? new ContractAdmissionReads(tx) : null;
+            using var own = reads == null ? new ContractAdmissionReads(tx, height) : null;
             foreach (var vault in unread)
             {
                 if (!VerifiedXCore.Bitcoin.Attestation.BtcLegacyFreeze.HasCodeToRead(vault, height)) continue; // the same code as one just read

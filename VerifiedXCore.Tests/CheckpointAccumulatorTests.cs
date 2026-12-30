@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight);
         private readonly long _priorFold = Globals.CheckpointFoldHeight;
         private readonly int _priorBudget = CheckpointAccumulator.FoldBudget;
+        private readonly int _priorReadAgain = CheckpointAccumulator.ReadAgainBudget;
         private readonly int _priorLarge = CheckpointAccumulator.LargeRowWork;
         private readonly int _priorWhereMet = CheckpointAccumulator.FoldWhereMetWork;
         private readonly long _priorApplied = StateData.StateAppliedThrough;
@@ -47,6 +48,7 @@ namespace VerifiedXCore.Tests
             Globals.CommitmentFormatV3Height = 620;
             Globals.CommitmentAccumulatorHeight = Gate;
             Globals.CheckpointFoldHeight = Gate;
+            CheckpointAccumulator.ReadAgainBudget = 0;                      // a row the folds and the updates miss is not taken in by the re-read (CheckpointReadAgainTests)
             StateData.NoteStateAppliedThrough(1_000_000);                   // blocks fold only on a state applied through them
             // Every write of the state here is made with a block height set (At, Start), as on every route of a node: one
             // made with none fails the test (see Dispose).
@@ -68,6 +70,7 @@ namespace VerifiedXCore.Tests
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height, Globals.CommitmentAccumulatorHeight) = _prior;
             Globals.CheckpointFoldHeight = _priorFold;
             CheckpointAccumulator.FoldBudget = _priorBudget;
+            CheckpointAccumulator.ReadAgainBudget = _priorReadAgain;
             CheckpointAccumulator.LargeRowWork = _priorLarge;
             CheckpointAccumulator.FoldWhereMetWork = _priorWhereMet;
             Globals.CustomPath = _priorCustomPath;
@@ -271,22 +274,25 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A row changed without a write height (a path that does not stamp, as the snapshots would also miss) is taken in on every
-        /// node at the checkpoint whose bucket holds it, so a node that built the value whole and one that kept it agree again.
+        /// node at the checkpoint that reads it again, so a node that built the value whole and one that kept it agree again.
         /// </summary>
         [Fact]
-        public void ARowChangedWithoutAWriteHeight_IsTakenInAtTheCheckpointOfItsBucket()
+        public void ARowChangedWithoutAWriteHeight_IsTakenInAtTheCheckpointThatReadsItAgain()
         {
+            CheckpointAccumulator.ReadAgainBudget = 7 * CheckpointAccumulator.RowUnit;   // the 21 rows in three checkpoints
             Checkpoint(Gate);
             var row = Account("xA007");
             row.Balance = 777M;
             StateData.GetAccountStateTrei().Update(row);                    // no stamp: its write height stays below the checkpoint
 
             var built = CheckpointAccumulator.BuiltWholeForTests;
-            var bucket = CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", "xA007"));
-            var dueAt = Enumerable.Range(1, CheckpointAccumulator.Buckets + 1).Select(k => Gate + 10L * k).First(c => (c / 10) % CheckpointAccumulator.Buckets == bucket);
+            // The elements in the order of their places, seven a checkpoint from the first one's on.
+            var order = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindAll()
+                .OrderBy(e => Convert.ToHexString(e["Place"].AsBinary), StringComparer.Ordinal).Select(e => e["Key"].AsString).ToList();
+            var nth = order.IndexOf("xA007") / 7;
+            var dueAt = Gate + 10L * (nth == 0 ? 3 : nth);
             // A checkpoint before it has not read the row again: its commitment is not the state's.
-            var earlier = dueAt == Gate + 10 ? Gate + 10 + 10 * CheckpointAccumulator.Buckets : Gate + 10;
-            if (earlier < dueAt)
+            for (var earlier = Gate + 10; earlier < dueAt; earlier += 10)
             {
                 Start(earlier + 1);
                 Assert.NotEqual(CheckpointCommitment.Compute(earlier, CheckpointCommitment.At(earlier)!.Previous).Commitment, CheckpointCommitment.At(earlier)!.Commitment);
@@ -378,11 +384,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The kept value an update brings to each checkpoint is the one it gave before its writes went in transactions and its
-        /// key reads took the key as a parameter: the commitments of a run of checkpoints over many shapes of change (rows
+        /// The commitments from the fold height are pinned to whole builds with uppercase account keys.
+        /// This run of checkpoints covers many shapes of change (rows
         /// added, changed, emptied and filled again, a contract held twice and removed, keys of every sort of character, more
-        /// keys than one transaction takes, a row changed without a write height and taken in at its bucket, a checkpoint with
-        /// nothing written) are those the earlier update gave, and each is the one built whole: whether each update reads the
+        /// keys than one transaction takes, a row changed without a write height and taken in when read again, a checkpoint with
+        /// nothing written). Each commitment matches the whole build whether the update reads the
         /// keys one by one, in one pass in key order, or as the rule chooses (the pass for the 4,596 rows changed at once).
         /// </summary>
         [Theory]
@@ -399,8 +405,7 @@ namespace VerifiedXCore.Tests
         private void ManyShapesOfChange(bool? sweep)
         {
             const int bulk = 4_596;                                       // more than one batch, and enough for the pass at Gate + 13
-            var healBucket = (int)((Gate + 40) / 10 % CheckpointAccumulator.Buckets);
-            var healKey = Enumerable.Range(0, 100_000).Select(i => $"xHeal{i}").First(k => CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", k)) == healBucket);
+            const string healKey = "xHeal2596";
             var odd = new[] { "x\"quoted\"", "x\\back\\slash", "x\u00dcn\u00efc\u00f8d\u00e9", "x\u65e5\u672c", "x\U0001F600", "x tab\there", "x{\"a\":1}" };
             At(Gate - 40, () =>
             {
@@ -449,19 +454,21 @@ namespace VerifiedXCore.Tests
 
             var unstamped = Account(healKey);
             unstamped.Balance = 444M;
-            StateData.GetAccountStateTrei().Update(unstamped);                // no stamp: taken in at its bucket's checkpoint
+            StateData.GetAccountStateTrei().Update(unstamped);                // no stamp: taken in when it is read again, at this checkpoint
+            CheckpointAccumulator.ReadAgainBudget = int.MaxValue;
             At(Gate + 35, () => Update("xA007", a => a.Nonce = 70));
             commitments.Add(Checkpoint(Gate + 40).Commitment);
+            CheckpointAccumulator.ReadAgainBudget = 0;
             commitments.Add(Checkpoint(Gate + 50).Commitment);              // nothing written
 
             Assert.Equal(new[]
             {
-                "91867ea741ebd6148d96342cb4d6b5690148e0ce88ef131ade7e823dae3dc054",
-                "27e4c4a67ffbd14a4d789dd293503fbfca71fde44e018a3b9ce4b2c0307fa483",
-                "6c980d19e5e81f2ed5e4788d95e21943ae3ab910112b8836e75acc96fef50bb9",
-                "00ec0a55d2f454634a24dcbd5602535cc43328e758f6d1ecd8c55f0994172205",
-                "ae62691f573ffd674c2e80c8bd5f9470bbdfa0889e4a13960f8dad2f58c4be32",
-                "3b777358d77308b1bd5af99b42ec55508b952f3938a75da65723d75561019891",
+                "1997d56a9060500b2092a0120f91388535ae95d1355a6215b48bfd1abebdba53",
+                "7527567f39ad4bec90aee67591f39e43851c4700062e4cb755b478eacba9a94b",
+                "3a2c514ceea01ca3f4b4e756874fdfdfd49d62d5258e8358807cb7dea943fafb",
+                "6b9cd54bc084dbaf51678931d8ed6dce75affa4c5a409d163b1aa9186959ba18",
+                "88ec5abc68bb35b622c277fda2718e6de41beabc0c7f1ba6e7d6498b499c5c03",
+                "1c4899c4cd0e0ec07c814de4bdcd59ccd49fa1887909667ee7cc44d11afbe754",
             }, commitments);
         }
 
@@ -469,7 +476,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Keys the store's collation takes as one (they differ in case, or by a character it ignores) are read as the reads a key
         /// read them, in one pass or one by one: changed together, or one changed beside another left as it was. The commitments
-        /// are pinned (each such key's element under the spelling SpelledAs gives), and the whole build gives them too.
+        /// are pinned to the whole build with uppercase account keys, including the keys in the rows.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -499,13 +506,12 @@ namespace VerifiedXCore.Tests
                 Next(Gate + 40);
                 Assert.Equal(new[]
                 {
-                    "9f7c1bb159a27d09459ae287823a0f293a313c572cccc237dcd326554eabf0cf",
-                    "adacc557bb8efcd6f22b1a8fa42d96abb27d0e07818d667ba46390887518ca1c",
-                    "fecfbaf92d95d581360924ccbf96316016b0f8bf2b09f10ed792e3ebf7b8e251",
-                    "3fb062eaa362f7fd886280b3d5cc76668e7177e17d091bf069f9486f1b5c83b2",
+                    "e9e09840da32901275a11e1ea7c7e33b7735fd97c692b2757cb1b7f21d777877",
+                    "951e57b676edcc1155a7141e08b955409dea08f915d4cee708047d0c52b368fd",
+                    "c03f519e51cf2904a5a14a946bb97692f4f151443ea417b6df6f7f54fd7f91b4",
+                    "03b04b949193f0a40ad6c612932b57623bad5b6effbfe51769be624968c59e66",
                 }, commitments);
-                // From the fold height the whole build takes these keys as the update does (one element under the greatest
-                // spelling of the rows it hashes): the same value and the same number of elements.
+                // From the fold height both paths take each group as one element, with the same value and count.
                 var last = CheckpointCommitment.At(Gate + 40)!;
                 Assert.Equal(CheckpointCommitment.Compute(Gate + 40, last.Previous).Commitment, last.Commitment);
                 Assert.Equal(CheckpointAccumulator.FromScratch(Gate + 40).Count, DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.MetaCollection).FindById(1)["Count"].AsInt64);
@@ -726,7 +732,7 @@ namespace VerifiedXCore.Tests
             }
             var read = CheckpointAccumulator.KeysReadForTests;
             Checkpoint(Gate + 10);
-            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);  // the last block's, and its bucket's share
+            Assert.Equal(150, CheckpointAccumulator.KeysReadForTests - read);              // the last block's
 
             // The block a fold was made to is replaced, and a row is put back as it was on the other branch: not used.
             var blocks = BlockData.GetBlocks();
@@ -862,9 +868,19 @@ namespace VerifiedXCore.Tests
             var none = CheckpointAccumulator.FoldsForTests;
             Start(Gate + 22);
             Assert.Equal(none, CheckpointAccumulator.FoldsForTests);
+            // Moving the gate back above this checkpoint restores the old account spelling.
+            // This changes the format of every cached account, including the ones left untouched.
             Checkpoint(Gate + 30);
             Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
-            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
+
+            // Now below the gate, the next update again uses the kept value without a fold or rebuild.
+            At(Gate + 31, () => { var a = Account("xA016"); a.Nonce = 78; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            Start(Gate + 32);
+            Checkpoint(Gate + 40);
+            Assert.Equal(none, CheckpointAccumulator.FoldsForTests);
+            Assert.Equal(takenIn + 1, CheckpointAccumulator.FoldsTakenInForTests);
+            Assert.Equal(built + 2, CheckpointAccumulator.BuiltWholeForTests);
         }
 
         /// <summary>
@@ -1183,8 +1199,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The finding's workload, scaled down: a 50-block epoch whose every block writes 150 accounts already there and 150 new.
         /// Through the blocks' starts, each fold reads to choose, and folds, exactly its block's 300 keys, and the checkpoint
-        /// block only the last block's and a bucket's share; without folds the checkpoint reads all 15,000.
-        /// Before activation, the same workload batches its reads at the checkpoint. Each commitment matches a whole build.
+        /// block only the last block's when the re-read budget is zero. Without folds the checkpoint reads all 15,000.
+        /// Before activation the same workload batches its reads at the checkpoint. Each commitment matches a whole build.
         /// </summary>
         [Fact]
         public void ABusyEpoch_FoldsEachBlocksKeys_AndLeavesTheCheckpointOnlyTheLastBlocks()
@@ -1404,7 +1420,7 @@ namespace VerifiedXCore.Tests
             }
             var (read, listed) = (CheckpointAccumulator.KeysReadForTests, CheckpointAccumulator.RowsListedForTests);
             Checkpoint(Gate + 10);
-            Assert.InRange(CheckpointAccumulator.KeysReadForTests - read, 150, 150 + 20);       // the 150 left, and a bucket's share
+            Assert.Equal(150, CheckpointAccumulator.KeysReadForTests - read);                   // the 150 left
             Assert.Equal(150, CheckpointAccumulator.RowsListedForTests - listed);                 // only the rows the folds left
         }
 
@@ -1798,17 +1814,14 @@ namespace VerifiedXCore.Tests
         /// A delayed send settled after a block, live (this node's last block is that block) and on a replay (a rebuild at
         /// startup or a restore, whose last loaded block is another), between two folds and with the fold after it not run:
         /// the settled rows are stamped alike on both routes, so both checkpoints take the settled balances in, and the
-        /// commitments are the same and the one built whole. The accounts are outside the bucket the checkpoint checks again.
+        /// commitments are the same and the one built whole. No checkpoint reads a kept element again here.
         /// </summary>
         [Theory]
         [InlineData(-1L)]
         [InlineData(0L)]
         public async System.Threading.Tasks.Task ASettlementAfterABlock_IsStampedAlike_LiveAndOnAReplay(long replayLastBlock)
         {
-            var bucket = (int)(((Gate + 10) / Globals.FinalityEpochBlocks) % CheckpointAccumulator.Buckets);
-            string Outside(string stem) => Enumerable.Range(0, 100).Select(i => $"{stem}{i}")
-                .First(k => CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementId("astate", k)) != bucket);
-            var (sender, receiver) = (Outside("xRBXSettle"), Outside("xSettleTo"));
+            var (sender, receiver) = ("xRBXSettle0", "xSettleTo0");
             var prior = Globals.LastBlock;
             async System.Threading.Tasks.Task<(string Commitment, decimal Balance)> Run(bool replay)
             {
@@ -1870,6 +1883,33 @@ namespace VerifiedXCore.Tests
             for (var b = 4; b <= 10; b++) Start(Gate + b);
             Checkpoint(Gate + 10);                                                               // the one built whole
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+        }
+
+        /// <summary>
+        /// One damaged row among what the folds keep for themselves: the kept value is dropped as above, and the checkpoint builds it whole,
+        /// where it failed at that row, and each later one with it. A disk that fails for a moment drops nothing.
+        /// </summary>
+        [Theory]
+        [InlineData(CheckpointAccumulator.FoldsCollection)]
+        [InlineData(CheckpointAccumulator.MetaCollection)]
+        public void ADamagedRowOfTheFoldsOwn_DropsTheKeptValue_AndTheCheckpointBuildsItWhole(string collection)
+        {
+            Checkpoint(Gate);
+            for (var b = 1; b <= 3; b++)
+            {
+                var key = $"xA{b:D3}";
+                At(Gate + b, () => { var a = Account(key); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+                Start(Gate + b + 1);
+            }
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            StoreBufferPoolTests.DamageOnDisk(DbContext.RSRV_DB_BTC_ATTEST, collection, DbContext.DB_BtcAttest.GetCollection(collection).FindAll().First()["_id"]);
+            for (var b = 5; b <= 10; b++) Start(Gate + b);
+            Checkpoint(Gate + 10);                                                               // the one built whole
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
+            At(Gate + 11, () => { var a = Account("xA005"); a.Balance += 1M; StateData.GetAccountStateTrei().UpdateSafe(a); });
+            for (var b = 12; b <= 20; b++) Start(Gate + b);
+            Checkpoint(Gate + 20);
+            Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);                   // and brought along again from there
         }
 
         /// <summary>
@@ -2017,23 +2057,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A key whose element name is over 1,000 bytes (kept as a digest of its sort key): its bucket is taken from the name
+        /// A key whose element name is over 1,000 bytes (kept as a digest of its sort key): its place is taken from the name
         /// itself, before it is shortened (its text's SHA-256, as for any short name), so it does not hang on the platform's
         /// sort keys.
         /// </summary>
         [Fact]
-        public void ALongNamesBucket_IsTakenFromTheNameItself()
+        public void ALongNamesPlace_IsTakenFromTheNameItself()
         {
             var uid = new string('b', 1_013) + ":1";
             At(Gate - 40, () => SmartContractStateTrei.GetSCST().InsertSafe(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = "xA001", MinterAddress = "xA001" }));
             Checkpoint(Gate);
             var name = "scstate\u0001" + CheckpointCommitment.Canonical(uid);
             var element = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(CheckpointAccumulator.ElementId("scstate", uid))!;
-            Assert.Equal(CheckpointAccumulator.BucketOf(name), element["Bucket"].AsInt32);
+            Assert.Equal(CheckpointAccumulator.PlaceOf(name), element["Place"].AsBinary);
             At(Gate + 1, () => { var c = SmartContractStateTrei.GetSCST().FindOne(x => x.SmartContractUID == uid); c.OwnerAddress = "xA002"; SmartContractStateTrei.GetSCST().UpdateSafe(c); });
             for (var b = 2; b <= 10; b++) Start(Gate + b);                                         // folded
             element = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection).FindById(CheckpointAccumulator.ElementId("scstate", uid))!;
-            Assert.Equal(CheckpointAccumulator.BucketOf(name), element["Bucket"].AsInt32);
+            Assert.Equal(CheckpointAccumulator.PlaceOf(name), element["Place"].AsBinary);
             Checkpoint(Gate + 10);
         }
 
@@ -2082,7 +2122,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(built, CheckpointAccumulator.BuiltWholeForTests);
                 var stored = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.ElementsCollection)
                     .FindById(CheckpointAccumulator.ElementId("scstate", shorter));
-                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", shorter)), stored!["Bucket"].AsInt32);
+                Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("scstate", shorter)), stored!["Place"].AsBinary);
             }
             finally { CheckpointAccumulator.SweepForTests = prior; }
         }
@@ -2515,7 +2555,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("\u0001#", id);
                 var stored = elements.FindById(id);
                 Assert.NotNull(stored);
-                Assert.Equal(CheckpointAccumulator.BucketOf(CheckpointAccumulator.ElementName("scstate", uid)), stored!["Bucket"].AsInt32);
+                Assert.Equal(CheckpointAccumulator.PlaceOf(CheckpointAccumulator.ElementName("scstate", uid)), stored!["Place"].AsBinary);
             }
         }
 
@@ -3004,7 +3044,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(built + 1, CheckpointAccumulator.BuiltWholeForTests);
         }
 
-        /// <summary>The work of a checkpoint is the rows written since the one before and one bucket of the kept ones, not every row.</summary>
+        /// <summary>The work of a checkpoint is the rows written since the one before (and a fixed amount of the kept ones, see CheckpointReadAgainTests), not every row.</summary>
         [Fact]
         public void ACheckpointsWork_IsTheRowsWrittenSince_NotEveryRowThereIs()
         {
@@ -3016,7 +3056,7 @@ namespace VerifiedXCore.Tests
             var before = CheckpointAccumulator.KeysReadForTests;
             Checkpoint(Gate + 10);
             var read = CheckpointAccumulator.KeysReadForTests - before;
-            Assert.InRange(read, 1, 1 + 50);                                // the one written, and its bucket's share of 5,021 keys
+            Assert.Equal(1, read);                                          // the one written
         }
     }
 }

@@ -84,7 +84,9 @@ namespace VerifiedXCore.Services
         /// <summary>A survey is refreshed this often while the election is open, and counts as fresh for twice as long.</summary>
         private const long SurveySeconds = 15;
         private const int MaxProbeRecords = 8;
-        private const int MaxProbeAttestations = 16;
+        /// <summary>The most bytes of records a probe carries: with its certificate it stays under the 5 MB a validator's API reads.</summary>
+        internal const int MaxProbeRecordBytes = 4 * 1024 * 1024;
+        internal const int MaxProbeAttestations = 16;
         /// <summary>Claims of a block above or beside the tip that one survey checks.</summary>
         private const int MaxClaimsPerSurvey = 5;
         /// <summary>How many electors a signer asks for the record, besides the casters and seeds it knows.</summary>
@@ -137,6 +139,7 @@ namespace VerifiedXCore.Services
             _acks.Clear(); _peerSeq.Clear(); _lastProbeUnix = 0; _firstProbeUnix = 0; _reachCount = 0; _probedCommittee = "";
             _reachCache = null; _verifiedTips.Clear(); _myAck = null; _lastPullForProbeUnix = 0;
             _reconciledRecord = "";
+            _heldOff = null;
             _electorViews.Clear(); _marks.Clear(); _verifiedReports.Clear();
             ElectorTurns.ResetForTests();
         }
@@ -184,10 +187,12 @@ namespace VerifiedXCore.Services
         /// The election open at this node's tip, on the record an election made now extends (CasterMembershipStore.HeadToExtend):
         /// from the membership chain's start the chain's record, not a newer one this node holds that no block carries yet.
         /// </summary>
-        internal static VreeElection.ElectionView? CurrentView()
+        internal static VreeElection.ElectionView? CurrentView() => ViewAfter(VreeElection.StallSeconds());
+
+        private static VreeElection.ElectionView? ViewAfter(long stood)
         {
             var tip = Globals.LastBlock;
-            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.HeadToExtend(), tip.Height, tip.Hash, VreeElection.StallSeconds(), CasterMembershipStore.BySeqToExtend(), VreeElection.TipTimestampAgeSeconds());
+            return tip == null ? null : VreeElection.ViewAt(CasterMembershipStore.HeadToExtend(), tip.Height, tip.Hash, stood, CasterMembershipStore.BySeqToExtend(), VreeElection.TipTimestampAgeSeconds());
         }
 
         // ── Survey: rules 2, 3 and 8 ────────────────────────────────────────────────────────────
@@ -403,12 +408,41 @@ namespace VerifiedXCore.Services
                 CommitteeUnreachable = fresh && survey!.CommitteeUnreachable,
                 SurveyFresh = fresh,
                 // Counted from the start of the stall: another block at the tip's height, made just now, begins no hold anew.
-                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.TimeAt),
+                HoldActive = !ended && VreeElection.HoldActive(recent, view.TipHeight, Math.Min(Globals.LastBlock?.Timestamp ?? 0, now - view.TipAgeSeconds), now, VreeElection.TimeAt) && HoldsMayGoOn(view),
                 RatifiedHold = VreeElection.WithinRatifiedHold(held, view.Epoch.EpochHash, now),
                 Down = fresh && survey!.Down != null ? survey.Down : new HashSet<string>(StringComparer.Ordinal),
                 FinalityCensored = Finality.CommitteeCensorsVotes(view.TipHeight) != null,
                 TermEnded = ended,
             };
+        }
+
+        /// <summary>
+        /// How long maintenance holds kept this elector from signing in the term of the committee in office: at each tip, how long it had stood when a
+        /// hold last did. Its own count, not that of the records: a hold no block carried is dropped after a while, and another can take
+        /// its place at its sequence, so a committee that signs one with every block would have each count as its first.
+        /// </summary>
+        private sealed record HeldOff((long Seq, long From) Term, Dictionary<long, long> Stood);
+        private static HeldOff? _heldOff;
+        private static readonly object HeldOffSync = new();
+
+        /// <summary>
+        /// Whether a hold may keep this elector from signing at this tip: all of a term's together for no longer than one can last
+        /// (<see cref="VreeElection.MaxHoldSeconds"/>). Time a hold was announced for and nobody would have signed in costs nothing. A committee without a
+        /// term has no such limit: it would never have another hour.
+        /// </summary>
+        private static bool HoldsMayGoOn(VreeElection.ElectionView view)
+        {
+            if (VreeElection.TermOf(TermBegan(CasterMembershipStore.GetForHeight(view.TipHeight + 1)), _ => null) is not { } term) return true;
+            lock (HeldOffSync)
+            {
+                if (_heldOff?.Term != (term.RecordSeq, term.EffectiveFromHeight)) _heldOff = new HeldOff((term.RecordSeq, term.EffectiveFromHeight), new Dictionary<long, long>());
+                var stood = _heldOff.Stood;
+                var counted = stood.GetValueOrDefault(view.TipHeight);
+                var here = Math.Max(counted, view.TipAgeSeconds);
+                if (stood.Values.Sum() - counted + here > VreeElection.MaxHoldSeconds) return false;
+                if (here > 0) stood[view.TipHeight] = here;
+                return true;
+            }
         }
 
         /// <summary>What the collector of a later rung signs to ask for signatures on it: the record it proposes, which gives the election, the rung and the replaced members.</summary>
@@ -563,18 +597,27 @@ namespace VerifiedXCore.Services
         /// <param name="shown">The electors' reports, for a signature.</param>
         public static VreeSignatureAnswer AnswerSignature(long height, int rung, string? replaced = null, string? asked = null, string? round = null, VreeSignatureRequest? shown = null)
         {
-            var view = CurrentView();
-            if (view == null || view.TipHeight != height)
-                return new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
+            var none = new VreeSignatureAnswer { Refusal = $"no election is open at height {height} here (tip {Globals.LastBlock?.Height})" };
+            var open = CurrentView();
+            // A node that started again after the chain stopped knows of no election by its own clock, and signs none, for five minutes more. The rung's collector goes by the reports of all
+            // that will sign, so it is given this node's by how long the tip has stood.
+            var view = open ?? (string.IsNullOrEmpty(replaced) && shown == null ? ViewAfter(VreeElection.TipTimestampAgeSeconds()) : null);
+            if (view == null || view.TipHeight != height) return none;
+            if (open == null)
+            {
+                none.SignerAddress = LocalKey().Address;
+                if (!IsCollectors(view, rung, ReportsFor(view, rung, none.SignerAddress), asked)) return none;
+            }
             StartSurveyIfDue(view);
             var list = string.IsNullOrEmpty(replaced) ? new List<string>() : replaced.Split(',').Take(view.Epoch.Ranked.Count + 1).ToList();
-            var answer = SignRung(view, rung, list, asked, shown);
+            var answer = open == null ? none : SignRung(view, rung, list, asked, shown);
             if (!view.ReplacesUnreachable(rung) || LocalKey().Address is not { Length: > 0 } self) return answer;
             var facts = FactsFor(view, self);
             answer.Down = facts.Down.OrderBy(a => a, StringComparer.Ordinal).ToList();
             if (list.Count == 0 && VreeElection.MayReport(view, rung, facts) && IsCollectors(view, rung, ReportsFor(view, rung, self), asked))
             {
-                if (string.IsNullOrEmpty(round)) answer.Mark = NewMark(view, rung, self);
+                // While it waits for a ratified five to begin it gives its report, but no mark: with one made in there, what happened in there would count for this node right after it.
+                if (string.IsNullOrEmpty(round)) answer.Mark = facts.RatifiedHold ? null : NewMark(view, rung, self);
                 else if (round.Length == 64 && round.All(Uri.IsHexDigit)) answer.Report = OwnReport(view, rung, facts.Down, round);
             }
             return answer;
@@ -730,10 +773,10 @@ namespace VerifiedXCore.Services
         {
             var views = await ElectorViewsAsync(view, rung, self);
             var (ranked, need, reports) = (view.Epoch.Ranked, view.Epoch.RatifyNeeded, views.Reports.Values.ToList());
-            var reported = VreeElection.AgreedReplacements(ranked, rung, reports.Select(r => r.Down.ToHashSet(StringComparer.Ordinal)).ToList(), need);
+            var own = views.Found.GetValueOrDefault(self);
+            var reported = VreeElection.BestReplacements(ranked, rung, reports.Select(r => r.Down.ToHashSet(StringComparer.Ordinal)).ToList(), need, own);
             var replaced = views.Proposed ?? (reported.Count > 0 ? reported : VreeElection.AgreedReplacements(ranked, rung, views.Found.Values.ToList(), need));
             if (replaced.Count == 0) return;
-            var own = views.Found.GetValueOrDefault(self);
             if (views.Proposed == null && views.Turns < AskedAtOnce && (reported.Count == 0 || own == null || VreeElection.Composition(ranked, replaced).Any(own.Contains))
                 && view.Epoch.Electors.Keys.Any(a => !views.Reports.ContainsKey(a) && own?.Contains(a) != true)) return;
             var backing = reports.Where(r => replaced.All(r.Down.Contains)).ToList();
@@ -1060,6 +1103,15 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>In their original order, the entries that count at this block's height.</summary>
+        internal static List<CasterAttestation> CountedEntries(Block block, List<CasterAttestation> entries, int limit,
+            Dictionary<(string, string, string), bool>? verified = null)
+        {
+            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, limit, counted, verified);
+            return entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList();
+        }
+
         /// <summary>
         /// The certificate a probe of <paramref name="block"/> carries, or null when it has none to carry. A certificate of at
         /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
@@ -1078,10 +1130,8 @@ namespace VerifiedXCore.Services
             var entries = certificate.Attestations;
             if (entries.Count > MaxProbeAttestations)
             {
-                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-                ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, MaxProbeAttestations, counted);
-                if (counted.Count == 0) return null;
-                entries = entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(); // an entry that names nobody is none of the counted
+                entries = CountedEntries(block, entries, MaxProbeAttestations);
+                if (entries.Count == 0) return null;
             }
             if (ReferenceEquals(entries, certificate.Attestations) && Sendable(certificate)) return certificate;
 
@@ -1173,7 +1223,8 @@ namespace VerifiedXCore.Services
             var since = _peerSeq.TryGetValue(validator, out var seq) ? seq : head.RecordSeq - 2;
             if (since >= head.RecordSeq) return new List<CasterMembershipRecord>();
             since = Math.Max(since, head.RecordSeq - MaxProbeRecords);
-            return CasterMembershipStore.GetSince(since);
+            // Whatever the records hold, the probe is read: the validator pulls the ones left out.
+            return MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(since), MaxProbeRecordBytes);
         }
 
         private static int AckCount(long now) => _acks.Values.Count(at => now - at <= VreeElection.ReachWindowSeconds);

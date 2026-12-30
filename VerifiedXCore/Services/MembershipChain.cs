@@ -70,7 +70,8 @@ namespace VerifiedXCore.Services
             public List<CasterMembershipRecord> Records { get; set; } = new();
         }
 
-        private static readonly ConcurrentDictionary<string, List<CasterMembershipRecord>?> _cache = new(StringComparer.Ordinal);
+        /// <summary>The answers kept, each with the tip it was read at: the block itself, as in <see cref="RowsUpTo"/>.</summary>
+        private static readonly ConcurrentDictionary<string, (Block? Tip, List<CasterMembershipRecord>? Records)> _cache = new(StringComparer.Ordinal);
 
         /// <summary>The block whose validation is running in this flow (BlockValidatorService), or null.</summary>
         private static readonly AsyncLocal<Block?> _judged = new();
@@ -194,12 +195,12 @@ namespace VerifiedXCore.Services
             if (!Configured || height <= Globals.MembershipChainHeight) return null;
             var tip = Globals.LastBlock;
             var key = $"{height}|{carriedAtHeight}|{tip?.Height}|{tip?.Hash}";
-            if (_cache.TryGetValue(key, out var known)) return known;
+            // Read as the next block came in, an answer may hold that block's records. A rollback can bring this tip back, read from the
+            // store again, so the answer is another tip's then, whenever it was kept.
+            if (_cache.TryGetValue(key, out var known) && ReferenceEquals(known.Tip, tip)) return known.Records;
             var result = Compute(carriedAtHeight ? height : height - 1, height);
             if (_cache.Count >= CacheSize) _cache.Clear();
-            _cache[key] = result;
-            // Read as the next block came in, it may hold that block's records: not kept for this tip, which a rollback can bring back.
-            if (!ReferenceEquals(Globals.LastBlock, tip)) _cache.TryRemove(key, out _);
+            if (ReferenceEquals(Globals.LastBlock, tip)) _cache[key] = (tip, result);
             return result;
         }
 
@@ -297,7 +298,24 @@ namespace VerifiedXCore.Services
         public static Func<long, CasterMembershipRecord?> BySeqAt(long height)
         {
             var chain = ChainAt(height) ?? new List<CasterMembershipRecord>();
-            return seq => chain.LastOrDefault(r => r.RecordSeq == seq);
+            return seq => BySeq(chain, seq);
+        }
+
+        /// <summary>
+        /// The record of <paramref name="chain"/> at a sequence number, or null; the last one where it is there twice. The chain's records
+        /// are in the order of their numbers (each extends the one before it, <see cref="RunRefusal"/>), so the list is halved, not gone
+        /// through: a term is walked back one record at a time (VreeElection.TermOf), at any height a peer names.
+        /// </summary>
+        internal static CasterMembershipRecord? BySeq(IReadOnlyList<CasterMembershipRecord> chain, long seq)
+        {
+            var (from, to) = (0, chain.Count); // the last record numbered seq or less is before "to"
+            while (from < to)
+            {
+                var middle = from + (to - from) / 2;
+                if (chain[middle].RecordSeq <= seq) from = middle + 1;
+                else to = middle;
+            }
+            return from > 0 && chain[from - 1] is { } last && last.RecordSeq == seq ? last : null;
         }
 
         // ── Judging a run ────────────────────────────────────────────────────────────────────────
@@ -376,6 +394,7 @@ namespace VerifiedXCore.Services
                 if (CasterMembershipStore.FieldHoldingTheSeparator(anchor) is { } f) return $"the anchor's {f} holds the payload separator";
                 if (CasterMembershipStore.ComputeRecordHash(anchor) != anchor.RecordHash) return "the anchor's fields do not hash to its record hash";
                 if (anchor.Casters == null || anchor.Casters.Count == 0) return "the anchor has no casters";
+                if (block.Height >= Globals.MembershipRunFormHeight && anchor.Signatures is { Count: > 0 }) return "the anchor carries signatures, and nothing reads them";
                 prev = anchor;
                 from = 1;
             }
@@ -383,7 +402,7 @@ namespace VerifiedXCore.Services
 
             var chained = new List<CasterMembershipRecord>(ChainAt(block.Height) ?? new List<CasterMembershipRecord>());
             if (activation) chained.Add(run[0]);
-            CasterMembershipRecord? BySeq(long seq) => chained.LastOrDefault(r => r.RecordSeq == seq);
+            CasterMembershipRecord? BySeq(long seq) => MembershipChain.BySeq(chained, seq);
             for (var i = from; i < run.Count; i++)
             {
                 var r = run[i];
@@ -393,6 +412,7 @@ namespace VerifiedXCore.Services
                     if (r.RecordSeq != prev.RecordSeq + 1 || !string.Equals(r.PrevRecordHash, prev.RecordHash, StringComparison.OrdinalIgnoreCase))
                         return $"seq {r.RecordSeq} does not extend the chain's record seq {prev.RecordSeq}";
                     if (PreChainReplacementRefusal(r, prev, block.Height, BySeq) is { } notKept) return $"seq {r.RecordSeq}: {notKept}";
+                    if (FormRefusal(r, prev) is { } form) return form;
                     chained.Add(r);
                     prev = r;
                     continue;
@@ -406,10 +426,14 @@ namespace VerifiedXCore.Services
                     return $"seq {r.RecordSeq} took effect at {r.EffectiveFromHeight}; a block carries it at most {CarryWindowBlocks} blocks later";
                 if (!CasterMembershipStore.ValidateSuccessor(prev, r, out var why, bySeq: BySeq, atHeight: block.Height - 1))
                     return $"seq {r.RecordSeq}: {why}";
+                if (FormRefusal(r, prev) is { } notItsForm) return notItsForm;
                 chained.Add(r);
                 prev = r;
             }
             return null;
+
+            string? FormRefusal(CasterMembershipRecord r, CasterMembershipRecord before) => block.Height < Globals.MembershipRunFormHeight ? null
+                : MembershipRecordForm.RunRefusal(r, MembershipRecordForm.SignersOf(r, before)) is { } refusal ? $"seq {r.RecordSeq}: {refusal}" : null;
         }
 
         /// <summary>
@@ -483,7 +507,7 @@ namespace VerifiedXCore.Services
                     prev = CasterMembershipStore.GetSince(-1).FirstOrDefault(r => string.Equals(r.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase))
                         ?? ShippedAnchor(); // the copy the release ships, for a node that never received it
                     if (prev == null) return; // this node does not hold the anchor: another producer starts the chain
-                    run.Add(prev);
+                    run.Add(block.Height >= Globals.MembershipRunFormHeight ? MembershipRecordForm.Unsigned(prev) : prev);
                     block.MembershipRun = run;
                     if (RunRefusal(block) != null) { block.MembershipRun = null; return; }
                 }
@@ -492,7 +516,7 @@ namespace VerifiedXCore.Services
                 var cap = head == null ? MaxActivationRunRecords : MaxRunRecords;
                 while (run.Count < cap && CasterMembershipStore.GetBySeq(prev.RecordSeq + 1) is { } next)
                 {
-                    run.Add(next);
+                    run.Add(MembershipRecordForm.Stored(next, MembershipRecordForm.SignersOf(next, prev))); // also one an earlier build stored
                     block.MembershipRun = run;
                     if (RunRefusal(block) != null) { run.RemoveAt(run.Count - 1); break; }
                     prev = next;

@@ -72,6 +72,8 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         public string Detail { get; set; } = "";
         /// <summary>On <see cref="FrostCeremonyFailureCode.Round2SharesWithheld"/>: who committed in Round 1 and gave no share.</summary>
         public List<string> Withholders { get; set; } = new();
+        /// <summary>Those of <see cref="Withholders"/> that said they cannot give a share just now (HTTP 503): their record of it could not be written, say.</summary>
+        public List<string> UnavailableHolders { get; set; } = new();
 
         /// <summary>
         /// Holders that were asked and had not answered when the ceremony went on without them (its start, or its

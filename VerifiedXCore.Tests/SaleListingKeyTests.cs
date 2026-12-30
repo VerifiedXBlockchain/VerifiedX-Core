@@ -214,11 +214,15 @@ namespace VerifiedXCore.Tests
             var (ok, message) = await Verify(Start("key-two"), Gate + 1);
             Assert.False(ok);
             Assert.Contains("cannot be listed for sale to the same buyer again", message);
+            // One that waited in the pool leaves it with a look at the contract's row, from the rule's height.
+            Assert.NotNull(new ProposalPrecheck(Gate + 1).DeadReason(Start("key-two")));
+            Assert.Null(new ProposalPrecheck(Gate - 1).DeadReason(Start("key-two")));
 
             // Another buyer: listed, with its key recorded.
             (PrivateKey Key, string Pub, string Address) other = NewKey();
             var toOther = Signed(_seller, other.Address,
                 new { Function = "M_Sale_Start()", ContractUID = Nft, NextOwner = other.Address, SoldFor = Price, KeySign = "key-three", BidSignature = "manual" });
+            Assert.Null(new ProposalPrecheck(Gate + 1).DeadReason(toOther));
             await Mine(toOther, Gate + 1);
             Assert.Equal("key-three", State().SaleKey);
         }

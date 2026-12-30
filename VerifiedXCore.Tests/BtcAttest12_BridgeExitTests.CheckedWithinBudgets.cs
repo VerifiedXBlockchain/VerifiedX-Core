@@ -70,17 +70,19 @@ namespace VerifiedXCore.Tests
         {
             await Start();
             string Votes(string signature) => "{\"Votes\":[{\"Text\":\"" + "VFX_FINALITY_V1|mainnet:abc:0|60|" + new string('6', 64) + "|61|" + new string('7', 64) + "|" + new string('1', 64) + "|" + Signers[0].Address + "\",\"Signature\":\"" + signature + "\"}]}";
-            var held = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes("held"));
+            // Signatures in their one spelling (a mempool takes no other), over another text: each vote is refused once checked.
+            string Spelled(string over) => VerifiedXCore.Services.SignatureService.CreateSignature(over, Signers[0].Key, Signers[0].Pub);
+            var held = BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes(Spelled("held")));
             Assert.NotNull(Finality.Parse(held.Data, Tip + 1));
             try
             {
                 // Not held: judged in full, and refused for what it is.
-                var (aloneOk, aloneWhy) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes("junk")));
+                var (aloneOk, aloneWhy) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes(Spelled("junk"))));
                 Assert.False(aloneOk);
                 Assert.Contains("Finality votes refused", aloneWhy);
 
                 TransactionData.GetPool().InsertSafe(held);
-                var (copyOk, copyWhy) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes("junk")));
+                var (copyOk, copyWhy) = await TransactionValidatorService.VerifyTX(BtcAttestTxValidator.Create(TransactionType.FINALITY_VOTES, Votes(Spelled("junk"))));
                 Assert.False(copyOk);
                 Assert.Equal("A vote this transaction carries is already in the mempool.", copyWhy);
             }

@@ -270,6 +270,56 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A recovery takes a vault the reserve owns, or was sending, to the recovery address: this wallet's record of the vault names that
+        /// address too, and keeps everything else it holds.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task Recover_MakesTheRecoveryAddressTheOwnerInTheWalletsRecord(bool beingSent, bool inTurn)
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1";
+            StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = _recoveryAddress, Balance = 0M, Nonce = 0 });
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei
+            {
+                SmartContractUID = uid, ContractData = VbtcTestContracts.PlainNftContractData, MinterAddress = _reserve, OwnerAddress = _reserve,
+                NextOwner = beingSent ? "xRecipient" : null, IsLocked = beingSent, Nonce = 0,
+            });
+            if (beingSent)
+                ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = new string('b', 64), FromAddress = _reserve, ToAddress = "xRecipient", Amount = 0M,
+                    TransactionType = TransactionType.NFT_TX, ReserveTransactionStatus = ReserveTransactionStatus.Pending,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Transfer()", ContractUID = uid } }),
+                    ConfirmTimestamp = TimeUtil.GetTime() + 86_400, UnlockTime = TimeUtil.GetTime() + 86_400, Signature = "s", Height = 1,
+                });
+            VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetDb().InsertSafe(new VerifiedXCore.Bitcoin.Models.VBTCContractV2
+            {
+                SmartContractUID = uid, OwnerAddress = _reserve, DepositAddress = "deposit", Balance = 2M,
+            });
+            var sigTime = TimeUtil.GetTime();
+            var recover = Recover(new { Function = "Recover()", RecoveryAddress = _recoveryAddress, RecoverySigScript = RecoverySig(sigTime, _recoveryAddress), SignatureTime = sigTime });
+            var height = Math.Max(Globals.PathAuditRulesHeight, Gate);
+            recover.Height = height;
+            var prior = (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight);
+            try
+            {
+                if (inTurn) (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight) = (height, Math.Min(Globals.ReserveRecoverReadsEveryRowHeight, height));
+                await StateData.UpdateTreis(new Block { Height = height, StateRoot = "root", Transactions = new List<Transaction> { recover } });
+                // Moved at the start of the blocks after it.
+                if (inTurn) await StateData.UpdateTreis(new Block { Height = height + 1, StateRoot = "root", PrevHash = "recover", Transactions = new List<Transaction>() });
+            }
+            finally { (Globals.BlockWriteLimitHeight, Globals.ReserveRecoverReadsEveryRowHeight) = prior; }
+
+            Assert.Equal(_recoveryAddress, SmartContractStateTrei.GetSmartContractState(uid)!.OwnerAddress);
+            var record = VerifiedXCore.Bitcoin.Models.VBTCContractV2.GetContract(uid)!;
+            Assert.Equal(_recoveryAddress, record.OwnerAddress);
+            Assert.Equal((2M, "deposit"), (record.Balance, record.DepositAddress));
+        }
+
+        /// <summary>
         /// From CsReportV3RulesHeight a recovery merges the reserve's tokens only while the recovery address has room (tokens
         /// it holds first, then new ones in UID order, up to the per-address count): the rest stay on the reserve with their
         /// balances for a later Recover(), and the VFX moves whatever the tokens do. Below the height every token merged.

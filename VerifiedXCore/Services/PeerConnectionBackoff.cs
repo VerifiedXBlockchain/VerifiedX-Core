@@ -33,9 +33,12 @@ namespace VerifiedXCore.Services
 
         private static readonly ConcurrentDictionary<string, long> _blockedUntilMs = new ConcurrentDictionary<string, long>();
 
+        /// <summary>The height each peer gave that was dropped for being behind, and until when it counts: well past the time it may be dialed again.</summary>
+        private static readonly ConcurrentDictionary<string, (long Height, long UntilMs)> _droppedAt = new ConcurrentDictionary<string, (long Height, long UntilMs)>();
+
         private static long NowMs() => Environment.TickCount64;
 
-        private static string Normalize(string ip)
+        internal static string Normalize(string ip)
         {
             if (string.IsNullOrWhiteSpace(ip))
                 return string.Empty;
@@ -56,9 +59,24 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Called by the height-check loops when a node is removed for lagging or failing its height probe.</summary>
-        public static void MarkLagEvicted(string ip, bool probeFailed)
+        /// <param name="height">The height it gave, which goes on counting for a while (<see cref="DroppedHeights"/>).</param>
+        public static void MarkLagEvicted(string ip, bool probeFailed, long height = -1)
         {
             Block(ip, probeFailed ? ProbeFailureCooldownMs : LagEvictionCooldownMs);
+            if (height <= 0 || Normalize(ip) is not { Length: > 0 } key) return;
+            var now = NowMs();
+            foreach (var gone in _droppedAt.Where(d => d.Value.UntilMs <= now)) _droppedAt.TryRemove(gone);
+            _droppedAt[key] = (height, now + 2 * LagEvictionCooldownMs);
+        }
+
+        /// <summary>
+        /// The heights the peers gave that were dropped for being behind in the last while, by address. What is asked of most peers counts them too:
+        /// two peers that claim a height are enough to have all others dropped, and would be all there is to ask.
+        /// </summary>
+        internal static Dictionary<string, long> DroppedHeights()
+        {
+            var now = NowMs();
+            return _droppedAt.Where(d => d.Value.UntilMs > now).ToDictionary(d => d.Key, d => d.Value.Height);
         }
 
         /// <summary>Exponential backoff for a failed outbound dial: 30s, 60s, 120s ... capped at 10 minutes.</summary>
@@ -126,6 +144,6 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Test hook.</summary>
-        public static void ResetForTests() => _blockedUntilMs.Clear();
+        public static void ResetForTests() { _blockedUntilMs.Clear(); _droppedAt.Clear(); }
     }
 }

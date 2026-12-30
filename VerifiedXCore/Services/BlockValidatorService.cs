@@ -61,6 +61,61 @@ namespace VerifiedXCore.Services
         public const int RECOVERY_EXHAUSTED_LOG_INTERVAL_MINUTES = 5;
         private static DateTime _lastRecoveryExhaustedLogUtc = DateTime.MinValue;
 
+        internal static Action<Func<Task>>? ScheduleTransactionRecoveryForTests;
+
+        internal static async Task RecoverAfterTransactionFailures(long expectedHeight, string? expectedHash)
+        {
+            // A scheduled retry may now belong to another tip. Take the same interlock
+            // as fork recovery before reading the tip or changing the resync flags.
+            if (!ForkRecoveryUtility.TryEnterRecovery()) return;
+            try
+            {
+                if (!await ForkRecoveryUtility.DrainValidationAsync()) return;
+                using var stateWork = NodeShutdown.BeginStateWork(); // an exit waits for the restore
+                if (stateWork == null) return; // a node on its way out has no failed snapshot either
+                using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+                if (recovery == null) return; // another recovery is not a failed snapshot
+                var tip = Globals.LastBlock;
+                if (tip.Height != expectedHeight || !string.Equals(tip.Hash, expectedHash, StringComparison.Ordinal)) return;
+
+                var restoreTarget = tip.Height;
+                var restoreAlreadyTried = _lastTxFailRestoreHeight >= 0
+                    && Math.Abs(restoreTarget - _lastTxFailRestoreHeight) <= 20;
+
+                if (!restoreAlreadyTried)
+                {
+                    LogUtility.Log(
+                        $"[ValidateBlock] STATE-REBUILD: Attempting snapshot restore to height {restoreTarget}...",
+                        "BlockValidatorService");
+                    var restored = await recovery.RestoreAsync(restoreTarget, manageFlags: true);
+                    if (restored)
+                    {
+                        _lastTxFailRestoreHeight = restoreTarget;
+                        LogUtility.Log(
+                            $"[ValidateBlock] STATE-REBUILD-SUCCESS: Snapshot restore complete. " +
+                            $"Tip: height={Globals.LastBlock.Height}",
+                            "BlockValidatorService");
+                        return;
+                    }
+                }
+
+                // NO AUTOMATIC REBUILD: snapshot recovery is exhausted (no usable
+                // slot, or a restore already ran and TX failures persist — the
+                // snapshot likely carries the corruption). The multi-hour genesis
+                // replay is operator-only. Flag the state so this is visible.
+                _lastRecoveryExhaustedLogUtc = DateTime.UtcNow;
+                StateTreiStatusService.SetFailed(
+                    $"Repeated TX validation failures at height {Globals.LastBlock.Height}; snapshot recovery exhausted.");
+                ErrorLogUtility.LogError(
+                    $"[ValidateBlock] STATE-RECOVERY-EXHAUSTED: Repeated TX validation failures and no usable snapshot recovery. " +
+                    $"State may be corrupted. Restart this node with the 'rebuildstate' argument to run a full state rebuild.",
+                    "BlockValidatorService");
+                ConsoleWriterService.Output(
+                    $"[ValidateBlock] WARNING: State recovery exhausted — restart with 'rebuildstate' to run a full rebuild.");
+            }
+            finally { ForkRecoveryUtility.ExitRecovery(); }
+        }
+
         /// <summary>Tests only: forget when each validator last re-joined through a heartbeat.</summary>
         internal static void ResetHeartbeatRejoinsForTests() => _lastHeartbeatRejoin.Clear();
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastHeartbeatRejoin = new(StringComparer.Ordinal);
@@ -659,7 +714,9 @@ namespace VerifiedXCore.Services
                 // only what this block and later ones change.
                 var notices = Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning;
                 if (notices) SeatNotices.PrimeIfNeeded(block.Height - 1);
+                BlockApplyRecord.Applying(block);
                 var applied = await StateData.UpdateTreis(block);
+                if (applied) BlockApplyRecord.Applied(block);
                 // Once the block's state is in (the bonds and seats it moved): bonds funded, seats aged, queued or entered,
                 // and the join alarm, on a synced node. Display only, and told off the apply path: it never holds a block.
                 if (applied && Globals.IsChainSynced && !VerifiedXCore.Utilities.BlockRollbackUtility.IsResetTreisRunning)
@@ -676,6 +733,30 @@ namespace VerifiedXCore.Services
                 // What the pool's checks kept from waiting transactions was read against the state before this block's.
                 Data.CacheTip.StateApplied();
             }
+        }
+
+        /// <summary>
+        /// What follows once a block is stored: it is applied to the state, and the reserve payments due at it are settled. Returns
+        /// whether it was applied in full; when it was not, the state is flagged. Also run at a start whose last run stopped before it
+        /// (<see cref="StartupService.FinishLastBlockAsync"/>).
+        /// </summary>
+        internal static async Task<bool> ApplyAndSettleAsync(Block block)
+        {
+            var stateApplied = await ApplyStateAsync(block);
+            if (!stateApplied)
+            {
+                // The block is in the chain's store and one or more of its transactions are not in the state: a hole that
+                // later shows as "new account with no balance" and stalls the node. The state is flagged, so that it is
+                // repaired rather than run on.
+                ErrorLogUtility.LogError(
+                    $"[ValidateBlock] STATE-APPLY-INCOMPLETE: Block {block.Height} committed but not all " +
+                    $"transactions applied to the state trie. Flagging state trie for rebuild.",
+                    "BlockValidatorService.ValidateBlock()");
+                StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
+            }
+            await ReserveService.Run();
+            BlockApplyRecord.Done(block);
+            return stateApplied;
         }
 
         /// <summary>
@@ -936,6 +1017,8 @@ namespace VerifiedXCore.Services
                 // Left open by a start that could not read the record of the state: set once it reads.
                 StateData.SeedStateAppliedThroughAtStart();
                 if (SnapshotRestoreUtility.StateDestroyedByFailedRestore) return false;
+                // Nor over a tip whose own writes are still to be made: finished here once the start's open question can be answered.
+                if (StartupService.LastBlockIsOpen && !await StartupService.FinishLastBlockInTheLockAsync()) return false;
 
                 if (block?.Height % 150 == 0)
                 {
@@ -982,6 +1065,7 @@ namespace VerifiedXCore.Services
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
                     stateDone = true;
+                    BlockApplyRecord.Done(block);
                     foreach (Transaction transaction in block.Transactions)
                     {
                         //Adds receiving TX to wallet
@@ -1758,7 +1842,7 @@ namespace VerifiedXCore.Services
                                                                 if (otherTxs.Count() > 0)
                                                                 {
                                                                     decimal xferBurnAmount = 0.0M;
-                                                                    var originaljobj = JObject.Parse(blkTransaction.Data);
+                                                                    var originaljobj = TextReads.ObjectParse(blkTransaction.Data);
                                                                     var tokenTicker = originaljobj["TokenTicker"]?.ToObject<string?>();
                                                                     var amount = originaljobj["Amount"]?.ToObject<decimal?>();
 
@@ -1904,7 +1988,7 @@ namespace VerifiedXCore.Services
                             // When the state trie is corrupted/wiped, EVERY block fails TX validation
                             // with "new account with no balance". Blocks at different heights interleave
                             // (6610256, 6610258, 6610259...) so we must count ALL failures, not per-height.
-                            // After TX_FAIL_RECOVERY_THRESHOLD consecutive failures, trigger full state rebuild.
+                            // Repeated failures schedule snapshot recovery for this tip.
                             // STATE-CORRUPTION-SIGNAL: replay-guard / in-block-duplicate rejections say
                             // nothing about the state trie and must not drive a rebuild.
                             if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch)
@@ -1925,65 +2009,32 @@ namespace VerifiedXCore.Services
 
                                     if (!throttled)
                                     {
-                                    LogUtility.Log(
-                                        $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
-                                        $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
-                                        $"State trie appears corrupted. Triggering full state rebuild (ResetTreis).",
-                                        "BlockValidatorService");
+                                        LogUtility.Log(
+                                            $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
+                                            $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
+                                            $"Scheduling snapshot recovery for the current tip.",
+                                            "BlockValidatorService");
 
-                                    // Fire-and-forget state recovery: snapshot restore (seconds)
-                                    // first, full genesis rebuild only as fallback.
-                                    _ = Task.Run(async () =>
-                                    {
-                                        try
+                                        var tipAtFailure = Globals.LastBlock;
+                                        var heightAtFailure = tipAtFailure.Height;
+                                        var hashAtFailure = tipAtFailure.Hash;
+                                        async Task RecoverLater()
                                         {
-                                            await Task.Delay(100);
+                                            try
+                                            {
+                                                await Task.Delay(100);
 
-                                            // If a snapshot restore already ran for TX failures near this
-                                            // height, the snapshot itself likely carries the corruption —
-                                            // skip straight to the full rebuild instead of looping.
-                                            var restoreTarget = Globals.LastBlock.Height;
-                                            var restoreAlreadyTried = _lastTxFailRestoreHeight >= 0
-                                                && Math.Abs(restoreTarget - _lastTxFailRestoreHeight) <= 20;
-
-                                            if (!restoreAlreadyTried)
+                                                await RecoverAfterTransactionFailures(heightAtFailure, hashAtFailure);
+                                            }
+                                            catch (Exception ex)
                                             {
                                                 LogUtility.Log(
-                                                    $"[ValidateBlock] STATE-REBUILD: Attempting snapshot restore to height {restoreTarget}...",
+                                                    $"[ValidateBlock] STATE-REBUILD-ERROR: {ex.Message}",
                                                     "BlockValidatorService");
-                                                var restored = await SnapshotRestoreUtility.TryRestoreAsync(restoreTarget);
-                                                if (restored)
-                                                {
-                                                    _lastTxFailRestoreHeight = restoreTarget;
-                                                    LogUtility.Log(
-                                                        $"[ValidateBlock] STATE-REBUILD-SUCCESS: Snapshot restore complete. " +
-                                                        $"Tip: height={Globals.LastBlock.Height}",
-                                                        "BlockValidatorService");
-                                                    return;
-                                                }
                                             }
-
-                                            // NO AUTOMATIC REBUILD: snapshot recovery is exhausted (no usable
-                                            // slot, or a restore already ran and TX failures persist — the
-                                            // snapshot likely carries the corruption). The multi-hour genesis
-                                            // replay is operator-only. Flag the state so this is visible.
-                                            _lastRecoveryExhaustedLogUtc = DateTime.UtcNow;
-                                            StateTreiStatusService.SetFailed(
-                                                $"Repeated TX validation failures at height {Globals.LastBlock.Height}; snapshot recovery exhausted.");
-                                            ErrorLogUtility.LogError(
-                                                $"[ValidateBlock] STATE-RECOVERY-EXHAUSTED: Repeated TX validation failures and no usable snapshot recovery. " +
-                                                $"State may be corrupted. Restart this node with the 'rebuildstate' argument to run a full state rebuild.",
-                                                "BlockValidatorService");
-                                            ConsoleWriterService.Output(
-                                                $"[ValidateBlock] WARNING: State recovery exhausted — restart with 'rebuildstate' to run a full rebuild.");
                                         }
-                                        catch (Exception ex)
-                                        {
-                                            LogUtility.Log(
-                                                $"[ValidateBlock] STATE-REBUILD-ERROR: {ex.Message}",
-                                                "BlockValidatorService");
-                                        }
-                                    });
+                                        if (ScheduleTransactionRecoveryForTests is { } schedule) schedule(RecoverLater);
+                                        else _ = Task.Run(RecoverLater);
                                     }
                                 }
                             }
@@ -1993,9 +2044,10 @@ namespace VerifiedXCore.Services
                             return result;//block rejected due to bad transaction(s)
                         }
 
-                        // No refusal, but a store had no room for a query, or failed at one, and a catch answered for it: a guard may
-                        // have passed what it refuses on the other nodes. No verdict now; the block is judged again when it is next offered.
-                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                        // No refusal, but a store had no room for a query, or failed at one, or this node was out of memory, and a catch
+                        // answered for it: a guard may have passed what it refuses on the other nodes. No verdict now; the block is judged
+                        // again when it is next offered.
+                        if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                         {
                             DbContext.Rollback("BlockValidatorService.ValidateBlock()-storeFull", nodeFaults.Seen?.Message ?? "");
                             return result;
@@ -2024,23 +2076,7 @@ namespace VerifiedXCore.Services
                         UpdateMemBlocksHashes(block);
                         CleanupMempoolAfterBlock(block);//cleanup duplicate withdrawal requests from mempool
 
-                        var stateApplied = await ApplyStateAsync(block); //update treis
-                        if (!stateApplied)
-                        {
-                            // ROOT-CAUSE GUARD: The block was just committed to the chain DB, but one or
-                            // more of its transactions failed to apply to the state trie (the per-tx catch
-                            // in UpdateTreis swallowed an error). Block-add and state-update are not atomic
-                            // across the two LiteDB files, so this silently leaves a permanent hole that
-                            // later surfaces as "new account with no balance" and stalls the node.
-                            // Flag the state trie as dirty so it gets rebuilt (ResetTreis) instead of
-                            // running indefinitely on inconsistent state.
-                            ErrorLogUtility.LogError(
-                                $"[ValidateBlock] STATE-APPLY-INCOMPLETE: Block {block.Height} committed but not all " +
-                                $"transactions applied to the state trie. Flagging state trie for rebuild.",
-                                "BlockValidatorService.ValidateBlock()");
-                            StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
-                        }
-                        await ReserveService.Run(); //updates treis for reserve pending txs
+                        var stateApplied = await ApplyAndSettleAsync(block);
                         stateDone = true;
 
                         AdvanceProbation(block, stateApplied);
@@ -2344,6 +2380,11 @@ namespace VerifiedXCore.Services
                                 }
                                 catch { }
                             }
+
+                            // Each reserve of this wallet the block names, as sender or receiver: its figures worked out once from the
+                            // state the block left, after both passes (the receive pass adds an incoming amount to what the send
+                            // pass set, and a record of a send says nothing of what the pool's upkeep gave back meanwhile).
+                            await TransactionData.ReconcileReserveWallets(block.Transactions.SelectMany(t => new[] { t.FromAddress, t.ToAddress }));
                         }
 
                     }
@@ -2388,11 +2429,7 @@ namespace VerifiedXCore.Services
                         // minutes (never a genesis rebuild). Anchor refresh runs INSTEAD of the fine
                         // cycle on its heights — it snapshots the same state, one copy is enough.
                         // A slot to be retaken whole is copied in the background, never while a synced node's block waits.
-                        var anchor = StateSnapshotService.AnchorDue(block.Height);
-                        if (anchor != 0)
-                            await StateSnapshotService.UpdateAnchorCycleAsync(block.Height, block.Hash, anchor, rebuildInBackground: Globals.IsChainSynced);
-                        else if (Globals.IsChainSynced)
-                            await StateSnapshotService.UpdateCycleAsync(block.Height, block.Hash, rebuildInBackground: true);
+                        await StateSnapshotService.UpdateDueCycleAsync(block.Height, block.Hash);
                     }
 
                     // Wave 4: publish during bootstrap too — bootstrap blocks carry seed attestations.
@@ -2410,6 +2447,7 @@ namespace VerifiedXCore.Services
                     if (!await ApplyStateAsync(block))
                         StateTreiStatusService.SetIncompleteApply($"Incomplete state application at block {block.Height}.");
                     stateDone = true;
+                    BlockApplyRecord.Done(block);
                     DbContext.Commit();
                     return result;
                 }
@@ -2640,7 +2678,7 @@ namespace VerifiedXCore.Services
                 if (!ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                     return result;
 
-                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed)
+                if (nodeFaults.StoreWasFull || nodeFaults.StoreFailed || nodeFaults.LackedMemory)
                     return result; // no verdict, as in ValidateBlock
 
                 result = true;

@@ -272,13 +272,32 @@ namespace VerifiedXCore.Services
                 if (halves.Length != 2 || halves[0].Length == 0) return sigScript ?? "";
                 var sig = Signature.fromBase64(halves[0]);
                 var n = Curves.secp256k1.N;
-                var key = BoundedDecode.Base58(halves[1], 64);
+                // The verifier reads past any number of leading "1"s: they are put back below, one for each leading zero byte.
+                var key = BoundedDecode.Base58(halves[1].TrimStart('1'), 64);
                 if (key.Length > 64) return sigScript!;
                 var whole = new byte[64];
                 key.CopyTo(whole, 64 - key.Length);
                 return new Signature(sig.r, sig.s > n / 2 ? n - sig.s : sig.s).toBase64() + "." + Base58Utility.Base58Encode(whole);
             }
             catch { return sigScript ?? ""; }
+        }
+
+        /// <summary>
+        /// Whether a signature reads as one, its signature half as a DER signature and its key half as a key's 64 bytes (or 63,
+        /// as <see cref="IsCanonical"/> takes them), but is not their one spelling. One that does not read is not a signature in
+        /// another spelling but no signature, which its signer's check refuses. Never throws.
+        /// </summary>
+        public static bool IsMisspelt(string? sigScript)
+        {
+            try
+            {
+                var halves = (sigScript ?? "").Split('.', 2);
+                if (halves.Length != 2 || halves[0].Length == 0 || halves[1].Length == 0) return false;
+                Signature.fromBase64(halves[0]);
+                if (BoundedDecode.Base58(halves[1], 64).Length is not (63 or 64)) return false;
+                return !IsCanonical(halves[0], halves[1]);
+            }
+            catch { return false; }
         }
 
         /// <summary>Whether the two halves are the one spelling of what they decode to. Never throws.</summary>

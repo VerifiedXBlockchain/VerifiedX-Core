@@ -34,6 +34,7 @@ namespace VerifiedXCore.Tests
             }).ToList();
             BtcAttestStore.Db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).InsertBulk(rows);
             BtcAttestStore.RebuildKeyCoins();
+            BtcAttestStore.RebuildHeldByKey(); // Bulk insertion bypasses SaveCoin.
             BtcAttestStore.NoteWritten();
         }
 

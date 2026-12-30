@@ -114,6 +114,8 @@ namespace VerifiedXCore.Tests
                 foreach (var key in scripts)
                 {
                     var here = coins.Where(c => (c.ScriptHex ?? scripts[0].ScriptHex) == key.ScriptHex).ToList();
+                    var lockedOrFree = here.Where(c => c.Status == VaultCoinStatus.Pinned || c.Status == VaultCoinStatus.Unspent);
+                    Assert.Equal(lockedOrFree.Sum(c => c.ValueSats), BtcAttestStore.StrandedAmount(vault, new[] { key }, false, db));
                     var free = here.Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= 576).ToList();
                     var held = here.LongCount(c => c.Status == VaultCoinStatus.Pinned &&
                         (c.AlsoPinnedTo ?? new List<string>()).Append(c.PinnedToRef).Any(r => !string.IsNullOrEmpty(r) && !r.StartsWith("sweep:", StringComparison.Ordinal)));

@@ -677,6 +677,22 @@ namespace VerifiedXCore.Data
             return held[0]["r"].IsString ? held[0]["r"].AsString : GetBlockByHeight(height)?.MembershipRecord?.RecordHash;
         }
 
+        /// <summary>A stored block's fields, all but its transactions.</summary>
+        private static readonly string AllButTheTransactions = "{ " + string.Join(", ", typeof(Block).GetProperties()
+            .Where(p => p.CanWrite && p.Name != nameof(Block.Transactions)).Select(p => $"{p.Name}: $.{p.Name}")) + " }";
+
+        /// <summary>
+        /// This node's block at <paramref name="height"/> without its transactions (<see cref="Block.Transactions"/> is null), or null when it holds
+        /// none: in all else what <see cref="GetBlockByHeight"/> gives. For whoever uses a block's header, its certificate or the committee records it carries.
+        /// </summary>
+        internal static Block? StoredBlockWithoutTransactionsAt(long height)
+        {
+            var held = DbContext.DB.GetCollection(DbContext.RSRV_BLOCKS).Query().Where(DbQuery.EQ("Height", height)).Select(AllButTheTransactions).Limit(1).ToList();
+            if (held.Count == 0) return null;
+            foreach (var missing in held[0].Where(f => f.Value.IsNull).Select(f => f.Key).ToList()) held[0].Remove(missing); // a field the row has not is asked for all the same
+            return DbContext.DB.Mapper.ToObject<Block>(held[0]);
+        }
+
         /// <summary>The VRF mix of this node's block at <paramref name="height"/> (BlockVrf), or null when it holds none or the block has none: read as <see cref="GetBlockHashByHeight"/> reads the hash.</summary>
         public static string? GetBlockVrfMixByHeight(long height) => NodeStateFaultException.OnRead($"The VRF mix of block {height}", () =>
             GetBlocks().Query().Where(x => x.Height == height).Select(x => x.VrfMix).Limit(1).ToList().FirstOrDefault());
@@ -884,9 +900,19 @@ namespace VerifiedXCore.Data
                 if (blocks.Exists(DbQuery.EQ("Height", block.Height)))
                     throw new BlockNotStoredException(block.Height, $"the store already holds block {StoredBlockHashAt(block.Height)} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
+                // The watcher checks the received entries after a successful write. Only the
+                // reduced certificate belongs on disk and on the tip.
+                var received = block.ConsensusCertificate?.Attestations;
+                Services.BlockStaging.TrimStoredCertificate(block);
+
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
+                // The election or reset it carries is outside its hash, signatures included; a run's signatures are part of it.
+                if (block.MembershipRecord is { } carried)
+                    block.MembershipRecord = Services.MembershipRecordForm.Stored(carried, Services.MembershipRecordForm.SignersOf(carried, null));
+                block.MembershipRun = block.MembershipRun?.Select(r => r == null ? r! : Services.MembershipRecordForm.WithoutUnsignedFields(r)).ToList();
                 Services.MembershipChain.WriteRow(block);
+                Services.BlockApplyRecord.BeforeStoring(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
 
                 // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.
@@ -907,7 +933,7 @@ namespace VerifiedXCore.Data
                 var currentTime = TimeUtil.GetTime();
                 Globals.BlockTimeDiff = currentTime - Globals.LastBlockAddedTimestamp;
                 Globals.LastBlockAddedTimestamp = currentTime;
-                VreeElection.NoteArrival(block.Height, currentTime);
+                VreeElection.NoteArrival(block.Height, currentTime, block.Timestamp);
                 VreeElection.NoteReached(block, currentTime);
 
                 Blockchain.AddBlockHeader(block);
@@ -919,7 +945,7 @@ namespace VerifiedXCore.Data
                 _ = ValidatorService.UpdateActiveValidators(block);
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
-                Services.EvidenceWatcher.SawBlock(block);    // node-local: the certificate's texts against those this node holds
+                Services.EvidenceWatcher.SawBlock(block, received);
 
                 if (notifyCLI)
                 {
