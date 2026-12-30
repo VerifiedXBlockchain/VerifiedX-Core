@@ -149,7 +149,8 @@ namespace VerifiedXCore.Tests
                     {
                         runs = 0;
                         await Apply(await ToTheBlockBeforeACheck(Signers));
-                        Assert.Equal(restarted && check == 0 ? vaults.Count : 0, runs);
+                        // None after a start either: every holder counts alike for either class, so no vault is read for its keys.
+                        Assert.Equal(0, runs);
                     }
                 }
                 Assert.All(vaults, made => Assert.InRange(KeptOf(made), 1, 20_000));
