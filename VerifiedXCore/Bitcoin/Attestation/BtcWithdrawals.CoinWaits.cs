@@ -120,7 +120,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// block has room (<see cref="CoinReadsAllowance"/>). The first has its turn whatever the block's start has counted; the next ones until
         /// one of them finds no room or their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their ids, from the one after the last that had a turn
         /// (<see cref="AttestationMetaRow.CoinTurnsAfter"/>), so each has one before any has its second, however many rows it holds, how long it has held them
-        /// and what is asked or cancelled meanwhile; of a vault's rows the longest held is first. While a vault still waits for its turn no new request
+        /// and what is asked or cancelled meanwhile; of a vault's rows the longest held is first. With more held rows than a
+        /// block's page the round goes by the vaults, not by the page: a part of them in each block, looked up from its place on. While a vault still waits for its turn no new request
         /// of such a vault is read in the block. Returns whether a held row is still to wait: its vault had no turn and is not read.
         /// </summary>
         private static Func<VaultWithdrawalRow, bool> TurnsForCoinReads(List<VaultWithdrawalRow> inTurn, HashSet<string> done, bool partial, long vfxHeight, LiteDatabase? db)
@@ -128,13 +129,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var start = _pinBudget!;
             var waits = CoinWaitsOf(start);
             var had = new HashSet<string>(StringComparer.Ordinal);
-            // As for the draw: the oldest held row of every vault when the page is not all there is.
-            var extra = partial ? BtcAttestStore.FirstHeldRowsByVault(HeldDrawVaultLimit + 1, db).ToList() : new();
-            var waiting = inTurn.Concat(extra.Count <= HeldDrawVaultLimit ? extra : new()).DistinctBy(r => r.Ref, StringComparer.Ordinal)
-                .Where(r => r.WaitsForCoinReads == true && !done.Contains(r.Ref) && r.State == VaultWithdrawalState.Waiting && r.CancelRequestedAtVfxHeight == null).ToList();
+            var after = BtcAttestStore.GetMeta(db)?.CoinTurnsAfter;
+            // A request past its window is only to be closed, at its page. An exit is fixed or failed at its turn all the same.
+            bool Waits(VaultWithdrawalRow r) => r.WaitsForCoinReads == true && !done.Contains(r.Ref) && r.State == VaultWithdrawalState.Waiting
+                && r.CancelRequestedAtVfxHeight == null && (r.IsBridgeExit || !ClosesUntried(r, vfxHeight));
+            var vaults = partial ? BtcAttestStore.FirstHeldRowsByVault(TurnVaultsForTests ?? HeldDrawVaultLimit, db, after).Select(r => r.SmartContractUID).ToList() : null;
+            var waiting = (vaults?.SelectMany(v => BtcAttestStore.OldestHeldOf(v, 1, Waits, db, TurnRowsLookedAt)) ?? inTurn.Where(Waits)).ToList();
             var until = (start.StartWork + StartShareNow) / 2;
             var left = false;
-            var after = waiting.Count == 0 ? null : BtcAttestStore.GetMeta(db)?.CoinTurnsAfter;
             var last = after;
             foreach (var held in LongestHeldFirst(waiting).OrderBy(r => string.CompareOrdinal(r.SmartContractUID, after) > 0 ? 0 : 1)
                          .ThenBy(r => r.SmartContractUID, StringComparer.Ordinal))
@@ -152,6 +154,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (had.Count > 0 && !waits.Counted(vault) && HeldSince(held) != null) { left = true; break; }
                 had.Add(last = vault);
             }
+            if (!left && vaults?.Count == (TurnVaultsForTests ?? HeldDrawVaultLimit)) last = vaults[^1]; // the next block goes on behind them
             if (last != after && BtcAttestStore.GetMeta(db) is { } meta)
             {
                 meta.CoinTurnsAfter = last;
@@ -160,6 +163,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             waits.Leave(left || partial);
             return row => row.WaitsForCoinReads == true && !had.Contains(row.SmartContractUID) && !waits.Counted(row.SmartContractUID);
         }
+
+        /// <summary>How many of a vault's oldest held rows are looked at for the one that has its turn, when the block's page is not all there is.</summary>
+        private const int TurnRowsLookedAt = 50;
+        /// <summary>Tests only: fewer vaults for a block's part of the round than <see cref="HeldDrawVaultLimit"/>.</summary>
+        internal static int? TurnVaultsForTests;
 
         /// <summary>
         /// Runs a search of a vault's coins with what tells how long each waits: the block's own while a block is applied, otherwise one

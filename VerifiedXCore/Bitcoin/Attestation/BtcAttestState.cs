@@ -1662,18 +1662,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// One row per held vault for a block's draw when the age page is incomplete. Seek past
         /// each vault's entire range. The number of seeks is independent of the rows in that range.
+        /// Given <paramref name="from"/>, the vaults after that one come first, then those before it and itself: each vault once.
         /// </summary>
-        internal static IEnumerable<VaultWithdrawalRow> FirstHeldRowsByVault(int most, LiteDatabase? db)
+        internal static IEnumerable<VaultWithdrawalRow> FirstHeldRowsByVault(int most, LiteDatabase? db, string? from = null)
         {
             var store = db ?? Db;
             var col = store.GetCollection<VaultWithdrawalRow>(Withdrawals);
             var order = BsonExpression.Create(HeldVaultIndexExpression);
-            var after = "";
+            var after = string.IsNullOrEmpty(from) ? "" : AboveAll(VaultKeyOf(from) + "|" + D19(long.MaxValue));
+            var round = after.Length > 0 ? new HashSet<string>(StringComparer.Ordinal) : null;
             for (var i = 0; i < most; i++)
             {
                 var first = col.Query().Where(DbQuery.GT(HeldVaultIndexExpression, after)).OrderBy(order).FirstOrDefault();
+                if (first == null && round != null && after.Length > 0) // past the last vault: on from the first
+                    first = col.Query().Where(DbQuery.GT(HeldVaultIndexExpression, after = "")).OrderBy(order).FirstOrDefault();
                 if (first == null) yield break;
                 var key = VaultKeyOf(first.SmartContractUID);
+                if (round?.Add(key) == false) yield break;
                 // Older rows can have no tag. Break a tie on the stored key by ordinal UID,
                 // including equivalent spellings and the shared prefix of long names.
                 if (first.OrderTag == null)
@@ -2174,13 +2179,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Whether Bitcoin transactions above <paramref name="aboveHeight"/> spent more than <paramref name="few"/> coins of the vault, as far as
         /// <see cref="CoinsOfVaultSpentAbove"/> reads them; no more of them are looked at than it takes to tell. A UID the index does not key has.
+        /// The range starts at the first height that counts: the coins spent before it are never among those looked at.
         /// </summary>
         internal static bool SpentMoreAbove(string scUID, int few, long aboveHeight, LiteDatabase? db, out int looked)
         {
             looked = 0;
             if (string.IsNullOrEmpty(scUID) || scUID.Length > 200) return true;
             var d = db ?? Db;
-            looked = d.GetCollection(Coins).Query().Where(DbQuery.Between(CoinVaultSpentIndexExpression, SpentFrom(scUID, aboveHeight), SpentTo(scUID))).Limit(few + 1).ToEnumerable().Count();
+            looked = d.GetCollection(Coins).Query().Where(DbQuery.Between(CoinVaultSpentIndexExpression, SpentFrom(scUID, aboveHeight + 2), SpentTo(scUID))).Limit(few + 1).ToEnumerable().Count();
             return looked > few;
         }
 
