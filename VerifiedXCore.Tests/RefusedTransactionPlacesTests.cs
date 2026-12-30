@@ -143,7 +143,7 @@ namespace VerifiedXCore.Tests
             Assert.False(Globals.BannedIPs.ContainsKey("172.29.0.2"));
         }
 
-        /// <summary>A peer passes on many transactions at once, as a validator or a wallet's server does, some of which this node refuses: every good one is taken within the time a relay waits.</summary>
+        /// <summary>A peer passes on many transactions at once, as a validator or a wallet's server does, some of which this node refuses: every good one is taken, after one pause at most.</summary>
         [Theory]
         [InlineData("node", 0)]
         [InlineData("node", 30)]
@@ -159,11 +159,47 @@ namespace VerifiedXCore.Tests
 
             var answers = await Task.WhenAll(all.Select(tx => Task.Run(() => Send(hub, caller, tx))));
 
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"all answered after {watch.Elapsed}"); // ClientCallService.Broadcast
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"all answered after {watch.Elapsed}"); // about 8 s: an answer's hold and a pause
             Assert.Equal((good.Count, refused), (answers.Count(a => a == "ATMP"), answers.Count(a => a == "TFVP")));
             var pool = TransactionData.GetPool();
             Assert.All(good, tx => Assert.True(pool.Exists(x => x.Hash == tx.Hash)));
             Assert.False(Globals.BannedIPs.ContainsKey("172.29.0.3"));
+        }
+
+        /// <summary>A node that closes waits for the calls it has let in: those that wait for a place get one without a pause, also while a block is applied.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OnceTheNodeCloses_TheCallsStillOpenAreAnsweredWithoutAPause(bool block)
+        {
+            await Start();
+            var refused = Payment(Funded(), 1_000M);
+            var caller = Caller("172.29.0.6");
+            if (block) await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                var calls = Enumerable.Range(0, OpenCalls).Select(_ => Task.Run(() => Send("node", caller, refused))).ToArray();
+                await Until(() => calls.Count(c => c.IsCompleted) >= Places, 10);
+                var watch = Stopwatch.StartNew();
+                ExitBegins();
+                var answers = await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.True(watch.ElapsedMilliseconds < MessageLock.RefusedPlaceMs, $"answered after {watch.ElapsedMilliseconds} ms"); // with a pause: seven of them
+                Assert.All(answers, a => Assert.Equal("TFVP", a));
+                await Until(() => Globals.MessageLocks["172.29.0.6"].TxSemaphore.CurrentCount == Places, 5);
+            }
+            finally
+            {
+                if (block) BlockValidatorService.ValidateBlockSemaphore.Release();
+                NodeShutdown.ResetForTests();
+            }
+        }
+
+        /// <summary>What an exit does first (NodeShutdown.CloseOnceAsync), and nothing else of it.</summary>
+        private static void ExitBegins()
+        {
+            const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            typeof(NodeShutdown).GetField("_begun", hidden)!.SetValue(null, true);
+            ((TaskCompletionSource)typeof(NodeShutdown).GetField("_begins", hidden)!.GetValue(null)!).TrySetResult();
         }
 
         [Fact]

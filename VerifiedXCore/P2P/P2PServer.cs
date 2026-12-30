@@ -238,11 +238,12 @@ namespace VerifiedXCore.P2P
         /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
         private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
 
-        /// <summary>Gives a place back after a pause, and not while a block is judged or applied (<see cref="MessageLock.RefusedPlaceMs"/>, <see cref="MessageLock.RefusedPlaceBlockMs"/>).</summary>
+        /// <summary>Gives a place back after a pause, and not while a block is judged or applied (<see cref="MessageLock.RefusedPlaceMs"/>, <see cref="MessageLock.RefusedPlaceBlockMs"/>). At once when the node closes: it waits for the calls it has let in.</summary>
         private static async Task FreeLater(SemaphoreSlim place, long pauseMs)
         {
-            if (pauseMs > 0) await Task.Delay((int)pauseMs);
-            for (var waited = 0; waited < MessageLock.RefusedPlaceBlockMs && BlockValidatorService.BlockUnderWay; waited += 250) await Task.Delay(250);
+            var runs = pauseMs <= 0 || await NodeShutdown.WaitAsync(TimeSpan.FromMilliseconds(pauseMs));
+            for (var waited = 0; runs && waited < MessageLock.RefusedPlaceBlockMs && BlockValidatorService.BlockUnderWay; waited += 250)
+                runs = await NodeShutdown.WaitAsync(TimeSpan.FromMilliseconds(250));
             place.Release();
         }
 
