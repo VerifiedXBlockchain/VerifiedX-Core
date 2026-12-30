@@ -121,28 +121,41 @@ namespace VerifiedXCore.Services
             return chosen;
         }
 
-        // Seek past a sender in one step, however many rows it has. Future sends also count towards the read limit.
-        // Visit each pending reserve once before wrapping, even across a restart.
+        // Only a reserve with a due send uses a turn. Seek past all of one sender's rows, and
+        // pass future senders a page at a time. Bound the search separately from the turns. If the
+        // search fills, continue after the last sender next block even when none was due.
         private static IEnumerable<ReserveTransactions> ReserveTurns(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world)
         {
             var start = world.AfterReserve;
             var wrapped = false;
-            for (int i = 0; i < Turns; i++)
+            var order = DbContext.DB_Reserve.Collation;
+            int turns = Turns, reads = 8192, page = 1;
+            for (int pass = 0; pass < 128 && reads > 0; pass++)
             {
                 var after = world.AfterReserve ?? "0";
-                var row = rows.Query().Where(DbQuery.GT(ByReserve, after)).OrderBy(BsonExpression.Create(ByReserve)).FirstOrDefault();
-                if (row == null)
+                var heads = rows.Query().Where(DbQuery.GT(ByReserve, after)).OrderBy(BsonExpression.Create(ByReserve))
+                    .Select("{ id: $._id, sender: $.FromAddress, due: $.ConfirmTimestamp }").Limit(Math.Min(page, reads)).ToList();
+                if (heads.Count == 0)
                 {
                     if (wrapped || start == null) yield break;
                     wrapped = true;
                     world.AfterReserve = null;
-                    i--;
                     continue;
                 }
-                var last = row.FromAddress + "|g";
-                if (wrapped && DbContext.DB_Reserve.Collation.Compare(last, start) > 0) yield break;
-                world.AfterReserve = last;
-                if (row.ConfirmTimestamp < before) yield return row;
+                reads -= heads.Count;
+                int senders = 0;
+                foreach (var head in heads)
+                {
+                    var last = head["sender"].AsString + "|g";
+                    if (order.Compare(last, world.AfterReserve ?? "0") <= 0) continue;
+                    if (wrapped && order.Compare(last, start) > 0) yield break;
+                    world.AfterReserve = last;
+                    senders++;
+                    if (head["due"].AsInt64 >= before) continue;
+                    yield return rows.FindById(head["id"]) ?? throw new IOException("Missing delayed reserve send.");
+                    if (--turns == 0) yield break;
+                }
+                page = senders * 2 < heads.Count ? 1 : Math.Min(page * 2, 128);
             }
         }
     }
