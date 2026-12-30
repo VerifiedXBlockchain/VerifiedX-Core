@@ -329,18 +329,18 @@ namespace VerifiedXCore.Tests
 
         private static LiteDB.ILiteCollection<ValidatorBondRow> ValidatorBondRows => DbContext.DB_BtcAttest.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
 
-        public enum Others { SignedOnce, SignedFiveBlocks, SignedToFillIt }
+        public enum Others { SignedOnce, SignedFourBlocks, SignedToFillIt }
 
         /// <summary>
         /// The most bytes one vote takes in the stored block, with useless witnesses in every place left: where the other four signed once at
-        /// the height; where each signed five blocks in turn, and the vote names them so that each of a member's first four texts is the only
+        /// the height; where each signed four blocks in turn, and the vote names blocks so that each of a member's four texts is the only
         /// one to prove one of them; and where all four signed the longest texts there are, only to fill it.
         /// </summary>
         [Theory]
         [InlineData(Others.SignedOnce, 'w', 3_500)]
         [InlineData(Others.SignedOnce, '語', 3_500)]
-        [InlineData(Others.SignedFiveBlocks, 'w', 12_600)]
-        [InlineData(Others.SignedFiveBlocks, '語', 12_600)]
+        [InlineData(Others.SignedFourBlocks, 'w', 12_600)]
+        [InlineData(Others.SignedFourBlocks, '語', 12_600)]
         [InlineData(Others.SignedToFillIt, 'w', 17_800)]
         [InlineData(Others.SignedToFillIt, '語', 17_800)]
         public async Task TheLargestVote_TakesNoMoreThanItsWitnessesDo(Others others, char c, int most)
@@ -349,12 +349,12 @@ namespace VerifiedXCore.Tests
             var blocks = Enumerable.Range(1, 5).Select(i => At(i)).ToList();
             var z = At(6);
             static string Hash(int i) => HashingService.GenerateHash("given up " + i).ToLowerInvariant();
-            var named = others == Others.SignedFiveBlocks ? Enumerable.Range(1, 4).Select(i => (blocks[i].Hash, blocks[i - 1].Timestamp)).ToList()
+            var named = others == Others.SignedFourBlocks ? Enumerable.Range(1, 4).Select(i => (blocks[i].Hash, blocks[i - 1].Timestamp)).ToList()
                 : Enumerable.Range(0, 4).Select(i => (Hash(i), blocks[0].Timestamp)).ToList();
             IEnumerable<string> TextsOf(V m) => others switch
             {
                 Others.SignedOnce => new[] { Says(z) },
-                Others.SignedFiveBlocks => Enumerable.Range(0, 4).Select(i => Says(blocks[i], null, blocks.Take(i).Select(b => (b, b.Timestamp)).ToArray())),
+                Others.SignedFourBlocks => Enumerable.Range(0, 4).Select(i => Says(blocks[i], null, blocks.Take(i).Select(b => (b, b.Timestamp)).ToArray())),
                 _ => Enumerable.Range(0, 4).Select(i => AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(z.Height), z.Height, z.Hash, new string('W', 64), z.PrevHash,
                     long.MaxValue, Committee, Enumerable.Range(0, 4).Select(e => new GaveUpEntry(e == i ? Hash(9) : Hash(e), long.MaxValue - 1)).OrderBy(e => e.Hash, StringComparer.Ordinal).ToList(), Hash(8)))),
             };
