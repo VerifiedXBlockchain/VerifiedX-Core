@@ -85,9 +85,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var prefix = HeldPrefix(d, vault, script);
                 var amounts = rows.Find(DbQuery.Between("_id", prefix + "0", prefix + "1")).ToList();
                 if (amounts.Count == 0) return;
-                var owner = script == null ? FirstScriptRowForVault(vault, d) : key;
                 foreach (var amount in amounts)
                 {
+                    var owner = script == null ? FirstScriptRowForVault(amount.Vault!, d) : key;
                     var stranded = owner?.StrandedSinceVfxHeight > 0 && d.Collation.Compare(owner.SmartContractUID, amount.Vault) == 0;
                     if (amount.Stranded == stranded) continue;
                     amount.Stranded = stranded;
