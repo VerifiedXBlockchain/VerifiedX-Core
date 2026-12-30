@@ -972,6 +972,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long WritesVersion => Interlocked.Read(ref _writesVersion);
         private static long _writesVersion;
 
+        internal static long LedgerWrites => Interlocked.Read(ref _ledgerWrites);
+        private static long _ledgerWrites;
+
+        internal static void NoteLedgerWritten()
+        {
+            NoteWritten();
+            Interlocked.Increment(ref _ledgerWrites);
+        }
+
         /// <summary>
         /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
         /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's young sats
@@ -2321,14 +2330,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
+            WipeTables(name => d.GetCollection(name).DeleteAll(), () => VerifiedXCore.Services.CheckpointAccumulator.Wipe(d));
+            RebuildPaymentSizes(d);
+            RebuildHeldByKey(d);
+        }
+
+        internal static void WipeForReplay(LiteDatabase d, Action<string> clear)
+        {
+            WipeTables(clear, () => VerifiedXCore.Services.CheckpointAccumulator.WipeForReplay(d, clear));
+            clear(PaymentSizes);
+            clear(PaymentHeights);
+            clear(PaymentKeyScripts);
+            clear(HeldByKey);
+        }
+
+        private static void WipeTables(Action<string> clear, Action clearCheckpoint)
+        {
             try
             {
-                foreach (var name in AllCollections)
-                    d.GetCollection(name).DeleteAll();
-                d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
-                VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
-                RebuildPaymentSizes(d); // of no payments, its marker kept
-                RebuildHeldByKey(d);
+                foreach (var name in AllCollections) clear(name);
+                clear(FixedFigures.Collection);
+                clearCheckpoint();
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

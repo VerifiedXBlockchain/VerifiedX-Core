@@ -440,8 +440,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The lowest fee rate among the vault's fixed withdrawals that keep one waiting for them at <paramref name="vfxHeight"/>
         /// (long.MaxValue: none does). A waiting one is kept at that block (<see cref="KeptForTakeoverUntil"/> is not before it) when
-        /// it pays more than this: one answer for all of the vault's, read from the coins of the withdrawal that gives it and not
-        /// from every coin the vault's fixed withdrawals hold, at every block's start.
+        /// it pays more than this. One answer for all the waiting requests of the vault at this block's start.
         /// </summary>
         internal static long LowestRateWaitedFor(string scUID, IEnumerable<FixedWithdrawal> pinnedOnTheVault, long vfxHeight) =>
             UnderCurrentKey(scUID, PinsWaitedFor(pinnedOnTheVault, vfxHeight).Where(p => p.Until >= vfxHeight).OrderBy(p => p.Pays))
@@ -452,8 +451,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             !waiting.IsBridgeExit && waiting.State == VaultWithdrawalState.Waiting && !string.IsNullOrEmpty(waiting.DestinationScriptHex)
             && OwnVaultDestination(waiting, vfxHeight, null) == null;
 
-        /// <summary>The coins of the newest transaction of each fixed withdrawal that can be taken once it stops moving, the fee rate it pays, and the last block one that pays more is kept for it.</summary>
-        private static IEnumerable<(List<string> Coins, long Pays, long Until)> PinsWaitedFor(IEnumerable<FixedWithdrawal> pinnedRows, long vfxHeight)
+        /// <summary>Each fixed withdrawal that can be taken once it stops moving, the fee rate it pays, and the last block one that pays more is kept for it.</summary>
+        private static IEnumerable<(FixedWithdrawal Row, long Pays, long Until)> PinsWaitedFor(IEnumerable<FixedWithdrawal> pinnedRows, long vfxHeight)
         {
             foreach (var pinned in pinnedRows)
             {
@@ -462,18 +461,82 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // An exit part counts from its newest transaction: then it is either raised (and counted again from the
                 // raise) or can be raised no further and is taken.
                 var from = pinned.IsBridgeExit ? pinned.Says.NewestAt : pinned.Says.MovingSince;
-                yield return (pinned.NewestCoins, pays, from + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks);
+                yield return (pinned, pays, from + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks);
             }
         }
 
         /// <summary>
-        /// Those whose coins are all held under the vault's current key, in the order given; each one's coins are read only when it is
-        /// reached. Coins of a replaced key are never a withdrawal's to take (a sweep takes them).
+        /// Only the newest transaction has to be under the current key. A single key noted for all live
+        /// inputs also covers that transaction. A row spanning keys still needs its newest coins read.
         /// </summary>
-        private static IEnumerable<(List<string> Coins, long Pays, long Until)> UnderCurrentKey(string scUID, IEnumerable<(List<string> Coins, long Pays, long Until)> pins)
+        private static IEnumerable<(FixedWithdrawal Row, long Pays, long Until)> UnderCurrentKey(string scUID, IEnumerable<(FixedWithdrawal Row, long Pays, long Until)> pins)
         {
             var current = BtcAttestStore.ScriptRowForVault(scUID);
-            return pins.Where(p => current?.ScriptHex == null || BtcVaultKeys.CoinsUnderCurrentKey(p.Coins, current));
+            if (current?.ScriptHex == null)
+            {
+                foreach (var pin in pins) yield return pin;
+                yield break;
+            }
+
+            // Try the first row alone. Only a long run of replaced keys needs larger reads.
+            var keys = new Dictionary<string, string?>(StringComparer.Ordinal);
+            using var rest = pins.GetEnumerator();
+            var group = new List<(FixedWithdrawal Row, long Pays, long Until, string? Key)>();
+            var firstCoins = new List<string>();
+            for (int size = 1; ; size = size == 1 ? 32 : Math.Min(size * 2, 1_000))
+            {
+                group.Clear();
+                firstCoins.Clear();
+                while (group.Count < size && rest.MoveNext())
+                {
+                    var (row, pays, until) = rest.Current;
+                    if (row.NewestCoins.Count == 0) continue;
+                    var key = NotedKey(row);
+                    if (size == 1 && key == null && row.NewestCoins.Count > 1)
+                    {
+                        if (BtcVaultKeys.CoinsUnderCurrentKey(row.NewestCoins, current))
+                        {
+                            yield return (row, pays, until);
+                            yield break;
+                        }
+                        size = 32;
+                        continue;
+                    }
+                    group.Add((row, pays, until, key));
+                    if (key == null) firstCoins.Add(row.NewestCoins[0]);
+                    else if (key == current.ScriptHex) break; // nothing later can be first
+                }
+                if (group.Count == 0) yield break;
+                var coins = firstCoins.Count == 0 ? null : BtcAttestStore.CoinsAt(firstCoins);
+                foreach (var (row, pays, until, key) in group)
+                {
+                    if (key != null)
+                    {
+                        if (key != current.ScriptHex) continue;
+                    }
+                    else
+                    {
+                        var newest = row.NewestCoins;
+                        if (string.IsNullOrEmpty(newest[0]) || !coins!.TryGetValue(newest[0], out var first)) continue;
+                        // Same shortcut for the current script as ReadKeyOfCoins. A scriptless
+                        // coin needs the vault's first key, even if another vault shares this read.
+                        if (!(first.ScriptHex is { Length: > 0 } script && script.ToLowerInvariant() == current.ScriptHex)
+                            && KeyScriptOf(first, keys, null) != current.ScriptHex) continue;
+                        if (newest.Count > 1 && !BtcVaultKeys.CoinsUnderCurrentKey(newest, current)) continue;
+                    }
+                    yield return (row, pays, until);
+                    yield break;
+                }
+            }
+
+            static string? NotedKey(FixedWithdrawal row)
+            {
+                // NoteCoins records zero for a missing coin even if it can name a key.
+                var live = row.Coins.Count;
+                return live != 0 && row.Says.CoinSats is { } sats && sats.Count == live
+                    && row.Says.CoinHeights?.Count == live && !sats.Exists(s => s == 0)
+                    ? row.Says.CoinsKeyScriptHex : null;
+            }
         }
 
         /// <summary>

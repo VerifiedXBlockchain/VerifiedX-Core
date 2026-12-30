@@ -57,6 +57,7 @@ namespace VerifiedXCore.Data
         }
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var txs = GetAll();
             var txCheck = txs.FindOne(x => x.Hash == transaction.Hash);
             if(txCheck== null)
@@ -235,6 +236,103 @@ namespace VerifiedXCore.Data
 
         }
 
+        /// <summary>
+        /// A reserve account of this node's wallet whose transaction failed or left the pool unmined: its balances are worked out
+        /// again from the state, less what this wallet's own transactions of that reserve still waiting in the pool take (their
+        /// amount and fee) and plus what they lock (the amount of a send that is not a RESERVE transaction), as the wallet took them
+        /// off when it sent them (WalletService.SendReserveTransaction). So the fee of the one that left is given back, a newer
+        /// one still waiting keeps what it took, and working it out again gives the same figures. Nothing for an address that is
+        /// not one of its reserves.
+        /// </summary>
+        internal static async Task ReconcileReserveWallet(string? address)
+        {
+            // Write, raise one's own counter, then read the other's (here and in OwnReserveSend): whichever of a send and a reconcile ends last sees the other.
+            for (var pass = 0; pass < 3; pass++)
+            {
+                var sends = Interlocked.Read(ref _ownSends);
+                Interlocked.Increment(ref _reconciles);
+                // One reconcile at a time, from its read of the state to its save: else one that read before a block's credit saved
+                // after the block's own reconcile, and its older figures stood. Nothing called inside reconciles again.
+                await _reconciling.WaitAsync();
+                try { await Reconcile(address); }
+                finally { _reconciling.Release(); Interlocked.Increment(ref _reconciles); }
+                if (Interlocked.Read(ref _ownSends) == sends) return; // else a send ran meanwhile: once more, at most three times
+            }
+        }
+
+        /// <summary>
+        /// Raised as a reconcile begins and once it has written (<see cref="_reconciles"/>), and as this node's own send of a
+        /// reserve begins and once it has written its balance (<see cref="_ownSends"/>): a send that saw a reconcile in between
+        /// works the reserve out again (it counted the row already, and the send's write took it off a second time), and a
+        /// reconcile that saw a send in between works it out again (its figures were read before the send's).
+        /// </summary>
+        private static long _reconciles, _ownSends;
+        private static readonly SemaphoreSlim _reconciling = new(1, 1);
+        internal static long Reconciles => Interlocked.Read(ref _reconciles);
+
+        /// <summary>
+        /// One of this node's own sends of a reserve, from its insert to its balance write (<paramref name="insertAndWrite"/>):
+        /// counted as it begins and ends, also when the insert is refused or throws, and then the reserve worked out again if a
+        /// reconcile ran meanwhile. Before the send to the peers, which a failure here does not keep from them.
+        /// </summary>
+        internal static async Task<T> OwnReserveSend<T>(string? address, Func<Task<T>> insertAndWrite)
+        {
+            Interlocked.Increment(ref _ownSends);
+            var seen = Reconciles;
+            try { return await insertAndWrite(); }
+            finally
+            {
+                Interlocked.Increment(ref _ownSends);
+                if (Reconciles != seen)
+                {
+                    try { await ReconcileReserveWallet(address); }
+                    catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.OwnReserveSend()"); }
+                }
+            }
+        }
+
+        /// <summary>Test seams: in this node's own sends of a reserve between the insert and the balance write, and in a reconcile between its read and its save.</summary>
+        internal static Func<Task>? BeforeOwnBalanceWriteForTests;
+        internal static Func<Task>? BeforeReconcileSaveForTests;
+
+        private static async Task Reconcile(string? address)
+        {
+            if (string.IsNullOrEmpty(address) || ReserveAccount.GetReserveAccountSingle(address) is not { } reserve) return;
+            if (StateData.GetSpecificAccountStateTrei(address) is not { } state) return;
+            var pool = GetPool();
+            // A row of the wallet with no status (a reserve's vBTC transfer is stored without one) counts as waiting too; one past
+            // its own deadline (a CallBack() of a payment no longer pending, a Recover() past its ten minutes) does not: it can no
+            // longer be mined, and the pool's upkeep removes it.
+            var now = TimeUtil.GetTime();
+            var noncesEnforced = WalletService.ReplaceByFeeIsActive();
+            var waiting = GetAll().Find(x => x.FromAddress == address)
+                .Where(x => x.TransactionStatus is null or TransactionStatus.Pending && x.Hash != null && pool.Exists(p => p.Hash == x.Hash)
+                    && !MempoolEvictionUtility.PastItsDeadline(x, now)
+                    && StillPayable(x.TransactionType, Math.Abs(x.Amount) + Math.Abs(x.Fee), x.Nonce,
+                        state, state.Balance, noncesEnforced, reserveKeeps: 0.5M)).ToList();
+            // (The wallet keeps a sent transaction's amount and fee as negative figures.) Never below nothing: a second Recover()
+            // still waiting when the first is mined, which took the whole balance, cannot pay its fee and is never mined.
+            var available = Math.Max(0M, state.Balance - waiting.Sum(x => Math.Abs(x.Amount) + Math.Abs(x.Fee)));
+            // A recovery in a peer's block can empty this reserve before upkeep removes our pending
+            // payment. Only the balance still on the reserve can be locked by transactions in the pool.
+            var pendingLocks = waiting.Where(x => x.TransactionType != TransactionType.RESERVE).Sum(x => Math.Abs(x.Amount));
+            var locked = state.LockedBalance + Math.Min(Math.Max(0M, state.Balance), pendingLocks);
+            if (BeforeReconcileSaveForTests is { } beforeSave) await beforeSave();
+            if (reserve.AvailableBalance == available && reserve.LockedBalance == locked) return;
+            (reserve.AvailableBalance, reserve.LockedBalance) = (available, locked);
+            await ReserveAccount.SaveReserveAccount(reserve);
+        }
+
+        /// <summary><see cref="ReconcileReserveWallet"/> for each of <paramref name="addresses"/> once (rows that left the pool unmined).</summary>
+        internal static async Task ReconcileReserveWallets(IEnumerable<string?> addresses)
+        {
+            foreach (var address in addresses.Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal))
+            {
+                try { await ReconcileReserveWallet(address); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"Reading reserve {address}'s wallet balance again failed: {ex.Message}", "TransactionData.ReconcileReserveWallets()"); }
+            }
+        }
+
         public static async Task UpdateWalletTXTask()
         {
             var txs = GetAll();
@@ -256,6 +354,7 @@ namespace VerifiedXCore.Data
                         {
                             tx.TransactionStatus = TransactionStatus.Failed;
                             await txs.UpdateSafeAsync(tx);
+                            await ReconcileReserveWallet(tx.FromAddress); // a reserve's own: its wallet balance read again too
                             var account = AccountData.GetSingleAccount(tx.FromAddress);
                             if (account != null)
                             {
@@ -345,6 +444,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnTransaction(Transaction transaction, string balanceAddress, decimal debit)
         {
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
             if (!await AddToPool(transaction, oneWaitingPerSender: true))
             {
                 var limit = MempoolEvictionUtility.SenderLimitRefusal(transaction);
@@ -364,10 +464,17 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static async Task<string?> SubmitOwnRecover(Transaction transaction)
         {
-            if (!await AddToPool(transaction))
+            using var send = VerifiedXCore.Services.NodeShutdown.BeginSend();
+            var taken = await OwnReserveSend(transaction.FromAddress, async () =>
+            {
+                if (!await AddToPool(transaction)) return false;
+                await AddTxToWallet(transaction, true);
+                if (BeforeOwnBalanceWriteForTests is { } between) await between();
+                ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
+                return true;
+            });
+            if (!taken)
                 return "this node's mempool did not take it";
-            await AddTxToWallet(transaction, true);
-            ReserveAccount.UpdateOnlyBalance(transaction.FromAddress, transaction.Fee + transaction.Amount);
             return (await VerifiedXCore.P2P.P2PClient.SendTXMempoolAndHear(transaction)).NoneTookReason() is { } noneTook
                 ? $"{noneTook}. It waits in this node's mempool only"
                 : null;
@@ -378,7 +485,9 @@ namespace VerifiedXCore.Data
         /// one put in the pool while this one was being built and checked keeps the nonce.</param>
         public static async Task<bool> AddToPool(Transaction transaction, bool oneWaitingPerSender = false)
         {
+            using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
             var TransactionPool = GetPool();
+            if (SenderWaitingLimit.Refusal(transaction, TransactionPool) != null) return false;
 
             // A block is built only from rated transactions (MempoolSizeUtility). A peer rates what it receives; the
             // routes of this node that send their own (every vBTC route, local and raw) did not, so this node never
@@ -394,11 +503,14 @@ namespace VerifiedXCore.Data
             if (IsPoolConflict(transaction))
                 return false;
 
+            // What the producer reads of its text, read before the lock and kept once it is in (as TryAdmitAndInsert does).
+            var facts = CandidateFacts.Holds(transaction.Hash) ? null : CandidateFacts.ReadAhead(transaction);
             // Under the admission lock, as TryAdmitAndInsert: this node's own submissions arriving together cannot all pass
             // a per-sender limit before any of them is in the pool.
             lock (MempoolEvictionUtility.AdmitLock)
             {
-                if (MempoolEvictionUtility.SenderLimitRefusal(transaction) is { } overLimit)
+                if (MempoolEvictionUtility.RecoveryPastDeadline(transaction, facts)) return false;
+                if (MempoolEvictionUtility.SenderLimitRefusal(transaction, TransactionPool) is { } overLimit)
                 {
                     LogUtility.Log($"[Mempool] Not adding {transaction.Hash}: {overLimit}", "TransactionData.AddToPool()");
                     return false;
@@ -417,7 +529,9 @@ namespace VerifiedXCore.Data
                     return false;
                 MempoolEvictionUtility.OnceItWaits(transaction,
                     () => MempoolEvictionUtility.NoteArrival(transaction),
-                    () => MempoolSizeUtility.ReadAhead(transaction),
+                    () => CandidateFacts.Keep(transaction, facts),
+                    () => MempoolEvictionUtility.KeepInStep(new[] { transaction }, Array.Empty<Transaction>(), counted: false),
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.ReadAhead(transaction),
                     () => VerifiedXCore.Trillium.ContractAdmissionReads.NotePooled(transaction),
                     () => VerifiedXCore.Bitcoin.Attestation.BtcAttestTxValidator.DropCopiesReplacedBy(transaction),
                     () => MempoolEvictionUtility.GiveWayToRecover(transaction, TransactionPool));
@@ -448,15 +562,25 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static List<WaitingRow> WaitingRows(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
         {
-            // Mapped by the pool's own mapper, as a Find maps a row (text kept as stored).
-            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
-            return pool.Query().Where(filter)
-                .Select(WaitingRowFields)
-                .ToEnumerable()
-                .Select(doc => mapper.ToObject<Transaction>(doc))
+            return WaitingFields(pool, filter)
                 .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating))
                 .ToList();
         }
+
+        /// <summary>Read only the fields of the rows the caller reaches, in the pool's index order.</summary>
+        internal static IEnumerable<Transaction> WaitingFields(LiteDB.ILiteCollection<Transaction> pool, System.Linq.Expressions.Expression<Func<Transaction, bool>> filter)
+        {
+            var mapper = DbContext.DB_Mempool?.Mapper ?? LiteDB.BsonMapper.Global;
+            foreach (var doc in pool.Query().Where(filter).Select(WaitingRowFields).ToEnumerable())
+            {
+                Interlocked.Increment(ref _waitingRowsReadForTests);
+                yield return mapper.ToObject<Transaction>(doc);
+            }
+        }
+
+        /// <summary>How many waiting rows <see cref="WaitingRows"/> has read (tests).</summary>
+        internal static long WaitingRowsReadForTests => Interlocked.Read(ref _waitingRowsReadForTests);
+        private static long _waitingRowsReadForTests;
 
         private static readonly LiteDB.BsonExpression WaitingRowFields =
             LiteDB.BsonExpression.Create("{ _id, Hash, FromAddress, TransactionType, Amount, Fee, Nonce, Signature, TransactionRating }");
@@ -677,7 +801,7 @@ namespace VerifiedXCore.Data
 
         // Field by field and case-sensitive: the hash preimage concatenates fields without separators, so two transactions
         // can share it, and the mempool lookup ignores case.
-        private static bool SameHashedFields(Transaction a, Transaction b) =>
+        internal static bool SameHashedFields(Transaction a, Transaction b) =>
             string.Equals(a.Hash, b.Hash, StringComparison.Ordinal)
             && string.Equals(a.Signature, b.Signature, StringComparison.Ordinal)
             && a.Timestamp == b.Timestamp
@@ -749,17 +873,62 @@ namespace VerifiedXCore.Data
             return null;
         }
 
+        /// <summary>
+        /// Why no producer takes <paramref name="tx"/>, for its own text whatever the state, or null: the producer's pass over its
+        /// pool (ProcessTxPool) rejects a transaction of a type that must call a contract (<see cref="TakesAContractCall"/>) whose
+        /// Data names no function and contract (TransactionUtility.GetSCTXFunctionAndUID), and a name transaction whose Data does
+        /// not read as its call (<see cref="NameCallOf"/>). That pass, admission and the precheck (CandidateFacts.FormRefusal) all
+        /// ask this, so they cannot differ. Node-local: a block is judged as before.
+        /// </summary>
+        internal static string? NoProducerTakes(Transaction tx)
+        {
+            if (TakesAContractCall(tx.TransactionType) && !TransactionUtility.GetSCTXFunctionAndUID(tx).Item1)
+                return $"A {tx.TransactionType} transaction must name the function and the contract it calls.";
+            if (tx.TransactionType == TransactionType.ADNR && NameCallOf(tx) == null)
+                return "A name transaction's data must be an object whose function, name and Bitcoin address are text.";
+            return null;
+        }
+
+        /// <summary>The types the producer's pass takes only with a contract call in their Data (<see cref="NoProducerTakes"/>).</summary>
+        internal static bool TakesAContractCall(TransactionType type) =>
+            !CallsNoContract.Contains(type) && !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(type);
+
+        private static readonly HashSet<TransactionType> CallsNoContract = new()
+        {
+            TransactionType.TX, TransactionType.ADNR, TransactionType.VOTE_TOPIC, TransactionType.VOTE, TransactionType.DSTR, TransactionType.RESERVE,
+            TransactionType.NFT_SALE, TransactionType.VBTC_V2_TRANSFER, TransactionType.VBTC_V2_CONTRACT_CREATE, TransactionType.VBTC_V2_VALIDATOR_REGISTER,
+            TransactionType.VBTC_V2_VALIDATOR_EXIT, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
+            TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE, TransactionType.VBTC_V2_WITHDRAWAL_CANCEL, TransactionType.VBTC_V2_COIN_PIN,
+            TransactionType.VBTC_V2_S3C_VAULT_MOVE, TransactionType.VALIDATOR_EVIDENCE, TransactionType.VBTC_V2_WITHDRAWAL_VOTE,
+            TransactionType.VBTC_V2_BRIDGE_LOCK, TransactionType.VBTC_V2_BRIDGE_UNLOCK, TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK,
+            TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE, TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL,
+            TransactionType.VBTC_V2_BRIDGE_BURN_REFUND, TransactionType.VFX_SHIELD, TransactionType.VFX_UNSHIELD, TransactionType.VFX_PRIVATE_TRANSFER,
+            TransactionType.VBTC_V2_SHIELD, TransactionType.VBTC_V2_UNSHIELD, TransactionType.VBTC_V2_PRIVATE_TRANSFER,
+        };
+
+        /// <summary>
+        /// What the producer's pass reads of a name transaction's Data: its function, and with a function its name and the
+        /// Bitcoin address it gives a name to; null where that read throws (Data that is not an object, a field that is not text).
+        /// </summary>
+        internal static (string? Function, string? Name, string? BtcAddress)? NameCallOf(Transaction tx)
+        {
+            try
+            {
+                var call = JObject.Parse(tx.Data!);
+                var function = (string?)call["Function"];
+                return string.IsNullOrWhiteSpace(function) ? (function, null, null) : (function, (string?)call["Name"], BtcNameTargetAddress(function, call));
+            }
+            catch (Exception)
+            {
+                return null; // the pass rejected it where the read threw: no producer takes it
+            }
+        }
+
         /// <summary>The Bitcoin address a BTC name create or transfer gives a name to; null for any other call.</summary>
         internal static string? BtcNameTargetAddress(string? function, JObject call) =>
             function == "BTCAdnrCreate()" ? (string?)call["BTCAddress"]
             : function == "BTCAdnrTransfer()" ? (string?)call["BTCToAddress"] : null;
 
-        /// <summary>
-        /// Name (ADNR) and shop (DSTR) registrations in the order this node first saw them, each in a slot one of them held:
-        /// the pool is sorted by the sender's Timestamp, so a registration backdated by up to the age limit sorted ahead of
-        /// an earlier one for the same name, which was then dropped. A pool row's id is made when it is inserted. Everything
-        /// else keeps its place. Producer-local: no block's validity changes.
-        /// </summary>
         /// <summary>
         /// Of the pool's ADNR transactions naming one name, or DSTR transactions naming one shop URL (any case), the one this
         /// node saw first; later ones for it stay in the pool and wait for a later block. Everything else passes as it is.
@@ -767,7 +936,8 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static List<Transaction> EarliestRegistrationPerName(List<Transaction> pool)
         {
-            var claims = pool.Select(t => (Tx: t, Name: ClaimOf(t))).ToList();
+            // A row of the pool's claim is in its facts, read once as ClaimOf reads it; another's is read by ClaimOf.
+            var claims = pool.Select(t => (Tx: t, Name: CandidateFacts.Known(t) is { } facts ? facts.NameClaim : ClaimOf(t))).ToList();
             var earliest = new Dictionary<string, Transaction>(StringComparer.Ordinal);
             foreach (var (t, name) in claims)
                 if (name.Length > 0
@@ -780,8 +950,8 @@ namespace VerifiedXCore.Data
         /// What <see cref="EarliestRegistrationPerName"/> keys a transaction by, empty when it claims nothing: a name (ADNR) and a
         /// shop URL (DSTR) are claimed first come, so each is keyed by what it claims.
         /// </summary>
-        internal static string ClaimOf(Transaction t) => string.IsNullOrEmpty(t.Data) ? ""
-            : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data) : "";
+        internal static string ClaimOf(Transaction t, bool forCache = false) => string.IsNullOrEmpty(t.Data) ? ""
+            : t.TransactionType == TransactionType.ADNR ? ClaimedNames.Of(t.Data, forCache) : t.TransactionType == TransactionType.DSTR ? ClaimedShops.Of(t.Data, forCache) : "";
 
         internal static readonly WaitingDataReads ClaimedNames = new(static data => Claim("adnr|", ConsensusData.TextOf(data, "Name")));
         internal static readonly WaitingDataReads ClaimedShops = new(static data => Claim("dstr|", ConsensusData.TextOf(data, "DecShop", "DecShopURL")));
@@ -790,6 +960,12 @@ namespace VerifiedXCore.Data
         private static string Claim(string kind, string? claimed) => string.IsNullOrEmpty(claimed) ? ""
             : kind + (claimed.Length <= 256 ? claimed.ToLowerInvariant() : WaitingDataReads.Digest(claimed.ToLowerInvariant()));
 
+        /// <summary>
+        /// Name (ADNR) and shop (DSTR) registrations in the order this node first saw them, each in a slot one of them held:
+        /// the pool is sorted by the sender's Timestamp, so a registration backdated by up to the age limit sorted ahead of
+        /// an earlier one for the same name, which was then dropped. A pool row's id is made when it is inserted. Everything
+        /// else keeps its place. Producer-local: no block's validity changes.
+        /// </summary>
         internal static List<Transaction> RegistrationsInArrivalOrder(List<Transaction> txs)
         {
             static bool IsRegistration(Transaction t) => t.TransactionType == TransactionType.ADNR || t.TransactionType == TransactionType.DSTR;
@@ -804,27 +980,35 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
-        /// The pool's transactions in the order a producer verifies them for a block's contract read allowance: those that read
-        /// no contract code first, in the order given; then those that do, by what each pays for the work a block reads for it
-        /// (its fee for the units admission counted), the best paid first. In the order of their timestamps, which their
+        /// The pool's transactions in the order a producer verifies them for a block's contract read allowance, or below
+        /// Globals.ContractBlockReadBudgetHeight, where no allowance is in force, for the proposal's time: those that read
+        /// no contract code first, in the order given; then those that do, by what each pays for its share of a block (its fee
+        /// for the larger of two shares: of the reads, by the units admission counted, and of the readers' half of the rest
+        /// lane's room, by its bytes), the best paid first. In the order of their timestamps, which their
         /// senders choose, a few with heavy code and a small fee took the allowance of every block. One whose units this node
         /// has not counted (it restarted) comes after those, and one of a sender whose refused transactions have used a quarter
         /// of what this node reads for it (ContractAdmissionReads) after all others: it offered a fee it then did not pay.
-        /// A sender's later transactions stay behind its earlier ones, and the
-        /// priority lane keeps its place. Producer-local: no block's validity changes.
+        /// A sender's later transactions stay behind its earlier ones, whatever their type (a Recover(), a heartbeat or a
+        /// validator registration that may read code is among them, MempoolSizeUtility.BlockCut). Whether one may read code is
+        /// the answer its facts keep (CandidateFacts.ProposalReadsCode, read again when a rule's height is passed): its text is not
+        /// read here. Producer-local: no block's validity changes.
         /// </summary>
-        internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs, long height)
+        internal static List<Transaction> BestPaidReadsFirst(List<Transaction> txs)
         {
-            if (height < Globals.ContractBlockReadBudgetHeight) return txs;
+            // Units a byte of the readers' half counts for: one that reads little pays for the room it takes.
+            var unitsPerByte = Globals.MaxBlockContractReadWork / 10 * 9 / (MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest) / 2d);
             var senders = new Dictionary<string, double>(StringComparer.Ordinal);
             return txs.Select(tx =>
             {
                 var price = 0d;
                 var sender = tx.FromAddress ?? "";
-                if (!MempoolSizeUtility.InPriorityLane(tx) && LedgerIntegrityRules.MayReadContractCode(tx, height))
+                if (CandidateFacts.Of(tx).ProposalReadsCode)
                 {
                     const double unknown = 1e15, last = 1e18; // more than any units for any fee
-                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units ? Math.Min(units / (double)Math.Max(tx.Fee, 0.000001M), unknown) : unknown;
+                    // One whose units this node has not counted (it restarted) by its text's length for the fee, best paid first.
+                    price = VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(tx.Hash) is { } units
+                        ? Math.Min(Math.Max(units, CandidateFacts.Of(tx).Bytes * unitsPerByte) / (double)Math.Max(tx.Fee, 0.000001M), unknown)
+                        : unknown + Math.Min(CandidateFacts.Of(tx).DataChars / (double)Math.Max(tx.Fee, 0.000001M), unknown);
                     if (VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) >= VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4) price += last;
                 }
                 price = Math.Max(price, senders.GetValueOrDefault(sender));
@@ -833,12 +1017,128 @@ namespace VerifiedXCore.Data
             }).OrderBy(x => x.price).Select(x => x.tx).ToList();
         }
 
+        internal static string? SenderOf(Transaction t) =>
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(t.TransactionType) ? null : PrivateTransactionTypes.CutSender(t);
+
+        /// <summary>Share withdrawal and ledger turns with priced readers. Keep each sender's rows in
+        /// the order of their nonces, even across kinds of work: the cut takes a contract at a time,
+        /// and can have a sender's later row before its earlier one. Ordinary calls alone give no
+        /// additional places to readers before the end of the lane.</summary>
+        internal static List<(Transaction Tx, bool ByPrice)> RestTurns(IEnumerable<Transaction> order)
+        {
+            var withdrawals = new List<Transaction>();
+            var others = new List<(Transaction Tx, bool Ledger)>();
+            var readers = new List<Transaction>();
+            var senders = new Dictionary<string, Queue<Transaction>>(StringComparer.Ordinal);
+            foreach (var tx in order)
+            {
+                if (SenderOf(tx) is { } sender)
+                {
+                    if (!senders.TryGetValue(sender, out var rows)) senders[sender] = rows = new Queue<Transaction>();
+                    rows.Enqueue(tx);
+                }
+                var facts = CandidateFacts.Of(tx);
+                if (facts.ProposalReadsCode) readers.Add(tx);
+                else if (tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST) withdrawals.Add(tx);
+                else others.Add((tx, tx.TransactionType == TransactionType.VBTC_V2_TRANSFER || facts.MayReadVaultLedger));
+            }
+            var height = (Globals.LastBlock?.Height ?? 0) + 1;
+            foreach (var (sender, rows) in senders.Where(s => s.Value.Count > 1).ToList())
+                senders[sender] = new Queue<Transaction>(MempoolSizeUtility.WithMovesInOrder(rows.OrderBy(t => t.Nonce).ToList(), height));
+            var priced = BestPaidReadsFirst(readers);
+            var result = new List<(Transaction, bool)>(withdrawals.Count + others.Count + priced.Count);
+            var waiting = new Dictionary<Transaction, bool>(ReferenceEqualityComparer.Instance);
+
+            // If a later row gets a turn first, wait for its predecessors. Never give an earlier
+            // reader a better place on the strength of a later withdrawal. Each row leaves once.
+            void Turn(Transaction tx, bool byPrice)
+            {
+                if (SenderOf(tx) is not { } sender)
+                {
+                    result.Add((tx, byPrice));
+                    return;
+                }
+                var rows = senders[sender];
+                if (!ReferenceEquals(rows.Peek(), tx))
+                {
+                    waiting.Add(tx, byPrice);
+                    return;
+                }
+                result.Add((rows.Dequeue(), byPrice));
+                while (rows.TryPeek(out var next) && waiting.Remove(next, out var pricedNext))
+                    result.Add((rows.Dequeue(), pricedNext));
+            }
+
+            var reader = 0;
+            for (var i = 0; i < withdrawals.Count || i < others.Count; i++)
+            {
+                var ledgerTurn = i < withdrawals.Count;
+                if (ledgerTurn) Turn(withdrawals[i], false);
+                if (i < others.Count)
+                {
+                    var (tx, ledger) = others[i];
+                    Turn(tx, false);
+                    ledgerTurn |= ledger;
+                }
+                if (ledgerTurn && reader < priced.Count) Turn(priced[reader++], true);
+            }
+            while (reader < priced.Count) Turn(priced[reader++], true);
+            return result;
+        }
+
+        /// <summary>The clock a proposal's checking time is read by, in milliseconds (ProcessTxPool). Replaceable for tests.</summary>
+        internal static Func<long> ProposalMilliseconds = () => Environment.TickCount64;
+
+        /// <summary>
+        /// Test seam: a refusal the full check gives besides its own rules, for a candidate that passed them (null: none). A
+        /// candidate it refuses stays in the pool, as one refused for now does.
+        /// </summary>
+        internal static Func<Transaction, string?>? FullCheckRefusalForTests;
+
+        /// <summary>Test seam: runs as a proposal searches for the reader of the rest lane's first place, within the search's time.</summary>
+        internal static Action? FirstReadersSearchForTests;
+
+        /// <summary>Test seam: runs immediately before ordering the rest of the lane.</summary>
+        internal static Action? RestTurnsForTests;
+
+        /// <summary>Test seam: runs once a proposal has loaded the pool.</summary>
+        internal static Action? LoadedForTests;
+
+        /// <summary>Test seam: runs as the producer's precheck judges whether a candidate can still be valid (an exception from it is the precheck's).</summary>
+        internal static Action<Transaction>? PrecheckingForTests;
+
+        /// <summary>Test seam: runs as the producer's full check of each candidate begins, before anything of it is judged.</summary>
+        internal static Action<Transaction>? FullCheckingForTests;
+
         /// <summary>Transactions a pool pass left for a later block because the block's contract read allowance was spent (tests).</summary>
         internal static long LeftForReadsForTests => Interlocked.Read(ref _leftForReadsForTests);
         private static long _leftForReadsForTests;
 
+        /// <summary>
+        /// Whether this flow is in a block proposal (ProcessTxPool) outside a candidate's full check and the closing passes over
+        /// what it took: where no row's text is read (tests count it through Transaction.TextReadForTests).
+        /// </summary>
+        internal static bool ProposingOutsideTheChecks => _proposing.Value && !_checking.Value;
+        private static readonly AsyncLocal<bool> _proposing = new(), _checking = new();
+
+        /// <summary>Sets <paramref name="flag"/> for this flow until disposed, then puts back what it was.</summary>
+        private static IDisposable Holding(AsyncLocal<bool> flag)
+        {
+            var prior = flag.Value;
+            flag.Value = true;
+            return new PutBack(() => flag.Value = prior);
+        }
+
+        private sealed class PutBack : IDisposable
+        {
+            private readonly Action _undo;
+            public PutBack(Action undo) => _undo = undo;
+            public void Dispose() => _undo();
+        }
+
         public static async Task<List<Transaction>> ProcessTxPool()
         {
+            using var proposing = Holding(_proposing);
             // Block proposal: an owner debit whose Bitcoin deposit no Electrum server can confirm is left out of this
             // block but kept in the mempool (below), instead of being deleted as invalid.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.BlockProposal);
@@ -847,9 +1147,14 @@ namespace VerifiedXCore.Data
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
 
+            // The whole proposal's time is counted from here, loading the pool included (MempoolSizeUtility.MostProposalMs).
+            var proposalStarted = ProposalMilliseconds();
             var collection = DbContext.DB_Mempool.GetCollection<Transaction>(DbContext.RSRV_TRANSACTION_POOL);
 
             var memPoolTxList = collection.FindAll().ToList();
+            LoadedForTests?.Invoke();
+            // What the producer read of each row's text, kept while the row waits: the rest are dropped.
+            CandidateFacts.KeepOnly(new HashSet<string>(memPoolTxList.Where(x => x.Hash != null).Select(x => x.Hash), StringComparer.Ordinal));
 
             // ===== DEDUPLICATION FIX =====
             // Remove duplicate TXs by hash from the mempool before processing.
@@ -879,11 +1184,39 @@ namespace VerifiedXCore.Data
                 memPoolTxList = collection.FindAll().ToList();
             }
 
-            //Size the pool to 1mb
-            // Earliest registration per name first, over the whole pool: the size cut below keeps the pool's first 1 MB in
-            // Timestamp order, so a backdated registration could fit while the earlier one for its name was cut.
-            var sizedMempoolList = RegistrationsInArrivalOrder(MempoolSizeUtility.SizeMempoolDown(EarliestRegistrationPerName(memPoolTxList)));
-            sizedMempoolList = BestPaidReadsFirst(sizedMempoolList, (Globals.LastBlock?.Height ?? 0) + 1);
+            // Earliest registration per name first, over the whole pool: a backdated registration could otherwise be taken while
+            // the earlier one for its name waits. The rest lane's turns start from the previous block's hash.
+            // Rows whose facts this node has not read yet (kept over a restart) do not compete: some are read now, for a bounded
+            // share of the proposal's time, and the rest wait for the next proposal or the background read.
+            var cutStarted = proposalStarted; // the pool's load, the facts read and the lanes' orders
+            var unread = CandidateFacts.ReadMissing(memPoolTxList, MempoolSizeUtility.FactsReadMsPerProposal, ProposalMilliseconds);
+            if (unread.Count > 0 || CandidateFacts.NextRuleHeightAhead() != null)
+                MempoolCleanupService.ReadFactsAgain(); // the background read reads the rest, or the facts for the coming rule's height
+            // An unread reserve call could be a recovery. Preserve its priority over a callback or send
+            // from the same reserve without reading past this proposal's allowance. A known recovery may go.
+            if (unread.Count > 0)
+            {
+                var waiting = memPoolTxList.Where(t => t.TransactionType == TransactionType.RESERVE && unread.Contains(t.Hash))
+                    .Select(t => t.FromAddress).ToHashSet(StringComparer.Ordinal);
+                if (waiting.Count > 0)
+                    foreach (var t in memPoolTxList)
+                        if (t.FromAddress != null && waiting.Contains(t.FromAddress) && !unread.Contains(t.Hash) &&
+                            !(t.TransactionType == TransactionType.RESERVE && CandidateFacts.Of(t).ReserveCall == "Recover()"))
+                            unread.Add(t.Hash);
+            }
+            // A name or shop registration is claimed first come (EarliestRegistrationPerName), and one not read yet names nothing
+            // the cut can see: while one that came earlier is unread, every later registration waits for a later proposal.
+            var unreadRegistrations = memPoolTxList.Where(t => unread.Contains(t.Hash) && t.TransactionType is TransactionType.ADNR or TransactionType.DSTR).ToList();
+            if (unreadRegistrations.Count > 0)
+            {
+                var earliest = unreadRegistrations.Select(MempoolSizeUtility.ArrivalKey).Min();
+                foreach (var t in memPoolTxList.Where(t => t.TransactionType is TransactionType.ADNR or TransactionType.DSTR && MempoolSizeUtility.ArrivalKey(t).CompareTo(earliest) > 0))
+                    unread.Add(t.Hash);
+            }
+            // Gathering balances for an embedded ledger must not refresh facts deferred at a rule height.
+            var prepared = EarliestRegistrationPerName(unread.Count == 0 ? memPoolTxList : memPoolTxList.Where(t => !unread.Contains(t.Hash)).ToList());
+            var cut = new MempoolSizeUtility.BlockCut(prepared, Globals.LastBlock?.Hash);
+            var cutMs = ProposalMilliseconds() - cutStarted; // the facts read and the lanes' orders: counted in the lanes' time below
 
             var approvedMemPoolList = new List<Transaction>();
             // Bridge conflicts within the batch we are about to propose: the block-level guard
@@ -896,6 +1229,10 @@ namespace VerifiedXCore.Data
             // Bridge transactions this pass left out only because BridgeIntraBlockGuard refused them (what the block's earlier
             // selected transactions claimed): tried again when a replaced transaction gives its claims back.
             var leftOutForClaims = new List<Transaction>();
+            // Those of leftOutForClaims the proposal held before their full check (Settle offers them again).
+            var heldUnchecked = new HashSet<string>(StringComparer.Ordinal);
+            List<(Transaction Tx, bool ByPrice)>? restTurns = null;
+            CandidateFacts? firstTaken = null; // the facts of the reader the first place took (OrderOf)
             // Takes those left out whose claims are free now, in their order: each only at a sender and nonce no selected
             // transaction holds, and none at the one reserved for a replacement about to take its place.
             void TakeLeftOut(string? reservedSender, long reservedNonce)
@@ -904,9 +1241,12 @@ namespace VerifiedXCore.Data
                 {
                     if (leftOut.FromAddress == reservedSender && leftOut.Nonce == reservedNonce)
                         continue;
+                    if (heldUnchecked.Contains(leftOut.Hash))
+                        continue; // never checked in full: only offered again through the loop
+
                     if (approvedMemPoolList.Any(a => a.FromAddress == leftOut.FromAddress && a.Nonce == leftOut.Nonce))
                         continue;
-                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight).Ok)
+                    if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(leftOut, poolBridgeState, proposedHeight, CandidateFacts.Known(leftOut)?.BridgeData).Ok)
                     {
                         approvedMemPoolList.Add(leftOut);
                         leftOutForClaims.Remove(leftOut);
@@ -920,6 +1260,9 @@ namespace VerifiedXCore.Data
 
             var adnrNameList = new List<string>();
             var btcNameAddressList = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // as the name table matches addresses
+            // The name and Bitcoin address each name transaction claimed in this pass, by hash, so that one the closing passes
+            // leave out gives them back (Settle).
+            var nameClaims = new Dictionary<string, (string? Name, string? BtcAddress)>(StringComparer.Ordinal);
 
             // The block's contract read allowance (Globals.ContractBlockReadBudgetHeight), spent as the pool is verified: a
             // transaction whose code does not fit what is left stays in the pool for a later block without being verified, and so
@@ -929,10 +1272,506 @@ namespace VerifiedXCore.Data
             // What the senders hold, each balance read once for the pass: a sender's waiting transactions may draw on many vaults.
             var held = SameBlockDebitGuard.State.ForPolicy();
 
-            if(sizedMempoolList.Count() > 0)
+            // The closing passes over what is approved, run again only when that changed (Settle reads them when the
+            // lanes are done; the proposal ends with them).
+            List<Transaction>? closedFor = null, closed = null;
+            List<Transaction> Closed()
             {
-                foreach (var tx in sizedMempoolList)
+                if (closed == null || closedFor == null || !closedFor.SequenceEqual(approvedMemPoolList, ReferenceEqualityComparer.Instance))
+                    (closedFor, closed) = (approvedMemPoolList.ToList(), ClosingPasses(approvedMemPoolList));
+                return closed;
+            }
+
+            // The block is filled one candidate at a time, from three lanes (MempoolSizeUtility.Lane): what has priority (a
+            // reserve's Recover() among it), ordinary payments, and the rest, taken a contract or token at a time. Each lane has
+            // its own part of the block's room, of the full checks, of the rows looked at and of the time; what a lane does not
+            // use goes to the others once each has had its part, and no lane takes another's. A candidate is prechecked when its
+            // turn comes (ProposalPrecheck): one that can no longer be valid leaves the pool, one the block cannot take beside
+            // what it took waits for a later block, one whose bridge claim the block made already is held. None of them takes
+            // room or a full check: room is taken only by what is approved. When the lanes are done the closing passes run over
+            // what was approved, and the room of what they leave out is filled again in the same way, each lane from its own
+            // part, at most MaxRefillRoundsPerBlock times; the proposal ends with the closing passes once more. So what a lane's
+            // candidates fail or are left out for, whether the precheck knows the reason or not, costs no other lane its part.
+            var budget = new MempoolSizeUtility.LaneBudget();
+            budget.TookBeforeTheLanes(cutMs);
+            // Preparation counts against the lane and the shared deadline. Count a reader's first
+            // turn from the start of selection so loading alone cannot use up that turn.
+            var restPreparation = budget.Ms(MempoolSizeUtility.Lane.Rest);
+            var removalsDeadline = proposalStarted + MempoolSizeUtility.MostProposalMs - MempoolSizeUtility.ClosingPassesMs;
+            var checksDeadline = removalsDeadline - MempoolSizeUtility.RemovalMsPerBlock;
+            budget.PastTheChecksDeadline = () => ProposalMilliseconds() >= checksDeadline;
+            var precheck = new ProposalPrecheck(proposedHeight, prepared);
+            var receipts = new VerifiedXCore.Bitcoin.Services.ProposalReceipts(MempoolSizeUtility.ProposalTimeMs / 8);
+            // The token entries the approved Recover()s name to leave their rows (RecoveryTokens.Leaving): a transaction that
+            // debits or credits one waits for a later block, as the closing passes would leave it out (SameBlockDebitGuard).
+            var leaving = SameBlockDebitGuard.State.ForPolicy();
+            var privateFailed = 0;
+            var leftOut = new Dictionary<string, int>(StringComparer.Ordinal);
+            var createdBy = new Dictionary<string, string>(StringComparer.Ordinal);       // approved creation's hash -> contract
+            var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);          // LiteDB lookups ignore case
+            var readAsCreated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // by approved rows of types that create nothing
+            void CountLeftOut(string sender) => leftOut[sender] = leftOut.GetValueOrDefault(sender) + 1;
+            bool Approved(Transaction t) => approvedMemPoolList.Any(a => ReferenceEquals(a, t));
+            void Recount() => budget.Holds(approvedMemPoolList, cut.LaneOf, cut.SizeOf, cut.HalfOf);
+
+            string lastDeadReason = "";
+            var waitsForItsOwnReason = false; // set by Precheck with a Waits verdict: it cannot go in for a reason of its own
+            // A candidate's precheck: what it reads of the row's Data comes from its CandidateFacts, read once from the text. Once
+            // its lane's share of prechecks that led to no full check is used (LaneBudget.PrecheckShareUsed), whether a candidate
+            // can still be valid is left to its full check: the lane goes on with full checks, never stops with time left.
+            ProposalPrecheck.Verdict Precheck(Transaction tx, bool judgeDeath)
+            {
+                waitsForItsOwnReason = false;
+                // One already in a block queued above the tip is left alone, as the loop leaves it.
+                if (queuedMempoolTxList.Exists(q => q.Hash == tx.Hash))
+                    return ProposalPrecheck.Verdict.Waits;
+                var facts = CandidateFacts.Of(tx);
+                if (facts.DeadAtThisTip() is { } known)
                 {
+                    lastDeadReason = known; // found dead at this tip already, by an earlier proposal
+                    return ProposalPrecheck.Verdict.Dead;
+                }
+                if (judgeDeath)
+                    PrecheckingForTests?.Invoke(tx);
+                // The full check can use a downloaded block's clock. Even after the lane's
+                // precheck time is spent, a local proposal must keep the recovery deadline.
+                var shared = precheck.PaymentRefusal(facts) ?? precheck.RegistrationRefusal(facts);
+                var refusal = shared ?? (judgeDeath ? precheck.DeadReason(tx, facts)
+                    : MempoolEvictionUtility.RecoveryPastDeadline(tx, facts) ? "Recover request has expired." : null);
+                if (refusal is { } dead)
+                {
+                    // A refusal learned from another transaction belongs to this proposal alone,
+                    // including when the removal allowance leaves this row in the pool.
+                    if (shared == null) facts.Dead(dead);
+                    lastDeadReason = dead; // logged as it is removed (RemoveDead)
+                    return ProposalPrecheck.Verdict.Dead;
+                }
+                // The committed locks alone leave no room. Retain this row for a later block just as the full check does.
+                if (judgeDeath && tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK && facts.BridgeData is { Sats: > 0 } pending
+                    && VerifiedXCore.Bitcoin.Services.BridgeLockCeiling.Refusal(pending.Sats, proposedHeight) != null)
+                    return ProposalPrecheck.Verdict.Waits;
+                if (SameBlockDebitGuard.TouchesEntryARecoverLeaves(tx, leaving, proposedHeight, facts.Debits, facts.TokenCredit, creditRead: true))
+                    return ProposalPrecheck.Verdict.Waits; // a Recover() taken names the token entry it debits or credits
+                if (contractReads.Leaves(tx))
+                {
+                    Interlocked.Increment(ref _leftForReadsForTests);
+                    return ProposalPrecheck.Verdict.Waits; // the block's contract read allowance is spent for it
+                }
+                // A BTC name for a Bitcoin address another name the block took already gives a name to: the pass would reject it.
+                if (facts.BtcNameAddress is { } btcAddress && btcNameAddressList.Contains(btcAddress))
+                {
+                    waitsForItsOwnReason = true;
+                    return ProposalPrecheck.Verdict.Waits;
+                }
+                // (Not one that replaces an approved transaction at its sender and nonce: the replacement is judged in full.)
+                if (facts.CreatedAt(tx, proposedHeight) is { } uid)
+                {
+                    if (created.Contains(uid) && !approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce))
+                    {
+                        waitsForItsOwnReason = true;
+                        return ProposalPrecheck.Verdict.Waits; // the block creates that contract already
+                    }
+                    // Below Globals.TypeDefinedFieldsHeight a block counts the Data of any type as a creation. One of a type that
+                    // creates nothing (a payment) waits while a contract call in the pool names that contract (it would take the
+                    // creation's place, and the two cannot share a block), and while another such one of it is taken.
+                    if (!LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) && (cut.IsNamedByAContractCall(uid) || readAsCreated.Contains(uid)))
+                    {
+                        waitsForItsOwnReason = true;
+                        return ProposalPrecheck.Verdict.Waits;
+                    }
+                }
+                if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)
+                    && (approvedMemPoolList.Count(a => PrivateTransactionTypes.IsPrivateTransaction(a.TransactionType)) >= Globals.MaxPrivateTxPerBlock
+                        || privateFailed >= 2 * Globals.MaxPrivateTxPerBlock))
+                    return ProposalPrecheck.Verdict.Waits; // the block's private transactions are taken, or enough of them failed
+                // A bridge row whose Data the guard refuses to read (from Globals.SameBlockReadsHeight) is no claim the block made
+                // already: it goes to its full check, and to the guard after it, as any other.
+                if (VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.AppliesTo(tx.TransactionType) && CandidateFacts.Of(tx).BridgeData?.Refusal == null)
+                {
+                    var probe = poolBridgeState.Clone();
+                    // A replacement at its sender's nonce (a higher fee, nonces enforced) is judged without the claims of the
+                    // one it would replace: the loop gives those back before it registers the replacement.
+                    if (Globals.LastBlock.Height > Globals.TXHeightRule4)
+                        foreach (var replaced in approvedMemPoolList.Where(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce && tx.Fee > a.Fee))
+                            VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(replaced, probe);
+                    var fits = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, probe, proposedHeight, CandidateFacts.Of(tx).BridgeData).Ok;
+                    poolBridgeState.CommittedLockedSats ??= probe.CommittedLockedSats; // read once for the block
+                    if (!fits)
+                        return ProposalPrecheck.Verdict.Held; // what it claims, the block claimed already
+                }
+                return ProposalPrecheck.Verdict.Check;
+            }
+
+            // The closing passes over what was approved. What they leave out leaves the proposal for good, and what each one
+            // claimed in this pass is given back, so that it keeps no other transaction out: its bridge claims (its room under
+            // the lock ceiling among them), the contract it created, the name and address it named, and its contract reads and
+            // conflicts. It counts for its sender as one the proposal did not take. Bridge transactions held for a claim that has
+            // since been given back are candidates again. True when room was freed or a held candidate may now be taken.
+            bool Settle()
+            {
+                var kept = Closed();
+                var keptHashes = new HashSet<string>(kept.Select(x => x.Hash), StringComparer.Ordinal);
+                var dropped = approvedMemPoolList.Where(a => !keptHashes.Contains(a.Hash)).ToList();
+                foreach (var tx in dropped)
+                {
+                    if (SenderOf(tx) is { } droppedSender) CountLeftOut(droppedSender);
+                    approvedMemPoolList.Remove(tx);
+                    VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.Release(tx, poolBridgeState);
+                    if (createdBy.Remove(tx.Hash, out var uid)) { created.Remove(uid); readAsCreated.Remove(uid); }
+                    if (nameClaims.Remove(tx.Hash, out var claim))
+                    {
+                        if (claim.Name != null) adnrNameList.Remove(claim.Name);
+                        if (claim.BtcAddress != null) btcNameAddressList.Remove(claim.BtcAddress);
+                    }
+                    contractReads.LeftOut(tx);
+                    if (firstTaken != null && CandidateFacts.Known(tx) == firstTaken) firstTaken.WaitedAt = CandidateFacts.TipNow(); // not first again
+                }
+                var again = leftOutForClaims.Where(t => !approvedMemPoolList.Any(a => a.FromAddress == t.FromAddress && a.Nonce == t.Nonce) // its nonce is free (TakeLeftOut)
+                    && VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(t, poolBridgeState.Clone(), proposedHeight, CandidateFacts.Known(t)?.BridgeData).Ok).ToList();
+                foreach (var t in again)
+                {
+                    leftOutForClaims.Remove(t);
+                    heldUnchecked.Remove(t.Hash);
+                    cut.OfferAgain(t);
+                    restTurns = null;
+                }
+                Recount();
+                return dropped.Count > 0 || again.Count > 0;
+            }
+
+            // Candidates the precheck finds dead: removed from the pool once the lanes are done, within an allowance of their own
+            // that nothing else uses (MempoolSizeUtility.MinRemovalsPerBlock always, then up to MaxRemovalsPerBlock or
+            // RemovalMsPerBlock). They count for nobody meanwhile: a candidate is judged beside what the proposal took of its
+            // sender only (DoubleSpendReplayCheck). Those the allowance does not reach stay for a later proposal, their verdict
+            // kept with their facts while this tip stands unless learned from another payment.
+            var deadRows = new List<(Transaction Tx, string Reason)>();
+            var leftThePool = new List<string?>(); // senders of rows this proposal removed unmined
+            void RemoveDead()
+            {
+                var removalStarted = ProposalMilliseconds();
+                for (var i = 0; i < deadRows.Count && i < MempoolSizeUtility.MaxRemovalsPerBlock; i++)
+                {
+                    var removing = ProposalMilliseconds() - removalStarted;
+                    if (removing >= MempoolSizeUtility.RemovalMsPerBlock && (i >= MempoolSizeUtility.MinRemovalsPerBlock || ProposalMilliseconds() >= removalsDeadline))
+                        break; // past the whole proposal's time only the removals' own share is used; the rest wait, their verdict kept
+                    var (tx, reason) = deadRows[i];
+                    try
+                    {
+                        LogUtility.Log($"[ProcessTxPool] Removing {tx.Hash}: {reason}", "TransactionData.ProcessTxPool()");
+                        if (collection.DeleteManySafe(x => x.Hash == tx.Hash) > 0)
+                        {
+                            MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total
+                            leftThePool.Add(tx.FromAddress);
+                        }
+                        ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLogUtility.LogError($"Removing {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                    }
+                }
+            }
+
+            // A row left out only because of another transaction stays in the pool. Count it
+            // against the sender's skipped rows in this proposal, just like a combined overspend.
+            var waitsBesideOthers = new HashSet<string>(StringComparer.Ordinal);
+
+            // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
+            // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
+            // yet, right after a restart, its text's length) are at most a quarter of the producer's allowance, not marked, whose
+            // sender's refused reads have not used a quarter of what this node reads for it, with no earlier transaction of its
+            // sender waiting, and, if it is larger than a quarter of the lane's part, only in blocks of even height: in a block
+            // of odd height the lane's others keep half their part, and the readers that pay more for their share than the one
+            // at the first place half of theirs. In a block of even height those larger than half the part come
+            // before all others, by the fee among themselves: the readers' half never holds them, and a small one that pays
+            // more has that half. So rows that read no code do not keep out one that does
+            // not fit what they leave. One refused there is marked, goes behind its lane's others from then on, and the place
+            // goes to the next, until one is taken or a quarter of the lane's time is used; one the closing passes leave out
+            // after it took the place is marked too.
+            var lowest = new Dictionary<string, long>(StringComparer.Ordinal); // lowest nonce waiting when the rest lane starts
+            List<Transaction>? firstReaders = null;
+            var firstPlaceDone = false;
+            Transaction? atFirstPlace = null; // the reader offered at the first place now: half the part does not hold it
+            var restPart = MempoolSizeUtility.PartOf(MempoolSizeUtility.PriorityLaneBytes, MempoolSizeUtility.Lane.Rest);
+            bool LargerThanHalf(Transaction t) => cut.SizeOf(t) > restPart / 2;
+            // Each sender's lowest nonce that waits now, in any lane.
+            void LowestWaiting(Dictionary<string, long> nonces)
+            {
+                var taken = new HashSet<Transaction>(approvedMemPoolList, ReferenceEqualityComparer.Instance);
+                // Include earlier rows still waiting outside the cut, even if their facts are not ready yet.
+                foreach (var tx in memPoolTxList)
+                    if (!taken.Contains(tx) && SenderOf(tx) is { } sender && (!nonces.TryGetValue(sender, out var nonce) || tx.Nonce < nonce))
+                        nonces[sender] = tx.Nonce;
+            }
+            List<Transaction> FirstReaders()
+            {
+                var started = ProposalMilliseconds();
+                FirstReadersSearchForTests?.Invoke();
+                LowestWaiting(lowest);
+                var first = cut.Order(MempoolSizeUtility.Lane.Rest).Where(t => cut.IsOpen(t) && CandidateFacts.Of(t) is { ProposalReadsCode: true, WaitedAt: null } facts
+                        && SenderOf(t) is { } sender
+                        && (VerifiedXCore.Trillium.ContractAdmissionReads.BlockUnitsOf(t.Hash) ?? facts.DataChars) <= Globals.MaxBlockContractReadWork / 10 * 9 / 4
+                        && VerifiedXCore.Trillium.ContractAdmissionReads.UnitsOf(sender) < VerifiedXCore.Trillium.ContractAdmissionReads.MostUnitsPerSender / 4
+                        && t.Nonce <= lowest.GetValueOrDefault(sender, t.Nonce)
+                        && (proposedHeight % 2 == 0 || cut.SizeOf(t) <= restPart / 4))
+                    .OrderByDescending(LargerThanHalf).ThenByDescending(t => t.Fee).ToList();
+                budget.Took(MempoolSizeUtility.Lane.Rest, ProposalMilliseconds() - started);
+                return first;
+            }
+            var paymentTime = new ProposalCheckTime(MempoolSizeUtility.Lane.Payments);
+            var restTime = new ProposalCheckTime(MempoolSizeUtility.Lane.Rest);
+            IEnumerable<(Transaction Tx, bool ByPrice)> OrderOf(MempoolSizeUtility.Lane lane, bool ownPart, ProposalCheckTime? time)
+            {
+                bool Stop() => budget.Spent(lane, ownPart) || budget.IsFull(lane, ownPart);
+                void Selection(long ms) => budget.Took(lane, ms);
+                if (lane == MempoolSizeUtility.Lane.Rest && !firstPlaceDone)
+                    foreach (var tx in firstReaders ??= FirstReaders())
+                    {
+                        if (budget.Ms(lane) - restPreparation >= MempoolSizeUtility.PartOf(MempoolSizeUtility.ProposalTimeMs, lane) / 4) break;
+                        if (!cut.IsOpen(tx)) continue;
+                        var (facts, checks) = (CandidateFacts.Of(tx), budget.Checks(lane));
+                        atFirstPlace = tx;
+                        yield return (tx, false);
+                        atFirstPlace = null;
+                        if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
+                        if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
+                    }
+                if (time == null)
+                {
+                    foreach (var tx in WithMarked(lane)) yield return (tx, false);
+                    yield break;
+                }
+                if (lane == MempoolSizeUtility.Lane.Payments)
+                {
+                    // Link each sender's payments before selecting the oldest eligible marked
+                    // row. Sorting all marks by arrival first would undo the sender's order.
+                    var payments = cut.Order(lane);
+                    var marked = payments.Any(t => CandidateFacts.Known(t)?.WaitedAt != null);
+                    foreach (var turn in time.Order(payments.Select(t => (t, false)), cut.IsOpen, Stop, Selection, markedPayments: marked))
+                        yield return turn;
+                    yield break;
+                }
+                if (restTurns == null)
+                {
+                    var started = ProposalMilliseconds();
+                    // An earlier first-place reader has already had its turn. Rebuild this list
+                    // only when a claim or a recovery leaves more rows free to be offered.
+                    if (started >= checksDeadline) yield break; // the first search can use the remaining time
+                    RestTurnsForTests?.Invoke();
+                    restTurns = RestTurns(WithMarked(lane).Where(cut.IsOpen));
+                    budget.Took(lane, ProposalMilliseconds() - started);
+                }
+                foreach (var turn in time.Order(restTurns, cut.IsOpen, Stop, Selection)) yield return turn;
+            }
+
+            IEnumerable<Transaction> WithMarked(MempoolSizeUtility.Lane lane)
+            {
+                // A row marked as one that waited for a reason of its own goes behind its lane's others, and is still reached: one
+                // look in MarkedRowsLookEvery goes to the marked rows, oldest first, so new rows coming in never keep it out.
+                var order = cut.Order(lane);
+                var marked = order.Where(t => CandidateFacts.Known(t)?.WaitedAt != null).OrderBy(MempoolSizeUtility.ArrivalKey).ToList();
+                var markedSet = new HashSet<Transaction>(marked, ReferenceEqualityComparer.Instance);
+                var (nextMarked, sinceMarked) = (0, 0);
+                foreach (var tx in order)
+                {
+                    if (markedSet.Contains(tx)) continue;
+                    yield return tx;
+                    if (++sinceMarked >= MempoolSizeUtility.MarkedRowsLookEvery - 1 && nextMarked < marked.Count)
+                    {
+                        yield return marked[nextMarked++];
+                        sinceMarked = 0;
+                    }
+                }
+                while (nextMarked < marked.Count)
+                    yield return marked[nextMarked++];
+            }
+
+            // A lane's candidates in its order, while the lane has time, full checks and rows to look at left (its own part, or
+            // what all lanes left) and each fits the room. Each is offered once. With halves (the rest lane's own part), what fits
+            // no more in half the part's room, full checks and time beside its own kind waits for the pass after it: the readers
+            // are one kind, the others the other. Withdrawals are held to neither half and use neither up: they keep their turns
+            // in the whole part. A row waits for that pass too while an earlier one of its sender waits, in whichever lane: a
+            // kind's half may have room for a sender's second transaction when the first has found none.
+            IEnumerable<Transaction> Fill(MempoolSizeUtility.Lane lane, bool ownPart, bool halves = false)
+            {
+                // Starting the iterator can sort a whole lane before it yields the first row.
+                if (budget.PastTheChecksDeadline?.Invoke() == true) yield break;
+                var holdReaders = false;
+                long? beforeReaders = null;
+                Dictionary<string, long>? waitingFrom = null; // with halves: each sender's lowest nonce not taken yet
+                if (halves)
+                {
+                    var search = ProposalMilliseconds();
+                    LowestWaiting(waitingFrom = new Dictionary<string, long>(StringComparer.Ordinal));
+                    budget.Took(lane, ProposalMilliseconds() - search);
+                }
+                var time = lane == MempoolSizeUtility.Lane.Payments ? paymentTime : lane == MempoolSizeUtility.Lane.Rest ? restTime : null;
+                foreach (var (tx, byPrice) in OrderOf(lane, ownPart, time))
+                {
+                    if ((byPrice && holdReaders) || !cut.IsOpen(tx))
+                        continue;
+                    var beforeTheParts = MempoolSizeUtility.TakenBeforeTheParts(tx);
+                    if (budget.Spent(lane, ownPart) || budget.IsFull(lane, ownPart))
+                    {
+                        // The priority lane looks on for the Bitcoin attestation's own transactions, which its part does not hold
+                        // back (MempoolSizeUtility.TakenBeforeTheParts), while the proposal has time and checks.
+                        if (lane != MempoolSizeUtility.Lane.Priority || budget.Spent(lane, ownPart: false))
+                            yield break;
+                        if (!beforeTheParts)
+                            continue;
+                    }
+                    var ahead = lane == MempoolSizeUtility.Lane.Priority && MempoolSizeUtility.AheadOfRecovers(tx);
+                    if (ahead && budget.AheadShareSpent(ownPart)) continue;
+                    // Keyed as the per-sender turns are (a private transaction has no sender of its own); the Bitcoin
+                    // attestation's transactions share one sender name and are not counted.
+                    var sender = SenderOf(tx);
+                    if (sender != null && leftOut.GetValueOrDefault(sender) >= MempoolSizeUtility.MaxLeftOutPerSenderPerBlock)
+                        continue; // its later candidates wait for the next block, unchecked
+                    if (sender != null && waitingFrom != null && tx.Nonce > waitingFrom.GetValueOrDefault(sender, tx.Nonce))
+                        continue; // after its sender's earlier ones
+                    // Give a better-paid reader first use of shared room. The other two kinds can
+                    // still use the rest of their own part while the cheaper readers wait with it.
+                    var size = cut.SizeOf(tx);
+                    var halfOf = halves && !ReferenceEquals(tx, atFirstPlace) ? cut.HalfOf(tx) : null;
+                    if (budget.HalfSpent(halfOf)) continue;
+                    if (!budget.HasRoom(lane, size, ownPart, beforeTheParts, ahead, halfOf))
+                    {
+                        // Only the sender's first waiting reader can reserve that room. Give it one block
+                        // to use the reservation, even when this node proposes more than once at that tip. And only
+                        // where the room is there for it after all that has its turn before the readers: if they fill the
+                        // block, the cheaper readers would lose their own part and the larger one gain nothing.
+                        if (byPrice && ownPart && sender != null && tx.Nonce <= lowest.GetValueOrDefault(sender, tx.Nonce)
+                            && budget.HasRoom(lane, size, ownPart: false)
+                            && budget.HasRoom(lane, size + (beforeReaders ??= cut.OpenBytesBeforeReaders()), ownPart: false))
+                        {
+                            var tip = CandidateFacts.TipNow();
+                            holdReaders = (CandidateFacts.Of(tx).HeldReadersAt ??= tip) == tip;
+                        }
+                        continue;
+                    }
+                    var started = ProposalMilliseconds();
+                    cut.Offered(tx);
+                    budget.LookedAt(lane);
+                    // Keep these even if the full check removes the row and its facts.
+                    var facts = CandidateFacts.Of(tx);
+                    time?.Offered(facts.WaitedAt != null);
+                    ProposalPrecheck.Verdict verdict;
+                    try { verdict = Precheck(tx, judgeDeath: !budget.PrecheckShareUsed(lane, ownPart)); }
+                    catch (Exception ex)
+                    {
+                        // A precheck that cannot judge a candidate leaves it to its full check; it never costs the proposal.
+                        ErrorLogUtility.LogError($"Prechecking {tx.Hash} failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                        verdict = ProposalPrecheck.Verdict.Check;
+                    }
+                    switch (verdict)
+                    {
+                        case ProposalPrecheck.Verdict.Dead:
+                            deadRows.Add((tx, lastDeadReason)); // removed when the lanes are done (RemoveDead)
+                            if (CandidateFacts.Of(tx).Clock.IsRecover && tx.FromAddress != null)
+                            {
+                                cut.Release(tx.FromAddress); // its reserve's other transactions are candidates again
+                                restTurns = null;
+                            }
+                            break;
+                        case ProposalPrecheck.Verdict.Held:
+                            leftOutForClaims.Add(tx); // offered again if a claim is given back (Settle)
+                            heldUnchecked.Add(tx.Hash); // not taken without its full check (TakeLeftOut)
+                            break;
+                        case ProposalPrecheck.Verdict.Waits:
+                            // Behind its lane's others from the next proposal, when it cannot go in for a reason of its own (it creates a
+                            // contract the block creates, or reads as a creation a waiting call names); not when the block's private
+                            // places, its read allowance or a Recover() it took left no place for it.
+                            if (waitsForItsOwnReason)
+                                CandidateFacts.Of(tx).WaitedAt = CandidateFacts.TipNow();
+                            break;
+                    }
+                    if (verdict != ProposalPrecheck.Verdict.Check)
+                    {
+                        var elapsed = ProposalMilliseconds() - started;
+                        budget.TookWithoutACheck(lane, elapsed);
+                        budget.TookOfHalf(cut.HalfOf(tx), elapsed, checkedInFull: false);
+                        if (ahead) budget.TookAhead(elapsed, checkedInFull: false);
+                        time?.Took(tx, facts, elapsed);
+                        continue;
+                    }
+                    budget.Checked(lane);
+                    yield return tx;
+                    if (Approved(tx))
+                    {
+                        if (sender != null && waitingFrom?.GetValueOrDefault(sender, -1) == tx.Nonce)
+                            waitingFrom[sender] = tx.Nonce + 1; // its next one follows in the same block
+                        // Only a type that creates a contract counts as its creation here, once approved; one of another type that a
+                        // block reads as a creation (below Globals.TypeDefinedFieldsHeight) holds only others of its kind back.
+                        if (facts.CreatedAt(tx, proposedHeight) is { } uid)
+                        {
+                            (LedgerIntegrityRules.ContractFunctionTypes.Contains(tx.TransactionType) ? created : readAsCreated).Add(uid);
+                            createdBy[tx.Hash] = uid;
+                        }
+                        if (facts.Clock.IsRecover)
+                            leaving.AddLeaving(facts.Leaving);
+                    }
+                    else
+                    {
+                        if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType)) privateFailed++;
+                        if (sender != null && waitsBesideOthers.Contains(tx.Hash))
+                            CountLeftOut(sender); // waits beside its sender's other transactions
+                        else if (sender != null && !collection.Exists(t => t.Hash == tx.Hash))
+                        {
+                            CountLeftOut(sender); // failed its check and left the pool
+                            if (facts.Clock.IsRecover)
+                            {
+                                cut.Release(sender); // its reserve's other transactions are candidates again
+                                restTurns = null;
+                            }
+                        }
+                    }
+                    Recount();
+                    var checkedMs = ProposalMilliseconds() - started;
+                    budget.TookCandidate(lane, checkedMs);
+                    budget.TookOfHalf(cut.HalfOf(tx), checkedMs, checkedInFull: true);
+                    if (ahead) budget.TookAhead(checkedMs, checkedInFull: true);
+                    time?.Took(tx, facts, checkedMs);
+                }
+            }
+
+            IEnumerable<Transaction> Candidates()
+            {
+                for (var round = 0; ; round++)
+                {
+                    foreach (var ownPart in new[] { true, false })
+                        foreach (var lane in MempoolSizeUtility.Lanes)
+                        {
+                            // While readers and others both wait in the rest lane, each kind has half its part before either takes
+                            // what the other leaves: the others come first in its order, and enough of them left no room for a reader.
+                            if (ownPart && lane == MempoolSizeUtility.Lane.Rest && cut.BothKindsOpen())
+                                foreach (var tx in Fill(lane, ownPart, halves: true))
+                                    yield return tx;
+                            foreach (var tx in Fill(lane, ownPart))
+                                yield return tx;
+                        }
+                    if (round >= MempoolSizeUtility.MaxRefillRoundsPerBlock || budget.PastTheChecksDeadline?.Invoke() == true)
+                        yield break; // (the closing passes of a refill take time too: none once the checks' time is gone)
+                    bool freed;
+                    var settling = ProposalMilliseconds();
+                    try { using (Holding(_checking)) freed = Settle(); }
+                    catch (Exception ex)
+                    {
+                        // The block keeps what it has: closing passes that cannot be read here are read once more at the end.
+                        ErrorLogUtility.LogError($"Reading the closing passes failed: {ex.Message}", "TransactionData.ProcessTxPool()");
+                        freed = false;
+                    }
+                    budget.TookBeforeTheLanes(ProposalMilliseconds() - settling); // the closing passes and the held rows: the lanes' time
+                    if (!freed)
+                        yield break;
+                }
+            }
+
+            if (!cut.IsEmpty)
+            {
+                foreach (var tx in Candidates())
+                {
+                    using var checking = Holding(_checking);
+                    FullCheckingForTests?.Invoke(tx);
                     try
                     {
                         var txExist = approvedMemPoolList.Exists(x => x.Hash == tx.Hash);
@@ -947,44 +1786,13 @@ namespace VerifiedXCore.Data
                         if (!txExist && !queuedTxExist)
                         {
                             var reject = false;
+                            var siblingTaken = false;
 
                             var fromAddress = tx.FromAddress;
                             if (Globals.ABL.Exists(x => x == fromAddress))
                                 reject = true;
 
-                            if (tx.TransactionType != TransactionType.TX &&
-                                tx.TransactionType != TransactionType.ADNR &&
-                                tx.TransactionType != TransactionType.VOTE_TOPIC &&
-                                tx.TransactionType != TransactionType.VOTE && 
-                                tx.TransactionType != TransactionType.DSTR &&
-                                tx.TransactionType != TransactionType.RESERVE &&
-                                tx.TransactionType != TransactionType.NFT_SALE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_TRANSFER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_CONTRACT_CREATE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_REGISTER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_EXIT &&
-                                tx.TransactionType != TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_REQUEST &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_CANCEL &&
-                                tx.TransactionType != TransactionType.VBTC_V2_COIN_PIN &&
-                                tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE &&
-                                tx.TransactionType != TransactionType.VALIDATOR_EVIDENCE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_WITHDRAWAL_VOTE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_LOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_UNLOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_COMPLETE &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC_FAIL &&
-                                tx.TransactionType != TransactionType.VBTC_V2_BRIDGE_BURN_REFUND &&
-                                tx.TransactionType != TransactionType.VFX_SHIELD &&
-                                tx.TransactionType != TransactionType.VFX_UNSHIELD &&
-                                tx.TransactionType != TransactionType.VFX_PRIVATE_TRANSFER &&
-                                tx.TransactionType != TransactionType.VBTC_V2_SHIELD &&
-                                tx.TransactionType != TransactionType.VBTC_V2_UNSHIELD &&
-                                tx.TransactionType != TransactionType.VBTC_V2_PRIVATE_TRANSFER &&
-                                !VerifiedXCore.Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                            if (TakesAContractCall(tx.TransactionType))
                             {
                                 var scInfo = TransactionUtility.GetSCTXFunctionAndUID(tx);
                                 if (!scInfo.Item1)
@@ -1029,8 +1837,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1068,8 +1875,7 @@ namespace VerifiedXCore.Data
                                                                             {
                                                                                 if (ottxscUID == scUID)
                                                                                 {
-                                                                                    //FAIL
-                                                                                    reject = true; break;
+                                                                                    siblingTaken = true; break;
                                                                                 }
                                                                             }
                                                                         }
@@ -1099,13 +1905,14 @@ namespace VerifiedXCore.Data
                             }
                             if (tx.TransactionType == TransactionType.ADNR)
                             {
-                                var jobj = JObject.Parse(tx.Data);
-                                if (jobj != null)
+                                if (NameCallOf(tx) is not { } nameCall)
+                                    reject = true; // its Data does not read as a name call (NoProducerTakes)
+                                else
                                 {
-                                    var function = (string)jobj["Function"];
+                                    var function = nameCall.Function;
                                     if (!string.IsNullOrWhiteSpace(function))
                                     {
-                                        var name = (string?)jobj["Name"];
+                                        var name = nameCall.Name;
                                         if (!string.IsNullOrWhiteSpace(name))
                                         {
                                             if (adnrNameList.Contains(name.ToLower()))
@@ -1115,19 +1922,23 @@ namespace VerifiedXCore.Data
                                             else
                                             {
                                                 adnrNameList.Add(name.ToLower());
+                                                nameClaims[tx.Hash] = (name.ToLower(), null);
                                             }
                                         }
 
                                         // One BTC name per Bitcoin address in a block: a create or transfer to an address
                                         // another one in this block already names is dropped, as validation refuses it once
                                         // the first has applied.
-                                        var btcAddress = BtcNameTargetAddress(function, jobj);
+                                        var btcAddress = nameCall.BtcAddress;
                                         if (!reject && !string.IsNullOrWhiteSpace(btcAddress))
                                         {
                                             if (btcNameAddressList.Contains(btcAddress))
                                                 reject = true;
                                             else
+                                            {
                                                 btcNameAddressList.Add(btcAddress);
+                                                nameClaims[tx.Hash] = (nameClaims.GetValueOrDefault(tx.Hash).Name, btcAddress);
+                                            }
                                         }
                                     }
                                 }
@@ -1142,7 +1953,7 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE_TOPIC);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
                             }
 
@@ -1155,7 +1966,7 @@ namespace VerifiedXCore.Data
                                 {
                                     var topicAlreadyExist = approvedMemPoolList.Exists(x => x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.VOTE);
                                     if (topicAlreadyExist)
-                                        reject = true;
+                                        siblingTaken = true;
                                 }
                             }
 
@@ -1225,6 +2036,8 @@ namespace VerifiedXCore.Data
                             // Iterates per-contract outflows (single shape → one entry, multi shape
                             // → one per input) against the approved list, so single and multi
                             // transfers from the same sender are jointly accounted per contract.
+                            // One that does not fit beside them is not invalid: it waits for a later proposal.
+                            var overspendsBesideTaken = false;
                             if (tx.TransactionType == TransactionType.VBTC_V2_TRANSFER && !reject)
                             {
                                 try
@@ -1243,9 +2056,6 @@ namespace VerifiedXCore.Data
 
                                         foreach (var (txScUID, txAmount) in txOutflows)
                                         {
-                                            if (reject)
-                                                break;
-
                                             // Sum amounts already approved for same sender + contract
                                             decimal pendingTotal = txAmount;
                                             if (approvedOutflows.TryGetValue(txScUID, out var approvedOnVault))
@@ -1265,13 +2075,25 @@ namespace VerifiedXCore.Data
                                                     decimal vbtcBalance = receivedPlusSent;
 
                                                     if (pendingTotal > vbtcBalance)
-                                                        reject = true; // Overspend detected
+                                                    {
+                                                        // With no other transfer taken, this one cannot fit on its own.
+                                                        // Only the combined outflow is a reason to wait for another block.
+                                                        if (otherVbtcTxs.Count == 0) reject = true;
+                                                        else overspendsBesideTaken = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 catch { }
+                            }
+                            if (overspendsBesideTaken)
+                            {
+                                LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's transfers this block takes it spends more than the vault holds for it", "TransactionData.ProcessTxPool()");
+                                waitsBesideOthers.Add(tx.Hash);
+                                continue;
                             }
 
                             // A bridge transaction whose own Allocations array the block's guard refuses can never be in a
@@ -1422,19 +2244,52 @@ namespace VerifiedXCore.Data
                                 {
                                     // NEW-07: the proposal applies the same-block debit guard itself (DropSameBlockOverspends,
                                     // which defers); here it would DELETE a valid transaction whose sibling overspends.
-                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true, held: held);
+                                    // Judged beside its sender's transactions this proposal took already, not beside those that
+                                    // only wait: the first in the lane's order goes in, and the next waits if both do not fit.
+                                    // What the senders hold is read once for the pass (held).
+                                    // A sibling already has to wait. Check it alone so a combined overspend
+                                    // cannot mask its own refusal (for example, a validator's bonded stake).
+                                    var dblspndChk = await DoubleSpendReplayCheck(tx, skipDebitGuard: true,
+                                        takenBeside: siblingTaken ? Array.Empty<Transaction>() :
+                                            approvedMemPoolList.Where(x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash).ToList(), held: held);
                                     var isCraftedIntoBlock = await HasTxBeenCraftedIntoBlock(tx);
+                                    // Spending more than the balance beside what the proposal took of its sender (not a replay, nor
+                                    // one a block already carries): it is not invalid, and waits for a later proposal, where it is
+                                    // judged against the balance that block leaves.
+                                    if (dblspndChk && !isCraftedIntoBlock && !Globals.MemBlocks.ContainsKey(tx.Hash))
+                                    {
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: beside its sender's other waiting transactions it spends more than its balance", "TransactionData.ProcessTxPool()");
+                                        waitsBesideOthers.Add(tx.Hash);
+                                        continue;
+                                    }
                                     using var reading = contractReads.Begin(tx); // settled at the end of this turn, by whether it was taken
                                     // One already in a block, or spent twice, is deleted below whatever its code says.
-                                    (bool, string) txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx);
-                                    if (!reading.Fits(ref txVerify))
+                                    (bool, string) txVerify;
+                                    var registration = tx.TransactionType is TransactionType.ADNR or TransactionType.DSTR ? CandidateFacts.Of(tx) : null;
+                                    receipts.FrozenPaymentUid = null;
+                                    receipts.CarriedReadUnits = null;
+                                    using (TextReads.Holding(tx.Data)) // the full check reads the candidate's text once for each way it is read
+                                        txVerify = reading.ReadsCode && (dblspndChk || isCraftedIntoBlock) ? (false, "") : await TransactionValidatorService.VerifyTX(tx, proposalReceipts: receipts);
+                                    if (!reading.Fits(ref txVerify, receipts.CarriedReadUnits))
                                     {
                                         Interlocked.Increment(ref _leftForReadsForTests);
                                         continue; // stays in the pool for a later block
                                     }
+                                    if (!txVerify.Item1) precheck.CheckedPayment(tx, txVerify.Item2, receipts.FrozenPaymentUid);
+                                    if (!txVerify.Item1 && registration != null) precheck.CheckedRegistration(registration, txVerify.Item2);
+                                    var refusedForTests = txVerify.Item1 ? FullCheckRefusalForTests?.Invoke(tx) : null;
+                                    if (refusedForTests != null)
+                                        txVerify = (false, refusedForTests);
 
                                     if (txVerify.Item1 && !dblspndChk && !isCraftedIntoBlock)
                                     {
+                                        // Only a row still valid on its own waits for the sibling to leave the proposal.
+                                        if (siblingTaken)
+                                        {
+                                            waitsBesideOthers.Add(tx.Hash);
+                                            continue;
+                                        }
+
                                         // HAL-067 Fix: RBF + Nonce Ordering (only after TXHeightRule4 activation). Not for the
                                         // Bitcoin attestation's transactions: they have no sender and no nonce, and the
                                         // shared sender name's "next nonce" counts the mempool's own copy (1 against their 0),
@@ -1484,7 +2339,7 @@ namespace VerifiedXCore.Data
                                                     // with a bridge transaction it replaces itself. The replacement's own sender and nonce stay
                                                     // reserved for it.
                                                     TakeLeftOut(tx.FromAddress, tx.Nonce);
-                                                    await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash);
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == existingTx.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(existingTx); leftThePool.Add(existingTx.FromAddress); } // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(existingTx.Hash); // its nullifier claims go with it (round 20)
 
                                                     // Mark old TX as replaced locally
@@ -1498,7 +2353,7 @@ namespace VerifiedXCore.Data
 
                                                     var (bridgeBatchOk, bridgeBatchReason) = approvedMemPoolList.Any(a => a.FromAddress == tx.FromAddress && a.Nonce == tx.Nonce)
                                                         ? (false, $"nonce {tx.Nonce} of {tx.FromAddress} is already taken in this block")
-                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                                        : VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
 
                                                     if (bridgeBatchOk)
 
@@ -1515,14 +2370,14 @@ namespace VerifiedXCore.Data
                                                 else
                                                 {
                                                     // Keep existing (higher fee), reject this one
-                                                    await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash);
+                                                    if (await collection.DeleteManySafeAsync(x => x.Hash == tx.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(tx); leftThePool.Add(tx.FromAddress); } // off admission's byte total
                                                     ReleasePrivateMempoolNullifiersForTx(tx.Hash); // its nullifier claims go with it (round 20)
                                                 }
                                             }
                                             else if (tx.Nonce == expectedNonce)
                                             {
                                                 // Nonce is sequential - accept it
-                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                                var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
                                                 if (bridgeBatchOk)
                                                     approvedMemPoolList.Add(tx);
                                                 else
@@ -1540,12 +2395,19 @@ namespace VerifiedXCore.Data
                                         }
                                         else
                                         {
-                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight);
+                                            var (bridgeBatchOk, bridgeBatchReason) = VerifiedXCore.Bitcoin.Services.BridgeIntraBlockGuard.TryRegister(tx, poolBridgeState, proposedHeight, CandidateFacts.Known(tx)?.BridgeData);
                                             if (bridgeBatchOk)
                                                 approvedMemPoolList.Add(tx);
                                             else
+                                            {
                                                 LogUtility.Log($"[ProcessTxPool] Skipping bridge tx {tx.Hash} for this block: {bridgeBatchReason}", "TransactionData.ProcessTxPool()");
+                                                leftOutForClaims.Add(tx); // taken if one the closing passes leave out gives its claims back
+                                            }
                                         }
+                                    }
+                                    else if (refusedForTests != null)
+                                    {
+                                        LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {refusedForTests}", "TransactionData.ProcessTxPool()");
                                     }
                                     else if (!txVerify.Item1 && VerifiedXCore.Bitcoin.Services.VbtcOwnerDeposit.IsUnverifiable(txVerify.Item2))
                                     {
@@ -1574,7 +2436,7 @@ namespace VerifiedXCore.Data
                                         {
                                             try
                                             {
-                                                await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                             }
                                             catch (Exception ex)
@@ -1591,7 +2453,7 @@ namespace VerifiedXCore.Data
                                     {
                                         try
                                         {
-                                            await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                            if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                             ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                         }
                                         catch (Exception ex)
@@ -1608,7 +2470,7 @@ namespace VerifiedXCore.Data
                                 {
                                     try
                                     {
-                                        await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                        if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                         ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                                     }
                                     catch (Exception ex)
@@ -1632,7 +2494,7 @@ namespace VerifiedXCore.Data
                         {
                             try
                             {
-                                await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash);
+                                if (await collection.DeleteManySafeAsync(x => x.Hash == txToDelete.Hash) > 0) { MempoolEvictionUtility.NoteRemoved(txToDelete); leftThePool.Add(txToDelete.FromAddress); } // off admission's byte total
                                 ReleasePrivateMempoolNullifiersForTx(txToDelete.Hash); // its nullifier claims go with it (round 20)
                             }
                             catch (Exception ex2)
@@ -1651,8 +2513,16 @@ namespace VerifiedXCore.Data
             // NEW-07: likewise for debits that together overspend a holder's balance on one contract.
             // ... and for a Transfer() or Burn() that shares its contract with another of the sender's contract
             // transactions in the block, which block validation refuses whatever their order.
-            var chosen = ClosingPasses(approvedMemPoolList);
-            contractReads.Settle(chosen);
+            List<Transaction> chosen;
+            using (Holding(_checking))
+            {
+                chosen = Closed();
+                contractReads.Settle(chosen);
+            }
+            RemoveDead();
+            // Rows that left the pool in this proposal unmined (found dead, or refused by their full check): a reserve of this
+            // wallet among their senders has its balances worked out again, once each, outside the timed part.
+            await ReconcileReserveWallets(leftThePool);
             return chosen;
         }
 
@@ -1662,8 +2532,38 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static List<Transaction> ClosingPasses(List<Transaction> approved)
         {
-            var inValidationOrder = BlockValidatorService.InValidationOrder(approved);
-            return DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
+            var inValidationOrder = RecoverAloneForItsReserve(BlockValidatorService.InValidationOrder(FirstMovePerVault(approved)));
+            var kept = DropContractSiblingConflicts(VerifiedXCore.Bitcoin.Attestation.BtcAttestBlockRules.KeepOnePerBlock(SameBlockDebitGuard.DropSameBlockOverspends(DropDuplicateContractCreations(DropAgedRequestsOfOtherKeys(inValidationOrder)))));
+            // Draw among the approvals that survived the other passes. A refusal spends neither a withdrawal
+            // nor its share of the text allowance. Settle gives the space back before the next refill.
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            return BlockWriteLimit.WithinPool(BlockWithdrawalCap.WithinPool(kept, next), next);
+        }
+
+        // Before nonces are enforced, a block can still keep only one move per vault.
+        // Select it in proposal order (TakeInTurns) before a lower nonce can move a
+        // later choice ahead of it. The remaining guards still run in validation order.
+        private static List<Transaction> FirstMovePerVault(List<Transaction> approved)
+        {
+            if (Globals.LastBlock?.Height > Globals.TXHeightRule4 ||
+                !approved.Any(tx => tx.TransactionType == TransactionType.VBTC_V2_S3C_VAULT_MOVE)) return approved;
+            var seen = new HashSet<(string Owner, string Vault)>();
+            return approved.Where(tx => tx.TransactionType != TransactionType.VBTC_V2_S3C_VAULT_MOVE
+                || CandidateFacts.Of(tx).Dispatched.ContractUID is not { } vault
+                || seen.Add((tx.FromAddress, vault))).ToList();
+        }
+
+        /// <summary>
+        /// A reserve with a Recover() among the proposal's transactions: its other transactions wait for a later block (a block
+        /// carries a Recover() as its reserve's only transaction; SameBlockDebitGuard.DropSameBlockOverspends leaves them out
+        /// too). Taken out before the other closing passes, so that none of them can drop the Recover() for what one of those
+        /// transactions carries (a pass that drops a transaction drops its sender's later ones with it).
+        /// </summary>
+        internal static List<Transaction> RecoverAloneForItsReserve(List<Transaction> approved)
+        {
+            var recovering = new HashSet<string>(approved.Where(t => SameBlockDebitGuard.IsReserveRecover(t)).Select(t => t.FromAddress ?? ""), StringComparer.Ordinal);
+            return recovering.Count == 0 ? approved
+                : approved.Where(t => t.FromAddress == null || !recovering.Contains(t.FromAddress) || SameBlockDebitGuard.IsReserveRecover(t)).ToList();
         }
 
         /// <summary>
@@ -1778,7 +2678,7 @@ namespace VerifiedXCore.Data
                 var call = ContractSiblingTypes.Contains(tx.TransactionType) && !string.IsNullOrWhiteSpace(function);
                 return moves || call ? ($"{tx.FromAddress}|{(string?)scInfo.Item5[0]["ContractUID"]}", moves, call) : (null, false, false);
             }
-            catch (Exception) { return (null, false, false); } // the closing pass drops it
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { return (null, false, false); } // the closing pass drops it
         }
 
         /// <summary>
@@ -1841,6 +2741,11 @@ namespace VerifiedXCore.Data
             return result;
         }
 
+        // Waiting amounts matter only when this transaction can add a charge. Keep the checks for
+        // ledger debits encoded in Data and calls that cannot share a contract with a waiting move.
+        private static bool NeedsWaitingSum(Transaction tx) =>
+            tx.Amount != 0M || tx.Fee != 0M || SameBlockDebitGuard.DebitsReadData(tx.TransactionType) || MayStepContract(tx.TransactionType);
+
         /// <summary>
         /// Why a transaction would be dropped by every peer for overspending, alone or together with its sender's
         /// transactions already waiting in the mempool; null when it would not. The check peers make on receipt
@@ -1850,6 +2755,7 @@ namespace VerifiedXCore.Data
         /// </summary>
         public static string? PendingOverspendReason(Transaction tx)
         {
+            if (!NeedsWaitingSum(tx)) return null;
             var pool = GetPool();
             return OverspendWithWaiting(tx, WaitingRows(pool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash), pool);
         }
@@ -1888,6 +2794,7 @@ namespace VerifiedXCore.Data
             {
                 // Read before anything is judged: what comes in from here on may not have been judged with.
                 var mark = MempoolEvictionUtility.ArrivalMark;
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full) return (full, false);
                 if (await verified() is { } refused) return (refused, false);
                 tx.TransactionRating = await TransactionRatingService.GetTransactionRating(tx); // the node's own; one supplied by the caller is ignored
                 if (tx.TransactionRating == TransactionRating.F) return ("Transaction was rated F and cannot be added to the mempool.", false);
@@ -1901,13 +2808,15 @@ namespace VerifiedXCore.Data
                     return ("Not broadcast: this node could not check it against this address's balance and waiting transactions just now. It was not sent. Submit it again.", false);
                 }
                 BeforeSubmittedAdmittedForTests?.Invoke();
+                var facts = MempoolEvictionUtility.FactsToKeep(tx); // read before the lock, as the mempool's own admission reads them
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (WasSubmitted(tx)) return (null, false);
                     if (MempoolEvictionUtility.CameInSince(tx, mark)) continue;
                     if (IsPoolConflict(tx)) return ("Transaction conflicts with one already in the mempool.", false);
-                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
+                    using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(tx.Hash); // begun: a stop waits for what follows of it
+                    return MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason, facts) ? (null, true) : ($"Transaction was not admitted to the mempool: {reason}", false);
                 }
             }
             return ("Not broadcast: other transactions of this address kept coming in while it was judged. Submit it again.", false);
@@ -1940,6 +2849,11 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
+                if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
+                {
+                    if (RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
+                    return new(true, true, false, full);
+                }
                 // Nothing the rules say of a plain payment depends on what waits: judged again, it is only compared with that.
                 if (judged == 0 || tx.TransactionType != TransactionType.TX)
                 {
@@ -1960,12 +2874,13 @@ namespace VerifiedXCore.Data
                         if (!crafted && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
                     return new(true, false, false, $"Rating {rating}, DoubleSpend {doubleSpend}, Crafted {crafted}");
                 }
+                var facts = MempoolEvictionUtility.FactsToKeep(tx);
                 BeforeReceivedAdmittedForTests?.Invoke();
                 VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.LookBeforeAdmission(tx);
                 lock (MempoolEvictionUtility.AdmitLock)
                 {
                     if (MempoolEvictionUtility.CameInSince(tx, mark) && !pool.Exists(x => x.Hash == tx.Hash)) continue;
-                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason);
+                    var admitted = MempoolEvictionUtility.TryAdmitAndInsert(tx, pool, out var reason, facts);
                     return new(true, true, admitted, reason);
                 }
             }
@@ -2027,12 +2942,17 @@ namespace VerifiedXCore.Data
         /// </summary>
         private static List<WaitingRow> StillPayable(List<WaitingRow> waiting, AccountStateTrei account, decimal spendable)
         {
-            // A reserve keeps 0.5 VFX whatever it sends (TransactionValidatorService.VerifyTX); its own calls are judged by their own rules.
-            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
             var noncesEnforced = WalletService.ReplaceByFeeIsActive();
-            return waiting.Where(x => x.Amount + x.Fee is var takes
-                && (takes == 0M || takes <= (x.TransactionType == TransactionType.RESERVE ? spendable : spendable - reserveKeeps))
-                && !(noncesEnforced && x.Nonce < account.Nonce)).ToList();
+            var reserveKeeps = account.Key.StartsWith("xRBX") ? 0.5M : 0M;
+            return waiting.Where(x => StillPayable(x.TransactionType, x.Amount + x.Fee, x.Nonce,
+                account, spendable, noncesEnforced, reserveKeeps)).ToList();
+        }
+
+        // A payment left in the pool after a recovery must satisfy the same balance and nonce
+        // checks before it reserves a later deposit in the wallet or counts against a new send.
+        private static bool StillPayable(TransactionType type, decimal takes, long nonce, AccountStateTrei account, decimal spendable, bool noncesEnforced, decimal reserveKeeps)
+        {
+            return (takes == 0M || takes <= (type == TransactionType.RESERVE ? spendable : spendable - reserveKeeps)) && !(noncesEnforced && nonce < account.Nonce);
         }
 
         /// <summary>What a contract call of a sender is to the block's rules for calls of one contract, as it stands in a <see cref="ContractSteps"/> key.</summary>
@@ -2190,7 +3110,10 @@ namespace VerifiedXCore.Data
         }
 
         /// <param name="beside">Plain transfers of the sender's that a peer is sent before it and that are not in this node's mempool yet: counted as waiting ones.</param>
-        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, SameBlockDebitGuard.State? held = null)
+        /// <param name="takenBeside">For a block proposal: the sender's transactions the proposal took already, which the sums are
+        /// judged beside in place of every waiting one (two that each fit alone do not hold each other out).</param>
+        /// <param name="held">What the senders hold, read once for a caller that asks this of many transactions at one time.</param>
+        public static async Task<bool> DoubleSpendReplayCheck(Transaction tx, bool skipDebitGuard = false, IEnumerable<Transaction>? beside = null, IReadOnlyCollection<Transaction>? takenBeside = null, SameBlockDebitGuard.State? held = null)
         {
             bool result = false;
 
@@ -2208,10 +3131,13 @@ namespace VerifiedXCore.Data
                 return result;//replay or douple spend has occured
             }
 
+            if (beside == null && takenBeside == null && !NeedsWaitingSum(tx)) return false;
+
             var mempool = GetPool();
             // The sender's waiting rows without their Data: counted and summed here, and read whole below only where a check
             // reads a row's Data.
-            var txs = WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash);
+            var txs = takenBeside == null ? WaitingRows(mempool, x => x.FromAddress == tx.FromAddress && x.Hash != tx.Hash)
+                : takenBeside.Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)).ToList();
             if (beside != null)
                 txs.AddRange(beside.Where(x => txs.All(waits => waits.Hash != x.Hash)).ToList()
                     .Select(x => new WaitingRow(x.Id, x.Hash, x.FromAddress, x.TransactionType, x.Amount, x.Fee, x.Nonce, x.Signature, x.TransactionRating)));

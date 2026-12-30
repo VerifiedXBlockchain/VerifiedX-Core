@@ -104,7 +104,10 @@ namespace VerifiedXCore.Bitcoin.Services
                     }
                 }
                 catch { amounts.Clear(); }
-                foreach (var id in BridgeIntraBlockGuard.AllocatedLockIds(data))
+                List<string> locks;
+                try { locks = BridgeIntraBlockGuard.AllocatedLockIds(data); }
+                catch (Exception ex) when (StateData.IsOutOfMemory(ex)) { continue; } // as Data that does not read: at worst the plan waits its turn on one of its locks
+                foreach (var id in locks)
                 {
                     decimal? draw = amounts.TryGetValue(id, out var amount) ? amount : null;
                     drawn[id] = drawn.TryGetValue(id, out var before) && before is decimal b && draw is decimal d ? b + d

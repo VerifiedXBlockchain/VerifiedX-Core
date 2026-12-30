@@ -51,7 +51,8 @@ namespace VerifiedXCore.Bitcoin.Services
                     return _cachedValidators;
             }
 
-            var validators = ScanBlocks(tip.Height);
+            var validators = ScanBlocks(tip.Height, out var of);
+            if (of == null || of != tip.Hash) return validators; // for this answer only (ScanBlocks)
 
             lock (_cacheLock)
             {
@@ -73,12 +74,12 @@ namespace VerifiedXCore.Bitcoin.Services
             // One cached scan per (height, block hash at that height): admission checks many transactions against the same
             // tip, and a rollback that replaces the block changes the key.
             var tipHash = BlockchainData.StoredBlockHashAt(height); // the hash alone, as the block gives it: the whole block is not read for it
-            if (string.IsNullOrEmpty(tipHash)) return ScanBlocks(height, consensus: true); // no committed block to key on: never cached
+            if (string.IsNullOrEmpty(tipHash)) return ScanBlocks(height, out _, consensus: true); // no committed block to key on: never cached
             var cached = _atHeightCache; // a reference: read and replaced atomically
             if (cached != null && cached.Height == height && cached.Hash == tipHash)
                 return cached.Validators.Select(Copy).ToList();
-            var scanned = ScanBlocks(height, consensus: true);
-            if (!IsReadingAside) _atHeightCache = new AtHeight(height, tipHash, scanned.Select(Copy).ToList());
+            var scanned = ScanBlocks(height, out var of, consensus: true);
+            if (of == tipHash && !IsReadingAside) _atHeightCache = new AtHeight(height, tipHash, scanned.Select(Copy).ToList());
             return scanned;
         }
 
@@ -110,7 +111,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// and no EXIT after it, from committed blocks only (as <see cref="GetActiveValidatorsAt"/>, over a longer window).
         /// </summary>
         public static List<VBTCValidator> GetValidatorsSeenWithin(long height, int window) =>
-            height < 0 ? new List<VBTCValidator>() : ScanBlocks(height, consensus: true, windowBlocks: window);
+            height < 0 ? new List<VBTCValidator>() : ScanBlocks(height, out _, consensus: true, windowBlocks: window);
 
         private sealed record AtHeight(long Height, string Hash, List<VBTCValidator> Validators);
         private static volatile AtHeight? _atHeightCache;
@@ -236,6 +237,9 @@ namespace VerifiedXCore.Bitcoin.Services
             (_widestWindow, _widestAskedAt, _highestAsked) = (SCAN_WINDOW, 0, 0);
         }
 
+        /// <summary>Called when a scan read the block at a height from the store (tests).</summary>
+        internal static Action<long>? BlockReadForTests;
+
         /// <summary>Blocks this thread read from the store to scan (tests).</summary>
         internal static long BlocksReadOnThisThread => _blocksReadOnThisThread;
 
@@ -271,6 +275,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 {
                     var block = BlockchainData.GetBlockByHeight(h);
                     _blocksReadOnThisThread++;
+                    BlockReadForTests?.Invoke(h);
                     summary = block == null ? null : new BlockSummary(block.Hash, block.PrevHash,
                         block.Transactions?.Where(IsValidatorTx).ToList() ?? new List<Transaction>());
                     if (summary != null && !string.IsNullOrEmpty(summary.Hash))
@@ -315,8 +320,30 @@ namespace VerifiedXCore.Bitcoin.Services
             return result;
         }
 
-        private static List<VBTCValidator> ScanBlocks(long currentHeight, bool consensus = false, int windowBlocks = SCAN_WINDOW)
+        /// <summary>
+        /// The hash of the block <paramref name="window"/> ends with, or null when blocks were taken away or replaced while it was read. Where
+        /// each block is the one the block above it names, none was. Else, as on a node that misses a block, each height is asked again, from
+        /// the top down, as blocks come back from the lowest up: the store still holds the same block there, or still none.
+        /// </summary>
+        private static string? TopOf(long scanFrom, List<BlockSummary?> window)
         {
+            var top = window.Count == 0 ? null : window[^1]?.Hash;
+            var chain = !string.IsNullOrEmpty(top);
+            for (var i = window.Count - 2; chain && i >= 0; i--)
+                chain = !string.IsNullOrEmpty(window[i]?.Hash) && window[i]!.Hash == window[i + 1]!.PrevHash;
+            for (var i = window.Count - 1; !chain && i >= 0; i--)
+                if (BlockchainData.StoredBlockHashAt(scanFrom + i) != window[i]?.Hash) return null;
+            return top;
+        }
+
+        /// <param name="of">
+        /// The hash of the block the answer is the active set of, or null when there is none, blocks were taken away or replaced while the scan
+        /// went through them (<see cref="TopOf"/>), or the scan failed. The answer is kept under this hash or not at all: blocks taken away
+        /// during the scan and put back after it left a set without their transactions under the right hash.
+        /// </param>
+        private static List<VBTCValidator> ScanBlocks(long currentHeight, out string? of, bool consensus = false, int windowBlocks = SCAN_WINDOW)
+        {
+            of = null;
             var scanFrom = Math.Max(0, currentHeight - windowBlocks);
             var validatorMap = new Dictionary<string, VBTCValidator>();
 
@@ -339,6 +366,7 @@ namespace VerifiedXCore.Bitcoin.Services
                             ProcessExit(tx, h, validatorMap);
                     }
                 }
+                of = TopOf(scanFrom, window);
             }
             catch (Exception ex)
             {
@@ -425,13 +453,13 @@ namespace VerifiedXCore.Bitcoin.Services
                 bool? typed = null;
                 string? typedError = null;
                 try { typed = jobj["IsS3C"]?.ToObject<bool?>(); }
-                catch (Exception ex) { typedError = ex.Message; }
+                catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) { typedError = ex.Message; }
                 // Use explicit BaseAddress from TX data; fall back to derivation from public key
                 if (string.IsNullOrEmpty(baseAddress))
                     baseAddress = DeriveBaseAddressFromPublicKey(frost);
                 return new ValidatorRead(address, ip, frost, baseAddress, registeredAt, signature, strict, typed, typedError, null, null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) // this node's own, and kept for as long as the block is in the window
             {
                 return new ValidatorRead(address, null, null, "", null, null, null, null, null, null, ex.Message);
             }
@@ -447,7 +475,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 if (string.IsNullOrEmpty(address)) return new ValidatorRead(null, null, null, "", null, null, null, null, null, null, null);
                 return new ValidatorRead(address, null, null, "", null, null, null, null, null, jobj["ExitBlockHeight"]?.ToObject<long>(), null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!StateData.IsOutOfMemory(ex)) // this node's own, and kept for as long as the block is in the window
             {
                 return new ValidatorRead(address, null, null, "", null, null, null, null, null, null, ex.Message);
             }

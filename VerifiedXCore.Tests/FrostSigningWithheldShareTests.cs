@@ -33,6 +33,8 @@ namespace VerifiedXCore.Tests
             // Commitments in the library's form (a coordinator takes no other).
             public readonly Dictionary<string, string> Own = new() { ["xA"] = FrostSigningMalformedCommitmentTests.Commitment(), ["xW"] = FrostSigningMalformedCommitmentTests.Commitment(), ["xC"] = FrostSigningMalformedCommitmentTests.Commitment() };
             public readonly string Forged = FrostSigningMalformedCommitmentTests.Commitment();
+            /// <summary>What the second holder answers Round 2 with, instead of its share.</summary>
+            public HttpStatusCode Answers = HttpStatusCode.OK;
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
@@ -54,14 +56,20 @@ namespace VerifiedXCore.Tests
                 }
                 else if (path.StartsWith("/frost/sign/share/"))
                     body = new { Success = true, SessionId = session, Shares = me == "xW" ? new Dictionary<string, string>() : new Dictionary<string, string> { [me] = FrostTestShares.Of(me) } };
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
+                var status = me == "xW" && path.StartsWith("/frost/sign/round2/") ? Answers : HttpStatusCode.OK;
+                return new HttpResponseMessage(status) { Content = new StringContent(JsonConvert.SerializeObject(body), Encoding.UTF8, "application/json") };
             }
         }
 
-        [Fact]
-        public async Task AHolderThatCommitsAndWithholdsItsShare_IsNamed_AndTheFailureIsRetryable()
+        /// <summary>It is named in every case, and told apart where it says that it cannot give the share just now (503).</summary>
+        [Theory]
+        [InlineData(HttpStatusCode.OK)]
+        [InlineData(HttpStatusCode.Conflict)]
+        [InlineData(HttpStatusCode.InternalServerError)]
+        [InlineData(HttpStatusCode.ServiceUnavailable)]
+        public async Task AHolderThatCommitsAndWithholdsItsShare_IsNamed_AndTheFailureIsRetryable(HttpStatusCode answers)
         {
-            var handler = new Holders();
+            var handler = new Holders { Answers = answers };
             var validators = handler.AddressOf.Select(kv => new VBTCValidator { ValidatorAddress = kv.Value, IPAddress = kv.Key, IsActive = true }).ToList();
             var priorHttp = FrostMPCService.SigningHttpForTests;
             var priorFfi = Globals.FrostFFIAvailable;
@@ -78,6 +86,7 @@ namespace VerifiedXCore.Tests
 
                 Assert.True(outcome.FailureCode == FrostCeremonyFailureCode.Round2SharesWithheld, outcome.Describe());
                 Assert.Equal(new[] { "xW" }, outcome.Withholders);
+                Assert.Equal(answers == HttpStatusCode.ServiceUnavailable ? new[] { "xW" } : Array.Empty<string>(), outcome.UnavailableHolders);
                 Assert.True(outcome.IsRetryable);                                     // the contract is not blacklisted for it
 
                 // Round 2 carried each holder's own commitment: the one sent under xA's name by xW was not taken.

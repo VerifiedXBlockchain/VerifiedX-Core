@@ -428,7 +428,14 @@ namespace VerifiedXCore.Tests
         [InlineData(false, 80, 300)]
         [InlineData(true, 80, 300)]
         [InlineData(true, 2_500, null)] // the block's own budget: two payments of 1,250 coins spend it
-        public async Task AFixedRowAPaymentOfOtherCoinsPays_IsSettledByIt_ThoughTheReportsBudgetIsSpent(bool fromTheHeight, int smallCoins, int? reportBudget)
+        public Task AFixedRowAPaymentOfOtherCoinsPays_IsSettledByIt_ThoughTheReportsBudgetIsSpent(bool fromTheHeight, int smallCoins, int? reportBudget) =>
+            OtherCoinsPayFixedRow(fromTheHeight, smallCoins, reportBudget, split: false);
+
+        [Fact]
+        public Task AFixedRowAPaymentOfOtherCoinsPays_IsSettledAcrossTheScannersTwoReports() =>
+            OtherCoinsPayFixedRow(true, 2_500, null, split: true);
+
+        private async Task OtherCoinsPayFixedRow(bool fromTheHeight, int smallCoins, int? reportBudget, bool split)
         {
             var prior = BudgetHeights();
             try
@@ -458,9 +465,29 @@ namespace VerifiedXCore.Tests
                 var halves = new[] { free2.Take(free2.Count / 2).ToList(), free2.Skip(free2.Count / 2).ToList() };
                 var spenders = halves.Select(h => Pay(h.Select(OutPointOf), (destW, 60_000L - 500), (v2.Script, h.Sum(c => c.ValueSats) - 60_000))).ToList();
                 var foreign = Pay(new[] { OutPointOf(other) }, (destR, 15_000L - 500), (v1.Script, other.ValueSats - 15_000));
-                await MineAndReport(spenders[0], spenders[1], foreign);
+                var height = _btc.Mine(new[] { spenders[0], spenders[1], foreign });
+                _btc.MineEmpty(BtcAttestRules.Depth);
+                var headers = _btc.HeaderHexes(BtcAttestStore.GetMeta()!.TipHeight + 1, height + BtcAttestRules.Depth);
+                var parts = BtcBlockScanner.BuildForward(_btc.Block(height), height, headers, BtcAttestRules.EpochOf(Tip + 1));
+                Assert.Equal(smallCoins == 2_500 ? 2 : 1, parts.Count);
+                if (!split && parts.Count == 2)
+                {
+                    // The scanner splits at 1,500 coins. A verifier still accepts one report with these ordered events,
+                    // so both payments can spend the same budget before the payment of the fixed row.
+                    parts[0].Events.AddRange(parts[1].Events);
+                    parts[0].Final = true;
+                    parts.RemoveAt(1);
+                }
+                foreach (var part in parts)
+                {
+                    var report = Signed(part);
+                    var (ok, why) = await Verify(report, Tip + 1);
+                    Assert.True(ok, why);
+                    await Apply(Tip + 1, report);
+                    if (split) Assert.True(BtcWithdrawals.ReportBudgetUsedForTests < BtcWithdrawals.PinCoinReadBudget);
+                }
 
-                if (fromTheHeight) Assert.True(BtcWithdrawals.ReportBudgetUsedForTests >= (reportBudget ?? BtcWithdrawals.PinCoinReadBudget), "the report's budget was not spent");
+                if (fromTheHeight && !split) Assert.True(BtcWithdrawals.ReportBudgetUsedForTests >= (reportBudget ?? BtcWithdrawals.PinCoinReadBudget), "the report's budget was not spent");
                 Assert.All(w, x => Assert.Equal(VaultWithdrawalState.Settled, Row(x, v2.Uid).State));
                 var after = Row(r, v1.Uid);
                 Assert.Equal(VaultWithdrawalState.Settled, after.State);

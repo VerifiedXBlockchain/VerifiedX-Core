@@ -42,20 +42,20 @@ namespace VerifiedXCore.Services
 
             try
             {
-                var arr = JsonConvert.DeserializeObject<JArray>(txData);
+                var arr = VerifiedXCore.Utilities.TextReads.DeserializeArray(txData);
                 var first = arr?.Count > 0 ? arr[0] : null;
                 if (first != null)
                     return ((string?)first["Function"], (string?)first["ContractUID"], (string?)first["Data"], (string?)first["MD5List"]);
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
             try
             {
-                var obj = JObject.Parse(txData);
+                var obj = VerifiedXCore.Utilities.TextReads.ObjectParse(txData);
                 return (obj["Function"]?.ToObject<string?>(), obj["ContractUID"]?.ToObject<string?>(),
                         obj["Data"]?.ToObject<string?>(), obj["MD5List"]?.ToObject<string?>());
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
 
             return (null, null, null, null);
         }
@@ -86,7 +86,7 @@ namespace VerifiedXCore.Services
                             obj["Data"]?.ToObject<string?>(), obj["MD5List"]?.ToObject<string?>());
                 }
             }
-            catch { }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
             return (null, null, null, null);
         }
 

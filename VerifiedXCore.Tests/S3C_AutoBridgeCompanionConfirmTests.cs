@@ -81,7 +81,7 @@ namespace VerifiedXCore.Tests
             var rec = VBTCContractV2.GetContract(uid)!;
             rec.CreateTxTimestamp = createdAt;
             rec.CreateTxHash = createdAt.HasValue ? "createtx-" + uid : null;
-            VBTCContractV2.UpdateContract(rec);
+            Assert.True(VBTCContractV2.GetDb().Update(rec));
         }
 
         [Fact]

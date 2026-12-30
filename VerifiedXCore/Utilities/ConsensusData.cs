@@ -60,6 +60,18 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         public static bool TryRead(string? data, out JToken? token, out string? reason)
         {
+            if (data != null)
+            {
+                // Inside TextReads.Once, the same text is read with the strict rules once.
+                var read = TextReads.Of(data, TextReads.Mode.Strict, d => (Ok: ReadStrict(d, out var t, out var r), Token: t, Reason: r));
+                (token, reason) = (read.Token, read.Reason);
+                return read.Ok;
+            }
+            return ReadStrict(data, out token, out reason);
+        }
+
+        private static bool ReadStrict(string? data, out JToken? token, out string? reason)
+        {
             token = null;
             if (data == null)
             {
@@ -100,7 +112,7 @@ namespace VerifiedXCore.Utilities
         public static JObject ParseObjectNoDates(string? data, long height)
         {
             if (height < Globals.DataDatesAsTextHeight)
-                return JObject.Parse(data!);
+                return data == null ? JObject.Parse(data!) : TextReads.ObjectParse(data);
             return ParseObjectNoDates(data);
         }
 
@@ -116,7 +128,10 @@ namespace VerifiedXCore.Utilities
         /// Data as an object, read exactly as <c>JObject.Parse</c> reads it except that a string stays the string it is, at
         /// any height (see <see cref="ParseObjectNoDates(string?, long)"/>).
         /// </summary>
-        public static JObject ParseObjectNoDates(string? data)
+        public static JObject ParseObjectNoDates(string? data) =>
+            data == null ? ReadObjectNoDates(data) : TextReads.Of(data, TextReads.Mode.ObjectNoDates, ReadObjectNoDates);
+
+        private static JObject ReadObjectNoDates(string? data)
         {
             using var reader = new JsonTextReader(new StringReader(data!)) { DateParseHandling = DateParseHandling.None };
             var result = JObject.Load(reader);
@@ -191,10 +206,13 @@ namespace VerifiedXCore.Utilities
         public static JArray? ParseArrayNoDates(string? data, long height)
         {
             if (height < Globals.DataDatesAsTextHeight)
-                return JsonConvert.DeserializeObject<JArray>(data!);
-            var settings = JsonConvert.DefaultSettings?.Invoke() ?? new JsonSerializerSettings();
-            settings.DateParseHandling = DateParseHandling.None;
-            return JsonConvert.DeserializeObject<JArray>(data!, settings);
+                return TextReads.Parsed(data!, text => JsonConvert.DeserializeObject<JArray>(text));
+            return TextReads.Parsed(data!, text =>
+            {
+                var settings = JsonConvert.DefaultSettings?.Invoke() ?? new JsonSerializerSettings();
+                settings.DateParseHandling = DateParseHandling.None;
+                return JsonConvert.DeserializeObject<JArray>(text, settings);
+            });
         }
 
         /// <summary>Reads Data with the strict rules; throws a <see cref="JsonReaderException"/> when it is refused.</summary>
@@ -205,7 +223,7 @@ namespace VerifiedXCore.Utilities
         public static JObject ParseObject(string? data, long height)
         {
             if (!IsStrict(height))
-                return JObject.Parse(data!);
+                return data == null ? JObject.Parse(data!) : TextReads.ObjectParse(data);
             return Read(data) as JObject ?? throw new JsonReaderException("Data is not a JSON object.");
         }
 
@@ -216,7 +234,7 @@ namespace VerifiedXCore.Utilities
         public static JArray ParseArray(string? data, long height)
         {
             if (!IsStrict(height))
-                return JsonConvert.DeserializeObject<JArray>(data!)!;
+                return TextReads.Parsed(data!, text => JsonConvert.DeserializeObject<JArray>(text))!;
             return Read(data) as JArray ?? throw new JsonReaderException("Data is not a JSON array.");
         }
 
@@ -224,20 +242,20 @@ namespace VerifiedXCore.Utilities
         /// A typed read of part of Data. From the height <see cref="ToObject{T}(JToken)"/>, below it
         /// <c>token.ToObject&lt;T&gt;()</c>.
         /// </summary>
-        public static T? ToObject<T>(JToken token, long height) => IsStrict(height) ? ToObject<T>(token) : token.ToObject<T>();
+        public static T? ToObject<T>(JToken token, long height) => IsStrict(height) ? ToObject<T>(token) : TextReads.Parsed(token, t => t.ToObject<T>());
 
         /// <summary>
         /// A typed read of a token the strict reader gave. Newtonsoft binds a name to a member ignoring case when no
         /// member has that exact name, so <c>"amount"</c> filled <c>Amount</c> for a typed reader and nothing for an
         /// indexer: a name that matches a member only when case is ignored is refused, at every level.
         /// </summary>
-        public static T? ToObject<T>(JToken token)
+        public static T? ToObject<T>(JToken token) => TextReads.Parsed(token, t =>
         {
-            var mismatch = CaseMismatch(token, typeof(T), 0);
+            var mismatch = CaseMismatch(t, typeof(T), 0);
             if (mismatch != null)
                 throw new JsonSerializationException($"Data names \"{mismatch}\" in a case its reader does not use.");
-            return token.ToObject<T>(Serializer);
-        }
+            return t.ToObject<T>(Serializer);
+        });
 
         /// <summary>
         /// Whether a default reader would see an object or an array at the start of Data (after any whitespace and
@@ -296,7 +314,10 @@ namespace VerifiedXCore.Utilities
                 : $"{Services.TransactionValidatorService.UnreadableDataPrefix}it carries text written as a date that no date can hold.";
 
         /// <summary>Whether Data reads to its end as JSON with date-shaped text treated as <paramref name="dates"/> says.</summary>
-        private static bool Reads(string data, DateParseHandling dates)
+        private static bool Reads(string data, DateParseHandling dates) =>
+            TextReads.Of(data, dates == DateParseHandling.None ? TextReads.Mode.ScanAsWritten : TextReads.Mode.ScanWithDates, d => Scans(d, dates));
+
+        private static bool Scans(string data, DateParseHandling dates)
         {
             try
             {
@@ -476,5 +497,101 @@ namespace VerifiedXCore.Utilities
                     return null;
             }
         }
+    }
+
+    /// <summary>
+    /// One read of a transaction's Data for many readers: inside <see cref="Once{T}"/> (the block producer's facts of a row,
+    /// Data.CandidateFacts, and its full check of a candidate) each way of reading that text (<see cref="Mode"/>) reads it once, and every reader that reads it the
+    /// same way gets that result, a value or the exception it threw. Outside it, each reads the text itself, as before. The
+    /// readers given a shared result only read it.
+    /// </summary>
+    internal static class TextReads
+    {
+        internal enum Mode { DeserializeArray, ObjectParse, TokenParse, ObjectNoDates, Strict, ScanAsWritten, ScanWithDates }
+
+        private sealed class Memo
+        {
+            public Memo(string text) => Text = text;
+            public string Text { get; }
+            public Dictionary<Mode, (object? Value, Exception? Error)> Reads { get; } = new();
+        }
+
+        // Flows with the work across awaits (a full check is asynchronous), and is put back as each scope ends.
+        private static readonly System.Threading.AsyncLocal<Memo?> _current = new();
+        private static Memo? _memo { get => _current.Value; set => _current.Value = value; }
+
+        /// <summary>Runs <paramref name="read"/> with <paramref name="text"/> read once for each way it is read.</summary>
+        public static T Once<T>(string? text, Func<T> read)
+        {
+            if (text == null) return read();
+            var prior = _memo;
+            _memo = new Memo(text);
+            try { return read(); }
+            finally { _memo = prior; }
+        }
+
+        /// <summary>As <see cref="Once{T}"/>, for a scope: until disposed, <paramref name="text"/> is read once for each way it is read.</summary>
+        public static Scope Holding(string? text)
+        {
+            var prior = _memo;
+            if (text != null) _memo = new Memo(text);
+            return Scope.After(prior);
+        }
+
+        /// <summary>A scope of <see cref="Holding"/>: puts back what was before it when disposed.</summary>
+        public readonly struct Scope : IDisposable
+        {
+            private readonly Memo? _prior;
+            private Scope(Memo? prior) => _prior = prior;
+            internal static Scope After(object? prior) => new((Memo?)prior);
+            public void Dispose() => _memo = _prior;
+        }
+
+        /// <summary><paramref name="parse"/> of <paramref name="text"/>, or what it gave the first time inside <see cref="Once{T}"/>.</summary>
+        public static T Of<T>(string text, Mode mode, Func<string, T> parse)
+        {
+            var memo = _memo;
+            System.Threading.Interlocked.Increment(ref _askedForTests);
+            if (memo == null || !ReferenceEquals(memo.Text, text)) { System.Threading.Interlocked.Increment(ref _parsesForTests); return Parsed(text, parse); }
+            lock (memo)
+            {
+                if (memo.Reads.TryGetValue(mode, out var read))
+                {
+                    if (read.Error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(read.Error).Throw();
+                    return (T)read.Value!;
+                }
+                try
+                {
+                    System.Threading.Interlocked.Increment(ref _parsesForTests);
+                    var value = parse(text);
+                    memo.Reads[mode] = (value, null);
+                    return value;
+                }
+                catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) // that one says nothing of the text: the next to ask reads it again
+                {
+                    memo.Reads[mode] = (null, ex);
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>
+        /// <paramref name="parse"/> of <paramref name="text"/>, or of a part read of it. That this node was out of memory for it is noted as it is thrown
+        /// (<see cref="Data.StateData.IsOutOfMemory"/>), so a verdict reached through a catch that answered for it is known to be none.
+        /// </summary>
+        internal static T Parsed<TText, T>(TText text, Func<TText, T> parse)
+        {
+            try { return parse(text); }
+            catch (Exception ex) when (Data.StateData.IsOutOfMemory(ex)) { throw; }
+        }
+
+        /// <summary>How many times a text was read through here, and asked for (tests).</summary>
+        internal static long ParsesForTests => System.Threading.Interlocked.Read(ref _parsesForTests);
+        internal static long AskedForTests => System.Threading.Interlocked.Read(ref _askedForTests);
+        private static long _parsesForTests, _askedForTests;
+
+        public static JArray? DeserializeArray(string text) => Of(text, Mode.DeserializeArray, t => JsonConvert.DeserializeObject<JArray>(t));
+        public static JObject ObjectParse(string text) => Of(text, Mode.ObjectParse, JObject.Parse);
+        public static JToken TokenParse(string text) => Of(text, Mode.TokenParse, JToken.Parse);
     }
 }

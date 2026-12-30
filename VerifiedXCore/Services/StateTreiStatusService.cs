@@ -159,13 +159,13 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>Writes the held record, which is then no longer held. Under <see cref="_marking"/>.</summary>
-        private static void Write(Known held)
+        private static void Write(Known held, bool stopping = false)
         {
             using var own = NodeStateFaultException.ReadingOwnRecord(); // one that cannot be written stays held, and is what counts
             var (status, col) = (held.Status!, held.Db.GetCollection<StateTreiStatus>(COLLECTION_NAME));
             if (held.Unread) KeepStops(status, col.FindOne(x => true));
             BeforeMarkWriteForTests?.Invoke(status);
-            ReplaceRecord(held.Db, col, status);
+            ReplaceRecord(held.Db, col, status, stopping);
             Written(held.Db, status);
         }
 
@@ -195,7 +195,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// As the node stops: writes a record that is still held in this process alone. False when the storage does not take a mark: the next start
-        /// would read the older record, so the stop is not noted as a good one (<see cref="Settings.InitiateShutdownUpdate"/>), and that start
+        /// would read the older record, so the stop is not noted as a good one (<see cref="NodeShutdown.CloseAsync"/>), and that start
         /// does not go by the state, as after a crash.
         /// </summary>
         public static bool WriteBeforeStop()
@@ -207,7 +207,7 @@ namespace VerifiedXCore.Services
                 if (Held(db) is not { } held) return true;
                 try
                 {
-                    Write(held);
+                    Write(held, stopping: true);
                     return true;
                 }
                 catch (Exception ex)
@@ -272,14 +272,14 @@ namespace VerifiedXCore.Services
         /// This method handles the edge case where the DB wasn't fully wiped.
         /// </summary>
         /// <summary>Records or clears <see cref="StateTreiStatus.RestoreDestroyed"/> on the current (unsynced) status.</summary>
-        public static void SetRestoreDestroyed(bool destroyed)
+        public static void SetRestoreDestroyed(bool destroyed, bool preserveSyncTime = false)
         {
             var db = DbContext.DB_AccountStateTrei;
             if (db == null) return;
             lock (_marking)
             {
                 var now = GetStatus() ?? new StateTreiStatus { IsSynced = false };
-                var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
+                var status = KeepStops(new() { Id = 1, IsSynced = now.IsSynced, LastSyncedHeight = now.LastSyncedHeight, LastSyncTime = preserveSyncTime ? now.LastSyncTime : DateTime.UtcNow, LastFailureReason = now.LastFailureReason }, now);
                 status.RestoreDestroyed = destroyed;
                 ReplaceRecord(db, db.GetCollection<StateTreiStatus>(COLLECTION_NAME), status);
                 Written(db, status);
@@ -366,14 +366,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// One write replaces the record, made durable before it returns: a delete then an insert left no record (and no
-        /// restore stop) if interrupted between them.
+        /// One write replaces the record. Normally it is made durable here. At exit CloseStores
+        /// waits for this log with every other log before moving any of them. A checkpoint here
+        /// would wait for open readers before the time limit on moving logs could apply.
         /// </summary>
-        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status)
+        private static void ReplaceRecord(LiteDB.LiteDatabase db, LiteDB.ILiteCollection<StateTreiStatus> col, StateTreiStatus status, bool stopping = false)
         {
             col.Upsert(status);
             col.DeleteMany(x => x.Id != 1);
-            db.Checkpoint();
+            if (!stopping) db.Checkpoint();
         }
 
         /// <summary>

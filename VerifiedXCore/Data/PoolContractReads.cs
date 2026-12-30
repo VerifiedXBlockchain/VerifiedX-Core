@@ -19,7 +19,8 @@ namespace VerifiedXCore.Data
     /// beside those taken already, one of a sender that has had one refused in this pass or used up its allowance
     /// (<see cref="ContractAdmissionReads"/>), and the later ones of a sender with one left. A refused read is counted against
     /// its sender. Code that can answer otherwise later (it reads the clock or the height) may have been accepted into the pool
-    /// and be refused now at no fault of the rules before it, so what is read for such transactions and refused has a share of
+    /// and be refused now at no fault of the rules before it, and so may a transaction that names a contract whose stored code was
+    /// replaced since it was judged. What is read for such transactions and refused has a share of
     /// its own: it never takes the time of those whose code always answers alike.
     ///
     /// This node's own choice: what a block may hold does not change.
@@ -35,6 +36,7 @@ namespace VerifiedXCore.Data
         private long _spent;
         private long _spentOnChanged;
 
+        private readonly Dictionary<string, string> _codes = new(StringComparer.Ordinal); // the digest of a named contract's stored code
         private readonly HashSet<string> _left = new(StringComparer.Ordinal);
         private readonly HashSet<string> _refused = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string Sender, long Units, long Spent)> _read = new(StringComparer.Ordinal);
@@ -57,8 +59,17 @@ namespace VerifiedXCore.Data
 
         private bool Active => _room != long.MaxValue;
 
-        /// <summary>The share of the pass that reads refused by code that can change may take, in the units of what they really spent.</summary>
+        /// <summary>The share of the pass that reads refused by code that can change, or was replaced, may take, in the units of what they really spent.</summary>
         private long ChangedShare => _room / 2;
+
+        /// <summary>The digest of the stored code <paramref name="tx"/> is judged with now; read from state once a pass for each contract.</summary>
+        private string CodeNow(Transaction tx)
+        {
+            var uid = (CandidateFacts.Known(tx)?.RuleCall ?? CandidateFacts.ReadRuleCall(tx, _height)).ContractUID;
+            if (string.IsNullOrEmpty(uid)) return "";
+            if (!_codes.TryGetValue(uid, out var code)) _codes[uid] = code = LedgerIntegrityRules.StoredCodeDigest(uid);
+            return code;
+        }
 
         /// <summary>Whether <paramref name="tx"/> stays in the pool for a later block, unread.</summary>
         public bool Leaves(Transaction tx)
@@ -66,13 +77,14 @@ namespace VerifiedXCore.Data
             if (!Active) return false;
             var sender = tx.FromAddress ?? "";
             if (_left.Contains(sender)) return true;
-            if (!LedgerIntegrityRules.MayReadContractCode(tx, _height)) return false;
+            var facts = CandidateFacts.Known(tx);
+            if (!(facts?.MayReadCode ?? LedgerIntegrityRules.MayReadContractCode(tx, _height))) return false;
             if (!Conflicts(tx))
             {
-                if (LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, _height)) return false;
+                if (facts != null ? LedgerIntegrityRules.ReadsOnlyCountedBodies(_height, facts.StoredBody) : LedgerIntegrityRules.ReadsOnlyCountedBodies(tx, _height)) return false;
                 if (_used < _room && _spent < 2 * _room && !(ContractAdmissionReads.BlockUnitsOf(tx.Hash) > _room - _used)
                     && !_refused.Contains(sender) && ContractAdmissionReads.UnitsOf(sender) < ContractAdmissionReads.MostUnitsPerSender
-                    && (_spentOnChanged < ChangedShare || !ContractAdmissionReads.CodeCanChange(tx.Hash)))
+                    && (_spentOnChanged < ChangedShare || !(ContractAdmissionReads.CodeCanChange(tx.Hash) || ContractAdmissionReads.CodeReplaced(tx.Hash, CodeNow(tx)))))
                     return false;
             }
             _left.Add(sender);
@@ -92,12 +104,19 @@ namespace VerifiedXCore.Data
             finally { Register(replaced); }
         }
 
+        /// <summary>What the rules below read of a row's text: for a row of the pool from its facts (CandidateFacts), read once.</summary>
+        private (string? Created, LedgerIntegrityRules.NftStepText Step, (string? Key, bool Moves, bool Call) Sibling) TextOf(Transaction tx) =>
+            CandidateFacts.Known(tx) is { NftStep: { } step } facts
+                ? (facts.CreatedAt(tx, _height), step, facts.SiblingKey)
+                : (LedgerIntegrityRules.CreatedContractUid(tx, _height), LedgerIntegrityRules.NftStepTextOf(tx, _height), TransactionData.ContractSiblingKey(tx));
+
         private bool ConflictsWithTaken(Transaction tx)
         {
-            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && _created.Contains(created)) return true;
+            var text = TextOf(tx);
+            if (text.Created is { } created && _created.Contains(created)) return true;
             if (_scripts.TryGetValue(tx.Hash, out var script) && _created.Contains(script)) return true;
-            if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false) != null) return true;
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            if (LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: false, text.Step) != null) return true;
+            var (key, moves, call) = text.Sibling;
             return key != null && ((moves && _calls.Contains(key)) || (call && _moves.Contains(key)));
         }
 
@@ -114,10 +133,11 @@ namespace VerifiedXCore.Data
 
         private void Register(Transaction tx)
         {
-            var conflicts = LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created && !_created.Add(created);
+            var text = TextOf(tx);
+            var conflicts = text.Created is { } created && !_created.Add(created);
             conflicts |= _scripts.TryGetValue(tx.Hash, out var script) && !_created.Add(script);
-            conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height) != null;
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            conflicts |= LedgerIntegrityRules.RegisterNftStepInBlock(tx, _steps, _height, register: true, text.Step) != null;
+            var (key, moves, call) = text.Sibling;
             if (key != null)
             {
                 conflicts |= (moves && _calls.Contains(key)) || (call && _moves.Contains(key));
@@ -131,16 +151,17 @@ namespace VerifiedXCore.Data
         /// <summary>What <paramref name="tx"/> had to itself in the block is free again. (What a taken one shares with it is freed too: the closing passes still judge that one.)</summary>
         private void Free(Transaction tx)
         {
-            if (LedgerIntegrityRules.CreatedContractUid(tx, _height) is { } created) _created.Remove(created);
+            var text = TextOf(tx);
+            if (text.Created is { } created) _created.Remove(created);
             if (_scripts.TryGetValue(tx.Hash, out var script)) _created.Remove(script);
             var steps = new LedgerIntegrityRules.NftStepState();
-            LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height);
+            LedgerIntegrityRules.RegisterNftStepInBlock(tx, steps, _height, register: true, text.Step);
             _steps.Moves.ExceptWith(steps.Moves);
             _steps.Sales.ExceptWith(steps.Sales);
             _steps.TokenVotes.ExceptWith(steps.TokenVotes);
             _steps.TokenMints.ExceptWith(steps.TokenMints);
             _steps.ValidatorSenders.ExceptWith(steps.ValidatorSenders);
-            var (key, moves, call) = TransactionData.ContractSiblingKey(tx);
+            var (key, moves, call) = text.Sibling;
             if (key != null && call) _calls.Remove(key);
             if (key != null && moves) _moves.Remove(key);
         }
@@ -154,6 +175,17 @@ namespace VerifiedXCore.Data
             if (!Active) return;
             if (_read.Remove(tx.Hash, out var read)) _used -= read.Units;
             Free(tx);
+        }
+
+        /// <summary>
+        /// <paramref name="tx"/>, taken before, was left out by the proposal's closing passes: as <see cref="Replaced"/>, and what
+        /// it read is charged to its sender as <see cref="Settle"/> charges one taken and left out.
+        /// </summary>
+        public void LeftOut(Transaction tx)
+        {
+            if (!Active) return;
+            if (_read.TryGetValue(tx.Hash, out var read)) ContractAdmissionReads.ChargeRefused(read.Sender, read.Spent);
+            Replaced(tx);
         }
 
         /// <summary>The pass ends with <paramref name="chosen"/>: one that was taken and read and is left out again used this node's time for nothing.</summary>
@@ -172,6 +204,8 @@ namespace VerifiedXCore.Data
             private readonly Transaction _tx;
             private readonly ContractReadWork _work;
             private readonly bool _canChange;
+            private readonly string _code = "";
+            private readonly bool _replaced;
             private bool _refused;
             private bool _grown;
             private bool _addressTaken;
@@ -184,6 +218,7 @@ namespace VerifiedXCore.Data
                 (_pass, _tx) = (pass, tx);
                 ReadsCode = pass.Active && LedgerIntegrityRules.MayReadContractCode(tx, pass._height);
                 _canChange = ReadsCode && ContractAdmissionReads.CodeCanChange(tx.Hash);
+                if (ReadsCode) _replaced = ContractAdmissionReads.CodeReplaced(tx.Hash, _code = pass.CodeNow(tx));
                 _work = ContractReadWork.Begin();
             }
 
@@ -191,9 +226,10 @@ namespace VerifiedXCore.Data
             /// After the verdict: false when the transaction waits in the pool for a later block, with its sender's later ones,
             /// because its reads do not fit what is left, because they are more than twice what it was given its place in the
             /// pass for (its next place is by what they are now), or because it creates a vault with the deposit address of one taken. One whose reads fit no block (the stored code it reads has grown since
-            /// it was admitted) is refused, as admission refuses it, and leaves the pool.
+            /// it was admitted) is refused, as admission refuses it, and leaves the pool. <paramref name="carried"/>: the units of the bodies it carries,
+            /// where the check counted them.
             /// </summary>
-            public bool Fits(ref (bool, string) verdict)
+            public bool Fits(ref (bool, string) verdict, long? carried = null)
             {
                 if (!_pass.Active) return true;
                 var units = _work.Units;
@@ -203,7 +239,7 @@ namespace VerifiedXCore.Data
                 if (!verdict.Item1 || units == 0) return true;
                 // Known from here on, also to a node that had not counted it: it is not read again where it does not fit.
                 _grown = ContractAdmissionReads.BlockUnitsOf(_tx.Hash) is { } before && units / 2 > before;
-                ContractAdmissionReads.NoteBlockUnits(_tx.Hash, units, LedgerIntegrityRules.ReadsCodeThatCanChange(_tx, _pass._height));
+                ContractAdmissionReads.NoteBlockUnits(_tx, _pass._height, units, carried, _code);
                 if (!_grown && units <= _pass._room - _pass._used)
                     if (!(_addressTaken = _pass.HasATakenAddress(_tx))) return true;
                 _pass._left.Add(_tx.FromAddress ?? "");
@@ -224,13 +260,16 @@ namespace VerifiedXCore.Data
                     if (units > 0 || spent > 0) _pass._read[_tx.Hash] = (_tx.FromAddress ?? "", units, spent);
                     _pass.Register(_tx);
                 }
-                if ((_refused || _grown) && _canChange) _pass._spentOnChanged = ContractReadWork.Add(_pass._spentOnChanged, spent);
+                // One whose stored code was replaced since it was judged was given its place in the pass by what the other code cost.
+                if ((_refused || _grown) && _canChange || _replaced && !taken) _pass._spentOnChanged = ContractReadWork.Add(_pass._spentOnChanged, spent);
                 else _pass._spent = ContractReadWork.Add(_pass._spent, spent);
                 if (_grown || _addressTaken) ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", spent); // (as Settle does for one the closing passes leave out)
                 if (!_refused || spent == 0) return;
                 _pass._refused.Add(_tx.FromAddress ?? "");
                 // Refused by code that can change, it was accepted into the pool at no cost: a few of those use the allowance up.
-                ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", _canChange ? Math.Max(spent, ContractAdmissionReads.MostUnitsPerSender / 4) : spent, _canChange ? _tx.Hash : null);
+                // Not where the owner replaced the code since: its sender could not know, and pays for the read alone.
+                var atNoCost = _canChange && !_replaced;
+                ContractAdmissionReads.ChargeRefused(_tx.FromAddress ?? "", atNoCost ? Math.Max(spent, ContractAdmissionReads.MostUnitsPerSender / 4) : spent, atNoCost ? _tx.Hash : null);
             }
         }
 

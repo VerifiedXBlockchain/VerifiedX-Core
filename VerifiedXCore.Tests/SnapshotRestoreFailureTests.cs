@@ -78,6 +78,332 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task ADeletionThatCannotBeRecordedLeavesNoUsableSlot()
+        {
+            for (long h = 1; h <= 60; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(60);
+            foreach (var height in new[] { 40, 50, 60 })
+                await StateSnapshotService.UpdateCycleAsync(height, $"hash-{height}");
+            Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Valid, slot.Status));
+            var writes = 0;
+            DbContext.DB_Snapshot = WatchedStore.InPlaceOf(DbContext.DB_Snapshot, DbContext.RSRV_DB_SNAPSHOT, (method, name) =>
+            {
+                if (name == DbContext.RSRV_STATE_TOMBSTONES && method == "Insert" && ++writes == 1)
+                    throw new IOException("The deletion could not be saved.");
+            });
+
+            using (StateWriteContext.WritingAt(61))
+                StateTombstone.Record(StateTombstone.COLL_SCSTATE, "removed");
+            Assert.Equal(1, writes);
+            Assert.All(StateSnapshotService.GetSlots(), slot => Assert.Equal(SnapshotSlotStatus.Invalid, slot.Status));
+            Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(61));
+            Assert.True(StateTreiStatusService.IsSynced());
+        }
+
+        /// <summary>
+        /// One index page stands as the checkpoint before left it, chosen so that a clear ends without an error, both ends of
+        /// the index read empty, and rows are left that only a search by id finds. The repair must not end as synced over them.
+        /// </summary>
+        [Theory]
+        [InlineData(DbContext.RSRV_DNR, false)]
+        [InlineData(DbContext.RSRV_DNR, true)]
+        [InlineData(DbContext.RSRV_BITCOIN_ADNR, false)]
+        [InlineData(DbContext.RSRV_BITCOIN_ADNR, true)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, false)]
+        [InlineData(DbContext.RSRV_TOKENIZED_WITHDRAWALS, true)]
+        public async Task ARepairOverRowsTheIndexNoLongerReaches_LeavesNone_OrSaysItFailed(string name, bool restore)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore)
+            {
+                await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+                Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(45));
+            }
+            Globals.LastBlock = AddBlock(46);
+            using var copy = new MemoryStream();
+            copy.Write(TableThatHidesRowsFromAClear(name));
+            using var damaged = new LiteDB.LiteDatabase(copy);
+            var previous = (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals);
+            if (name == DbContext.RSRV_TOKENIZED_WITHDRAWALS) DbContext.DB_TokenizedWithdrawals = damaged;
+            else DbContext.DB_DNR = damaged;
+            try
+            {
+                var repaired = restore ? await SnapshotRestoreUtility.TryRestoreAsync(46) : await BlockRollbackUtility.ResetTreis();
+                Assert.Equal(repaired, StateTreiStatusService.IsSynced());
+                if (repaired) Assert.False(HasDataPages(damaged, name));
+            }
+            finally { (DbContext.DB_DNR, DbContext.DB_TokenizedWithdrawals) = previous; }
+        }
+
+        private static bool HasDataPages(LiteDB.LiteDatabase db, string name) => db.GetCollection("$dump").FindAll()
+            .Any(page => page["pageType"].AsString == "Data" && page["collection"].AsString == name);
+
+        // How LiteDB links its index is random, so tables are made until one lost page write has this effect (about one in ten).
+        private static byte[] TableThatHidesRowsFromAClear(string name)
+        {
+            const int size = 8192, indexPage = 3; // LiteDB 5: 8 KiB pages, the page's type at byte four
+            for (var attempt = 0; attempt < 300; attempt++)
+            {
+                using var image = new MemoryStream();
+                using var db = new LiteDB.LiteDatabase(image);
+                var before = Array.Empty<byte>();
+                for (var first = 1; first <= 1000; first += 250)
+                {
+                    db.GetCollection(name).Insert(Enumerable.Range(first, 250).Select(id => new LiteDB.BsonDocument { ["_id"] = id, ["Height"] = id }));
+                    db.Checkpoint();
+                    var after = image.ToArray();
+                    for (var at = size; at < before.Length; at += size)
+                    {
+                        if (before[at + 4] != indexPage || before.AsSpan(at, size).SequenceEqual(after.AsSpan(at, size))) continue;
+                        var stale = (byte[])after.Clone();
+                        Array.Copy(before, at, stale, at, size);
+                        try
+                        {
+                            using var trial = new MemoryStream();
+                            trial.Write(stale);
+                            using var opened = new LiteDB.LiteDatabase(trial);
+                            var rows = opened.GetCollection(name);
+                            rows.DeleteAll();
+                            if (rows.FindAll().FirstOrDefault() == null && HasDataPages(opened, name)) return stale;
+                        }
+                        catch (Exception) { } // this damage makes the clear fail, which stops a repair already
+                    }
+                    before = after;
+                }
+            }
+            throw new InvalidOperationException("No table was found that hides rows from a clear.");
+        }
+
+        [Fact]
+        public void ARepairReadsThePagesOncePerFileAndLeavesOtherTablesAlone()
+        {
+            var db = DbContext.DB_BtcAttest;
+            var tables = new[] { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers,
+                CheckpointAccumulator.ElementsCollection, CheckpointAccumulator.RemovedCollection };
+            foreach (var name in tables)
+                db.GetCollection(name).Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            db.GetCollection("local").Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            var reads = new List<string>();
+            int last = -1;
+            DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_BTC_ATTEST, (method, name) =>
+            {
+                if (method != "Query" || name?.StartsWith("$dump", StringComparison.Ordinal) != true) return;
+                if (reads.Count == 0) last = DbContext.DB_BtcAttest.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32;
+                reads.Add(name);
+            });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(last > 0);
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), reads);
+            foreach (var name in tables) Assert.Empty(DbContext.DB_BtcAttest.GetCollection(name).FindAll());
+            Assert.Single(DbContext.DB_BtcAttest.GetCollection("local").FindAll());
+        }
+
+        private static string PageQuery(int id) => "$dump({pageID:" + id + "})";
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(5)]
+        public void ADataPageAtTheLastIdStopsTheRepairEvenIfTheIndexesAreEmpty(int last)
+        {
+            var db = DbContext.DB_VBTCWithdrawalRequests;
+            var table = DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS;
+            db.GetCollection(table).Insert(Enumerable.Range(1, 8)
+                .Select(n => new LiteDB.BsonDocument { ["_id"] = n, ["payload"] = new byte[5000] }));
+            var seen = new List<string>();
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS,
+                (method, name) => { if (method == "Query" && name?.StartsWith("$dump", StringComparison.Ordinal) == true) seen.Add(name); },
+                onQuery: (name, query) =>
+                {
+                    if (name == "$database") query.Select = LiteDB.BsonExpression.Create("{lastPageID:" + last + "}");
+                    if (name == PageQuery(last))
+                        query.Select = LiteDB.BsonExpression.Create("{pageID:$.pageID,pageType:'Data',collection:'" + table + "'}");
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), seen);
+            Assert.Equal($"Could not clear chain state in {table}.", error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AMissingOrWrongPageStopsTheRepair(bool wrongId)
+        {
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests,
+                DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (_, _) => { },
+                onQuery: (name, query) =>
+                {
+                    if (name != PageQuery(0)) return;
+                    if (wrongId) query.Select = LiteDB.BsonExpression.Create("{pageID:1,pageType:'Empty'}");
+                    else query.Where.Add(LiteDB.BsonExpression.Create("$.pageID < 0"));
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Contains("Data pages for", error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
+        [Fact]
+        public void TheWalletCanReuseAndAddPagesWhileTheClearedTablesAreChecked()
+        {
+            var db = DbContext.DB_vBTC;
+            var cleared = DbContext.RSRV_VBTC_V2_CANCELLATIONS;
+            db.GetCollection(cleared).Insert(new LiteDB.BsonDocument { ["_id"] = 1 });
+            var reads = new List<string>();
+            int last = -1;
+            DbContext.DB_vBTC = WatchedStore.InPlaceOf(db, DbContext.RSRV_DB_VBTC, (method, name) =>
+            {
+                if (method != "Query" || name?.StartsWith("$dump", StringComparison.Ordinal) != true) return;
+                reads.Add(name);
+                if (name != PageQuery(1)) return;
+                last = DbContext.DB_vBTC.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32;
+                // The file boundary is known. A separate writer now takes the space left by the clear and grows the file.
+                var writer = Task.Run(() => DbContext.DB_vBTC.GetCollection("local").Insert(
+                    Enumerable.Range(1, 32).Select(n => new LiteDB.BsonDocument { ["_id"] = n, ["value"] = new byte[5000] })));
+                Assert.True(writer.Wait(TimeSpan.FromSeconds(15)));
+                Assert.Equal(32, writer.Result);
+            });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(last >= 1);
+            Assert.Equal(Enumerable.Range(0, last + 1).Select(PageQuery), reads);
+            Assert.True(DbContext.DB_vBTC.GetCollection("$database").FindAll().Single()["lastPageID"].AsInt32 > last);
+            Assert.Equal(32, DbContext.DB_vBTC.GetCollection("local").Count());
+            Assert.Empty(DbContext.DB_vBTC.GetCollection(cleared).FindAll());
+        }
+
+        [Fact]
+        public void AFailedPageReadStopsTheRepairAndKeepsTheWithdrawalStoreMarkedForRebuild()
+        {
+            DbContext.DB_VBTCWithdrawalRequests = WatchedStore.InPlaceOf(DbContext.DB_VBTCWithdrawalRequests,
+                DbContext.RSRV_DB_VBTC_WITHDRAWAL_REQUESTS, (method, name) =>
+                {
+                    if (method == "Query" && name == PageQuery(0)) throw new IOException("Cannot read data pages.");
+                });
+            var error = Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState());
+            Assert.Contains(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS, error.Message);
+            Assert.False(BlockRollbackUtility.WithdrawalStoreWiped);
+        }
+
+        [Fact]
+        public void AnEmptyTableIsCheckedAtBothEndsOfEachIndex()
+        {
+            const string table = VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE;
+            var pool = DbContext.DB_Privacy.GetCollection(table);
+            pool.EnsureIndex("Height");
+            pool.EnsureIndex("ByName", LiteDB.BsonExpression.Create("LOWER($.Name)"));
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "first", ["Height"] = 1, ["Name"] = "Alice" });
+            var reads = new List<(string Key, int Order)>();
+            bool cleared = false;
+            DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY,
+                (method, name) => { if (method == "DeleteMany" && name == table) cleared = true; },
+                onQuery: (name, query) =>
+                {
+                    if (cleared && name == table && query.OrderBy != null)
+                        reads.Add((query.OrderBy.Source, query.Order));
+                });
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.True(cleared);
+            Assert.Empty(DbContext.DB_Privacy.GetCollection(table).FindAll());
+            foreach (var key in new[] { "$._id", "$.Height", "LOWER($.Name)" })
+            {
+                Assert.Contains((key, LiteDB.Query.Ascending), reads);
+                Assert.Contains((key, LiteDB.Query.Descending), reads);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ATableStillContainingARowAfterClearStopsTheRepairBeforeReplay(bool restore)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore) await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+            Globals.LastBlock = AddBlock(46);
+            const string name = VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE;
+            var pool = DbContext.DB_Privacy.GetCollection(name);
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "left", ["Height"] = 46 });
+            pool.EnsureIndex("Height");
+            var clears = 0;
+            DbContext.DB_Privacy = WatchedStore.InPlaceOf(DbContext.DB_Privacy, DbContext.RSRV_DB_PRIVACY, (method, table) =>
+            {
+                if (method == "DeleteMany" && table == name) clears++;
+            }, keepRowsOnClear: name);
+            int replayed = 0;
+            StateData.ApplyStepForTests = _ => replayed++;
+            try
+            {
+                var ok = restore ? await SnapshotRestoreUtility.TryRestoreAsync(46) : await BlockRollbackUtility.ResetTreis();
+                Assert.Equal(1, clears);
+                Assert.False(ok);
+                Assert.Equal(0, replayed);
+                Assert.NotNull(DbContext.DB_Privacy.GetCollection(name).FindById("left"));
+                Assert.False(StateTreiStatusService.IsSynced());
+                Assert.Contains(name, StateTreiStatusService.GetStatus()!.LastFailureReason);
+            }
+            finally { StateData.ApplyStepForTests = null; }
+        }
+
+        [Theory]
+        [InlineData(false, true, false)]
+        [InlineData(false, false, true)]
+        [InlineData(false, true, true)]
+        [InlineData(true, true, false)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, true)]
+        public async Task AFailedClear_StopsBeforeReplay_AndCanBeRetried(bool restore, bool contracts, bool attestations)
+        {
+            for (long h = 0; h <= 45; h++) Globals.LastBlock = AddBlock(h);
+            StateTreiStatusService.SetSynced(45);
+            if (restore)
+            {
+                await StateSnapshotService.UpdateCycleAsync(45, Globals.LastBlock.Hash);
+                Assert.NotNull(StateSnapshotService.PickVerifiedSlotForRestore(45));
+            }
+            Globals.LastBlock = AddBlock(46);
+            // The last table group must still be cleared after either earlier failure.
+            var pool = DbContext.DB_Privacy.GetCollection(VerifiedXCore.Privacy.PrivacyDbContext.PRIV_POOL_STATE);
+            pool.Insert(new LiteDB.BsonDocument { ["_id"] = "before" });
+            var prior = (DbContext.DB_SmartContractStateTrei, DbContext.DB_BtcAttest);
+            var closed = new LiteDB.LiteDatabase(Path.Combine(_tempRoot, "closed.db"));
+            closed.Dispose();
+            Task<bool> Run() => restore ? SnapshotRestoreUtility.TryRestoreAsync(46) : BlockRollbackUtility.ResetTreis();
+            var replayed = 0;
+            StateData.ApplyStepForTests = _ => replayed++;
+            try
+            {
+                if (contracts) DbContext.DB_SmartContractStateTrei = closed;
+                if (attestations) DbContext.DB_BtcAttest = closed;
+                Assert.False(await Run());
+            }
+            finally
+            {
+                StateData.ApplyStepForTests = null;
+                (DbContext.DB_SmartContractStateTrei, DbContext.DB_BtcAttest) = prior;
+            }
+            Assert.Equal(0, replayed);
+
+            Assert.Null(pool.FindById("before"));
+            var failed = StateTreiStatusService.GetStatus()!;
+            Assert.False(failed.IsSynced);
+            Assert.True(restore ? failed.RestoreDestroyed : failed.RebuildInProgress);
+            if (contracts) Assert.Contains("SmartContractStateTrei", failed.LastFailureReason);
+            if (attestations) Assert.Contains("BtcAttest", failed.LastFailureReason);
+
+            // Reopen the stores and have startup recover the stop from the saved status.
+            DbContext.CloseDB();
+            SnapshotRestoreUtility.ClearStateDestroyed();
+            StartupService.StartupDatabase();
+            Assert.True(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.False(StateTreiStatusService.IsSynced());
+            Assert.True(await Run());
+            Assert.True(StateTreiStatusService.IsSynced());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.Equal(46, Globals.LastBlock.Height);
+        }
+
+        [Fact]
         public async Task FailedReplay_LeavesTheTipOnTheStoredChain_AndStopsValidation()
         {
             await ChainWithSlotAt45_ThatFailsToReplay();

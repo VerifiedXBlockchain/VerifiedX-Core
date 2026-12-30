@@ -23,6 +23,8 @@ namespace VerifiedXCore.DST
     {
         public static async Task ProcessMessage(string payload, IPEndPoint endPoint, UdpClient udpClient, string shopURL = "NA")
         {
+            // What a message asks of this node's stores is a request's of its sender, as with what comes by HTTP or a hub (StoreRoom).
+            using var request = VerifiedXCore.Data.StoreRoom.ForARequest(RemoteIp.Group(endPoint?.Address) ?? "");
             try
             {
                 if (string.IsNullOrEmpty(payload) || payload == "ack" || payload == "nack" || payload == "fail" || payload == "dc" || payload == "echo")
@@ -123,7 +125,7 @@ namespace VerifiedXCore.DST
                                     ChatMessageReceived(message);
                                     break;
                                 case MessageType.AssetReq:
-                                    _ = Task.Run(async () => await AssetRequest(message, endPoint, udpClient));
+                                    await Task.Run(() => AssetRequest(message, endPoint, udpClient)); // to its end: what it looks up is the request's still
                                     break;
                                 case MessageType.Bid:
                                     ProcessBid(message, endPoint, udpClient);

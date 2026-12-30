@@ -1307,9 +1307,13 @@ namespace VerifiedXCore.Models.SmartContracts
         }
 
         /// <summary>Keeps what the contract-body rule read of a carried body, or why its code cannot be read, for <see cref="ReadCarriedInMemory"/>.</summary>
-        internal static void KeepCarried(string scText, SmartContractMain? read, string? why) =>
-            VerifiedXCore.Trillium.ContractReadWork.KeepCarried(VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(scText),
+        internal static void KeepCarried(string scText, SmartContractMain? read, string? why)
+        {
+            var digest = VerifiedXCore.Services.LedgerIntegrityRules.BodyDigest(scText);
+            VerifiedXCore.Trillium.ContractReadWork.KeepCarried(digest,
                 new(read, why == null ? null : Short(why), VerifiedXCore.Services.ContractClock.BlockTime, VerifiedXCore.Services.ContractClock.HeightNow()));
+            if (why == null) VerifiedXCore.Services.LedgerIntegrityRules.NoteCarriedRead(digest, read);
+        }
 
         /// <summary>Why a budgeted read of a body failed in the block being judged, other than by a limit, the units it counted and whether the code was handed the chain height.</summary>
         private sealed record FailedInBlock(string Why, VerifiedXCore.Trillium.ContractReadUnits Units, bool HeightHanded);
@@ -1344,7 +1348,7 @@ namespace VerifiedXCore.Models.SmartContracts
             var textFromByte = VerifiedXCore.Services.LedgerIntegrityRules.ReadText(scText, packed: true, () => VerifiedXCore.Services.LedgerIntegrityRules.UnpackedText(scText));
             // The runner treats a one-line text that starts with '#' as a console command, and one of those reads and
             // runs a file from this node's own disk (#load). A contract body is code, never a command.
-            if (textFromByte.TrimStart().StartsWith("#", StringComparison.Ordinal))
+            if (textFromByte.AsSpan().TrimStart().StartsWith("#", StringComparison.Ordinal)) // no copy of the text: outside ReadText, a lack of memory for it would say something of the code
                 throw new InvalidOperationException("A contract body cannot be a console command.");
             // Within a read's own budget the work its calls lay out is counted for every run, as the carried-body rules
             // count it (the clock calls a block answers with code included). Outside a block's clock (admission) the
