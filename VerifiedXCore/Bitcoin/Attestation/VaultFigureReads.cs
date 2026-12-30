@@ -77,6 +77,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long ReadsForTests => Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;
 
+        // The transfer check and its comparison with another waiting send share this same entry.
+        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion);
+
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
@@ -99,7 +102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (entry.Values.TryGetValue((kind, height), out var known)) return known;
                     // Young sats outlast the tip: what any admission read of them holds until a coin, a key or Bitcoin's height is written.
-                    var coins = BtcAttestStore.CoinsVersion;
+                    var coins = YoungVersion;
                     if (ofCoins && _acrossAdmissions.TryGet((kind, scUID, height), out var young) && young.Version == coins && ReferenceEquals(young.Db, storeForTransfer))
                         return entry.Values[(kind, height)] = young.Value;
                     scope.Reads++;
@@ -111,7 +114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var key = (kind, scUID, height);
             // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
-            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            var version = ofCoins ? YoungVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.

@@ -40,6 +40,9 @@ namespace VerifiedXCore.Tests
             reads.Reset();
             Assert.Equal(expected, Compare());
             var once = reads.Documents(BtcAttestStore.Coins);
+            using (VaultFigureReads.Open(admission: true, transfer: true))
+                BtcDepositMaturity.YoungSats(vault.Uid);
+            Assert.Equal(once, reads.Documents(BtcAttestStore.Coins));
             Assert.InRange(once, 4, 5);
             BtcAttestStore.NoteAccountingWrite(); // neither the coins nor their wait changed
             Assert.Equal(expected, SameBlockDebitGuard.CheckAgainstPending(next, new[] { waiting }));
@@ -50,7 +53,8 @@ namespace VerifiedXCore.Tests
             var after = Fresh();
             Assert.True(after.Ok, after.Why);
             reads.Reset();
-            Assert.Equal(after, Compare());
+            using (VaultFigureReads.Open(admission: true, transfer: true))
+                BtcDepositMaturity.YoungSats(vault.Uid);
             Assert.True(reads.Documents(BtcAttestStore.Coins) > 0);
             reads.Reset();
             Assert.Equal(after, Compare());
