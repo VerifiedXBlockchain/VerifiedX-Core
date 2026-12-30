@@ -947,7 +947,7 @@ namespace VerifiedXCore.Services
         /// <summary>Whether the roll under way was told to stop (tests).</summary>
         internal static bool RollStopAskedForTests => _roll?.StopAsked == true;
 
-        /// <summary>Test seam: runs on a roll's thread with "opening" and "opened", then each collection's tag once it is copied, then "marking"; or "catching up".</summary>
+        /// <summary>Test seam: runs on a roll's thread with "opening" and "opened", then each collection's tag once it is copied, then "marking"; or "catching up", then "caught up a pass" after each.</summary>
         internal static Action<string>? RollStepForTests;
 
         /// <summary>A copy on a thread of its own, not one of the pool's: a block waits for a roll to begin, so it must not queue behind other work.</summary>
@@ -1096,6 +1096,10 @@ namespace VerifiedXCore.Services
             var sw = System.Diagnostics.Stopwatch.StartNew();
             MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
             roll.CatchingUp = true;
+            // The live state is copied, not the one the reads were opened at: so are all the deletion and status records there are. A
+            // pass takes every record above the height it copies from, and the next pass takes again those of the blocks applied
+            // meanwhile; the finish takes the ones above the height reached.
+            roll.DeletionsThrough = roll.StatusChangesThrough = long.MaxValue;
             var since = roll.SinceHeight;
             var reached = roll.Height; // every row written after the reads were opened is stamped above it
             var passes = 0;
@@ -1107,6 +1111,7 @@ namespace VerifiedXCore.Services
                     DiffCopy(spec, slot.SlotId, since);
                 }
                 passes++;
+                RollStepForTests?.Invoke("caught up a pass");
                 since = reached;
                 // The block applied before this pass may still be writing: its rows are taken again.
                 reached = Math.Max(since, (Globals.LastBlock?.Height ?? since) - 1);

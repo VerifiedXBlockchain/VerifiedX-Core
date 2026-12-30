@@ -583,6 +583,82 @@ namespace VerifiedXCore.Tests
             finally { Globals.LastBlock = priorTip; }
         }
 
+        /// <summary>
+        /// Blocks go on between the passes of a catch-up: one deletes a contract, deletes another and makes it again, and settles a reserve
+        /// send, another changes more rows than one held read takes, so more passes follow. Every deletion and status record up to the
+        /// block the slot is finished at reaches it: restored, the slot equals the live state at that block.
+        /// </summary>
+        [Fact]
+        public async Task DeletionsAndStatusChangesBetweenCatchUpPasses_AllReachTheFinishedSlot()
+        {
+            var (prior, priorTip) = (StateSnapshotService.HeldReadRows, Globals.LastBlock);
+            try
+            {
+                await Synced(async () =>
+                {
+                    StateWriteContext.SetHeight(35);
+                    SmartContractStateTrei.SaveSmartContract(NewContract("sc:deleted"));
+                    SmartContractStateTrei.SaveSmartContract(NewContract("sc:made-again"));
+                    StateWriteContext.Clear();
+                    WriteAt(35, () => ReserveRows().InsertSafe(ReserveRow("settles")));
+                    await SlotsAt40To60();
+                    StateSnapshotService.HeldReadRows = 100;
+                    var slotId = StateSnapshotService.GetSlots().Single(x => x.SlotId <= SnapshotManifest.SlotCount && x.Height == 40).SlotId;
+                    void At(long height) { Globals.LastBlock = BlockAt(height); _live.GetCollection<Block>(DbContext.RSRV_BLOCKS).Upsert(BlockAt(height)); }
+
+                    for (var i = 0; i < 1_200; i++) SeedAccount("many-" + i, i, stamp: 65);
+                    var pass = 0;
+                    StateSnapshotService.RollStepForTests = step =>
+                    {
+                        if (step != "caught up a pass") return;
+                        if (++pass == 1)
+                        {
+                            // Block 71, while the passes run.
+                            StateWriteContext.SetHeight(71);
+                            SmartContractStateTrei.DeleteSmartContract(NewContract("sc:deleted"));
+                            SmartContractStateTrei.DeleteSmartContract(NewContract("sc:made-again"));
+                            var again = NewContract("sc:made-again");
+                            again.OwnerAddress = "new-owner";
+                            SmartContractStateTrei.SaveSmartContract(again);
+                            StateWriteContext.Clear();
+                            Assert.True(StateData.UpdateTreiFromReserve(ReserveRows().Find(x => x.Hash == "settles").ToList(), BlockAt(71)).GetAwaiter().GetResult());
+                            for (var i = 0; i < 300; i++) SeedAccount("at-71-" + i, i, stamp: 71); // more than one held read: another pass
+                            At(71);
+                        }
+                        else if (pass == 2)
+                        {
+                            SeedAccount("at-72", 1m, stamp: 72);
+                            At(72);
+                        }
+                    };
+                    At(70);
+                    await StateSnapshotService.UpdateDueCycleAsync(70, "canon-70");
+                    Assert.False(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    StateSnapshotService.RollStepForTests = null;
+                    Assert.True(pass >= 3, $"{pass} passes");
+                    Assert.True(StateSnapshotService.FinishDueAtThisBlock);
+
+                    At(73);
+                    await StateSnapshotService.UpdateDueCycleAsync(73, "canon-73");
+                    var atBlock = LiveState();
+                    Assert.True(await (Task<bool>)StateSnapshotService.RollCopy!);
+                    Assert.Equal((SnapshotSlotStatus.Valid, 73L), (Slot(slotId).Status, Slot(slotId).Height));
+                    Assert.Equal(0, SlotCount(slotId, "scstate", "sc:deleted"));
+                    Assert.Equal("Confirmed", SlotReserveStatus(slotId, "settles"));
+                    foreach (var coll in StateSnapshotService.SourceCollectionNames)
+                        _live.GetCollection(coll).DeleteAll();
+                    Assert.True(StateSnapshotService.RestoreSlotToLive(slotId));
+                    Assert.Equal(atBlock, LiveState());
+                });
+            }
+            finally
+            {
+                (StateSnapshotService.HeldReadRows, Globals.LastBlock) = (prior, priorTip);
+                StateSnapshotService.RollStepForTests = null;
+                StateWriteContext.Clear();
+            }
+        }
+
         private sealed class ManifestById : IEqualityComparer<SnapshotManifest?>
         {
             public bool Equals(SnapshotManifest? x, SnapshotManifest? y) => x?.SlotId == y?.SlotId;
