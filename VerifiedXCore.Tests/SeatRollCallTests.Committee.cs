@@ -99,10 +99,10 @@ namespace VerifiedXCore.Tests
         /// justified one, as voting opens or <paramref name="delay"/> blocks later, and this node hears it; the blocks carry what
         /// <paramref name="plan"/> says and what is added to <paramref name="due"/>. This node takes a turn of its vote loop at every block
         /// but those of <paramref name="noTurn"/>; <paramref name="atTip"/> is asked after each. A block comes twelve seconds after the one
-        /// before it, or as many as <paramref name="seconds"/> says for its height.
+        /// before it, or as many as <paramref name="seconds"/> says for its height; with <paramref name="back"/> it is noted as dated that many seconds before it came.
         /// </summary>
         private static async Task RunCommittee(long until, Func<long, IEnumerable<Seat>> voting, Plan plan, Action<long>? atTip = null, Func<Seat, long>? delay = null,
-            Func<long, bool>? noTurn = null, List<(FinalityVotePool.Received Vote, long At)>? due = null, Func<long, long>? seconds = null)
+            Func<long, bool>? noTurn = null, List<(FinalityVotePool.Received Vote, long At)>? due = null, Func<long, long>? seconds = null, Func<long, long>? back = null)
         {
             due ??= new List<(FinalityVotePool.Received Vote, long At)>();
             for (var h = Globals.LastBlock.Height + 1; h <= until; h++)
@@ -118,7 +118,7 @@ namespace VerifiedXCore.Tests
                 var now = due.Where(d => d.At == h).Select(d => d.Vote).ToList();
                 _seconds += seconds?.Invoke(h) ?? 12;
                 await Apply(h, now.Count > 0 ? new[] { VotesTx(now, h) } : Array.Empty<Transaction>());
-                VreeElection.NoteArrival(h, _seconds);                                            // as the node does when it takes a block
+                VreeElection.NoteArrival(h, _seconds, back == null ? null : _seconds - back(h));  // as the node does when it takes a block
                 atTip?.Invoke(h);
             }
             await FinalityVoteService.StepAsync();

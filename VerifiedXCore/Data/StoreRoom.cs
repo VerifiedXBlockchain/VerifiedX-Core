@@ -414,7 +414,7 @@ namespace VerifiedXCore.Data
 
         private void MoveLogIfFarPast()
         {
-            if (_inTransaction!()) return; // its commit moves it
+            if (_inTransaction!() || Volatile.Read(ref _held) != 0) return; // its commit moves it; a log held for the next start is not
             var limit = _store.Pragma("CHECKPOINT").AsInt32 * 8192L;
             if (limit <= 0 || _logLength!() <= LogFarPastTimes * limit) return;
             lock (_gate)
@@ -432,6 +432,11 @@ namespace VerifiedXCore.Data
                 while (!(moved = _logLength() <= limit || _moveLog!() != 0) && Environment.TickCount64 < Volatile.Read(ref _logHoldUntil))
                     Thread.Sleep(1);
             }
+            catch (Exception ex)
+            {
+                if (!LogIsWritten()) throw; // the log's own write failed: the commit is not stored, as before
+                NoteMoveFailed(ex);         // the commit before it is in the log: the write is not failed for it
+            }
             finally
             {
                 lock (_gate)
@@ -442,6 +447,67 @@ namespace VerifiedXCore.Data
                 }
                 Services.NodeShutdown.EndStoreWrite();
             }
+        }
+
+        // A commit is in the log once the engine took it; the engine then moves the log into the data file, as MoveLogIfFarPast does.
+        // A move that fails (a full or failing disk) takes nothing of the commit back: the log keeps it, and the next move or the next
+        // start puts it in the data file. So a write is not reported failed for it (once the log writer says it wrote all it was
+        // given: a move first waits for that writer, whose own failure would come out of the move too), and a write outside a transaction is made in one
+        // of its own, so that what it returns is known when the move after its commit fails.
+
+        private long _moveFailedLogged = -60_000;
+
+        private void NoteMoveFailed(Exception ex)
+        {
+            var now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref _moveFailedLogged) < 60_000) return;
+            Interlocked.Exchange(ref _moveFailedLogged, now);
+            ErrorLogUtility.LogError($"A store's log could not be moved into its data file. Its commits stay in the log; the next move or start puts them there. {ex.Message}", "StoreRoom.MoveLog()");
+        }
+
+        /// <summary>Whether <paramref name="ex"/>, thrown by a commit, came from the move of the log after it: the commit is in.</summary>
+        private bool MoveFailedAfterCommit(Exception ex)
+        {
+            if (_moveLog == null || _inTransaction!()) return false; // the commit itself failed: its transaction is still open
+            var move = _moveLog.Method.MethodHandle;
+            if (!new System.Diagnostics.StackTrace(ex).GetFrames().Any(f => f.GetMethod() is { } m && m.MethodHandle == move)) return false;
+            if (!LogIsWritten()) return false;
+            NoteMoveFailed(ex);
+            return true;
+        }
+
+        /// <summary>Whether the store's log writer has written every commit it was given; one that failed says so to every later wait.</summary>
+        private bool LogIsWritten()
+        {
+            try { ((ILogWait)_store).WaitForLog(); return true; }
+            catch (Exception) { return false; }
+        }
+
+        private T OwnTransaction<T>(Func<T> write)
+        {
+            if (_moveLog == null || _inTransaction!() || !_store.BeginTrans()) return write(); // it joins what this thread has open
+            T written;
+            try { written = write(); }
+            catch
+            {
+                RollBackOwn();
+                throw;
+            }
+            try { _store.Commit(); }
+            catch (Exception ex)
+            {
+                // Asked once the engine's own cleanup ran (not in a filter): its locks are given back by then.
+                if (MoveFailedAfterCommit(ex)) return written;
+                RollBackOwn();
+                throw;
+            }
+            return written;
+        }
+
+        private void RollBackOwn()
+        {
+            try { _store.Rollback(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"A write's transaction could not be rolled back: {ex.Message}", "StoreRoom.OwnTransaction()"); }
         }
 
         /// <summary>
@@ -502,6 +568,7 @@ namespace VerifiedXCore.Data
             Services.NodeShutdown.BeginStoreWrite();
             try
             {
+                HoldLogIfLarge();
                 if (changesData && _transactionWritten.IsValueCreated && _transactionWritten.Value == false)
                 {
                     _transactionWritten.Value = true;
@@ -578,12 +645,31 @@ namespace VerifiedXCore.Data
         public bool Commit() => Moved(End(_store.Commit));
         public bool Rollback() => End(_store.Rollback);
 
+        /// <summary>Test seam: runs once a commit or rollback has ended the engine's transaction, before it returns.</summary>
+        internal static Action? TransactionEndedForTests;
+
         private bool End(Func<bool> transaction)
         {
             Services.NodeShutdown.BeginStoreWrite();
             try
             {
-                var ended = transaction();
+                HoldLogIfLarge();
+                bool ended;
+                try
+                {
+                    ended = transaction();
+                    TransactionEndedForTests?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    if (!MoveFailedAfterCommit(ex))
+                    {
+                        // Ended all the same: what this thread writes next is not of this transaction.
+                        if (_inTransaction != null && !_inTransaction()) EndPendingWrite();
+                        throw;
+                    }
+                    ended = true;
+                }
                 EndPendingWrite();
                 return ended;
             }
@@ -626,12 +712,12 @@ namespace VerifiedXCore.Data
             return Moved(written);
         }
 
-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Insert(collection, docs, autoId));
-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => _store.Update(collection, docs));
-        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => _store.UpdateMany(collection, transform, predicate));
-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Upsert(collection, docs, autoId));
-        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => _store.Delete(collection, ids));
-        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => _store.DeleteMany(collection, predicate));
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Insert(collection, docs, autoId)));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => OwnTransaction(() => _store.Update(collection, docs)));
+        public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.UpdateMany(collection, transform, predicate)));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Upsert(collection, docs, autoId)));
+        public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => OwnTransaction(() => _store.Delete(collection, ids)));
+        public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.DeleteMany(collection, predicate)));
         public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
         public bool RenameCollection(string name, string newName) => Change(name, () => _store.RenameCollection(name, newName), newName);
         public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Moved(Write(() => _store.EnsureIndex(collection, name, expression, unique)));
@@ -640,6 +726,7 @@ namespace VerifiedXCore.Data
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint()
         {
+            if (Volatile.Read(ref _held) != 0) return 0; // a held log is the next start's
             // A checkpoint waits for every open read, and new reads wait behind it: one held open here is never waited for.
             // What was committed is on disk in the log all the same.
             lock (_heldReadGate)
@@ -652,6 +739,9 @@ namespace VerifiedXCore.Data
 
         private readonly object _heldReadGate = new();
         private int _heldReads;
+
+        /// <summary>Whether a read begun with <see cref="BeginHeldRead"/> is open on this store now.</summary>
+        internal bool HasHeldRead { get { lock (_heldReadGate) return _heldReads > 0; } }
 
         /// <summary>
         /// Begins a read on this thread that stays open across queries, each collection read as it was when first touched
@@ -681,6 +771,81 @@ namespace VerifiedXCore.Data
             }
         }
 
+        // ── A log left to the next start ─────────────────────────────────────────────────────────
+        // A move of a log cannot stop halfway, and the engine moves the whole of it after any commit while nobody reads the store.
+        // On the way out a log above a size (HoldLogsAbove, set by the exit) is held for the next start, which moves every log: one
+        // transaction that writes nothing is kept open on it, as a reader would be, so no commit moves it. It takes one thread for all.
+
+        /// <summary>The size above which a store's log is held for the next start; none while the node is not on its way out.</summary>
+        internal static long HoldLogsAbove = long.MaxValue;
+
+        private int _held;
+        private static readonly System.Collections.Concurrent.BlockingCollection<Action> HolderWork = new();
+        private static readonly List<StoreRoom> Held = new();
+        private static Thread? _holder;
+
+        /// <summary>Holds this store's log for the next start when it is above <see cref="HoldLogsAbove"/>. Whether it is held.</summary>
+        internal bool HoldLogIfLarge()
+        {
+            if (Volatile.Read(ref _held) != 0) return true;
+            if (_logLength == null || Volatile.Read(ref HoldLogsAbove) == long.MaxValue || _logLength() <= Volatile.Read(ref HoldLogsAbove)) return false;
+            if (Interlocked.Exchange(ref _held, 1) != 0) return true;
+            using var taken = new ManualResetEventSlim();
+            OnHolder(() =>
+            {
+                try
+                {
+                    // Inside DbBackgroundWork, which closing the stores waits for; none is held once they close.
+                    if (!DbBackgroundWork.Run(() =>
+                        {
+                            _store.BeginTrans();
+                            lock (Held) Held.Add(this);
+                        }))
+                        Volatile.Write(ref _held, 0);
+                }
+                catch (Exception ex)
+                {
+                    Volatile.Write(ref _held, 0);
+                    ErrorLogUtility.LogError($"A store's log could not be held for the next start: {ex.Message}", "StoreRoom.HoldLogIfLarge()");
+                }
+                finally { taken.Set(); }
+            });
+            taken.Wait(1_000);
+            return Volatile.Read(ref _held) != 0;
+        }
+
+        private static void OnHolder(Action work)
+        {
+            lock (HolderWork)
+                if (_holder == null)
+                {
+                    _holder = new Thread(() => { foreach (var next in HolderWork.GetConsumingEnumerable()) next(); }) { IsBackground = true, Name = "Logs held for the next start" };
+                    _holder.Start();
+                }
+            HolderWork.Add(work);
+        }
+
+        /// <summary>Tests: no log is held any more, and none is held from here on.</summary>
+        internal static void ReleaseHeldLogsForTests()
+        {
+            Volatile.Write(ref HoldLogsAbove, long.MaxValue);
+            using var released = new ManualResetEventSlim();
+            OnHolder(() =>
+            {
+                lock (Held)
+                {
+                    foreach (var room in Held)
+                    {
+                        try { room._store.Rollback(); } catch (Exception) { } // a store closed meanwhile
+                        Volatile.Write(ref room._held, 0);
+                    }
+                    Held.Clear();
+                }
+                released.Set();
+            });
+            released.Wait(5_000);
+        }
+
         // Only at exit. The bundled engine uses TryCheckpoint after a commit.
         // Its public Checkpoint can wait a full minute behind a single reader.
         private const BindingFlags PrivateField = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -688,6 +853,9 @@ namespace VerifiedXCore.Data
         internal static ILiteEngine EngineAtExit(LiteDatabase db) =>
             typeof(LiteDatabase).GetField("_engine", PrivateField)?.GetValue(db) as ILiteEngine
                 ?? throw new MissingFieldException("LiteDatabase", "_engine");
+
+        /// <summary>The bytes in the log of one of this node's stores, as its engine counts them; 0 for any other engine.</summary>
+        internal static long LogBytes(ILiteEngine engine) => engine is StoreRoom { _logLength: { } length } ? length() : 0;
 
         internal static bool MoveLogIfIdle(ILiteEngine engine)
         {

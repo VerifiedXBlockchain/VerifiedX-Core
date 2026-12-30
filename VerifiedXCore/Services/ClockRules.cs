@@ -30,13 +30,16 @@ namespace VerifiedXCore.Services
         /// <summary>Outside a block: the transaction's timestamp is older than the hour it is valid for, or too far ahead (TransactionData.IsTxTimestampStale).</summary>
         public static bool TimestampStale(Transaction tx) => TransactionData.IsTxTimestampStale(tx, allowHistorical: false).GetAwaiter().GetResult();
 
+        /// <summary>How long a reserve account's payment waits at the least: 24 hours less the three the rule has always allowed.</summary>
+        internal const long ReserveWaitSeconds = 21 * 3600;
+
         /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
         public static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
         {
             if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
             const string tooSoon = "Unlock time does not meet 24 hour requirement.";
-            // 24 hours less the three the rule has always allowed, from the block's timestamp.
-            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
+            // From the block's timestamp.
+            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + ReserveWaitSeconds ? tooSoon : null;
             if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
             return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
@@ -68,7 +71,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The payment a CallBack() names settled at <paramref name="confirmTimestamp"/>: by the block's time in a block, else by
-        /// <paramref name="now"/> (<see cref="CallBackClock"/>) unless blocks are being downloaded.
+        /// <paramref name="now"/> (<see cref="CallBackClock"/>) unless blocks are being downloaded. Not asked from Globals.SignedReserveWaitHeight, where the
+        /// payment's row alone says whether it still waits.
         /// </summary>
         public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now)
         {

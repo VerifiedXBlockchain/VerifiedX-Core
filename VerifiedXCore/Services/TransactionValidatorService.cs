@@ -100,6 +100,23 @@ namespace VerifiedXCore.Services
         internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
             ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
 
+        /// <summary>The most a reserve's CallBack() costs, and the least it leaves: many times the fee of the largest Recover().</summary>
+        internal const decimal CallBackRest = 0.01M;
+
+        /// <summary>
+        /// Why a reserve account's CallBack() costs too much or leaves its reserve too little, or null. It may go below the 0.5 VFX
+        /// the reserve's sends must leave (<see cref="ReserveFloorRefusal"/>), but not so far that the reserve could no longer pay for a
+        /// Recover(). What it brings back to the balance counts (<paramref name="payment"/>), so that a reserve with little left can still take back a large payment. Several transactions of one reserve in a block leave the 0.5 VFX between them (SameBlockDebitGuard.CommittedBalance).
+        /// In a block from Globals.CallBackCostHeight; a mempool and a proposal (<paramref name="blockHeight"/> null) at every height, and
+        /// the block producer's precheck asks it too (Data.ProposalPrecheck).
+        /// </summary>
+        /// <param name="payment">The payment it calls back; null when it names none.</param>
+        internal static string? CallBackCostRefusal(Transaction tx, decimal balance, long? blockHeight, ReserveTransactions? payment) =>
+            blockHeight < Globals.CallBackCostHeight ? null
+            : tx.Fee > CallBackRest ? $"A CallBack() pays a fee of at most {CallBackRest} VFX."
+            : balance - (tx.Fee + tx.Amount) + (payment?.TransactionType == TransactionType.TX ? payment.Amount : 0M) < CallBackRest ? $"A CallBack() leaves its Reserve Account at least {CallBackRest} VFX, for a Recover()."
+            : null;
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -3248,6 +3265,7 @@ namespace VerifiedXCore.Services
                                     if(function == "CallBack()")
                                     {
                                         runReserveCheck = false;
+                                        ReserveTransactions? payment = null;
                                         string hash = jobj["Hash"].ToObject<string>();
                                         if(!string.IsNullOrEmpty(hash))
                                         {
@@ -3331,12 +3349,18 @@ namespace VerifiedXCore.Services
                                             // timestamp must be before the unlock time (with the margin): after a halt
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at
-                                            // admission, so that a call-back past its time is not sent.
-                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
+                                            // admission, so that a call-back past its time is not sent. From
+                                            // SignedReserveWaitHeight a payment waits past that time for the checkpoints
+                                            // that settle it, and is its sender's until then: pending is all it takes.
+                                            if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) < Globals.SignedReserveWaitHeight
+                                                && ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");
+                                            payment = rTx;
                                         }
+                                        if (CallBackCostRefusal(txRequest, from.Balance, blockHeight, payment) is { } costsTooMuch)
+                                            return (txResult, costsTooMuch);
                                     }
 
                                     if (function == "Recover()")
