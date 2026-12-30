@@ -33,7 +33,9 @@ namespace VerifiedXCore.Bitcoin.Models
     /// </list>
     /// A later proposal the same in every field the contract shows, eta included, cannot be told from the one a record
     /// is tied to without its event; it removes the same validators at the same height, and is taken for it.
-    /// Written only through the operator's own route. Local key use, not chain state.
+    /// Written through the operator's own route, and by the node for a removal of validators that lost their seat that it signs by itself
+    /// (BaseValidatorSyncService.Gone), naming all of them. The node judged that one as things stood when it signed, and the signature stays good
+    /// as long as the admin nonce does: proposed later than <see cref="ProposedBy"/>, it is not the proposal the node agreed to. Local key use, not chain state.
     /// </summary>
     public class BaseRemovalOverride
     {
@@ -49,6 +51,8 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>The signed proposal (BaseRemovalProposal.IdentityOf) once the node has found it pending; none until then.</summary>
         public string? BoundTo { get; set; }
         public long SignedAt { get; set; }
+        /// <summary>The latest time the signed proposal may have been made on the contract to count as the one signed; 0: any time.</summary>
+        public long ProposedBy { get; set; }
 
         private const string CollectionName = "rsrv_base_removal_override";
 
@@ -56,8 +60,12 @@ namespace VerifiedXCore.Bitcoin.Models
 
         private static string Norm(string? contract) => (contract ?? "").Trim().ToLowerInvariant();
 
-        /// <summary>Records the operator's signature on <paramref name="digest"/> at <paramref name="adminNonce"/>; it is tied to no pending proposal yet.</summary>
-        public static void Save(string? contract, byte[] digest, BigInteger adminNonce, IEnumerable<string> notSigningOnBase, BaseBridgeService.PendingRemoval pendingAtSigning)
+        /// <summary>
+        /// Records the signature on <paramref name="digest"/> at <paramref name="adminNonce"/>; it is tied to no pending proposal yet. Given
+        /// <paramref name="proposedWithin"/>, it counts only for a proposal made in that time (<see cref="ProposedBy"/>).
+        /// </summary>
+        public static void Save(string? contract, byte[] digest, BigInteger adminNonce, IEnumerable<string> notSigningOnBase, BaseBridgeService.PendingRemoval pendingAtSigning,
+            TimeSpan? proposedWithin = null)
         {
             Rows.Upsert(new BaseRemovalOverride
             {
@@ -65,6 +73,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 NotSigningOnBase = notSigningOnBase.Select(a => (a ?? "").Trim().ToLowerInvariant()).ToArray(),
                 PendingAtSigning = pendingAtSigning.Eta == 0 ? null : BaseRemovalProposal.IdentityOf(contract, pendingAtSigning), BoundTo = null,
                 SignedAt = VerifiedXCore.Utilities.TimeUtil.GetTime(),
+                ProposedBy = proposedWithin is { } within ? VerifiedXCore.Utilities.TimeUtil.GetTime() + (long)within.TotalSeconds : 0,
             });
         }
 
@@ -90,7 +99,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 var names = row.NotSigningOnBase ?? Array.Empty<string>();
                 if (!string.IsNullOrEmpty(row.BoundTo) && row.BoundTo == identity) { named = names; continue; }   // tied to this very proposal
 
-                var givesTheDigest = string.IsNullOrEmpty(row.BoundTo) && IsTheProposalSigned(row, at, chainId, pending, signedAt);
+                var givesTheDigest = string.IsNullOrEmpty(row.BoundTo) && (row.ProposedBy <= 0 || pending.Eta - pending.Delay <= row.ProposedBy) && IsTheProposalSigned(row, at, chainId, pending, signedAt);
                 if (proposedUnder is not { } nonce)
                 {
                     // Not proven either way: not vetoed while it is not known, unless it is the one that was pending at signing.

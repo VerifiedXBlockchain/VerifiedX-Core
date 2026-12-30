@@ -450,7 +450,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// A V6 removal this node signs by itself, only at the request of a validator on the contract: exactly the validators it would name
         /// itself (<see cref="BaseSignerSetPolicy.GoneRemovalOf"/>) at the seats' change point and the contract's admin nonce, while
-        /// neither a removal nor a validator change stands on the contract. Nothing here changes what a block may hold.
+        /// neither a removal nor a validator change stands on the contract. It notes that it agreed to this very removal
+        /// (<see cref="VerifiedXCore.Bitcoin.Models.BaseRemovalOverride"/>) and does not veto it later, if it is proposed right away. One of them that comes back in the contract's delay is
+        /// a new seat, and as with a change it goes off and comes on anew: were the removal cancelled for it, a few that
+        /// take turns to come back would keep those gone for good on the list. Nothing here changes what a block may hold.
         /// </summary>
         private static async Task<(Authorized? Ok, string Reason)> AuthorizeGoneRemovalV6Async(ValidatorUpdateSignRequest req)
         {
@@ -482,8 +485,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (rule == null || targets.Length == 0 || (req.RemoveAddresses?.Length ?? 0) > 0
                 || !targets.SequenceEqual(BaseSignerSetPolicy.GoneRemovalOf(tip, change, rule, view.Validators), StringComparer.Ordinal))
                 return (null, NotThisRemovalReason);
-            return (new Authorized(VbtcbTypedData.ProposeRemovalDigestV6(targets, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress),
-                Gone, null, changePoint, view.AdminNonce.ToString()), "");
+            var digest = VbtcbTypedData.ProposeRemovalDigestV6(targets, changePoint, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
+            VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.Save(BaseBridgeService.ContractAddress, digest, view.AdminNonce, targets, pending, EjectedProposalUnplacedWait);
+            return (new Authorized(digest, Gone, null, changePoint, view.AdminNonce.ToString()), "");
         }
 
         /// <summary>Whether a pending removal stops another being proposed, as V6's proposeRemoval judges it: one proposed from V5, not lapsed.</summary>
@@ -591,7 +595,7 @@ namespace VerifiedXCore.Bitcoin.Services
         /// that went dark. A validator this node's operator named as not signing on Base, when signing this very proposal,
         /// is not counted (BaseRemovalOverride, which tells that proposal from any other by the digest signed and the admin
         /// nonce the pending removal was proposed under): the node does not veto what its operator approved, for that
-        /// validator. <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
+        /// validator; nor what it signed by itself for validators that lost their seat (<see cref="Gone"/>). <paramref name="adminNonce"/> is the contract's now. Reads nothing from Base.
         /// From V5, also the first caster a caster replacement would seat that is not in the current caster record. Null
         /// for a removal proposed before V5: the contract never executes it.
         /// </summary>
@@ -1195,8 +1199,10 @@ namespace VerifiedXCore.Bitcoin.Services
             if (pendingRemoval == null) return;
             var alsoLeaving = RemovalStands(pendingRemoval, TimeUtil.GetTime()) ? pendingRemoval.Validators : null;
             var change = BaseSignerSetPolicy.ChangeTo(changePoint, target, view.Validators, drawSeed, alsoLeaving, contacts);
-            // One already off the contract is left out by executeRemoval. One this node would veto is not carried out.
-            if (alsoLeaving is { Count: > 0 } && alsoLeaving.Select(v => (v ?? "").Trim().ToLowerInvariant()).All(v => change.Leavers.Contains(v) || !members.Contains(v)))
+            // One already off the contract is left out by executeRemoval. One this node would veto is not carried out; one it agreed to is.
+            var agreed = alsoLeaving is { Count: > 0 } ? VerifiedXCore.Bitcoin.Models.BaseRemovalOverride.For(BaseBridgeService.ContractAddress, BaseBridgeService.BaseChainId, pendingRemoval,
+                view.AdminNonce, BaseRemovalProposal.ProposedUnder(pendingRemoval)) : Array.Empty<string>();
+            if (alsoLeaving is { Count: > 0 } && alsoLeaving.Select(v => (v ?? "").Trim().ToLowerInvariant()).All(v => change.Leavers.Contains(v) || !members.Contains(v) || agreed.Contains(v)))
             {
                 if (pendingRemoval.VfxBlockHeight is { } proposedAt) EjectedProposalSeen(alsoLeaving, proposedAt, pendingRemoval.ReadAtBaseBlocks?.Highest + 1);
                 if (TimeUtil.GetTime() >= pendingRemoval.Eta && LiveTargetOf(pendingRemoval, tip, view.AdminNonce, view.Validators, null) == null)
@@ -1634,7 +1640,8 @@ namespace VerifiedXCore.Bitcoin.Services
 
         /// <summary>
         /// Proposes the V6 removal of <paramref name="names"/> at <paramref name="height"/> once a majority of the validators has signed it, each by
-        /// its own judgment of <paramref name="action"/>. <paramref name="why"/> goes in the log.
+        /// its own judgment of <paramref name="action"/>. For <see cref="Gone"/> all of them are asked to the end, not only until a majority has signed:
+        /// who signs it does not veto it. <paramref name="why"/> goes in the log.
         /// </summary>
         private static async Task ProposeRemovalV6Async(string action, string[] names, long height, string why, BaseBridgeService.SignerView view, List<string> members,
             Dictionary<string, string> ipOf, string myBase)
@@ -1647,7 +1654,7 @@ namespace VerifiedXCore.Bitcoin.Services
                 return view.Validators.Count(set.Contains) >= majority;
             }
             var digest = VbtcbTypedData.ProposeRemovalDigestV6(names, height, view.AdminNonce, BaseBridgeService.BaseChainId, BaseBridgeService.ContractAddress);
-            var sigs = await CollectAsync(action, names, height, view.AdminNonce.ToString(), members, ipOf, myBase, view, digest, null, Majority);
+            var sigs = await CollectAsync(action, names, height, view.AdminNonce.ToString(), members, ipOf, myBase, view, digest, null, action == Gone ? _ => false : Majority);
             if (!Majority(sigs.Keys))
             {
                 LogUtility.Log($"[BaseValidatorSync] Removal of {names.Length} validator(s) {why}: {view.Validators.Count(sigs.ContainsKey)}/{majority} validator signatures.", "BaseValidatorSyncService");
@@ -1656,7 +1663,7 @@ namespace VerifiedXCore.Bitcoin.Services
             LogUtility.Log($"[BaseValidatorSync] Proposing the removal of {names.Length} validator(s) {why}.", "BaseValidatorSyncService");
             var (proposed, landedIn) = await SubmitPlacedAsync("proposeRemoval", new object[]
             {
-                names.ToList(), new System.Numerics.BigInteger(height), BaseMintV6.InSignerOrder(sigs).Select(HexBytes).ToList(),
+                names.ToList(), new System.Numerics.BigInteger(height), BaseMintV6.InSignerOrder(sigs).Take(majority).Select(HexBytes).ToList(),
             }, BaseBridgeService.CONTRACT_ABI_V6);
             if (proposed) EjectedProposalSeen(names, height, landedIn);
         }
