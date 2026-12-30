@@ -746,7 +746,11 @@ namespace VerifiedXCore.Utilities
             /// <summary>Whether a row of the rest lane is a reader: one that may read contract code (CandidateFacts.ProposalReadsCode).</summary>
             public bool IsReader(Transaction tx) => _readers.Contains(tx);
 
-            /// <summary>The kind whose half of the rest lane's part holds a row: true the readers', false the others', null neither (a withdrawal, or a row of another lane).</summary>
+            /// <summary>
+            /// The kind whose half of the rest lane's part holds a row: true the readers', false the others', null neither (a row of
+            /// another lane, or a withdrawal: what withdrawals take of the part comes out of what is left for the readers, whose
+            /// turns come after the others').
+            /// </summary>
             public bool? HalfOf(Transaction tx) => IsReader(tx) ? true
                 : LaneOf(tx) != Lane.Rest || tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST ? null : false;
 
