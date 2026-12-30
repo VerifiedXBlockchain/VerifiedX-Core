@@ -51,7 +51,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.Count += sign * count;
         }
 
-        private static void CountHeld(LiteDatabase d, VaultCoinRow coin, long change, Func<string, HeldRow> get)
+        private static void CountHeld(LiteDatabase d, VaultCoinRow coin, long change, Func<string, HeldRow> get, VaultDepositScriptRow? depositKey = null)
         {
             var vault = coin.SmartContractUID;
             var id = HeldId(d, vault, coin.ScriptHex);
@@ -59,7 +59,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (total.Vault == null)
             {
                 total.Vault = vault;
-                var key = coin.ScriptHex == null ? FirstScriptRowForVault(vault, d) : ScriptRow(coin.ScriptHex, d);
+                var key = coin.ScriptHex == null ? FirstScriptRowForVault(vault, d)
+                    : depositKey?.ScriptHex == coin.ScriptHex && depositKey.SmartContractUID == vault ? depositKey
+                    : ScriptRow(coin.ScriptHex, d);
                 total.Stranded = key?.StrandedSinceVfxHeight > 0 && d.Collation.Compare(key.SmartContractUID, vault) == 0
                     && (coin.ScriptHex == null || key.ScriptHex.ToLowerInvariant() == coin.ScriptHex.ToLowerInvariant());
             }
@@ -115,7 +117,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // A pin just moves the same held value between free and pinned. SaveCoinHolders
         // sends changes to anything else through SaveCoin, which calls this method.
-        private static void WriteHeldCoin(LiteDatabase d, VaultCoinRow coin, VaultCoinRow? previous)
+        private static void WriteHeldCoin(LiteDatabase d, VaultCoinRow coin, VaultCoinRow? previous, VaultDepositScriptRow? depositKey)
         {
             var coins = d.GetCollection<VaultCoinRow>(Coins);
             var was = HeldCoin(previous, d);
@@ -131,7 +133,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var changes = new Dictionary<string, HeldRow>(StringComparer.Ordinal);
                 HeldRow Get(string id) => HeldForChange(rows, changes, id);
                 if (was) CountHeld(d, previous!, -1, Get);
-                if (now) CountHeld(d, coin, 1, Get);
+                if (now) CountHeld(d, coin, 1, Get, depositKey);
                 SaveHeld(rows, changes);
                 if (began) d.Commit();
             }

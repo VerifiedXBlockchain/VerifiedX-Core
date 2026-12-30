@@ -1323,7 +1323,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var changes = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
                 CountKeyCoin(changes, previous, -1);
                 CountKeyCoin(changes, coin, 1);
-                WriteHeldCoin(d, coin, previous);
+                WriteHeldCoin(d, coin, previous, depositKey);
                 ApplyKeyCoins(d, changes, depositKey);
             });
             VaultFigures.OnCoinSaved(coin, previous, d);
