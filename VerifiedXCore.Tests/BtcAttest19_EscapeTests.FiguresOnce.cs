@@ -109,10 +109,11 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A vault's young sats are kept through a block's pins: a coin saved with nothing changed but its pins (unspent and
         /// pinned are both held) and a withdrawal row saved do not read them again, as each withdrawal a block fixed made it read
-        /// every recent coin of the vault once more. Any other write does: a coin's value, a new coin, the meta, a key row.
+        /// every recent coin of the vault once more. Nor does a key saved, of this vault or another, but for its being stranded or not any
+        /// more: only then do other coins count. Any other write does: a coin's value, a new coin, the meta.
         /// </summary>
         [Fact]
-        public async Task AVaultsYoungSats_AreKeptThroughPins_AndReadAgainOnAnyOtherWrite()
+        public async Task AVaultsYoungSats_AreKeptThroughPinsAndKeysSaved_AndReadAgainOnAnyOtherWrite()
         {
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);
@@ -152,18 +153,29 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(young + 1, BtcDepositMaturity.YoungSats(vault.Uid));
                 Assert.Equal(2, VaultFigureReads.ReadsInScope);
 
-                // A coin spent (no longer held), the meta, a key row: each read again.
+                // Keys saved, this vault's and a new vault's: kept. The key under which the coin is held stranded, and not any more: read again each time.
+                BtcAttestStore.SaveScript(BtcAttestStore.ScriptRowForVault(vault.Uid)!);
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = "5120" + new string('7', 64), SmartContractUID = "another:1", CreatedAtVfxHeight = Tip });
+                Assert.Equal(young + 1, BtcDepositMaturity.YoungSats(vault.Uid));
+                Assert.Equal(2, VaultFigureReads.ReadsInScope);
+                foreach (var (since, counts) in new[] { (Tip, 0L), (0L, young + 1) })
+                {
+                    var key = BtcAttestStore.ScriptRowForVault(vault.Uid)!;
+                    key.StrandedSinceVfxHeight = since;
+                    BtcAttestStore.SaveScript(key);
+                    Assert.Equal(counts, BtcDepositMaturity.YoungSats(vault.Uid));
+                }
+                Assert.Equal(4, VaultFigureReads.ReadsInScope);
+
+                // A coin spent (no longer held), the meta: each read again.
                 var spent = Copy(coin);
                 spent.Status = VaultCoinStatus.Spent;
                 BtcAttestStore.SaveCoin(spent, Copy(coin));
                 BtcDepositMaturity.YoungSats(vault.Uid);
-                Assert.Equal(3, VaultFigureReads.ReadsInScope);
+                Assert.Equal(5, VaultFigureReads.ReadsInScope);
                 BtcAttestStore.SaveMeta(BtcAttestStore.GetMeta()!);
                 BtcDepositMaturity.YoungSats(vault.Uid);
-                Assert.Equal(4, VaultFigureReads.ReadsInScope);
-                BtcAttestStore.SaveScript(BtcAttestStore.ScriptRowForVault(vault.Uid)!);
-                BtcDepositMaturity.YoungSats(vault.Uid);
-                Assert.Equal(5, VaultFigureReads.ReadsInScope);
+                Assert.Equal(6, VaultFigureReads.ReadsInScope);
             }
         }
 

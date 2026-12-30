@@ -78,7 +78,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _readsForTests;
 
         // The transfer check and its comparison with another waiting send share this same entry.
-        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion);
+        // Of the key writes only a change of stranded status affects which young coins count.
+        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.StrandedKeysVersion);
 
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
@@ -101,7 +102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 lock (entry.Values)
                 {
                     if (entry.Values.TryGetValue((kind, height), out var known)) return known;
-                    // Young sats outlast the tip: what any admission read of them holds until a coin, a key or Bitcoin's height is written.
+                    // Young sats outlast the tip: what any admission read of them holds until a coin, a key's stranded status or Bitcoin's height changes.
                     var coins = YoungVersion;
                     if (ofCoins && _acrossAdmissions.TryGet((kind, scUID, height), out var young) && young.Version == coins && ReferenceEquals(young.Db, storeForTransfer))
                         return entry.Values[(kind, height)] = young.Value;
@@ -113,7 +114,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             var key = (kind, scUID, height);
-            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins and which keys are stranded).
             var version = ofCoins ? YoungVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
