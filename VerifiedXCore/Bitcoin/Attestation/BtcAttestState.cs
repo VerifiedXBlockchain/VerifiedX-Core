@@ -953,7 +953,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            try { (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row); }
+            var before = BtcVaultKeys.KeyHolderIndex.BeforeSave(db ?? Db);
+            try
+            {
+                (db ?? Db).GetCollection<VaultDepositScriptRow>(Scripts).Upsert(row);
+                BtcVaultKeys.KeyHolderIndex.Saved(db ?? Db, row.ScriptHex, before);
+            }
             finally { NoteScriptsWritten(row.SmartContractUID, db); }
         }
 

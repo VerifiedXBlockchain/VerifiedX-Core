@@ -89,6 +89,44 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>A change point where a seat waits to leave reads no key that is not one of the seat's.</summary>
+        [Fact]
+        public async Task AWaitingSeatsChangePoint_ReadsNoOtherVaultsKeys()
+        {
+            var prior = Globals.MigrateFirstHeight;
+            try
+            {
+                Globals.MigrateFirstHeight = Seats;
+                Globals.SeatLeaveWindowBlocks = 100;
+                await EightSeats();
+                var holder = _old[0];
+                HeldKey("aa", new[] { _old[0], _old[2], _old[3], _old[4] }, retiredAt: 600);
+                HeldKey("bb", _old.Skip(2).Take(4));
+                CoinUnder("t1:0", "aa", VaultCoinStatus.Unspent);
+                for (var i = 0; i < 50; i++)
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                    {
+                        ScriptHex = "cc" + i.ToString("x2"), SmartContractUID = "vOther" + i, KeyUID = "vOther" + i, Holders = _old.Skip(1).Take(4).Select(v => v.Address).ToList(),
+                        MinSigners = 2, CreatedAtVfxHeight = 500,
+                    });
+                var counts = CountedAttestStore.Install(VerifiedXCore.Data.DbContext.OpenAttestation);
+                await Apply(700, Heartbeats(_old.Take(8)));               // nobody asks to leave
+                BtcVaultKeys.FirstBlockNotListing(holder.Address, 1, 10); // the index, built or brought up to date
+                counts.Reset();
+                await Apply(800, Heartbeats(_old.Take(8)));
+                var nobodyAsks = counts.Documents(BtcAttestStore.Scripts);
+                await Apply(840, LifecycleTx(holder, TransactionType.VBTC_V2_VALIDATOR_EXIT));
+                counts.Reset();
+                await Apply(900, Heartbeats(_old.Take(8)));
+                Assert.Contains(holder.Address, Members(900));            // coins are left under its retired key
+                Assert.InRange(counts.Documents(BtcAttestStore.Scripts) - nobodyAsks, 0, 5);
+                CoinUnder("t1:0", "aa", VaultCoinStatus.Spent);
+                await Apply(1000, Heartbeats(_old.Take(8)));
+                Assert.DoesNotContain(holder.Address, Members(1000));     // swept: served
+            }
+            finally { Globals.MigrateFirstHeight = prior; }
+        }
+
         /// <summary>A seat whose keys are never migrated (ceremonies refused or stalled) is served MigrateFirstMaxBlocks after it asked.</summary>
         [Fact]
         public async Task FromTheHeight_ASeatStillHoldingAKey_IsServedOnceTheMigrationTimeHasRunOut()
