@@ -9,6 +9,7 @@ using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
 using Xunit;
 using VfxBlock = VerifiedXCore.Models.Block;
+using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
 {
@@ -42,7 +43,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The process ended with the files as they were kept (or as they are), and the node starts again.</summary>
-        private static async Task StartAgain(bool fromKept = true)
+        private static async Task StartAgain(bool fromKept = true, Action? opened = null)
         {
             BlockApplyRecord.BeforeStepForTests = null;
             StateData.ApplyStepForTests = null;
@@ -52,6 +53,7 @@ namespace VerifiedXCore.Tests
             DbContext.CloseDB();
             Copy(KeptFiles, Files);
             DbContext.Initialize();
+            opened?.Invoke();
             Globals.LastBlock = new VfxBlock { Height = -1 };
             Globals.MemBlocks.Clear();
             StartupService.SetBlockHeight();
@@ -76,11 +78,14 @@ namespace VerifiedXCore.Tests
         [InlineData(BlockApplyRecord.Step.Applying, DueAt)]     // stored, not applied; payments fall due at it
         [InlineData(BlockApplyRecord.Step.Applying, SentAt)]    // stored, not applied; no payment is due
         [InlineData(BlockApplyRecord.Step.Settling, DueAt)]     // applied, and its payments not settled
-        public async Task ABlockTheLastRunDidNotFinish_IsFinishedAtTheStart_AndTheStateIsThatOfANodeThatNeverStopped(object step, long last)
+        [InlineData(BlockApplyRecord.Step.Applying, 110L, 110L)] // and at a checkpoint, whose commitment is of the state after both
+        [InlineData(BlockApplyRecord.Step.Settling, 110L, 110L)]
+        public async Task ABlockTheLastRunDidNotFinish_IsFinishedAtTheStart_AndTheStateIsThatOfANodeThatNeverStopped(object step, long last, long due = DueAt)
         {
+            _dueAt = due;
             await KeepFilesDuring(last, keep => BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == last && s == (BlockApplyRecord.Step)step) keep(); });
             var rows = Rows();
-            if (last == DueAt) AssertSettled(rows);
+            if (last == due) AssertSettled(rows);
             var later = await BlocksThrough(122);
             var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
 
@@ -94,6 +99,116 @@ namespace VerifiedXCore.Tests
             foreach (var block in later) await Take(block);
             AssertSame(rowsLater, Rows());
             Assert.Equal(commitmentsLater, Commitments(Tip));
+        }
+
+        /// <summary>
+        /// The storage fails for a moment while the node starts, and what says how far the last block came can't be read. No block is taken
+        /// over that one until it can, and it is finished then: by the start's check, or before the next block is judged.
+        /// </summary>
+        [Theory]
+        [InlineData(BlockApplyRecord.Step.Applying, "the state's record", true)]
+        [InlineData(BlockApplyRecord.Step.Applying, "the state's record", false)]
+        [InlineData(BlockApplyRecord.Step.Settling, "the state's record", true)]
+        [InlineData(BlockApplyRecord.Step.Settling, "the state's record", false)]
+        [InlineData(BlockApplyRecord.Step.Applying, "the block's record", true)]
+        [InlineData(BlockApplyRecord.Step.Applying, "the block's record", false)]
+        [InlineData(BlockApplyRecord.Step.Settling, "the block's record", true)]
+        [InlineData(BlockApplyRecord.Step.Settling, "the block's record", false)]
+        public async Task ABlockLeftOpen_AsItsRecordCouldNotBeRead_IsFinishedOnceItReads(object step, string unread, bool byTheStartsCheck)
+        {
+            await KeepFilesDuring(DueAt, keep => BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == DueAt && s == (BlockApplyRecord.Step)step) keep(); });
+            var rows = Rows();
+            var later = await BlocksThrough(122);
+            var (rowsLater, commitmentsLater) = (Rows(), Commitments(Tip));
+            var (resyncing, readAgain) = (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs);
+            try
+            {
+                StateTreiStatusService.ReadAgainMs = 5;
+                Action repair = () => { };
+                await StartAgain(opened: () => repair = unread == "the state's record" ? ProbationWhileRunningTests.DamageTheRecord() : DamageTheRow());
+
+                Assert.True(StartupService.LastBlockIsOpen);
+                Assert.Equal(-1, StateData.StateAppliedThrough);
+                Assert.False(await BlockValidatorService.ValidateBlock(Relayed(later[0]), false));
+                Assert.Equal(DueAt, Tip);
+                repair();
+                if (byTheStartsCheck)
+                {
+                    Globals.IsResyncing = true; // the catch-up with peers is not run
+                    await StartupService.DownloadBlocksOnStart();
+                    Globals.IsResyncing = resyncing;
+                    AssertSame(rows, Rows());
+                    Assert.Equal(DueAt, StateData.StateAppliedThrough);
+                    Assert.False(StartupService.LastBlockIsOpen);
+                }
+                foreach (var block in later) await Take(block);
+
+                AssertSame(rowsLater, Rows());
+                Assert.Equal(commitmentsLater, Commitments(Tip));
+                Assert.False(StateTreiStatusService.NeedsRepair());
+                Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+            }
+            finally { (Globals.IsResyncing, StateTreiStatusService.ReadAgainMs) = (resyncing, readAgain); }
+        }
+
+        /// <summary>The record of the last block can't be read, until the action returned is run.</summary>
+        private static Action DamageTheRow()
+        {
+            var rows = DbContext.DB_AccountStateTrei.GetCollection(BlockApplyRecord.Collection);
+            var row = rows.FindById(1);
+            var height = row["Height"];
+            row["Height"] = "not a number";
+            Assert.True(rows.Update(row));
+            return () => { row["Height"] = height; Assert.True(rows.Update(row)); };
+        }
+
+        /// <summary>A block that has nothing left to finish holds none back, also while the state's record can't be read.</summary>
+        [Fact]
+        public async Task AFinishedBlock_HoldsNoneBack_WhileTheStatesRecordCannotBeRead()
+        {
+            await StartTheChain();
+            await BlocksThrough(SentAt);
+            KeepFiles();
+            var next = Assert.Single(await BlocksThrough(SentAt + 1));
+            Action repair = () => { };
+            await StartAgain(opened: () => repair = ProbationWhileRunningTests.DamageTheRecord());
+            Assert.False(StartupService.LastBlockIsOpen);
+            await Take(next);
+            repair();
+        }
+
+        /// <summary>A new node whose process ended once its first block was stored, before any of its accounts were: no record comes before that block.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheFirstBlock_StoredAndNotApplied_IsAppliedAtTheStart(bool stopped)
+        {
+            DbContext.DB_AccountStateTrei.DropCollection(BlockApplyRecord.Collection);
+            StateData.GetAccountStateTrei().DeleteAll();
+            WorldTrei.GetWorldTrei().DeleteAll();
+            BlockchainData.GetBlocks().DeleteAll();
+            Globals.LastBlock = new VfxBlock { Height = -1 };
+            StateData.NoteStateAppliedThrough(-1);
+            var payments = Casters.Take(3).Select(c => new VfxTx
+            {
+                Amount = 1_000.0M, Fee = 0.0M, FromAddress = "rbx_genesis_transaction", ToAddress = c.Address, Signature = "COINBASE_TX",
+                Timestamp = _began, TransactionType = TransactionType.TX
+            }).ToList();
+            payments.ForEach(p => p.Build());
+            if (stopped) BlockApplyRecord.BeforeStepForTests = (s, h) => { if (h == 0 && s == BlockApplyRecord.Step.Applying) KeepFiles(); };
+            await Take(BlockData.CreateGenesisBlock(payments));
+            BlockApplyRecord.BeforeStepForTests = null;
+            var rows = Rows();
+            Assert.All(payments, p => Assert.Equal(1_000M, StateData.GetSpecificAccountStateTrei(p.ToAddress).Balance));
+
+            await StartAgain(fromKept: stopped);
+
+            Assert.Equal(0, Tip);
+            Assert.All(payments, p => Assert.Equal(1_000M, StateData.GetSpecificAccountStateTrei(p.ToAddress)?.Balance));
+            AssertSame(rows, Rows());
+            Assert.Equal(0, StateData.StateAppliedThrough);
+            Assert.False(StateTreiStatusService.NeedsRepair());
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
         }
 
         [Theory]

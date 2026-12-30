@@ -71,7 +71,8 @@ namespace VerifiedXCore.Tests
         // ── The chain ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>Ten seconds a block, and a day more from the block at which the reserve payment is due.</summary>
-        private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= DueAt ? Day + Hour : 0);
+        private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= _dueAt ? Day + Hour : 0);
+        private long _dueAt = DueAt;
 
         private VfxTx Signed(V from, string to, decimal amount, long at, long? unlock = null, TransactionType type = TransactionType.TX, object? data = null)
         {
@@ -224,7 +225,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2M, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(HeldIn)!, _receiver.Address));
             if (rows == null) return;
             foreach (var row in new[] { $"astate \"{_receiver.Address}\"", $"scstate \"{Owned}\"", $"scstate \"{HeldIn}\"" })
-                Assert.Equal((row, DueAt + 1), (row, rows.Single(r => r.Row == row).Stamp));
+                Assert.Equal((row, _dueAt + 1), (row, rows.Single(r => r.Row == row).Stamp));
         }
 
         // ── Tests ────────────────────────────────────────────────────────────────────────────────

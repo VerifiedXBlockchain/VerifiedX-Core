@@ -99,8 +99,9 @@ namespace VerifiedXCore.Services
         /// <summary>What the row says of <paramref name="tip"/>, the last block of the store.</summary>
         internal static Tip Of(Block tip)
         {
-            var row = Rows()?.FindById(1);
-            if (row == null) return Tip.Unknown;
+            if (Rows() is not { } rows) return Tip.Unknown;
+            var row = rows.FindById(1);
+            if (row == null) return tip.Height == 0 && HoldsNothing() ? Tip.NotApplied : Tip.Unknown;
             if (row.Height > tip.Height) return Tip.CutOff;
             if (row.Height == tip.Height && row.Hash == tip.Hash)
                 return row.Step switch { Step.Done => Tip.Done, Step.Applied => Tip.NotSettled, _ => Tip.CutOff };
@@ -110,6 +111,9 @@ namespace VerifiedXCore.Services
             tip.SetOwnStateRoot();
             return WorldTrei.GetWorldTreiRecord()?.StateRoot == tip.StateRoot ? Tip.Unknown : Tip.NotApplied;
         }
+
+        /// <summary>No block was ever applied to the state: under a stored first block, which no row comes before, that block is still to be.</summary>
+        private static bool HoldsNothing() => WorldTrei.GetWorldTreiRecord() == null && StateData.GetAccountStateTrei().FindOne(a => true) == null;
 
         private static ILiteCollection<Row>? Rows() => DbContext.DB_AccountStateTrei?.GetCollection<Row>(Collection);
 

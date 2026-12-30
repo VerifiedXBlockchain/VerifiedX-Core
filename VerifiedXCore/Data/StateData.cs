@@ -480,7 +480,7 @@ namespace VerifiedXCore.Data
         /// is applied, so the tip's own writes may be the missing ones, and its digest is not read until a rebuild or a
         /// restore repairs it. So is the state of a tip that was stored and not applied, until the start applies it
         /// (StartupService.FinishLastBlockAsync). Nothing changes when this process already applied or rebuilt state. While the record of the
-        /// state cannot be read it is left open, and asked again at the start's check and before a block is judged.
+        /// state, or of its last block, cannot be read it is left open, and asked again at the start's check and before a block is judged.
         /// </summary>
         internal static void SeedStateAppliedThroughAtStart()
         {
@@ -488,7 +488,9 @@ namespace VerifiedXCore.Data
             Utilities.SnapshotRestoreUtility.RecallStateDestroyed(); // (not known either while the record could not be read)
             if (Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
             var tip = Globals.LastBlock.Height;
-            var behind = Services.StateTreiStatusService.HoldsStateAppliedThroughDown() || Services.BlockApplyRecord.Of(Globals.LastBlock) == Services.BlockApplyRecord.Tip.NotApplied;
+            bool behind;
+            try { behind = Services.StateTreiStatusService.HoldsStateAppliedThroughDown() || Services.BlockApplyRecord.Of(Globals.LastBlock) == Services.BlockApplyRecord.Tip.NotApplied; }
+            catch (Exception) { return; } // what the start finishes the block by, which logs it
             Volatile.Write(ref _stateAppliedThrough, behind ? tip - 1 : tip);
         }
 

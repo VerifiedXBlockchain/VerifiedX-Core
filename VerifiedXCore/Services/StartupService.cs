@@ -655,36 +655,67 @@ namespace VerifiedXCore.Services
         /// </summary>
         internal static async Task FinishLastBlockAsync()
         {
-            var tip = Globals.LastBlock;
-            if (tip == null || tip.Height < 0 || StateTreiStatusService.CannotBeRead() || StateTreiStatusService.IsBeingReplaced()
-                || StateTreiStatusService.HoldsStateAppliedThroughDown() || SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
             await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try { await FinishLastBlockInTheLockAsync(); }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+        }
+
+        /// <summary>
+        /// The stored tip is still to be finished, or it is not known whether it is: what says so could not be read. Asked again at the
+        /// start's check and before a block is judged, and none is judged until it is known: a block applied over it would leave it so for good.
+        /// </summary>
+        internal static bool LastBlockIsOpen { get; private set; }
+
+        /// <summary>As <see cref="FinishLastBlockAsync"/>, for a caller that holds ValidateBlockSemaphore. False while it is left open.</summary>
+        internal static async Task<bool> FinishLastBlockInTheLockAsync()
+        {
+            var tip = Globals.LastBlock;
+            var asked = LastBlockIsOpen;
+            LastBlockIsOpen = false;
+            if (tip == null || tip.Height < 0 || SnapshotRestoreUtility.StateDestroyedByFailedRestore) return true;
+            BlockApplyRecord.Tip came;
+            try { came = BlockApplyRecord.Of(tip); }
+            catch (Exception ex)
+            {
+                if (!asked) ErrorLogUtility.LogError($"How far block {tip.Height} came before this node stopped could not be read. No block is taken until it is: {ex.Message}", "StartupService.FinishLastBlockAsync");
+                return !(LastBlockIsOpen = true);
+            }
+            if (StateTreiStatusService.CannotBeRead())
+            {
+                if (came is BlockApplyRecord.Tip.NotApplied or BlockApplyRecord.Tip.NotSettled) return !(LastBlockIsOpen = true);
+                if (came != BlockApplyRecord.Tip.CutOff) return true; // nothing to finish
+            }
+            else
+            {
+                StateData.SeedStateAppliedThroughAtStart(); // left open when this was
+                if (StateTreiStatusService.IsBeingReplaced() || StateTreiStatusService.HoldsStateAppliedThroughDown()) return true;
+            }
             try
             {
-                switch (BlockApplyRecord.Of(tip))
+                switch (came)
                 {
                     case BlockApplyRecord.Tip.Unknown:
                         BlockApplyRecord.DoneThrough(tip.Height); // taken as applied, as before there was a record
-                        return;
+                        break;
                     case BlockApplyRecord.Tip.NotApplied:
                         ConsoleWriterService.Output($"[STARTUP] Block {tip.Height} was stored and not applied when this node stopped: applying it now.");
                         await BlockValidatorService.ApplyAndSettleAsync(tip);
-                        return;
+                        break;
                     case BlockApplyRecord.Tip.NotSettled:
                         await ReserveService.Run();
                         BlockApplyRecord.Done(tip);
-                        return;
+                        break;
                     case BlockApplyRecord.Tip.CutOff:
                         ConsoleWriterService.Output($"[STARTUP] ERROR: This node stopped while it was applying a block to its state (tip {tip.Height}). Some of its writes may be missing.");
                         StateTreiStatusService.SetIncompleteApply($"The node stopped while it was applying a block to its state (tip {tip.Height}).");
-                        return;
+                        break;
                 }
             }
             catch (Exception ex)
             {
                 StateTreiStatusService.SetIncompleteApply($"Block {tip.Height}, not finished when this node stopped, could not be finished at its start: {ex.Message}");
             }
-            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+            return true;
         }
 
         internal static void SetLastBlockchainPoint() => VerifiedXCore.Utilities.SafeTask.Forget(SetLastBlockchainPointAsync(), "StartupService.SetLastBlockchainPoint");
@@ -1556,13 +1587,17 @@ namespace VerifiedXCore.Services
                 var blockCount = BlockchainData.GetBlocks().Count();
                 if (blockCount > 0)
                 {
-                    if (StateData.StateAppliedThrough < 0)
+                    if (StateData.StateAppliedThrough < 0 || LastBlockIsOpen)
                     {
                         // The record of the state could not be read when the tip was (or says a repair did not end): asked again.
                         await StateTreiStatusService.WaitForTheRecordAsync();
                         if (await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(0)) // no block is being applied meanwhile; else the next one sets it
                         {
-                            try { StateData.SeedStateAppliedThroughAtStart(); }
+                            try
+                            {
+                                StateData.SeedStateAppliedThroughAtStart();
+                                if (LastBlockIsOpen) await FinishLastBlockInTheLockAsync();
+                            }
                             finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
                         }
                     }

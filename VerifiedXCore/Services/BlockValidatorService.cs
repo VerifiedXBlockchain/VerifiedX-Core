@@ -1015,6 +1015,8 @@ namespace VerifiedXCore.Services
                 // Left open by a start that could not read the record of the state: set once it reads.
                 StateData.SeedStateAppliedThroughAtStart();
                 if (SnapshotRestoreUtility.StateDestroyedByFailedRestore) return false;
+                // Nor over a tip whose own writes are still to be made: finished here once the start's open question can be answered.
+                if (StartupService.LastBlockIsOpen && !await StartupService.FinishLastBlockInTheLockAsync()) return false;
 
                 if (block?.Height % 150 == 0)
                 {
