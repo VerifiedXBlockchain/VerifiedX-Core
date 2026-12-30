@@ -28,6 +28,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long Reads;
             public bool Admission;
             public bool Settling;
+            public Booking? Booking;
+            public long BookedPayments;
+            public long BookedRequests;
         }
 
         /// <summary>What admissions read, across admissions (<see cref="Open"/> with admission), under the same version rule.</summary>
@@ -71,6 +74,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.
             if (scope.Settling) version -= BtcAttestStore.LedgerWrites;
+            // Ledger, payment and spent-holder writes never affect the inputs, even inside a booking.
+            version -= scope.BookedPayments + (scope.Booking?.PaymentWrites ?? 0);
+            if (kind == "sweepfees") version -= scope.BookedRequests;
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             // Across admissions the store itself is compared (not the argument, null for the node's own): reopened, it is another.
             var store = scope.Admission ? db ?? BtcAttestStore.Db : null;
@@ -83,10 +89,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _readsForTests);
             var value = read();
             // Kept under the version read before it: a write meanwhile moves it on and the next call reads again.
-            scope.Kept[key] = (db, version, value);
+            // A booked request can be briefly fixed inside its booking. Never keep an intermediate answer.
+            if (scope.Booking == null) scope.Kept[key] = (db, version, value);
             if (scope.Admission) _acrossAdmissions.Set(key, (store, version, value));
             return value;
         }
+
+        // A request that was not fixed can be briefly pinned to an already spent payment, then settled.
+        // Only after settlement is that pin gone again. Count just those writes whose effects
+        // they do not read. Any other write (including another flow's or a bridge lock) still moves
+        // the version past the one expected here. The owner's ledger and add-backs are read each time.
+        internal sealed class Booking : IDisposable
+        {
+            private readonly Scope? _owner;
+            internal readonly string Reference;
+            internal long PaymentWrites;
+            internal long RequestWrites;
+
+            internal Booking(string reference)
+            {
+                Reference = reference;
+                if (_scope.Value is { Admission: false, Settling: false, Booking: null } scope)
+                {
+                    _owner = scope;
+                    scope.Booking = this;
+                }
+            }
+
+            internal bool Settled;
+
+            public void Dispose()
+            {
+                if (_owner == null) return;
+                _owner.Booking = null;
+                if (!Settled) return;
+                _owner.BookedPayments += PaymentWrites;
+                _owner.BookedRequests += RequestWrites;
+            }
+        }
+
+        internal static Booking? CurrentBooking => _scope.Value?.Booking;
 
         private readonly record struct LockAnswer(LiteDatabase Db, long Version, string? Refusal);
         private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, long Height), LockAnswer> _admissionLocks = new(4_096);

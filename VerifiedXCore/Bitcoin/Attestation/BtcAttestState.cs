@@ -994,7 +994,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void NoteLedgerWritten()
         {
-            NoteWritten();
+            NotePaymentWrite();
             Interlocked.Increment(ref _ledgerWrites);
         }
 
@@ -1028,6 +1028,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             NoteAccountingWrite();
         }
 
+        private static void NotePaymentWrite()
+        {
+            NoteWritten();
+            if (VaultFigureReads.CurrentBooking is { } booking) booking.PaymentWrites++;
+        }
+
+        private static void NoteWithdrawalWrite(string reference)
+        {
+            NoteWritten(keepsHeldCoins: true);
+            if (VaultFigureReads.CurrentBooking is { } booking && booking.Reference == reference) booking.RequestWrites++;
+        }
+
         // Ledger and accounting writes still invalidate figures that depend on balances.
         internal static void NoteAccountingWrite()
         {
@@ -1046,6 +1058,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (previous == null || !Held(previous.Status) || !Held(coin.Status)) return false;
             if (previous.Status == VaultCoinStatus.Unspent && (previous.FreeOf == null || d.Collation.Compare(previous.FreeOf, previous.SmartContractUID) != 0))
                 return false;
+            return SameApartFromPins(coin, previous, d);
+        }
+
+        private static bool SameApartFromPins(VaultCoinRow coin, VaultCoinRow previous, LiteDatabase d)
+        {
             var before = d.Mapper.ToDocument(previous);
             var after = d.Mapper.ToDocument(coin);
             foreach (var field in PinFields) { before.Remove(field); after.Remove(field); }
@@ -1212,7 +1229,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.LastModifiedHeight = StateWriteContext.WriteHeight;
             GiveBackLocks.CoinWritten(coin, previous);
             var pinsOnly = PinsOnly(coin, previous, d);
-            NoteWritten(pinsOnly);
+            var spentHolder = coin.Status == VaultCoinStatus.Spent && previous?.Status == VaultCoinStatus.Spent
+                && VaultFigureReads.CurrentBooking != null && SameApartFromPins(coin, previous, d);
+            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly);
             WithKeyCoins(d, () =>
             {
                 var changes = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
@@ -1222,7 +1241,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ApplyKeyCoins(d, changes, depositKey);
             });
             VaultFigures.OnCoinSaved(coin, previous, d);
-            NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
             {
                 if (newHeights != null) newHeights.Add(coin);
@@ -1327,9 +1346,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ShareReturnSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NotePaymentWrite();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NotePaymentWrite(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddShareOwed(string scUID, long sats, LiteDatabase? db = null)
@@ -1338,9 +1357,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ShareOwedSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NotePaymentWrite();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NotePaymentWrite(); // and after: a figure read meanwhile by another flow is read again
         }
 
         /// <summary>Settled rows with a share recorded as owed whose wait is over now that Bitcoin is reported through <paramref name="bitcoinHeight"/>.</summary>
@@ -1425,7 +1444,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.State != VaultWithdrawalState.Waiting) row.TurnKey = null; // and out of the turns
             BtcWithdrawals.RowSaved(row);
             // No figure of a vault's held coins reads a withdrawal row (HeldCoinsVersion).
-            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true);
+            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWithdrawalWrite(row.Ref);
             // What is noted of its coins goes when it is no longer fixed on them, and is noted again when it is again.
             if (row.CoinSats != null && (row.State != VaultWithdrawalState.Pinned || row.CoinSats.Count != row.LiveCoins().Count))
             {
@@ -1443,7 +1462,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
             VaultClaims.OnWithdrawalSaved(before, row);
             BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
-            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
+            if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWithdrawalWrite(row.Ref); // and after, as for a coin
         }
 
         /// <summary>
@@ -1953,7 +1972,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
-            NoteWritten();
+            NotePaymentWrite();
             var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
             var built = PaymentSizesBuilt(db ?? Db);
             (string Vault, long SeenAt, long Items)? stored = !built ? null
@@ -1976,7 +1995,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             BtcWithdrawals.NoteReportPaymentWritten(row.SmartContractUID, db);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
-            NoteWritten(); // and after, as for a coin
+            NotePaymentWrite(); // and after, as for a coin
         }
 
         /// <summary>
