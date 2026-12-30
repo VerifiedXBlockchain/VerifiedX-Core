@@ -89,6 +89,47 @@ namespace VerifiedXCore.Tests
             Assert.Contains(ReserveTransactions.DueIndexName, plan);
         }
 
+        [Fact]
+        public void PendingVaultTransfers_UseOnlyTheWaitingRowsOfTheSender()
+        {
+            var col = ReserveTransactions.GetReserveTransactionsDb()!;
+            const string sender = "reserve";
+            const string index = ReserveTransactions.PendingTransferIndexName;
+            void Add(string hash, string from, TransactionType type, ReserveTransactionStatus status) =>
+                col.Insert(new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = hash, FromAddress = from, TransactionType = type,
+                    ReserveTransactionStatus = status, Data = "{\"Amount\":1.25,\"ContractUID\":\"vault\"}"
+                });
+            for (int i = 0; i < 100; i++)
+            {
+                Add("payment" + i, sender, TransactionType.TX, ReserveTransactionStatus.Pending);
+                Add("settled" + i, sender, TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Confirmed);
+            }
+            Add("other", "another", TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            Add("one", sender, TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            Add("two", "RESERVE", TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            void Check()
+            {
+                var old = col.Query().Where(x => x.FromAddress == sender && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
+                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                Assert.Equal(old.Select(x => x.Hash).OrderBy(h => h),
+                    ReserveTransactions.PendingVBTCTransfers(sender).Select(x => x.Hash).OrderBy(h => h));
+                Assert.Equal(1.25m * old.Count(x => x.Hash != "one"),
+                    ReserveTransactions.GetPendingVBTCTransferTotal(sender, "vault", "one"));
+            }
+            Check();
+            var predicate = ReserveTransactions.PendingTransfersFrom(sender);
+            Assert.Equal(index, col.Query().Where(predicate).GetPlan()["index"]["name"].AsString);
+            Assert.Equal(2, col.Find(predicate).Count());
+            var row = col.FindOne(x => x.Hash == "one");
+            row.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+            col.Update(row);
+            Check();
+            Assert.True(col.DropIndex(index));
+            Check();
+        }
+
         /// <summary>Cancellations are indexed (UID; request hash up to 200 characters) and found as the database compares (round 35).</summary>
         [Fact]
         public void Cancellations_AreIndexed_AndFoundAsTheCollationMatches()

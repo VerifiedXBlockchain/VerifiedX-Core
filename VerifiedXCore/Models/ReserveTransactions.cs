@@ -221,6 +221,13 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Get pending vBTC V2 reserve-transfer total
+        // The sender is already indexed. Use a non-address for plain payments and rows that no longer wait.
+        internal const string PendingTransferIndexName = "PendingVaultTransfers";
+        internal const string PendingTransferIndexExpression =
+            "IIF($.ReserveTransactionStatus = 'Pending' AND $.TransactionType = 'VBTC_V2_TRANSFER', $.FromAddress, false)";
+
+        internal static BsonExpression PendingTransfersFrom(string fromAddress) => DbQuery.EQ(PendingTransferIndexExpression, fromAddress);
+
         /// <summary>The in-flight (Pending) VBTC_V2_TRANSFERs from a reserve address of an amount above zero; none when they cannot be read.</summary>
         internal static List<(string Hash, string? ContractUID, decimal Amount)> PendingVBTCTransfers(string fromAddress)
         {
@@ -230,9 +237,7 @@ namespace VerifiedXCore.Models
                 var db = GetReserveTransactionsDb();
                 if (db == null) return found;
 
-                var pending = db.Query().Where(x => x.FromAddress == fromAddress
-                    && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                var pending = db.Find(PendingTransfersFrom(fromAddress)).ToList();
                 foreach (var rtx in pending)
                 {
                     if (string.IsNullOrEmpty(rtx.Data)) continue;
