@@ -23,6 +23,7 @@ namespace VerifiedXCore.Tests
         private long _withTransactions;
         private long _keyPaymentQueries;
         private long _keyLinksWritten;
+        internal Action? CoinRead;
         public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
         private int _openReaders;
         private int _overlaps;
@@ -99,6 +100,7 @@ namespace VerifiedXCore.Tests
                     Interlocked.Add(ref _counts._keyLinksWritten, result is int changes ? Math.Max(1, changes) : 1);
                 if (method.Name == nameof(ILiteEngine.Query) && args?[0] is string collection && result is IBsonDataReader reader)
                 {
+                    if (collection == BtcAttestStore.Coins) _counts.CoinRead?.Invoke();
                     if (Interlocked.Increment(ref _counts._openReaders) > 1) Interlocked.Increment(ref _counts._overlaps);
                     _counts._queries.AddOrUpdate(collection, 1, (_, n) => n + 1);
                     if (collection == BtcAttestStore.PaymentKeyScripts && args[1] is LiteDB.Query query)
