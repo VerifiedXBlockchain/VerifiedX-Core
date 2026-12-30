@@ -49,11 +49,11 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private static VaultWithdrawalRow Saved(string name, long height, VaultWithdrawalState state = VaultWithdrawalState.Waiting, bool exit = false)
+        private static VaultWithdrawalRow Saved(string name, long height, VaultWithdrawalState state = VaultWithdrawalState.Waiting, bool exit = false, string vault = "vault:1")
         {
             var row = new VaultWithdrawalRow
             {
-                Ref = exit ? $"exit:{name}@{height}|vault:1" : $"{name}|vault:1", SmartContractUID = "vault:1", RequestHash = name, Requester = "xWaiter", AmountSats = 1_000,
+                Ref = exit ? $"exit:{name}@{height}|{vault}" : $"{name}|{vault}", SmartContractUID = vault, RequestHash = name, Requester = "xWaiter", AmountSats = 1_000,
                 DestinationScriptHex = "0014" + new string('a', 40), FeeRate = 5, RequestVfxHeight = height, State = state, IsBridgeExit = exit, WaitingReason = "no coins",
             };
             BtcAttestStore.SaveWithdrawal(row);
@@ -92,6 +92,125 @@ namespace VerifiedXCore.Tests
             Assert.InRange(requests.Count, 7, 7 + 60);
             Assert.Equal(whole.Where(r => !r.StartsWith("exit:")).Take(requests.Count), requests);
             Assert.Equal(whole.Where(r => r.StartsWith("exit:")), some.Where(r => r.StartsWith("exit:")));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void KeptRequests_CountAgainstTheVaultLimit_AndTheNextBlockReachesTheRestAtTheSameHeight(bool indexed)
+        {
+            var prior = (Globals.WithdrawalMatchBudgetHeight, BtcWithdrawals.WindowVaultLimitForTests);
+            try
+            {
+                Globals.CoinsInValueOrderHeight = 0;
+                Globals.WithdrawalMatchBudgetHeight = VfxHeight;
+                BtcWithdrawals.WindowVaultLimitForTests = 2;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var at = Before - 5;
+                var first = Saved("a", at, vault: "a:1");
+                var same = Saved("b", at, vault: first.SmartContractUID);
+                var second = Saved("c", at, vault: "b:1");
+                var third = Saved("d", at, vault: "c:1");
+                var last = Saved("e", at + 1, vault: "d:1");
+                foreach (var waiting in new[] { first, second })
+                {
+                    var uid = waiting.SmartContractUID;
+                    var hex = new string(uid[0], 64);
+                    var script = "5120" + hex;
+                    BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = script, SmartContractUID = uid, CreatedAtVfxHeight = 1 });
+                    var pin = Saved("pin" + uid[0], at - 1, VaultWithdrawalState.Pinned, vault: uid);
+                    var coin = BtcAttestStore.OutpointKey(hex, 0);
+                    BtcAttestStore.SaveCoin(new VaultCoinRow { Outpoint = coin, SmartContractUID = uid, ValueSats = 20_000,
+                        PinnedToRef = pin.Ref, ScriptHex = script, Status = VaultCoinStatus.Pinned }, null);
+                    pin.FeeRate = 1;
+                    pin.Pins.Add(new VaultPin { Txid = hex, FeeRate = 1, Inputs = new List<string> { coin }, PinnedAtVfxHeight = VfxHeight - 1, DestinationSats = 900 });
+                    BtcAttestStore.SaveWithdrawal(pin);
+                }
+                if (!indexed) Assert.True(DbContext.DB_BtcAttest.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).DropIndex(BtcAttestStore.WaitingSinceIndexName));
+                var all = new[] { first, same, second, third, last };
+                Assert.Equal(all.Select(w => w.Ref), BtcWithdrawals.PastTheirWindow(VfxHeight - 1, 2, () => true, null).Select(w => w.Ref));
+                Assert.Null(BtcAttestStore.GetMeta()!.Window);
+                var lists = BtcAttestStore.ScriptRowsForVaultCallsForTests;
+                BtcWithdrawals.OnBlockStart(VfxHeight);
+                Assert.Equal(lists, BtcAttestStore.ScriptRowsForVaultCallsForTests);
+                Assert.All(all, w => Assert.Equal(VaultWithdrawalState.Waiting, BtcAttestStore.Withdrawal(w.Ref)!.State));
+                Assert.Equal(second.Ref, BtcAttestStore.GetMeta()!.Window!.After);
+                BtcWithdrawals.ForgetNodeMemoryForTests();
+                var later = Saved("later", Before, vault: "later:1");
+                BtcWithdrawals.OnBlockStart(VfxHeight + 1);
+                Assert.Null(BtcAttestStore.GetMeta()!.Window);
+                Assert.All(new[] { third, last }, w => Assert.Equal(VaultWithdrawalState.Expired, BtcAttestStore.Withdrawal(w.Ref)!.State));
+                Assert.All(new[] { first, same, second, later }, w => Assert.Equal(VaultWithdrawalState.Waiting, BtcAttestStore.Withdrawal(w.Ref)!.State));
+                BtcWithdrawals.OnBlockStart(VfxHeight + 2);
+                Assert.Equal(second.Ref, BtcAttestStore.GetMeta()!.Window!.After);
+                BtcWithdrawals.OnBlockStart(VfxHeight + 3);
+                Assert.Equal(VaultWithdrawalState.Expired, BtcAttestStore.Withdrawal(later.Ref)!.State);
+            }
+            finally { (Globals.WithdrawalMatchBudgetHeight, BtcWithdrawals.WindowVaultLimitForTests) = prior; }
+        }
+
+        [Theory]
+        [InlineData(10)]
+        [InlineData(40)]
+        public void AWindowPass_StopsReadingAtTheLastAllowedClosure_EvenAtAPageBoundary(int total)
+        {
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                Globals.WithdrawalMatchBudgetHeight = VfxHeight;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var expected = Enumerable.Range(0, total).Select(i => Saved($"r{i:D4}", Before - 50 + i).Ref).ToList();
+                var counts = CountedAttestStore.Install();
+                var taken = new List<string>();
+                Globals.CoinsInValueOrderHeight = 0;
+                foreach (var row in BtcWithdrawals.PastTheirWindow(VfxHeight, 10, () => taken.Count < 10, null))
+                    taken.Add(row.Ref);
+                Assert.Equal(expected.Take(10), taken);
+                // Reading a tied final height adds one row. The existence check may return one document.
+                Assert.InRange(counts.Documents(BtcAttestStore.Withdrawals), 10, 12);
+                Assert.Equal(total == 10 ? null : taken[^1], BtcAttestStore.GetMeta()!.Window?.After);
+                Assert.Equal(total == 10 ? expected : expected.Skip(10), Read(rule: true, page: 10));
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
+        }
+
+        [Fact]
+        public void AWindowPass_WithTheProductionLimit_ResumesAtVault1001()
+        {
+            var prior = Globals.WithdrawalMatchBudgetHeight;
+            try
+            {
+                Globals.WithdrawalMatchBudgetHeight = VfxHeight;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var expected = Enumerable.Range(0, 1_001).Select(i => Saved($"w{i:D4}", Before - 3 + i / 500, vault: $"vault{i}:1").Ref).ToList();
+                Assert.Equal(expected.Take(1_000), Read(rule: true, page: 127));
+                Assert.Equal(expected.Skip(1_000), Read(rule: true, page: 127));
+                Assert.Equal(expected.Take(1_000), Read(rule: true, page: 127));
+            }
+            finally { Globals.WithdrawalMatchBudgetHeight = prior; }
+        }
+
+        [Fact]
+        public void AWindowPass_StillReadsEveryExit_AndResumesAfterARemovedRow()
+        {
+            var prior = (Globals.WithdrawalMatchBudgetHeight, BtcWithdrawals.WindowRowLimitForTests);
+            try
+            {
+                Globals.WithdrawalMatchBudgetHeight = 0;
+                BtcWithdrawals.WindowRowLimitForTests = 2;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var old = Saved("old", Before - 4, exit: true);
+                var first = Saved("a", Before - 3);
+                var second = Saved("b", Before - 3);
+                var third = Saved("c", Before - 3);
+                var young = Saved("young", Before - 1, exit: true);
+                Assert.Equal(new[] { old.Ref, first.Ref, second.Ref, young.Ref }, Read(rule: true, page: 1));
+                second.State = VaultWithdrawalState.Expired;
+                BtcAttestStore.SaveWithdrawal(second);
+                Assert.Equal(new[] { old.Ref, third.Ref, young.Ref }, Read(rule: true, page: 1));
+                Assert.Null(BtcAttestStore.GetMeta()!.Window);
+            }
+            finally { (Globals.WithdrawalMatchBudgetHeight, BtcWithdrawals.WindowRowLimitForTests) = prior; }
         }
 
         [Fact]

@@ -33,7 +33,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var coin = payment.Inputs.Count == 0 ? null : BtcAttestStore.Coin(payment.Inputs[0], db);
             if (coin == null) return null;
-            return coin.ScriptHex != null ? BtcAttestStore.ScriptRow(coin.ScriptHex, db) : BtcAttestStore.ScriptRowsForVault(payment.SmartContractUID, db).FirstOrDefault();
+            return coin.ScriptHex != null ? BtcAttestStore.ScriptRow(coin.ScriptHex, db) : BtcAttestStore.FirstScriptRowForVault(payment.SmartContractUID, db);
         }
 
         /// <summary>

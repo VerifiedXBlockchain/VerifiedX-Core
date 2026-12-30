@@ -218,6 +218,33 @@ namespace VerifiedXCore.Tests
             Assert.True(Record(burn).IsComplete);
         }
 
+        [Theory]
+        [InlineData(395_000, true)]
+        [InlineData(395_001, false)]
+        public async Task AnExitBookingAgreesWithTheOutputWalkAcrossActivation(long least, bool meetsShare)
+        {
+            using var rules = new ExitRules();
+            using var node = new Carrying(this);
+            var (vault, _, burn, paid) = await AnExitPaidOnAnotherCoin(5_000, least);
+            var booking = ExitBooking(burn, vault, paid);
+            var activation = Tip + 2;
+            using var height = new Heights().At(activation, nameof(Globals.SignedExitPaymentSettlesHeight));
+            var previous = BtcWithdrawals.PaymentIndexOffForTests;
+            try
+            {
+                foreach (var at in new[] { activation - 1, activation })
+                {
+                    BtcWithdrawals.PaymentIndexOffForTests = true;
+                    var walk = await Verify(booking, at);
+                    BtcWithdrawals.PaymentIndexOffForTests = false;
+                    var indexed = await Verify(booking, at);
+                    Assert.Equal(walk, indexed);
+                    Assert.Equal(at == activation && meetsShare, indexed.Item1);
+                }
+            }
+            finally { BtcWithdrawals.PaymentIndexOffForTests = previous; }
+        }
+
         /// <summary>A payment below the least its holder agreed to is not booked, whoever vouches for it; at it, it is.</summary>
         [Theory]
         [InlineData(395_000, true)]

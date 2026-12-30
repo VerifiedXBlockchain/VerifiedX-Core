@@ -24,8 +24,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class Scope
         {
             public readonly Dictionary<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> Kept = new();
+            public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
             public long Reads;
             public bool Admission;
+            public bool Settling;
         }
 
         /// <summary>What admissions read, across admissions (<see cref="Open"/> with admission), under the same version rule.</summary>
@@ -36,15 +38,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static bool OffForTests;
 
         /// <summary>
-        /// Opens a scope for this flow; nested scopes share the outer one. Disposed, what it kept is dropped.
+        /// Nested calls share the outer scope, except that <paramref name="settling"/> starts empty for one batch of
+        /// waiting payments and restores the caller's scope when the batch ends.
         /// <paramref name="admission"/>: one transaction's admission, which may take what earlier admissions read (above); it
         /// counts only for a scope this call opens, never for one nested in a block's or a pool pass's.
         /// </summary>
-        public static IDisposable Open(bool admission = false)
+        public static IDisposable Open(bool admission = false, bool settling = false)
         {
-            if (_scope.Value != null) return NoScope.Instance;
-            _scope.Value = new Scope { Admission = admission };
-            return new Closer();
+            var outer = _scope.Value;
+            if (!settling && outer != null) return NoScope.Instance;
+            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling };
+            return new Closer(outer);
         }
 
         /// <summary>Whether this flow's scope is one transaction's admission alone, which other threads may write beside.</summary>
@@ -63,6 +67,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var key = (kind, scUID, height);
             // Kept under the store's write version, or one that moves on every write the figure can read (versionOf).
             var version = versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
+            // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
+            // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.
+            if (scope.Settling) version -= BtcAttestStore.LedgerWrites;
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             // Across admissions the store itself is compared (not the argument, null for the node's own): reopened, it is another.
             var store = scope.Admission ? db ?? BtcAttestStore.Db : null;
@@ -80,9 +88,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return value;
         }
 
+        private readonly record struct LockAnswer(LiteDatabase Db, long Version, string? Refusal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, long Height), LockAnswer> _admissionLocks = new(4_096);
+
+        // Keep the exact message, including the first key named, or a successful check.
+        internal static string? LockRefusal(string vault, long height, LiteDatabase? db, Func<string?> read)
+        {
+            var scope = _scope.Value;
+            if (scope == null || OffForTests) return read();
+            var store = db ?? BtcAttestStore.Db;
+            var version = BtcAttestStore.HeldKeyVersion;
+            var key = (vault, height);
+            var locks = scope.Locks ??= new();
+            bool Current(LockAnswer entry) => entry.Version == version && ReferenceEquals(entry.Db, store);
+            if (locks.TryGetValue(key, out var kept) && Current(kept)) return kept.Refusal;
+            if (scope.Admission && _admissionLocks.TryGet(key, out var earlier) && Current(earlier))
+            {
+                locks[key] = earlier;
+                return earlier.Refusal;
+            }
+            var answer = new LockAnswer(store, version, read());
+            locks[key] = answer;
+            if (scope.Admission) _admissionLocks.Set(key, answer);
+            return answer.Refusal;
+        }
+
         private sealed class Closer : IDisposable
         {
-            public void Dispose() => _scope.Value = null;
+            private readonly Scope? _outer;
+
+            public Closer(Scope? outer) => _outer = outer;
+
+            public void Dispose() => _scope.Value = _outer;
         }
 
         private sealed class NoScope : IDisposable

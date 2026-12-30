@@ -900,6 +900,12 @@ namespace VerifiedXCore.Utilities
             Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_MERKLE_NODES);
 
             foreach (var db in cleared.Keys.ToList()) CheckDataPages(db);
+            // The two markers are written only once every cleared table has been checked.
+            if (failed.Count == 0)
+            {
+                Attempt("payment sums", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(DbContext.DB_BtcAttest));
+                Attempt("held coins", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(DbContext.DB_BtcAttest));
+            }
 
             Attempt("AccountStateTrei checkpoint", () => DbContext.DB_AccountStateTrei.Checkpoint());
             Attempt("WorldTrei checkpoint", () => DbContext.DB_WorldStateTrei.Checkpoint());
