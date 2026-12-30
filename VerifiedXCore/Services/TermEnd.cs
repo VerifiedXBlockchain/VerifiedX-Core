@@ -73,6 +73,16 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static long EndsAtFor(long checkpoint) => checkpoint + Globals.FinalityVoteDelayBlocks + 2 * Globals.FinalityEpochBlocks;
 
+        /// <summary>
+        /// How many blocks before the next committee takes over a term may be ended early at the latest. A node the order reached too late follows the committee until it goes over
+        /// to the elected branch, and that it no longer does once the next committee began on its own. The blocks give it the time: those up to where an order is late, the
+        /// stall an election opens at, two more rungs of it and one turn of asking for it.
+        /// </summary>
+        internal const long BlocksBeforeTheNext = 50;
+
+        /// <summary>The last block a term may be ended before: <see cref="BlocksBeforeTheNext"/> before the committee drawn for its lapse takes over.</summary>
+        private static long LatestEnd(CasterMembershipRecord term) => term.LapseHeight + VreeElection.HandoverBlocks - BlocksBeforeTheNext;
+
         /// <summary>The text an elector signs.</summary>
         public static string Text(long checkpoint, string checkpointHash) =>
             $"VFX_TERM_END_V1|{ConsensusMessageFormatter.ChainIdAt(checkpoint)}|{checkpoint}|{checkpointHash.ToLowerInvariant()}|{EndsAtFor(checkpoint)}";
@@ -168,8 +178,8 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why this validator does not sign the end of the term at <paramref name="checkpoint"/>, or null. It signs when it holds
         /// a proof against the committee in office (<see cref="ProofAgainst"/>), while the
-        /// end is far enough ahead for the order to spread and no later than the term's own. The next committee may be ratified by then: where the chain
-        /// stops before the lapse the electors elect all the same (VreeElection.ViewAt). A signature given twice
+        /// end is far enough ahead for the order to spread and far enough before the next committee takes over (<see cref="BlocksBeforeTheNext"/>). That one may be ratified
+        /// by then: where the chain stops before the lapse the electors elect all the same (VreeElection.ViewAt). A signature given twice
         /// for one checkpoint is the same one, and those for two checkpoints do not contradict each other: the earlier end counts.
         /// </summary>
         internal static string? SignRefusal(long checkpoint, string self, out Electors? electors)
@@ -184,7 +194,7 @@ namespace VerifiedXCore.Services
             if (StateTreiStatusService.SlashDigestOutvoted() is { } outvoted) return $"this node was outvoted on the slashing digest: {outvoted}";
             if (Standing() != null) return "an order ends this term already";
             if (!SameTerm(checkpoint, tip.Height, out var term)) return "another committee is in office";
-            if (endsAt > term!.LapseHeight) return "the term lapses before";
+            if (endsAt > LatestEnd(term!)) return "the next committee takes over soon";
             if (ProofAgainst(tip.Height, term) == null) return "no proof against the committee";
             if (BlockchainData.GetBlockHashByHeight(checkpoint) is not { Length: > 0 } hash) return "the checkpoint is not held";
             electors = ElectorsAt(checkpoint, hash);
@@ -213,7 +223,7 @@ namespace VerifiedXCore.Services
             if (Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough) < order.Checkpoint) return "its checkpoint is above this node's tip";
             if (!OnThisChain(order)) return "its checkpoint is another chain's";
             if (Finality.FinalThrough() is not long final || final >= order.EndsAt) return "a block at or above its end is final";
-            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > term.LapseHeight) return "the term lapses before its end";
+            if (TermAt(order.Checkpoint) is not { } term || order.EndsAt > LatestEnd(term)) return "the next committee takes over soon after its end";
 
             if (order.Signatures.Count < VreeElection.MinElectors) return "too few signatures";
             if (ValidatorSeats.SetInForceAt(order.Checkpoint) is not { } seats || order.Signatures.Count > seats.Members.Count) return "more signatures than seats";

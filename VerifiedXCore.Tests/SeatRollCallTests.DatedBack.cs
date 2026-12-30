@@ -191,9 +191,9 @@ namespace VerifiedXCore.Tests
         /// lapses and elect where the chain stops then; the elected committee serves until the lapse, and the chain goes on after it.
         /// </summary>
         [Theory]
-        [InlineData(1_120, false)]
-        [InlineData(1_160, false)]
-        [InlineData(1_160, true)]
+        [InlineData(1_110, false)]
+        [InlineData(1_130, false)]
+        [InlineData(1_130, true)]
         public async Task ACommitteeNearTheEndOfItsTerm_IsReplacedByTheElectors(long checkpoint, bool nextRatified)
         {
             await NetworkThatEndsTerms();
@@ -202,7 +202,7 @@ namespace VerifiedXCore.Tests
             if (nextRatified)
             {
                 DbContext.DB_BtcAttest.GetCollection<CommitteeSeedRow>(CommitteeSeed.Collection).Upsert(new CommitteeSeedRow { TermStartHeight = 1_200, CommittedAtHeight = 1, BitcoinHeight = 1, Seed = Hex(77), SeedFixedAtHeight = 1_140 });
-                await RunCommittee(1_150, _ => _seats, Honest, due: due);
+                await RunCommittee(1_141, _ => _seats, Honest, due: due);
                 TipMade(12);
                 await Turn(new(), Array.Empty<Block>(), signs: true);
                 Assert.Equal((VreeElection.ScheduledRotationChangeType, 1_212L), (CasterMembershipStore.GetCurrent()!.ChangeType, CasterMembershipStore.GetCurrent()!.EffectiveFromHeight));

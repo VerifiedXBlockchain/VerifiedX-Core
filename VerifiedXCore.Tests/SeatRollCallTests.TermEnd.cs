@@ -336,19 +336,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(("", true, "an order ends this term already"), (then.Signature, then.OrderStands, then.Refusal));
         }
 
-        /// <summary>The term lapses at 1,200: no order ends it after that, and the last one that may ends it at 1,192, when its rotation has long opened.</summary>
+        /// <summary>
+        /// The term lapses at 1,200 and the next committee takes over at 1,212. The last order that may ends the term at 1,162, when its rotation has opened: a node that has it too
+        /// late still sees three rungs of the election, and has asked for it, before the next committee begins on its own branch.
+        /// </summary>
         [Fact]
-        public async Task ATermThatLapsesSoon_IsNotEndedAfterItsLapse()
+        public async Task ATermWhoseNextCommitteeIsNear_IsNotEndedEarly()
         {
             await NetworkThatEndsTerms();
             var term = VreeElection.TermOf(MembershipChain.RecordFor(700), MembershipChain.BySeqAt(700))!;
             Assert.Equal((1_140, 1_200), (VreeElection.RotationOpensAt(term), term.LapseHeight));
-            await RunCommittee(Opens(116), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.True(TermEndService.AnswerSignature(1_160).Signature.Length > 0);
-            await RunCommittee(Opens(117), _ => _seats, Dishonest(Carrying.EveryOther));
-            Assert.Equal("the term lapses before", TermEndService.AnswerSignature(1_170).Refusal);
-            Assert.Equal("the term lapses before its end", TermEndService.Take(Order(1_170, Outside.Take(4))));
-            Assert.Null(TermEndService.Take(Order(1_160, Outside.Take(4))));
+            Assert.True(12 * (TermEnd.BlocksBeforeTheNext - ForkChoiceUtility.MAX_REORG_DEPTH) >= VreeElection.ElectSeconds + 2 * VreeElection.RungSeconds + TermEndService.PullSeconds);
+            await RunCommittee(Opens(113), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.True(TermEndService.AnswerSignature(1_130).Signature.Length > 0);
+            await RunCommittee(Opens(114), _ => _seats, Dishonest(Carrying.EveryOther));
+            Assert.Equal("the next committee takes over soon", TermEndService.AnswerSignature(1_140).Refusal);
+            Assert.Equal("the next committee takes over soon after its end", TermEndService.Take(Order(1_140, Outside.Take(4))));
+            Assert.Null(TermEndService.Take(Order(1_130, Outside.Take(4))));
         }
 
         /// <summary>
