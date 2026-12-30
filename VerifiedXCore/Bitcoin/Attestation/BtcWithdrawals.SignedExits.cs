@@ -38,13 +38,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>As above for each of many rows of the vault, nothing written in between: its figures are read once, for the first row the payment could pay.</summary>
-        private static bool PaidWhateverItsFee(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, ref long? leftTheVault)
+        /// <remarks><paramref name="own"/>: the vault's own scripts among the row's destination, when the caller has looked.</remarks>
+        private static bool PaidWhateverItsFee(VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, ref VaultShortfall? figure, ref long? leftTheVault,
+            HashSet<string>? own = null)
         {
-            if (!CouldPay(row, payment.Outputs)) return false;
+            if (payment.Outputs == null || !PaymentOutputs.Of(payment.Outputs, payment.InputSats).CouldPay(row)) return false; // not output by output for each row
             leftTheVault ??= CountedAsLost(row.SmartContractUID, payment.Txid, payment.InputSats, payment.Outputs, vfxHeight, db);
             figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = Math.Max(row.ShortfallShareSats, ShareLeftUnpaid(row, figure.Value, leftTheVault.Value)); // ShareOfVouched
-            return PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, atLeastItsOwn: false) != null;
+            return PaidOutput(row, payment.Outputs, payment.InputSats, vfxHeight, db, own, atLeastItsOwn: false) != null;
         }
 
         /// <summary>
@@ -57,17 +59,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The open withdrawal or exit part of the vault that <paramref name="payment"/>, signed for <paramref name="settled"/>, is owed to
         /// (<see cref="MayBeOwedInstead"/>): the one a payment would be matched to first of those it pays, whatever its fee. Null when there is none.
+        /// The row is left with the share of its vault's shortfall it is judged with, as by <see cref="PaidWhateverItsFee(VaultWithdrawalRow, VaultPaymentRow, long, LiteDatabase?)"/>.
         /// </summary>
+        /// <remarks>
+        /// Looked for among rows kept for the operation (<see cref="PayoutRows"/>), and only the one found is read whole. Another flow may write
+        /// beside an admission: a row that is not as it was looked at is looked for once more, among rows read again.
+        /// </remarks>
         internal static VaultWithdrawalRow? OwedInstead(VaultWithdrawalRow settled, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db)
         {
             if (!MayBeOwedInstead(settled, vfxHeight)) return null;
             VaultShortfall? figure = null;
             long? leftTheVault = null;
-            foreach (var row in BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Waiting, db)
-                .Concat(BtcAttestStore.WithdrawalsOf(settled.SmartContractUID, VaultWithdrawalState.Pinned, db)).Concat(HeldRows(settled.SmartContractUID, vfxHeight, db))
-                .Where(r => CouldPay(r, payment.Outputs)).OrderBy(r => ItsPaymentIsKept(r, vfxHeight, db)).ThenBy(r => r.RequestVfxHeight).ThenBy(r => r.Ref, StringComparer.Ordinal))
-                if (PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault)) return row;
-            return null;
+            for (var again = false; ; again = true)
+            {
+                var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own), again);
+                if (owed == null) return null;
+                if (BtcAttestStore.Withdrawal(owed, db) is { } whole && BtcAttestStore.IsOpenPayout(whole.State, vfxHeight >= Globals.SignedPaymentSettlesHeight)
+                    && PaidWhateverItsFee(whole, payment, vfxHeight, db, ref figure, ref leftTheVault)) return whole;
+                if (again) throw new System.IO.IOException($"Withdrawal {owed} on vault {settled.SmartContractUID} changed while payment {payment.Txid} was matched to it.");
+                (figure, leftTheVault) = (null, null);
+            }
         }
 
         // ── For the node's own rules (SignedRequestCarry, FrostStartup): who a payment was signed for, and whom it paid ─────────────────

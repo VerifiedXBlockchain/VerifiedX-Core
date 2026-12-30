@@ -436,6 +436,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>From Globals.WithdrawalMatchBudgetHeight: what closing rows matched first has counted this block (<see cref="CloseAllowance"/>).</summary>
             public CloseBudget Closes = new();
             public readonly Dictionary<string, AwaitedRead> Awaited = new(StringComparer.Ordinal);
+            /// <summary>The held and open rows the block's steps have read (<see cref="BtcWithdrawals.PayoutRows"/>).</summary>
+            public PayoutRows Payouts = new();
             public readonly HashSet<(string Vault, bool Close, bool Start)> AwaitedTurns = new();
             // Count the full read. One indivisible payment set may exceed even half a block.
             public long LargestNewRead;
@@ -781,8 +783,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public PinWorkApart(PinBudget? block)
             {
                 _block = block;
-                // The block shares its closes, payment window lookups and what it read of its coins' waits with this pass.
-                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height, Closes = block.Closes,
+                // The block shares its closes, payment window lookups, the rows it has read and what it read of its coins' waits with this pass.
+                if (block != null) _pinBudget = new PinBudget { Db = block.Db, Height = block.Height, Closes = block.Closes, Payouts = block.Payouts,
                     PaymentWindows = block.PaymentWindows ??= new(StringComparer.Ordinal), CoinWaits = block.CoinWaits ??= new CoinWaits(),
                     CoinWaitsUncounted = block.CoinWaitsUncounted ??= new CoinWaits() };
             }
@@ -1404,6 +1406,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static bool CouldPay(VaultWithdrawalRow row, IReadOnlyList<BtcTxOutput>? outputs) =>
             outputs != null && !string.IsNullOrEmpty(row.DestinationScriptHex)
-            && outputs.Any(o => string.Equals(o.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) && o.Sats >= BtcCanonicalWithdrawal.DustSats);
+            && outputs.Any(o => ++OutputsLookedAtForTests > 0 && string.Equals(o.ScriptHex, row.DestinationScriptHex, StringComparison.OrdinalIgnoreCase) && o.Sats >= BtcCanonicalWithdrawal.DustSats);
     }
 }

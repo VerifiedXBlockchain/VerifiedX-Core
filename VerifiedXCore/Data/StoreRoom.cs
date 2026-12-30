@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,6 +53,12 @@ namespace VerifiedXCore.Data
 
         /// <summary>How often who waits looks whether it still may.</summary>
         private const int LookMs = 50;
+
+        /// <summary>How long requests' new reads and writes of a store wait at most while its log is moved. (Tests change it.)</summary>
+        internal static int LogMoveHoldMs = 200;
+
+        /// <summary>How far past the engine's own limit a store's log grows before requests make way for its move: so many times the limit.</summary>
+        private const int LogFarPastTimes = 2;
 
         /// <summary>Test seam: runs in a request's query that has its room and is open, with the collection it asks.</summary>
         internal static Action<string>? OpenForTests;
@@ -187,6 +194,7 @@ namespace VerifiedXCore.Data
             _store = store;
             _revision = revision;
             _changed = revision?.TransactionWrite;
+            if (store is LiteEngine engine) (_logLength, _inTransaction, _moveLog) = LogOf(engine);
         }
 
         /// <summary>The rooms requests hold in this store and how many wait for one, now (tests).</summary>
@@ -238,6 +246,7 @@ namespace VerifiedXCore.Data
         private Room Enter(string caller, bool write)
         {
             var here = _here ??= new();
+            if (here.Rooms == 0 && !_logMoveOver.IsSet) WaitForLogMove(caller);
             Waiting? waiting = null;
             lock (_gate)
             {
@@ -294,13 +303,16 @@ namespace VerifiedXCore.Data
             Interlocked.Decrement(ref _waiting);
         }
 
-        /// <summary>Lets in who waits while there is room: a look-up inside another first, then those of the caller with the fewest rooms, in turn.</summary>
+        /// <summary>
+        /// Lets in who waits while there is room: a look-up inside another first, then those of the caller with the fewest rooms, in turn.
+        /// While the log is moved only the look-ups inside others (<see cref="MoveLogIfFarPast"/>); the rest once it is over.
+        /// </summary>
         private void LetIn()
         {
             while (_line.Count > 0)
             {
                 var next = _line.MinBy(w => (!w.Inner, _callers.GetValueOrDefault(w.Caller)))!;
-                if (_ofRequests >= Most(next.Caller, next.Inner)) return;
+                if (_ofRequests >= Most(next.Caller, next.Inner) || (!next.Inner && !_logMoveOver.IsSet)) return;
                 Leave(next);
                 Take(next.Caller);
                 next.Turn.SetResult(true);
@@ -356,6 +368,100 @@ namespace VerifiedXCore.Data
         {
             if (Volatile.Read(ref _fullSince) != 0) Volatile.Write(ref _fullSince, 0);
             return answer;
+        }
+
+        // ── The store's log ──────────────────────────────────────────────────────────────────────
+
+        // The engine moves its log into the data file after a commit only while nobody reads the store, and gives up at once otherwise:
+        // reads that overlap without a gap would leave the log to grow with every commit of a block, up to all the memory or disk there is.
+        // So once it is far past the engine's limit, after a write outside a transaction (a block's, this node's own or a request's), requests'
+        // new reads and writes of the store wait while those under way end and the log is moved: at most LogMoveHoldMs, and a read under way
+        // (or a look-up inside one) is never held or cut off. A hold that did not move the log leaves requests unheld at least as long before
+        // the next. Reads of this node's own are not held: what it does itself, a block's work beside it, does not wait for a request.
+
+        private readonly Func<long>? _logLength;      // the bytes in the store's log, as the engine counts them
+        private readonly Func<bool>? _inTransaction;  // whether this thread is in one of the engine's transactions
+        private readonly Func<int>? _moveLog;         // the engine's move, which gives up while anyone reads
+        private readonly ManualResetEventSlim _logMoveOver = new(true);
+        private long _logHoldUntil, _nextLogHold;
+        private int _logHolds;
+
+        /// <summary>The bytes in the store's log, whether requests are held for its move now, and how many times they were (tests).</summary>
+        internal (long LogBytes, bool Holds, int Held) LogForTests => (_logLength?.Invoke() ?? 0, !_logMoveOver.IsSet, Volatile.Read(ref _logHolds));
+
+        private static (Func<long>, Func<bool>, Func<int>) LogOf(LiteEngine engine)
+        {
+            var disk = typeof(LiteEngine).GetField("_disk", PrivateField)?.GetValue(engine);
+            var locker = typeof(LiteEngine).GetField("_locker", PrivateField)?.GetValue(engine);
+            var wal = typeof(LiteEngine).GetField("_walIndex", PrivateField)?.GetValue(engine);
+            var length = disk?.GetType().GetMethod("GetVirtualLength");
+            var inTransaction = locker?.GetType().GetProperty("IsInTransaction")?.GetMethod;
+            var move = wal?.GetType().GetMethod("TryCheckpoint", Type.EmptyTypes);
+            var origin = length?.GetParameters().SingleOrDefault()?.ParameterType;
+            if (origin is not { IsEnum: true } || inTransaction == null || move == null)
+                throw new MissingMemberException("LiteDB", "the log of a store");
+            var log = Expression.Constant(Enum.Parse(origin, "Log"), origin);
+            return (Expression.Lambda<Func<long>>(Expression.Call(Expression.Constant(disk), length!, log)).Compile(),
+                inTransaction.CreateDelegate<Func<bool>>(locker), move.CreateDelegate<Func<int>>(wal));
+        }
+
+        /// <summary>What a write returns, once the log was given its turn.</summary>
+        private T Moved<T>(T written)
+        {
+            if (_logLength != null) MoveLogIfFarPast();
+            return written;
+        }
+
+        private void MoveLogIfFarPast()
+        {
+            if (_inTransaction!()) return; // its commit moves it
+            var limit = _store.Pragma("CHECKPOINT").AsInt32 * 8192L;
+            if (limit <= 0 || _logLength!() <= LogFarPastTimes * limit) return;
+            lock (_gate)
+            {
+                var now = Environment.TickCount64;
+                if (!_logMoveOver.IsSet || now < _nextLogHold) return;
+                Volatile.Write(ref _logHoldUntil, now + LogMoveHoldMs);
+                _logMoveOver.Reset();
+                _logHolds++;
+            }
+            var moved = false;
+            Services.NodeShutdown.BeginStoreWrite(); // a close waits for the move as for a write
+            try
+            {
+                while (!(moved = _logLength() <= limit || _moveLog!() != 0) && Environment.TickCount64 < Volatile.Read(ref _logHoldUntil))
+                    Thread.Sleep(1);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _nextLogHold = moved ? 0 : Environment.TickCount64 + LogMoveHoldMs;
+                    _logMoveOver.Set();
+                    LetIn();
+                }
+                Services.NodeShutdown.EndStoreWrite();
+            }
+        }
+
+        /// <summary>
+        /// A request's new read or write waits while the log is moved, at most to the end of the hold, and goes on then, whatever was moved.
+        /// Each waits on a thread and takes a place of those who wait for a room (<see cref="MostWaiting"/>, in all stores): with none left,
+        /// it is refused as a full store refuses it.
+        /// </summary>
+        private void WaitForLogMove(string caller)
+        {
+            var left = Volatile.Read(ref _logHoldUntil) - Environment.TickCount64;
+            if (left <= 0) return;
+            lock (_gate)
+                if (!HasPlaceInLine(caller)) throw new NoRoom();
+            try
+            {
+                ContractRequestReads.Threads(1);
+                try { _logMoveOver.Wait((int)Math.Min(left, LogMoveHoldMs)); }
+                finally { ContractRequestReads.Threads(-1); }
+            }
+            finally { Interlocked.Decrement(ref _waiting); }
         }
 
         // ── The store ────────────────────────────────────────────────────────────────────────────
@@ -469,7 +575,7 @@ namespace VerifiedXCore.Data
             }
         }
 
-        public bool Commit() => End(_store.Commit);
+        public bool Commit() => Moved(End(_store.Commit));
         public bool Rollback() => End(_store.Rollback);
 
         private bool End(Func<bool> transaction)
@@ -506,7 +612,7 @@ namespace VerifiedXCore.Data
         private T Change<T>(string name, Func<T> write, string? renamed = null)
         {
             if (_revision == null || (!_revision.Watches(name) && (renamed == null || !_revision.Watches(renamed))))
-                return Write(write);
+                return Moved(Write(write));
             // Explicit transactions can see their own changes before other threads do.
             // Keep the shared index out of use until the commit or rollback completes.
             if (_changed!.Value == false)
@@ -514,8 +620,10 @@ namespace VerifiedXCore.Data
                 _revision.BeginWrite();
                 _changed.Value = true;
             }
-            try { return Write(write); }
+            T written;
+            try { written = Write(write); }
             finally { _revision.Changed(); }
+            return Moved(written);
         }
 
         public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => _store.Insert(collection, docs, autoId));
@@ -526,8 +634,8 @@ namespace VerifiedXCore.Data
         public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => _store.DeleteMany(collection, predicate));
         public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
         public bool RenameCollection(string name, string newName) => Change(name, () => _store.RenameCollection(name, newName), newName);
-        public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Write(() => _store.EnsureIndex(collection, name, expression, unique));
-        public bool DropIndex(string collection, string name) => Write(() => _store.DropIndex(collection, name));
+        public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Moved(Write(() => _store.EnsureIndex(collection, name, expression, unique)));
+        public bool DropIndex(string collection, string name) => Moved(Write(() => _store.DropIndex(collection, name)));
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
         public int Checkpoint() => _store.Checkpoint();
