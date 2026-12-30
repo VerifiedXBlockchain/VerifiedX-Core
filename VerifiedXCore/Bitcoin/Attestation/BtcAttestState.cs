@@ -741,6 +741,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Built whole at every start, never in a block: a node that ran an older build kept payments without them, and a stop between a
             // payment's write and its sum's would leave them short with the marker in place. Read a short page at a time.
             RebuildPaymentSizes(db);
+            RebuildHeldByKey(db);
             VerifiedXCore.Services.ValidatorBond.EnsureIndexes(db); // validator bonds are kept with the other height-stamped tables
             VerifiedXCore.Services.ValidatorSeats.EnsureIndexes(db); // and the seats, which are read from them
             VerifiedXCore.Services.SlashingEvidence.EnsureIndexes(db); // and the evidence recorded against validators
@@ -928,6 +929,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
             Interlocked.Increment(ref _scriptsVersion);
+            Interlocked.Increment(ref _heldKeyVersion);
             NoteWritten();
         }
 
@@ -995,6 +997,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
             if (previous == null || !Held(previous.Status) || !Held(coin.Status)) return false;
+            if (previous.Status == VaultCoinStatus.Unspent && (previous.FreeOf == null || d.Collation.Compare(previous.FreeOf, previous.SmartContractUID) != 0))
+                return false;
             var before = d.Mapper.ToDocument(previous);
             var after = d.Mapper.ToDocument(coin);
             foreach (var field in PinFields) { before.Remove(field); after.Remove(field); }
@@ -1159,7 +1163,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             GiveBackLocks.CoinWritten(coin, previous);
             var pinsOnly = PinsOnly(coin, previous, d);
             NoteWritten(pinsOnly);
-            d.GetCollection<VaultCoinRow>(Coins).Upsert(coin);
+            WriteHeldCoin(d, coin, previous);
             VaultFigures.OnCoinSaved(coin, previous, d);
             NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
@@ -2304,6 +2308,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 d.GetCollection(FixedFigures.Collection).DeleteAll(); // this node's own, as is what follows
                 VerifiedXCore.Services.CheckpointAccumulator.Wipe(d);
                 RebuildPaymentSizes(d); // of no payments, its marker kept
+                RebuildHeldByKey(d);
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); }
         }

@@ -30,6 +30,7 @@ namespace VerifiedXCore.Tests
         public int OverlappingQueries => Volatile.Read(ref _overlaps);
         private readonly ConcurrentDictionary<string, int> _scriptReads = new(StringComparer.Ordinal);
         public int DistinctScripts => _scriptReads.Count;
+        internal string? LastKeyLinkEnd;
         public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
 
         private CountedAttestStore() { }
@@ -63,6 +64,7 @@ namespace VerifiedXCore.Tests
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
             Interlocked.Exchange(ref _keyLinksWritten, 0);
             Interlocked.Exchange(ref _overlaps, 0);
+            LastKeyLinkEnd = null;
             _scriptReads.Clear();
             _queries.Clear();
             _documents.Clear();
@@ -103,6 +105,7 @@ namespace VerifiedXCore.Tests
                             if (test.Source.Contains("BETWEEN", StringComparison.OrdinalIgnoreCase))
                             {
                                 Interlocked.Increment(ref _counts._keyPaymentQueries);
+                                _counts.LastKeyLinkEnd = test.Parameters["1"].AsString;
                                 var from = test.Parameters["0"].AsString; // later pages append a transaction ID
                                 _counts._scriptReads.AddOrUpdate(from[..from.IndexOf('|')], 1, (_, n) => n + 1);
                                 break;

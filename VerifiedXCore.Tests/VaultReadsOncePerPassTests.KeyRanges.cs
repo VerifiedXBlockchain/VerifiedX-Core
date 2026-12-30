@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Data;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -106,6 +107,7 @@ namespace VerifiedXCore.Tests
         public async Task AStrandedBalance_ReadsOnlyTheStrandedKeys_AndFollowsChangesOfStatus()
         {
             await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
             const string uid = "mixed-case:1";
             var db = BtcAttestStore.Db;
             var keys = Enumerable.Range(1, 100).Select(i => new VaultDepositScriptRow
@@ -127,11 +129,11 @@ namespace VerifiedXCore.Tests
             }
             var store = BtcAttestStore.Db;
             var coins = store.GetCollection<VaultCoinRow>(BtcAttestStore.Coins);
-            void Hold(int index, long amount, bool pinned) => coins.Insert(new VaultCoinRow
+            void Hold(int index, long amount, bool pinned) => BtcAttestStore.SaveCoin(new VaultCoinRow
             {
                 SmartContractUID = uid, ScriptHex = keys[index].ScriptHex, ValueSats = amount, Outpoint = $"{index:x64}:0",
                 FreeOf = pinned ? null : uid, Status = pinned ? VaultCoinStatus.Pinned : VaultCoinStatus.Unspent,
-            });
+            }, null);
             Hold(4, 10_000, false);
             Hold(7, 20_000, true);
             Hold(8, 40_000, false);
@@ -139,7 +141,8 @@ namespace VerifiedXCore.Tests
             Mark(7, 2);
             counts.Reset();
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid));
-            Assert.Equal(5, counts.Documents(BtcAttestStore.Scripts)); // two stranded keys and the three coins' own keys
+            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(0, counts.Queries(BtcAttestStore.Coins));
             Assert.Equal(100, VaultKeyCheckReads.Rows(uid).Count);
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid, store));
             using (var separate = new LiteDB.LiteDatabase(new System.IO.MemoryStream()))
@@ -154,10 +157,10 @@ namespace VerifiedXCore.Tests
             }
             var pinned = coins.FindById($"{7:x64}:0");
             pinned.Status = VaultCoinStatus.Spent;
-            Assert.True(coins.Update(pinned));
+            BtcAttestStore.SaveCoin(pinned, BtcAttestStore.Coin(pinned.Outpoint));
             Assert.Equal(10_000, BtcVaultKeys.StrandedSats(uid));
             pinned.Status = VaultCoinStatus.Pinned;
-            Assert.True(coins.Update(pinned));
+            BtcAttestStore.SaveCoin(pinned, BtcAttestStore.Coin(pinned.Outpoint));
             Assert.Equal(30_000, BtcVaultKeys.StrandedSats(uid));
             Mark(7, 0);
             Assert.Equal(10_000, BtcVaultKeys.StrandedSats(uid));

@@ -24,6 +24,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class Scope
         {
             public readonly Dictionary<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> Kept = new();
+            public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
             public long Reads;
             public bool Admission;
         }
@@ -78,6 +79,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
             scope.Kept[key] = (db, version, value);
             if (scope.Admission) _acrossAdmissions.Set(key, (store, version, value));
             return value;
+        }
+
+        private readonly record struct LockAnswer(LiteDatabase Db, long Version, string? Refusal);
+        private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, long Height), LockAnswer> _admissionLocks = new(4_096);
+
+        // Keep the exact message, including the first key named, or a successful check.
+        internal static string? LockRefusal(string vault, long height, LiteDatabase? db, Func<string?> read)
+        {
+            var scope = _scope.Value;
+            if (scope == null || OffForTests) return read();
+            var store = db ?? BtcAttestStore.Db;
+            var version = BtcAttestStore.HeldKeyVersion;
+            var key = (vault, height);
+            var locks = scope.Locks ??= new();
+            bool Current(LockAnswer entry) => entry.Version == version && ReferenceEquals(entry.Db, store);
+            if (locks.TryGetValue(key, out var kept) && Current(kept)) return kept.Refusal;
+            if (scope.Admission && _admissionLocks.TryGet(key, out var earlier) && Current(earlier))
+            {
+                locks[key] = earlier;
+                return earlier.Refusal;
+            }
+            var answer = new LockAnswer(store, version, read());
+            locks[key] = answer;
+            if (scope.Admission) _admissionLocks.Set(key, answer);
+            return answer.Refusal;
         }
 
         private sealed class Closer : IDisposable

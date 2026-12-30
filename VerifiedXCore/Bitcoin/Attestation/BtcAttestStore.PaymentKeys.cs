@@ -35,7 +35,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             const int pageSize = 64;
             while (true)
             {
-                var ids = links.Find(DbQuery.Between("_id", from, prefix + "\uffff"), from == prefix ? 0 : 1, pageSize)
+                var ids = links.Find(DbQuery.Between("_id", from, prefix + "g"), from == prefix ? 0 : 1, pageSize)
                     .Select(doc => doc["_id"].AsString).ToList();
                 foreach (var id in ids) yield return id[prefix.Length..];
                 if (ids.Count < pageSize) yield break;
