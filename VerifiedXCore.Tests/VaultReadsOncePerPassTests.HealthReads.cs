@@ -32,8 +32,6 @@ namespace VerifiedXCore.Tests
                 kept.FieldType.GetMethod("Clear")!.Invoke(kept.GetValue(null), null);
         }
 
-        private static List<VaultDepositScriptRow> AllKeysNow() => BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().ToList();
-
         /// <summary>What the count stored on every key, as text, in one order.</summary>
         private static string KeyHealth() => string.Join("\n", BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll()
             .OrderBy(k => k.ScriptHex, StringComparer.Ordinal)
@@ -236,8 +234,7 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(keys, k => k.RetiredAtVfxHeight > 0 && k.HealthCheckedAtVfxHeight > 0);
                 Assert.True(BtcAttestStore.ScriptRowsForVault(moved).Count == 2);
                 Assert.True(BtcAttestStore.ScriptRowForVault(moved)!.S3C == true);
-                // From 300 a count that read a key's vault for its class (here every vault, as reading every vault did) kept it on the row.
-                Assert.All(keys.Where(k => k.CreatedAtVfxHeight < 300), k => Assert.Equal(VBTCChainView.GetVault(k.SmartContractUID)!.Feature.IsS3C, k.S3C));
+                Assert.All(keys.Where(k => k.CreatedAtVfxHeight < 300), k => Assert.Null(k.S3C));
                 // Kept classes where they decide the count: the exited holder counts for the S3C key alone.
                 Assert.Equal((true, 3), (BtcAttestStore.ScriptRowForVault(keptS3C)!.S3C == true, BtcAttestStore.ScriptRowForVault(keptS3C)!.HealthyHolders));
                 Assert.Equal((false, 2), (BtcAttestStore.ScriptRowForVault(keptPublic)!.S3C == true, BtcAttestStore.ScriptRowForVault(keptPublic)!.HealthyHolders));
@@ -248,17 +245,11 @@ namespace VerifiedXCore.Tests
                 BtcVaultKeys.ReadEveryVaultForTests = false;
                 readsBefore = BtcVaultKeys.HealthVaultReadsForTests;
                 var (_, _, states) = await ApplyAgain(recorded, RecordedTipBefore, () => Task.FromResult(""), null);
-                // The same counts, due and stranded marks after every block. A row's kept class, and the write that keeps it, come in the
-                // block whose count first reads that vault's class, which reading every vault does sooner: those two are set apart.
-                static List<string> ButTheKeptClass(List<string> all) => all.Select(state => string.Join("\n", state.Split('\n').Select(line => line.StartsWith(BtcAttestStore.Scripts + " ")
-                    ? System.Text.RegularExpressions.Regex.Replace(line, "\"(S3C|LastModifiedHeight)\":[^,}]*,?", "") : line))).ToList();
-                Assert.Null(FirstDifference(recorded, ButTheKeptClass(RecordedStates), ButTheKeptClass(states)));
-                Assert.All(AllKeysNow().Where(k => k.CreatedAtVfxHeight < 300 && k.RetiredAtVfxHeight == 0 && k.Holders!.Contains(Signers[0].Address)),
-                    k => Assert.Equal(VBTCChainView.GetVault(k.SmartContractUID)!.Feature.IsS3C, k.S3C));
-                // Every vault at each check, against: at the first check after the bonded exit (600), the four vaults with a key recorded
-                // before 300 that lists the exited holder, read once for their class and keeping it. None at 700, nor those recorded since.
+                Assert.Null(FirstDifference(recorded, RecordedStates, states));
+                // Every vault at each check, against: from the bonded exit (the checks at 600 and 700), the four vaults with a key
+                // recorded before 300 that lists the exited holder. Those recorded since keep their class, and are not read.
                 Assert.Equal(35L + 10L, everyVaultReads);                        // and the two vaults made at 323, at the five checks after
-                Assert.Equal(4L, BtcVaultKeys.HealthVaultReadsForTests - readsBefore);
+                Assert.Equal(8L, BtcVaultKeys.HealthVaultReadsForTests - readsBefore);
             }
             finally
             {
