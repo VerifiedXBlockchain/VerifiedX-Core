@@ -2030,6 +2030,11 @@ namespace VerifiedXCore
         /// </summary>
         public static long SweepsInTurnHeight = long.MaxValue;
         public const long SweepsInTurnTestnetHeight = long.MaxValue;
+
+        /// <summary>From this height, delayed reserve sends settle in turns after each block. Unset on both public networks.</summary>
+        public static long ReserveSettlementHeight = long.MaxValue;
+        public const long ReserveSettlementTestnetHeight = long.MaxValue;
+
         /// <summary>
         /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
         /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe

@@ -67,8 +67,8 @@ namespace VerifiedXCore.Services
         public static long CallBackClock() => TimeUtil.GetTime();
 
         /// <summary>
-        /// The payment a CallBack() names settled at <paramref name="confirmTimestamp"/>: by the block's time in a block, else by
-        /// <paramref name="now"/> (<see cref="CallBackClock"/>) unless blocks are being downloaded.
+        /// Judge a pending payment by the block's time less its margin, or by the local clock at admission.
+        /// Taking a later settlement turn changes neither deadline.
         /// </summary>
         public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now)
         {

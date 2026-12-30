@@ -1449,10 +1449,10 @@ namespace VerifiedXCore.Data
             return txTreiUpdateSuccessCount + txDataFaults == txCount && !blockStartFailed && !_applyStepFailed;
         }
 
-        /// <param name="asOf">The block whose timestamp made these transfers fall due: contract code is read as of it.</param>
         /// <summary>Test seam: runs as each due reserve row is settled.</summary>
         internal static Action<ReserveTransactions>? SettleRowForTests;
 
+        /// <param name="asOf">The block settling these transfers, which may have fallen due earlier. Contract code is read as of it.</param>
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies

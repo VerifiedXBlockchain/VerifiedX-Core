@@ -25,12 +25,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Settle after every block, live or replayed. Recover() can leave a vault handover pending
-        /// without a delayed send. Only the due index tells us which rows to try for this block.
+        /// without a delayed send. A due send can wait for another block from ReserveSettlementHeight.
         /// </summary>
         /// <param name="beforeFirst">Runs before the first row is settled, when any is due.</param>
         internal static async Task<bool> SettleDue(Block block, Action<Block>? beforeFirst = null)
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb();
+            if (block.Height >= Globals.ReserveSettlementHeight)
+                return await ReserveSettlement.Settle(rows, block, beforeFirst);
             if (rows == null) return true;
             var due = ReserveTransactions.DueRows(rows, block.Timestamp);
             if (due.Count == 0) return true;

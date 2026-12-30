@@ -3327,8 +3327,7 @@ namespace VerifiedXCore.Services
                                             if (rTx.FromAddress != txRequest.FromAddress)
                                                 return (txResult, "From address does not match the reserve tx from address. Cannot call back.");
 
-                                            // In a block (from the height) the row is finalized by the first block
-                                            // timed after its unlock time, on every node alike, and the block's own
+                                            // A row can wait for a settlement turn after its unlock time. The block's own
                                             // timestamp must be before the unlock time (with the margin): after a halt
                                             // across the unlock time, the first block would otherwise still carry a
                                             // call-back of a payment whose time had passed. The clock is read only at

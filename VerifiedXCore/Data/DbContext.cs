@@ -352,6 +352,8 @@ namespace VerifiedXCore.Data
             catch (Exception ex) { ErrorLogUtility.LogError($"Reserve due index: {ex.Message}", "DbContext.Initialize()"); }
             try { rsrvTransactions.EnsureIndex(ReserveTransactions.PendingTransferIndexName, ReserveTransactions.PendingTransferIndexExpression); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Pending vault transfer index: {ex.Message}", "DbContext.Initialize()"); }
+            try { Services.ReserveSettlement.EnsureIndexes(rsrvTransactions); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Reserve settlement indexes: {ex.Message}", "DbContext.Initialize()"); }
             // Withdrawal requests had no index: every request, settlement, owner balance and vault creation read every
             // request row ever stored, on every node, and the table only grows (fifth review, round 33). Readers keep the
             // order they read rows in before (by Id) wherever more than one can match.

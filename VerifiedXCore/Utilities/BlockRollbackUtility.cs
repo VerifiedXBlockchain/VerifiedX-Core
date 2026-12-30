@@ -644,6 +644,9 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var removedTimes = blocksToRemove.Select(b => b.Timestamp).ToList();
+                // The block that paid an older row need not be the one in which it fell due.
+                if (blocksToRemove.Any(b => b.Height >= Globals.ReserveSettlementHeight) && WorldTrei.GetWorldTreiRecord()?.ReserveSettledAt > targetHeight)
+                    return $"Delayed reserve sends took a turn above block {targetHeight}.";
                 var targetTime = BlockchainData.StoredBlockTimeAt(targetHeight);
                 if (removedTimes.Count > 0)
                 {
