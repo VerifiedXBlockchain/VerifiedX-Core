@@ -2966,7 +2966,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(SeatState.Seat, Row(back).State);
             await Loops(live, hours: hoursLater + 2);
             Assert.Equal(vetoed ? 1 : 0, _contract.Calls.Count(c => c.StartsWith("cancelled")));
-            Assert.Equal(vetoed, _contract.Removal == null);
+            Assert.Equal(!vetoed, _contract.Removal?.Validators.Contains(back.Base) == true);     // the next one is proposed without it
         }
 
         /// <summary>The last heartbeat of <paramref name="dark"/>, signed with their keys as on the chain, and then days without them until they are suspended.</summary>
