@@ -35,7 +35,7 @@ namespace VerifiedXCore.Models
 
         /// <summary>
         /// Records the row's status as it was just written. A change that cannot be recorded would leave every slot with the
-        /// row's old status, so every slot is marked unusable instead (they are retaken whole).
+        /// row's old status. If marking the slots unusable also fails, count a missed write in the block or its settlement.
         /// </summary>
         public static void Record(ReserveTransactions row)
         {
@@ -49,7 +49,11 @@ namespace VerifiedXCore.Models
             {
                 ErrorLogUtility.LogError($"Failed to record the status of reserve row {row.Id}: {ex.Message}; every snapshot slot is retaken.", "ReserveStatusChange.Record");
                 try { Services.StateSnapshotService.InvalidateAbove(-1); }
-                catch (Exception invalidateEx) { ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "ReserveStatusChange.Record"); }
+                catch (Exception invalidateEx)
+                {
+                    DbExtensions.NoteFailure(DbContext.RSRV_RESERVE_TRANSACTIONS);
+                    ErrorLogUtility.LogError($"Snapshot slots could not be invalidated: {invalidateEx.Message}", "ReserveStatusChange.Record");
+                }
             }
         }
     }

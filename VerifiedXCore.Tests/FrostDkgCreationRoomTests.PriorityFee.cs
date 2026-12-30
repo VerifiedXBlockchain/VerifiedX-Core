@@ -328,6 +328,29 @@ namespace VerifiedXCore.Tests
                 finally { MempoolSizeUtility.BlockTimeForProposals = prior; }
             }
 
+            // Hold the same turn as Mine until the store and in-memory tip both point to
+            // the fee block's parent. Otherwise Until can insert an empty block during the checkpoint.
+            public async Task<List<Transaction>> RollBackFeeBlock()
+            {
+                await _one.WaitAsync();
+                try
+                {
+                    var last = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!;
+                    while (last.Transactions.Count == 0)
+                    {
+                        DropLast(1);
+                        last = BlockchainData.GetBlockByHeight(Globals.LastBlock.Height)!;
+                    }
+                    var fee = last.Transactions.ToList();
+                    Assert.True(await BlockRollbackUtility.RollbackBlocksFast(1));
+                    Assert.Equal(last.Height - 1, Globals.LastBlock.Height);
+                    Assert.Equal(last.PrevHash, Globals.LastBlock.Hash);
+                    Mined.Clear();
+                    return fee;
+                }
+                finally { _one.Release(); }
+            }
+
             /// <summary>Mines what the producer takes of the payer's until <paramref name="work"/> is done.</summary>
             public async Task<T> Until<T>(Task<T> work)
             {

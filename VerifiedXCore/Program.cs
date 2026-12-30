@@ -36,6 +36,25 @@ namespace VerifiedXCore
 {
     class Program
     {
+        // Only the operator's explicit revertblock and rebuildstate request can take this route.
+        internal static async Task RevertAndRebuild(long targetHeight)
+        {
+            Console.WriteLine($"[REVERT] No snapshot covers height {targetHeight} — rebuildstate passed, running full revert + genesis replay...");
+            // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
+            VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(targetHeight);
+            StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
+
+            var deletedBlocks = BlockRollbackUtility.DropBlocksAbove(targetHeight);
+
+            var revertBlockchain = Blockchain.GetBlockchain();
+            var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > targetHeight) ?? 0;
+            DbContext.DB_Blockchain.Checkpoint();
+
+            Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {targetHeight}. Rebuilding state from genesis (this may take a long time)...");
+            var resetResult = await BlockRollbackUtility.ResetTreis();
+            Console.WriteLine($"[REVERT] State rebuild {(resetResult ? "succeeded" : "FAILED")}. Continuing normal startup...");
+        }
+
         #region Main
         static async Task Main(string[] args)
         {
@@ -481,22 +500,7 @@ namespace VerifiedXCore
                     }
                     else if (rebuildStateRequested)
                     {
-                        Console.WriteLine($"[REVERT] No snapshot covers height {revertToHeight.Value} — rebuildstate passed, running full revert + genesis replay...");
-                        // What the blocks hold for this node's shares and signatures, before they go. If it cannot be held, nothing is removed.
-                        VerifiedXCore.Bitcoin.FROST.SignedRequestCarry.HoldAbove(revertToHeight.Value);
-                        StateTreiStatusService.SetRebuildStarted(); // before the blocks go: a crash from here on leaves the node stopped
-
-                        var revertBlocks = Block.GetBlocks();
-                        var deletedBlocks = revertBlocks.DeleteManySafe(x => x.Height > revertToHeight.Value);
-                        DbContext.DB.Checkpoint();
-
-                        var revertBlockchain = Blockchain.GetBlockchain();
-                        var deletedHeaders = revertBlockchain?.DeleteManySafe(x => x.Height > revertToHeight.Value) ?? 0;
-                        DbContext.DB_Blockchain.Checkpoint();
-
-                        Console.WriteLine($"[REVERT] Deleted {deletedBlocks} block(s) and {deletedHeaders} header(s) above height {revertToHeight.Value}. Rebuilding state from genesis (this may take a long time)...");
-                        var resetResult = await BlockRollbackUtility.ResetTreis();
-                        Console.WriteLine($"[REVERT] State rebuild {(resetResult ? "succeeded" : "FAILED")}. Continuing normal startup...");
+                        await RevertAndRebuild(revertToHeight.Value);
                     }
                     else
                     {
