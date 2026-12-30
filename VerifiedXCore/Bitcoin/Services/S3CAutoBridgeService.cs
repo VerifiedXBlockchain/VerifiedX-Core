@@ -281,18 +281,22 @@ namespace VerifiedXCore.Bitcoin.Services
         internal static VBTCContractV2? DiscoverCompanion(string requester, string s3cUID, out string? newlyTaken)
         {
             newlyTaken = null;
-            var linked = VBTCContractV2.GetContractsByOwner(requester)?
-                .Where(c => !c.IsS3C && c.LinkedContractUID == s3cUID && !string.IsNullOrEmpty(c.SmartContractUID) && !c.TakenByAnotherVault).ToList();
-            if (linked == null || linked.Count == 0) return null;
             var now = TimeUtil.GetTime();
-            var states = linked.ToDictionary(c => c, c => StateOf(c, now));
-            foreach (var c in linked.Where(c => states[c] == CompanionState.Taken))
+            VBTCContractV2? onChain = null, pending = null;
+            foreach (var c in VBTCContractV2.GetContractsByOwner(requester))
             {
-                MarkTaken(c);
-                newlyTaken ??= c.SmartContractUID;
+                if (c.IsS3C || c.LinkedContractUID != s3cUID || string.IsNullOrEmpty(c.SmartContractUID) || c.TakenByAnotherVault) continue;
+                switch (StateOf(c, now))
+                {
+                    case CompanionState.Taken:
+                        MarkTaken(c);
+                        newlyTaken ??= c.SmartContractUID;
+                        break;
+                    case CompanionState.OnChain: onChain ??= c; break;
+                    case CompanionState.Pending: pending ??= c; break;
+                }
             }
-            return linked.FirstOrDefault(c => states[c] == CompanionState.OnChain)
-                ?? linked.FirstOrDefault(c => states[c] == CompanionState.Pending);
+            return onChain ?? pending;
         }
 
         /// <summary>

@@ -960,8 +960,9 @@ function renderTokens(tokens){
 function loadNFTs(){
   if(!selAddr)return;
   el('nft-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading NFTs...</div>';
-  fetch('/wallet/api/nfts/'+encodeURIComponent(selAddr)).then(function(r){return r.json();}).then(renderNFTs)
-    .catch(function(){el('nft-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load NFTs</div></div>';});
+  var addr=selAddr;
+  fetchWalletList('nfts',addr,'0').then(function(nfts){if(addr===selAddr)renderNFTs(nfts);})
+    .catch(function(){if(addr===selAddr)el('nft-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load NFTs</div></div>';});
 }
 
 function renderNFTs(nfts){
@@ -989,17 +990,19 @@ function renderNFTs(nfts){
 }
 
 /* ---- vBTC ---- */
-/* All vBTC contracts of an address: an answer that has not all of them says where the next one goes on. */
-function fetchVBTC(addr,after,got){
-  return fetch('/wallet/api/vbtc/'+encodeURIComponent(addr)+(after?'?after='+after:'')).then(function(r){
+/* Follow the continuation header for both wallet lists. Keep the id as text. */
+function fetchWalletList(kind,addr,after,got){
+  return fetch('/wallet/api/'+kind+'/'+encodeURIComponent(addr)+(after?'?after='+encodeURIComponent(after):'')).then(function(r){
     var next=r.headers.get('X-Next');
     return r.json().then(function(part){
       if(!Array.isArray(part))throw new Error(part&&part.error||'no list');
-      got=(got||[]).concat(part);
-      return next?fetchVBTC(addr,next,got):got;
+      got=got||[];
+      part.forEach(function(row){got.push(row);});
+      return next?fetchWalletList(kind,addr,next,got):got;
     });
   });
 }
+function fetchVBTC(addr){return fetchWalletList('vbtc',addr);}
 function loadVBTC(){
   if(!selAddr)return;
   var addr=selAddr;

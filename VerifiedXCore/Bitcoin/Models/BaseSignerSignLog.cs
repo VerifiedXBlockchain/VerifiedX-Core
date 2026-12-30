@@ -41,6 +41,7 @@ namespace VerifiedXCore.Bitcoin.Models
                 Added = (prior?.Added ?? Array.Empty<string>()).Concat(added).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 Removed = (prior?.Removed ?? Array.Empty<string>()).Concat(removed).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             });
+            DbContext.DB_vBTC.WaitForLog();
         }
 
         /// <summary>

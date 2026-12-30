@@ -31,6 +31,14 @@ namespace VerifiedXCore.Utilities
         /// to prevent a premature clear during multi-step recovery operations.</param>
         public static async Task<bool> RollbackBlocks(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            return recovery != null && await RollbackToHeight(recovery, Globals.LastBlock.Height - numBlocksRollback, manageIsResyncing);
+        }
+
+        private static async Task<bool> RollbackToHeight(SnapshotRestoreUtility.Recovery recovery, long newHeight, bool manageIsResyncing)
+        {
             if (manageIsResyncing)
             {
                 Globals.IsResyncing = true;
@@ -39,7 +47,6 @@ namespace VerifiedXCore.Utilities
             try
             {
                 var height = Globals.LastBlock.Height;
-                var newHeight = height - (long)numBlocksRollback;
                 if (VerifiedXCore.Services.Finality.RollbackRefusal(newHeight) is { } belowFinal)
                 {
                     ErrorLogUtility.LogError($"[RollbackBlocks] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocks");
@@ -51,7 +58,7 @@ namespace VerifiedXCore.Utilities
                 // NO AUTOMATIC REBUILD: if no slot covers the target, fail the rollback and leave
                 // the chain untouched — the caller's recovery loop retries/escalates, and the
                 // multi-hour genesis replay stays operator-only ('rebuildstate' startup argument).
-                var restored = await SnapshotRestoreUtility.TryRestoreAsync(newHeight, manageFlags: false);
+                var restored = await recovery.RestoreAsync(newHeight, manageFlags: false);
                 if (restored)
                     return true;
 
@@ -65,12 +72,14 @@ namespace VerifiedXCore.Utilities
 
                 ErrorLogUtility.LogError(
                     $"[RollbackBlocks] No usable snapshot covers rollback target {newHeight} (tip {height}). " +
-                    $"Rollback aborted with chain untouched. If this node stays stuck, restart it with the 'rebuildstate' argument.",
+                    $"Rollback stopped. If this node stays stuck, restart it with the 'rebuildstate' argument.",
                     "BlockRollbackUtility.RollbackBlocks");
                 return false;
             }
-            catch {
-                return default;
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Could not restore height {newHeight}: {ex.Message}", "BlockRollbackUtility.RollbackToHeight");
+                return false;
             }
             finally
             {
@@ -216,6 +225,13 @@ namespace VerifiedXCore.Utilities
         /// <returns>True if rollback succeeded, false otherwise.</returns>
         public static async Task<bool> RollbackBlocksFast(int numBlocksRollback, bool manageIsResyncing = true)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            if (recovery == null) return false;
+            var currentHeight = Globals.LastBlock.Height;
+            // Keep this target even if a late failure happens after the in-memory tip moved.
+            var targetHeight = currentHeight - (long)numBlocksRollback;
             using var room = StoreRoom.ForABlock();
             if (manageIsResyncing)
             {
@@ -239,7 +255,7 @@ namespace VerifiedXCore.Utilities
             async Task<bool> FallBackAfterUndo()
             {
                 var restored = false;
-                try { restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false); }
+                try { restored = await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false); }
                 finally
                 {
                     if (!restored)
@@ -248,6 +264,9 @@ namespace VerifiedXCore.Utilities
                         if (reversalBegan && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                             StateTreiStatusService.SetIncompleteApply($"A fast rollback from block {undoTip} that did not complete had begun reversing its blocks' balances and nonces: they may be partly reversed.");
                         PutBack();
+                        // A recovery caller can resume downloading after a refusal. Do not judge
+                        // its blocks on the partial balances. Evidence must be put back first.
+                        if (reversalBegan) SnapshotRestoreUtility.RecallStateDestroyed();
                         reversalBegan = false;
                     }
                     ClearEvidenceRollbackPending();
@@ -257,8 +276,6 @@ namespace VerifiedXCore.Utilities
 
             try
             {
-                var currentHeight = Globals.LastBlock.Height;
-                var targetHeight = currentHeight - (long)numBlocksRollback;
                 if (VerifiedXCore.Services.Finality.RollbackRefusal(targetHeight) is { } belowFinal)
                 {
                     ErrorLogUtility.LogError($"[RollbackBlocksFast] Refused: {belowFinal}.", "BlockRollbackUtility.RollbackBlocksFast");
@@ -279,7 +296,7 @@ namespace VerifiedXCore.Utilities
                     if (block == null)
                     {
                         LogUtility.Log($"[RollbackFast] Block at height {h} not found in DB. Falling back to full rollback.", "BlockRollback");
-                        return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                        return await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                     }
                     blocksToRemove.Add(block);
                 }
@@ -291,7 +308,7 @@ namespace VerifiedXCore.Utilities
                 if (whyNot != null)
                 {
                     LogUtility.Log($"[RollbackFast] {whyNot} Falling back to full rollback.", "BlockRollback");
-                    return await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                    return await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                 }
 
                 // Step 2b: Remove the evidence rows the removed blocks recorded, and their slashing digest entries, before any balance is touched, so a failure
@@ -311,7 +328,7 @@ namespace VerifiedXCore.Utilities
                 catch (Exception ex)
                 {
                     LogUtility.Log($"[RollbackFast] Could not remove the evidence rows above block {targetHeight}: {ex.Message}. Falling back to full rollback.", "BlockRollback");
-                    var restored = await RollbackBlocks(numBlocksRollback, manageIsResyncing: false);
+                    var restored = await RollbackToHeight(recovery, targetHeight, manageIsResyncing: false);
                     if (!restored && Globals.LastBlock?.Height == currentHeight && !SnapshotRestoreUtility.StateDestroyedByFailedRestore)
                         StateData.NoteStateAppliedThrough(appliedBeforeUndo); // nothing was removed: the state is as it was
                     return restored;
@@ -325,6 +342,16 @@ namespace VerifiedXCore.Utilities
 
                 foreach (var block in blocksToRemove) // Already ordered newest first
                 {
+                    // The same account may occur on either side of several transfers. Remove it once,
+                    // after the last reversal in the block that first inserted it.
+                    var created = new HashSet<long>();
+                    void UndoFirstWrite(AccountStateTrei account)
+                    {
+                        if (account.FirstBlockWrite is not { } first || first.Height != block.Height) return;
+                        if (first.Created) created.Add(account.Id);
+                        else account.FirstBlockWrite = null; // a replacement branch may first update it earlier
+                    }
+
                     // Process transactions in reverse order for correctness
                     var txList = block.Transactions.ToList();
                     txList.Reverse();
@@ -334,7 +361,13 @@ namespace VerifiedXCore.Utilities
                         try
                         {
                             ReverseTxForTests?.Invoke(tx);
-                            reversalBegan = true;
+                            if (!reversalBegan)
+                            {
+                                // The account and block stores checkpoint separately. Keep a durable stop
+                                // until both agree, even for a payment with no pending evidence row.
+                                StateTreiStatusService.SetRestoreDestroyed(true, preserveSyncTime: true);
+                                reversalBegan = true;
+                            }
 
                             // Reverse From address: restore balance (add back amount + fee), decrement nonce
                             if (tx.FromAddress != "Coinbase_TrxFees" && tx.FromAddress != "Coinbase_BlkRwd")
@@ -342,9 +375,11 @@ namespace VerifiedXCore.Utilities
                                 var from = StateData.GetSpecificAccountStateTrei(tx.FromAddress);
                                 if (from != null)
                                 {
+                                    UndoFirstWrite(from);
                                     from.Balance += (tx.Amount + tx.Fee);
                                     from.Nonce = Math.Max(0, from.Nonce - 1);
-                                    accStTrei.UpdateSafe(from);
+                                    if (!accStTrei.UpdateSafe(from))
+                                        throw new InvalidOperationException($"Could not restore the sender at height {block.Height}.");
                                 }
 
                                 // Also reverse local account balance
@@ -366,10 +401,12 @@ namespace VerifiedXCore.Utilities
                                 var to = StateData.GetSpecificAccountStateTrei(tx.ToAddress);
                                 if (to != null)
                                 {
+                                    UndoFirstWrite(to);
                                     to.Balance -= tx.Amount;
                                     // Don't go below zero due to floating point
                                     if (to.Balance < 0) to.Balance = 0;
-                                    accStTrei.UpdateSafe(to);
+                                    if (!accStTrei.UpdateSafe(to))
+                                        throw new InvalidOperationException($"Could not restore the recipient at height {block.Height}.");
                                 }
 
                                 // Also reverse local account balance
@@ -391,21 +428,28 @@ namespace VerifiedXCore.Utilities
                             return await FallBackAfterUndo();
                         }
                     }
+
+                    // Every surviving snapshot and kept checkpoint predates these rows. StateTakenBackTo
+                    // unwinds later folds. Recording a removal with the discarded key would instead refresh
+                    // that spelling after a replacement payment found the same address under the collation.
+                    foreach (var id in created)
+                        if (!accStTrei.DeleteSafe(id))
+                            throw new InvalidOperationException($"Could not undo account insertion at height {block.Height}.");
                 }
 
                 // Step 4: Delete the blocks from the block store
-                var blockStore = Block.GetBlocks();
-                blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                DropBlocksAbove(targetHeight);
                 DbContext.DB_AccountStateTrei.Checkpoint();
 
                 // Snapshot slots above the target hold state from the removed blocks; keep them out of any restore.
-                try { StateSnapshotService.InvalidateAbove(targetHeight); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"[RollbackBlocksFast] Could not invalidate snapshot slots above {targetHeight}: {ex.Message}", "BlockRollbackUtility.RollbackBlocksFast"); }
+                StateSnapshotService.InvalidateAbove(targetHeight);
 
                 // Step 5 + 6: Update Globals.LastBlock to the new tip and clear stale in-memory
                 // queues (shared with SnapshotRestoreUtility).
                 RefreshInMemoryTip(targetHeight);
+                if (Globals.LastBlock.Height != targetHeight)
+                    throw new InvalidOperationException($"Could not load the rollback target {targetHeight}.");
+                if (reversalBegan) StateTreiStatusService.SetRestoreDestroyed(false, preserveSyncTime: true);
 
                 // The blocks are gone and the tip moved: the evidence rows they recorded no longer need putting back.
                 ClearEvidenceRollbackPending();
@@ -438,6 +482,18 @@ namespace VerifiedXCore.Utilities
                     Globals.StopAllTimers = false;
                 }
             }
+        }
+
+        /// <summary>All rollback routes must leave the block store at the rollback target before reporting success.</summary>
+        internal static int DropBlocksAbove(long targetHeight)
+        {
+            var blocks = Block.GetBlocks();
+            // A failed DeleteManySafe returns zero, also a valid result when restoring at the current tip.
+            var deleted = blocks.DeleteManySafe(x => x.Height > targetHeight);
+            if (blocks.Exists(DbQuery.GT(nameof(Block.Height), targetHeight)))
+                throw new InvalidOperationException($"Blocks remain above the rollback target {targetHeight}.");
+            DbContext.DB.Checkpoint();
+            return deleted;
         }
 
         /// <summary>
@@ -532,6 +588,11 @@ namespace VerifiedXCore.Utilities
             // signing and applying. A snapshot restore and replay gives exactly the replayed state.
             if (Globals.FinalityVoteHeight != long.MaxValue)
                 return "Finality is configured: the state is committed, so a rollback restores and replays rather than undoing balances.";
+            // A previous attempt may already have reversed these payments while their blocks remain.
+            // GetStatus also reports an incomplete apply when the stored status is unknown.
+            if (SnapshotRestoreUtility.StateDestroyedByFailedRestore ||
+                StateTreiStatusService.GetStatus() is { IncompleteApply: true } or { RestoreDestroyed: true } or { RebuildInProgress: true })
+                return "The account state may already be partly reversed. Restore from a snapshot before replay.";
             foreach (var block in blocksToRemove)
                 foreach (var tx in block.Transactions)
                     if (!CanIncrementallyReverse(tx))
@@ -597,6 +658,43 @@ namespace VerifiedXCore.Utilities
                     return $"A reserve's recovery went on above block {targetHeight}.";
             }
             catch { return "The reserves' recoveries above the target could not be checked."; }
+
+            // A payment made by an older build has no insertion marker. Before changing any
+            // store, check whether a balance or nonce proves that the account was already there.
+            // Group different spellings by the row the store actually found.
+            var accounts = new Dictionary<string, AccountStateTrei?>(StringComparer.Ordinal);
+            var earlier = new Dictionary<long, (decimal Balance, long Nonce)>();
+            void Check(string address, long height, decimal reverse, bool sender)
+            {
+                if (string.IsNullOrEmpty(address)) return;
+                if (!accounts.TryGetValue(address, out var row))
+                    accounts[address] = row = StateData.GetSpecificAccountStateTrei(address);
+                if (row == null) return;
+                if (!earlier.TryGetValue(row.Id, out var before))
+                {
+                    if (row.FirstBlockWrite is { } first && first.Height <= height) return;
+                    // None of the reversible payments creates locked funds, a recovery address,
+                    // a contract or even an empty list of tokens. Those also establish a prior row.
+                    if (row.LockedBalance != 0 || !string.IsNullOrEmpty(row.RecoveryAccount) ||
+                        !string.IsNullOrEmpty(row.CodeHash) || row.TokenAccounts != null) return;
+                    before = (row.Balance, row.Nonce);
+                }
+                earlier[row.Id] = (before.Balance + reverse, before.Nonce - (sender ? 1 : 0));
+            }
+            try
+            {
+                foreach (var block in blocksToRemove.OrderBy(b => b.Height))
+                foreach (var tx in block.Transactions)
+                {
+                    if (!LedgerIntegrityRules.IsCoinbase(tx))
+                        Check(tx.FromAddress, block.Height, tx.Amount + tx.Fee, sender: true);
+                    if (tx.TransactionType == TransactionType.TX)
+                        Check(tx.ToAddress, block.Height, -tx.Amount, sender: false);
+                }
+                if (earlier.Values.Any(row => row.Balance <= 0 && row.Nonce <= 0))
+                    return "A payment may have created an account before its history was recorded.";
+            }
+            catch (Exception error) { return $"Account history could not be checked: {error.Message}"; }
             return null;
         }
 
@@ -658,217 +756,169 @@ namespace VerifiedXCore.Utilities
             StateData.NoteStateAppliedThrough(-1);
             // Also where that took nothing back: a state marked for repair before the tip was loaded is held at no height at all.
             Models.SmartContracts.SmartContractMain.SmartContractData.ForgetNotesAbove(-1);
-            // Core state treis (state_trei_status in the same file is intentionally preserved —
-            // it is managed by StateTreiStatusService, not derived from blocks)
-            var stateTrei = StateData.GetAccountStateTrei();
-            var worldTrei = WorldTrei.GetWorldTrei();
-            stateTrei.DeleteAllSafe();
-            worldTrei.DeleteAllSafe();
-
-            // Smart contract state — clear all collections (preserve structure)
-            try
-            {
-                if (DbContext.DB_SmartContractStateTrei != null)
-                {
-                    foreach (var name in DbContext.DB_SmartContractStateTrei.GetCollectionNames().ToList())
-                    {
-                        var coll = DbContext.DB_SmartContractStateTrei.GetCollection(name);
-                        coll.DeleteAll();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe SmartContractStateTrei: {ex.Message}");
-            }
-
-            // DecShop state — clear all collections (preserve structure)
-            try
-            {
-                if (DbContext.DB_DecShopStateTrei != null)
-                {
-                    foreach (var name in DbContext.DB_DecShopStateTrei.GetCollectionNames().ToList())
-                    {
-                        var coll = DbContext.DB_DecShopStateTrei.GetCollection(name);
-                        coll.DeleteAll();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DecShopStateTrei: {ex.Message}");
-            }
-
-            // Topic trei
-            try
-            {
-                var topicTrei = TopicTrei.GetTopics();
-                if (topicTrei != null) topicTrei.DeleteAllSafe();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe TopicTrei: {ex.Message}");
-            }
-
-            // Vote
-            try
-            {
-                var votes = Vote.GetVotes();
-                if (votes != null) votes.DeleteAllSafe();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe Vote: {ex.Message}");
-            }
-
-            // Token governance votes — chain-derived (written by TokenVoteTopicCast during
-            // UpdateTreis) but stored in the wallet DB file; previously missed, which left
-            // duplicate votes behind after every replay.
-            try
-            {
-                DbContext.DB_Wallet.GetCollection(DbContext.RSRV_TOKEN_VOTE).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe TokenVote: {ex.Message}");
-            }
-
-            // DNR (Domain Name Records) — VFX and Bitcoin ADNRs share this file. The Bitcoin
-            // collection was previously missed, leaving stale BTC ADNRs to collide with replay.
-            try
-            {
-                var dnr = Adnr.GetAdnr();
-                if (dnr != null) dnr.DeleteAllSafe();
-                DbContext.DB_DNR.GetCollection(DbContext.RSRV_BITCOIN_ADNR).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DNR/ADNR: {ex.Message}");
-            }
-
-            // Reserve transactions (chain-derived) — rsrv_reserve_account (local keys) is preserved
-            try
-            {
-                var reserveTxDb = ReserveTransactions.GetReserveTransactionsDb();
-                if (reserveTxDb != null) reserveTxDb.DeleteAllSafe();
-                DbContext.DB_Reserve.GetCollection(DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK).DeleteAll();
-                DbContext.DB_Reserve.GetCollection(ReserveRecovery.CollectionName).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe ReserveTransactions: {ex.Message}");
-            }
-
-            // vBTC V2 consensus state — named collections ONLY. This file also holds FROST
-            // signing keys, peer key backups, local bridge mint tracking, and the Base exit-scan
-            // cursor, none of which can be rebuilt from the chain. The previous wipe-all loop
-            // destroyed validator signing material on every rebuild.
-            var withdrawalStoreWipeFailed = false;
-            try
-            {
-                if (DbContext.DB_vBTC != null)
-                {
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS).DeleteAll();
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CANCELLATIONS).DeleteAll();
-                    DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_VALIDATORS).DeleteAll();
-                }
-            }
-            catch (Exception ex)
-            {
-                withdrawalStoreWipeFailed = true;   // the cancellations are part of the withdrawal store
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_vBTC consensus collections: {ex.Message}");
-            }
-
-            // Tokenized withdrawals
-            try
-            {
-                if (DbContext.DB_TokenizedWithdrawals != null)
-                    DbContext.DB_TokenizedWithdrawals.GetCollection(DbContext.RSRV_TOKENIZED_WITHDRAWALS).DeleteAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_TokenizedWithdrawals: {ex.Message}");
-            }
-
-            // vBTC withdrawal requests + bridge lock/exit consensus state (all written from StateData)
+            // A failed clear leaves a partial state. Try the remaining tables, then stop both
+            // replay paths before either copies a snapshot or starts applying blocks.
+            var failed = new List<string>();
             WithdrawalStoreWiped = false;
-            try
+            void Attempt(string name, Action clear)
             {
-                if (DbContext.DB_VBTCWithdrawalRequests != null)
+                try { clear(); }
+                catch (Exception ex)
                 {
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS).DeleteAll();
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeLockState.CollectionName).DeleteAll();
-                    VBTCBridgeLockState.NoteChanged(); // what is read from the locks is read again
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeBtcExitState.CollectionName).DeleteAll();
-                    // Consumed Base burns are chain-derived too. Left in place, a full replay would find
-                    // every post-gate pool unlock "already consumed" and credit nothing (state divergence).
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeConsumedBurn.CollectionName).DeleteAll();
-                    DbContext.DB_VBTCWithdrawalRequests.GetCollection(VBTCBridgeRefundState.CollectionName).DeleteAll();
-                    WithdrawalStoreWiped = !withdrawalStoreWipeFailed;
+                    failed.Add(name);
+                    Console.WriteLine($"[WipeChainDerivedState] Could not clear {name}: {ex.Message}");
                 }
             }
-            catch (Exception ex)
-            {
-                withdrawalStoreWipeFailed = true;
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_VBTCWithdrawalRequests: {ex.Message}");
-            }
 
-            // Bitcoin facts in consensus (attested headers, vault scripts and coins, signer sets): rebuilt by the replay
-            // from the report, pin and vault-creation transactions.
-            try
+            // A clear can finish without an error while one index still reaches a row.
+            // Read both ends of the primary index and of each other index on the table.
+            var cleared = new Dictionary<LiteDatabase, HashSet<string>>();
+            void CheckEmpty(LiteDatabase db, string name)
             {
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeAll();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe DB_BtcAttest: {ex.Message}");
-            }
-
-            // NOTE: DB_Shares (arbiter secret shares) is deliberately NOT wiped — it is local
-            // secret material, not chain-derived state, and was previously destroyed here in error.
-
-            // Shielded pool chain state — replay re-applies private TXs, and commitments insert
-            // blindly (no dedup), so skipping this wipe duplicates commitments and corrupts merkle
-            // roots. ShieldedWallets (local viewing/spend material) is intentionally preserved.
-            try
-            {
-                if (DbContext.DB_Privacy != null)
+                var rows = db.GetCollection(name);
+                var keys = db.GetCollection("$indexes").Find(DbQuery.EQ("collection", name))
+                    .Select(index => index["expression"].AsString).Prepend("$._id").Distinct(StringComparer.Ordinal);
+                foreach (var key in keys)
                 {
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_COMMITMENTS).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_NULLIFIERS).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_POOL_STATE).DeleteAll();
-                    DbContext.DB_Privacy.GetCollection(PrivacyDbContext.PRIV_MERKLE_NODES).DeleteAll();
+                    var order = BsonExpression.Create(key);
+                    if (rows.Query().OrderBy(order).Limit(1).FirstOrDefault() != null
+                        || rows.Query().OrderByDescending(order).Limit(1).FirstOrDefault() != null)
+                        throw new System.IO.IOException($"Rows remain in {name} through {key}.");
                 }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[WipeChainDerivedState] Warning: Could not wipe shielded pool state: {ex.Message}");
+                if (!cleared.TryGetValue(db, out var tables))
+                    cleared.Add(db, tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                tables.Add(name);
             }
 
-            // Checkpoint all touched databases
-            DbContext.DB_AccountStateTrei.Checkpoint();
-            DbContext.DB_WorldStateTrei.Checkpoint();
-            try { DbContext.DB_SmartContractStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_DecShopStateTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_TopicTrei.Checkpoint(); } catch { }
-            try { DbContext.DB_Vote.Checkpoint(); } catch { }
-            try { DbContext.DB_DNR.Checkpoint(); } catch { }
-            try { DbContext.DB_Reserve.Checkpoint(); } catch { }
-            try { DbContext.DB_Wallet.Checkpoint(); } catch { }
-            try { DbContext.DB_vBTC?.Checkpoint(); } catch { }
-            try { DbContext.DB_TokenizedWithdrawals?.Checkpoint(); } catch { }
-            try { DbContext.DB_VBTCWithdrawalRequests?.Checkpoint(); } catch { }
-            try { DbContext.DB_BtcAttest?.Checkpoint(); } catch { }
-            try { DbContext.DB_Privacy?.Checkpoint(); } catch { }
-
-            // Withdrawal rows or cancellations left from before (a fork's, say) would be read with the replayed ones: a
-            // cancellation left behind kept the replayed chain's own from being recorded, and the withdrawal open here
-            // while its peers refunded it. The state rebuild or restore that asked for the wipe fails instead.
-            if (withdrawalStoreWipeFailed)
+            // An empty index need not reach every stored row. Read the file once after
+            // all its clears. Ignore data pages belonging to tables that the node keeps.
+            void CheckDataPages(LiteDatabase db)
             {
+                if (db == null || !cleared.Remove(db, out var tables)) return;
+                Attempt($"Data pages for {string.Join(", ", tables)}", () =>
+                {
+                    // A full dump holds on to the pages it reads. Finish each reader before
+                    // opening the next. Local tables can reuse pages or grow past this boundary.
+                    var last = db.GetCollection("$database").FindAll().Single()["lastPageID"];
+                    if (!last.IsInt32 || last.AsInt32 < 0) throw new System.IO.IOException("Missing or invalid last page ID.");
+                    for (long id = 0; id <= last.AsInt32; id++)
+                    {
+                        var query = "$dump({pageID:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture) + "})";
+                        var page = db.GetCollection(query).FindAll().Single();
+                        if (!page["pageID"].IsInt32 || page["pageID"].AsInt32 != id)
+                            throw new System.IO.IOException($"Expected page {id} while checking cleared tables.");
+                        if (page["pageType"].AsString != "Data") continue;
+                        var name = page["collection"].AsString;
+                        if (!tables.Remove(name)) continue;
+                        failed.Add(name);
+                        Console.WriteLine($"[WipeChainDerivedState] Data pages remain in {name}.");
+                    }
+                });
+            }
+
+            void Clear(LiteDatabase db, string name, string? label = null) => Attempt(label ?? name, () =>
+            {
+                db.GetCollection(name).DeleteAll();
+                CheckEmpty(db, name);
+            });
+
+            // Keep the collection lock. DeleteAllSafe logs failures and otherwise returns
+            // the same result as an empty collection.
+            void ClearLocked(LiteDatabase db, string name, Action clear) => Attempt(name, () =>
+            {
+                using var errors = new DbExtensions.FailureScope(name);
+                clear();
+                if (errors.Count != 0) throw new System.IO.IOException($"Delete failed for {name}.");
+                CheckEmpty(db, name);
+            });
+
+            static ILiteCollection<T> Required<T>(ILiteCollection<T>? rows) =>
+                rows ?? throw new System.IO.IOException("The collection could not be opened.");
+
+            // Leave state_trei_status in the account file. It records the stop across a restart.
+            ClearLocked(DbContext.DB_AccountStateTrei, DbContext.RSRV_ASTATE_TREI, () => Required(StateData.GetAccountStateTrei()).DeleteAllSafe());
+            ClearLocked(DbContext.DB_WorldStateTrei, DbContext.RSRV_WSTATE_TREI, () => Required(WorldTrei.GetWorldTrei()).DeleteAllSafe());
+            Attempt("SmartContractStateTrei", () =>
+            {
+                var db = DbContext.DB_SmartContractStateTrei;
+                foreach (var name in db.GetCollectionNames().ToList())
+                    Clear(db, name, $"SmartContractStateTrei.{name}");
+            });
+            Attempt("DecShopStateTrei", () =>
+            {
+                var db = DbContext.DB_DecShopStateTrei;
+                foreach (var name in db.GetCollectionNames().ToList())
+                    Clear(db, name, $"DecShopStateTrei.{name}");
+            });
+            ClearLocked(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI, () => Required(TopicTrei.GetTopics()).DeleteAllSafe());
+            ClearLocked(DbContext.DB_Vote, DbContext.RSRV_VOTE, () => Required(Vote.GetVotes()).DeleteAllSafe());
+            Clear(DbContext.DB_Wallet, DbContext.RSRV_TOKEN_VOTE);
+            ClearLocked(DbContext.DB_DNR, DbContext.RSRV_DNR, () => Required(Adnr.GetAdnr()).DeleteAllSafe());
+            Clear(DbContext.DB_DNR, DbContext.RSRV_BITCOIN_ADNR);
+            ClearLocked(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS, () => Required(ReserveTransactions.GetReserveTransactionsDb()).DeleteAllSafe());
+            Clear(DbContext.DB_Reserve, DbContext.RSRV_RESERVE_TRANSACTIONS_CALLED_BACK);
+            Clear(DbContext.DB_Reserve, ReserveRecovery.CollectionName);
+            Clear(DbContext.DB_TokenizedWithdrawals, DbContext.RSRV_TOKENIZED_WITHDRAWALS);
+
+            // Only chain records in these stores. Keep the local key shares, backups and bridge tracking.
+            var beforeWithdrawals = failed.Count;
+            Attempt(DbContext.RSRV_VBTC_V2_CONTRACTS, () =>
+            {
+                StateSnapshotService.EmptyVaultRecords(DbContext.DB_vBTC.GetCollection(DbContext.RSRV_VBTC_V2_CONTRACTS));
+                CheckEmpty(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CONTRACTS);
+            });
+            Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_CANCELLATIONS);
+            Clear(DbContext.DB_vBTC, DbContext.RSRV_VBTC_V2_VALIDATORS);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, DbContext.RSRV_VBTC_WITHDRAWAL_REQUESTS);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeLockState.CollectionName);
+            VBTCBridgeLockState.NoteChanged();
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeBtcExitState.CollectionName);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeConsumedBurn.CollectionName);
+            Clear(DbContext.DB_VBTCWithdrawalRequests, VBTCBridgeRefundState.CollectionName);
+            CheckDataPages(DbContext.DB_vBTC);
+            CheckDataPages(DbContext.DB_VBTCWithdrawalRequests);
+            Attempt("vBTC checkpoint", () => DbContext.DB_vBTC.Checkpoint());
+            Attempt("withdrawal checkpoint", () => DbContext.DB_VBTCWithdrawalRequests.Checkpoint());
+            WithdrawalStoreWiped = failed.Count == beforeWithdrawals;
+
+            Attempt("DB_BtcAttest", () =>
+            {
+                var db = DbContext.DB_BtcAttest;
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.WipeForReplay(db, name =>
+                    Clear(db, name, $"DB_BtcAttest.{name}"));
+            });
+
+            // Replay inserts the commitments again. Leave the local shielded wallets intact.
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_COMMITMENTS);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_NULLIFIERS);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_POOL_STATE);
+            Clear(DbContext.DB_Privacy, PrivacyDbContext.PRIV_MERKLE_NODES);
+
+            foreach (var db in cleared.Keys.ToList()) CheckDataPages(db);
+            // The two markers are written only once every cleared table has been checked.
+            if (failed.Count == 0)
+            {
+                Attempt("payment sums", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(DbContext.DB_BtcAttest));
+                Attempt("held coins", () => VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(DbContext.DB_BtcAttest));
+            }
+
+            Attempt("AccountStateTrei checkpoint", () => DbContext.DB_AccountStateTrei.Checkpoint());
+            Attempt("WorldTrei checkpoint", () => DbContext.DB_WorldStateTrei.Checkpoint());
+            Attempt("SmartContractStateTrei checkpoint", () => DbContext.DB_SmartContractStateTrei.Checkpoint());
+            Attempt("DecShopStateTrei checkpoint", () => DbContext.DB_DecShopStateTrei.Checkpoint());
+            Attempt("TopicTrei checkpoint", () => DbContext.DB_TopicTrei.Checkpoint());
+            Attempt("Vote checkpoint", () => DbContext.DB_Vote.Checkpoint());
+            Attempt("DNR checkpoint", () => DbContext.DB_DNR.Checkpoint());
+            Attempt("Reserve checkpoint", () => DbContext.DB_Reserve.Checkpoint());
+            Attempt("Wallet checkpoint", () => DbContext.DB_Wallet.Checkpoint());
+            Attempt("TokenizedWithdrawals checkpoint", () => DbContext.DB_TokenizedWithdrawals.Checkpoint());
+            Attempt("DB_BtcAttest checkpoint", () => DbContext.DB_BtcAttest.Checkpoint());
+            Attempt("Privacy checkpoint", () => DbContext.DB_Privacy.Checkpoint());
+
+            if (!WithdrawalStoreWiped)
                 VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.MarkNeedsStateRebuild();
-                throw new System.IO.IOException("The vBTC withdrawal store could not be wiped; the state is not rebuilt on it.");
-            }
+            if (failed.Count != 0)
+                throw new System.IO.IOException($"Could not clear chain state in {string.Join(", ", failed)}.");
         }
 
         /// <summary>
@@ -886,6 +936,10 @@ namespace VerifiedXCore.Utilities
 
         public static async Task<bool> ResetTreis()
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
+            using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
+            if (recovery == null) return false;
             using var room = StoreRoom.ForABlock();
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
@@ -980,13 +1034,6 @@ namespace VerifiedXCore.Utilities
                 StateData.BlockStartFailedAtHeight = -1;
                 var rebuildStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
-                // Reserve rows were wiped in Step 2 and are recreated Pending during replay.
-                // They must be finalized per block (mirroring ReserveService's live cadence) so
-                // replayed CallBack()/Recover() TXs see the same row statuses the network did —
-                // otherwise a replayed Recover() redirects long-settled reserve transfers and the
-                // rebuilt vBTC ledger diverges. Flag keeps the per-block DB query off the hot path
-                // until reserve activity actually appears in the chain.
-                bool reservePendingPossible = false;
                 long previousHeight = -1;
                 // A rebuild that would lift a failed restore's stop must cover every height: a block missing from the
                 // store leaves state that matches no chain. (Other rebuilds keep their own rule.)
@@ -1019,28 +1066,10 @@ namespace VerifiedXCore.Utilities
                             ErrorLogUtility.LogError($"[ResetTreis] The block-start step of block {block.Height} failed during the replay.", "BlockRollbackUtility.ResetTreis");
                         }
 
-                        reservePendingPossible |= ReserveTransactions.PendingSaved();
-
-                        if (reservePendingPossible)
+                        if (!await ReserveService.SettleDue(block))
                         {
-                            var rtxDbReplay = ReserveTransactions.GetReserveTransactionsDb();
-                            if (rtxDbReplay != null)
-                            {
-                                var pendingRows = rtxDbReplay.Query().Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-                                if (pendingRows.Count == 0)
-                                {
-                                    reservePendingPossible = false;
-                                }
-                                else
-                                {
-                                    var maturedRows = pendingRows.Where(x => x.ConfirmTimestamp < block.Timestamp).ToList();
-                                    if (maturedRows.Count > 0 && !await StateData.UpdateTreiFromReserve(maturedRows, block))
-                                    {
-                                        failCount++; // a settlement this node could not write is a replay failure (round 7)
-                                        localFaultCount++; // it reports false only for a fault of this node's storage
-                                    }
-                                }
-                            }
+                            failCount++;
+                            localFaultCount++; // Settlement reports false only for a fault of this node's storage.
                         }
 
                         // Progress display: log every 10,000 blocks with percentage + ETA

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.Data;
 using VerifiedXCore.Utilities;
 using Xunit;
 
@@ -104,6 +105,52 @@ namespace VerifiedXCore.Tests
             }));
             Assert.True(FrostWithdrawalSigningTracker.RestorePin(Unwatched, request, new string('d', 64), Coins, TimeUtil.GetTime() - 3600));
             return Assert.Single(FrostWithdrawalSigningTracker.GetContractPins(Unwatched), p => p.WithdrawalRequestHash == request);
+        }
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task ReleasingAnObservedPinWaitsForDiskAndLeavesAReplacementAlone(bool replace, bool keepMap)
+        {
+            await Start();
+            var pin = OldPin("request-" + Guid.NewGuid().ToString("N"));
+            var request = pin.WithdrawalRequestHash;
+            Assert.True(FrostSignedWithdrawalEvidence.Record(Unwatched, request, pin.BtcTxId, pin.Outpoints));
+            var resume = NodeShutdownTests.HoldTheLogWriter(DbContext.DB_vBTC);
+            var release = Task.Run(() => FrostWithdrawalSigningTracker.ReleaseObservedPin(pin, "confirmed"));
+            try
+            {
+                Assert.True(SpinWait.SpinUntil(() => FrostSignedWithdrawalEvidence.Get(Unwatched, request)?.PinReleasedAt > 0, TimeSpan.FromSeconds(10)));
+                Assert.Equal(pin.BtcTxId, Assert.Single(FrostWithdrawalSigningTracker.GetContractPins(Unwatched)).BtcTxId);
+                if (replace)
+                {
+                    // A second request keeps the same dictionary alive while this entry is replaced.
+                    if (keepMap) Assert.True(FrostWithdrawalSigningTracker.RestorePin(Unwatched, "other", new string('f', 64), Coins, TimeUtil.GetTime()));
+                    FrostWithdrawalSigningTracker.ClearContractPin(Unwatched, request, "replaced");
+                    Assert.True(FrostWithdrawalSigningTracker.RestorePin(Unwatched, request, new string('e', 64), Coins, TimeUtil.GetTime()));
+                }
+            }
+            finally { resume(); await release.WaitAsync(TimeSpan.FromSeconds(10)); }
+            var left = FrostWithdrawalSigningTracker.GetContractPins(Unwatched);
+            if (keepMap) Assert.Equal(1, left.RemoveAll(p => p.WithdrawalRequestHash == "other"));
+            if (replace) Assert.Equal(new string('e', 64), Assert.Single(left).BtcTxId);
+            else Assert.Empty(left);
+        }
+
+        [Fact]
+        public async Task AnUnavailableStoreLeavesTheObservedPinInPlace()
+        {
+            await Start();
+            var pin = OldPin("request-" + Guid.NewGuid().ToString("N"));
+            var db = DbContext.DB_vBTC;
+            try
+            {
+                DbContext.DB_vBTC = null!;
+                Assert.Throws<System.IO.IOException>(() => FrostWithdrawalSigningTracker.ReleaseObservedPin(pin, "confirmed"));
+            }
+            finally { DbContext.DB_vBTC = db; }
+            Assert.Equal(pin.BtcTxId, Assert.Single(FrostWithdrawalSigningTracker.GetContractPins(Unwatched)).BtcTxId);
         }
 
         [Fact]

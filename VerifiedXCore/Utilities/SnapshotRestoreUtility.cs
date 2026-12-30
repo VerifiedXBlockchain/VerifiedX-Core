@@ -14,6 +14,26 @@ namespace VerifiedXCore.Utilities
     /// </summary>
     public static class SnapshotRestoreUtility
     {
+        // A second recovery must not replace account rows or lift a stop while the first one
+        // is reversing them. Only that rollback may switch to its own snapshot fallback.
+        internal sealed class Recovery : IDisposable
+        {
+            private static Recovery? _active;
+
+            private Recovery() { }
+
+            internal static Recovery? TryBegin()
+            {
+                var recovery = new Recovery();
+                return Interlocked.CompareExchange(ref _active, recovery, null) == null ? recovery : null;
+            }
+
+            internal Task<bool> RestoreAsync(long targetHeight, bool manageFlags, bool askedByOperator = false) =>
+                RestoreCoreAsync(targetHeight, manageFlags, askedByOperator);
+
+            public void Dispose() => Interlocked.CompareExchange(ref _active, null, this);
+        }
+
         private static volatile bool _isRestoreRunning = false;
 
         /// <summary>Public accessor so block validation can hold off while a restore is in progress.</summary>
@@ -45,8 +65,14 @@ namespace VerifiedXCore.Utilities
         {
             var status = StateTreiStatusService.GetStatus();
             // A rebuild that never ended (the node stopped mid-replay) left partial state in the same way.
-            if (status != null && !status.IsSynced && (status.RestoreDestroyed == true || status.RebuildInProgress == true))
+            if (status?.RestoreDestroyed == true || status?.RebuildInProgress == true)
+            {
                 _stateDestroyed = true;
+                // An incremental rollback keeps the previous sync status until it ends. Finding
+                // its stop after a restart means the balances may only be partly reversed.
+                if (status.IsSynced)
+                    StateTreiStatusService.SetIncompleteApply("The node stopped while reversing its blocks.");
+            }
         }
 
         /// <summary>
@@ -99,6 +125,14 @@ namespace VerifiedXCore.Utilities
         /// <param name="askedByOperator">The operator asked for it: a record of the state that cannot be read is replaced with the state.</param>
         public static async Task<bool> TryRestoreAsync(long targetHeight, bool manageFlags = true, bool askedByOperator = false)
         {
+            using var stateWork = VerifiedXCore.Services.NodeShutdown.BeginStateWork(); // an exit waits for it, and none begins on the way out
+            if (stateWork == null) return false;
+            using var recovery = Recovery.TryBegin();
+            return recovery != null && await recovery.RestoreAsync(targetHeight, manageFlags, askedByOperator);
+        }
+
+        private static async Task<bool> RestoreCoreAsync(long targetHeight, bool manageFlags, bool askedByOperator)
+        {
             if (_isRestoreRunning)
             {
                 Console.WriteLine("[SnapshotRestore] BLOCKED: restore already running. Ignoring duplicate request.");
@@ -145,6 +179,7 @@ namespace VerifiedXCore.Utilities
                 Globals.StopAllTimers = true;
             }
 
+            string? wipeFailure = null;
             var wiped = false;
             var restored = false;
             var replayedButUnverified = false;
@@ -174,7 +209,12 @@ namespace VerifiedXCore.Utilities
                 // 1) Wipe all chain-derived state, then copy the slot back into the live collections.
                 StateTreiStatusService.SetRestoreDestroyed(true); // before the wipe: a crash from here on keeps the stop
                 wiped = true;
-                BlockRollbackUtility.WipeChainDerivedState();
+                try { BlockRollbackUtility.WipeChainDerivedState(); }
+                catch (System.IO.IOException ex)
+                {
+                    wipeFailure = " " + ex.Message;
+                    throw;
+                }
                 if (!StateSnapshotService.RestoreSlotToLive(slot.SlotId))
                 {
                     ErrorLogUtility.LogError("[SnapshotRestore] Slot copy failed after wipe — state left dirty; caller must run ResetTreis.", "SnapshotRestoreUtility");
@@ -197,9 +237,7 @@ namespace VerifiedXCore.Utilities
 
                 // 4) Fork case: drop blocks above the target. The re-download (caller) fetches the
                 //    canonical replacements. Crash case: target == tip, nothing to delete.
-                var blockStore = Block.GetBlocks();
-                blockStore.DeleteManySafe(x => x.Height > targetHeight);
-                DbContext.DB.Checkpoint();
+                BlockRollbackUtility.DropBlocksAbove(targetHeight);
                 // Slots and deletion records above the target came from the removed blocks. Dropped now, while the state is
                 // still marked dirty, so no exit from here on leaves them behind a synced status.
                 StateSnapshotService.InvalidateAbove(targetHeight);
@@ -219,14 +257,6 @@ namespace VerifiedXCore.Utilities
                 long replayFails = 0;
                 int walletTxInserts = 0;
 
-                // Reserve rows must be finalized per replayed block (mirroring ReserveService's
-                // live cadence) so replayed CallBack()/Recover() TXs see the same row statuses
-                // the network did — a single finalize at the end let a replayed Recover()
-                // redirect a transfer that matured (settled) earlier inside the window.
-                // Seeded TRUE (unlike ResetTreis' wiped start): the restored slot itself may
-                // contain Pending rows that mature during the window.
-                bool reservePendingPossible = true;
-
                 foreach (var block in BlocksAbove(slot.Height, targetHeight))
                 {
                     try
@@ -235,26 +265,8 @@ namespace VerifiedXCore.Utilities
                         if (!applied) replayFails++;
                         replayed++;
 
-                        reservePendingPossible |= ReserveTransactions.PendingSaved();
-
-                        if (reservePendingPossible)
-                        {
-                            var rtxDbReplay = ReserveTransactions.GetReserveTransactionsDb();
-                            if (rtxDbReplay != null)
-                            {
-                                var pendingRows = rtxDbReplay.Query().Where(x => x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
-                                if (pendingRows.Count == 0)
-                                {
-                                    reservePendingPossible = false;
-                                }
-                                else
-                                {
-                                    var maturedRows = pendingRows.Where(x => x.ConfirmTimestamp < block.Timestamp).ToList();
-                                    if (maturedRows.Count > 0 && !await StateData.UpdateTreiFromReserve(maturedRows, block))
-                                        replayFails++; // a settlement this node could not write is a replay failure (round 7)
-                                }
-                            }
-                        }
+                        if (!await ReserveService.SettleDue(block))
+                            replayFails++;
 
                         // Scoped equivalent of ResetTreis Step 4b: re-insert wallet-relevant TXs
                         // for the replayed range only.
@@ -369,7 +381,7 @@ namespace VerifiedXCore.Utilities
                 if (wiped && !restored && !replayedButUnverified)
                 {
                     _stateDestroyed = true;
-                    StateTreiStatusService.SetFailed($"{StateDestroyedReason} (restore to {targetHeight}); restart with 'rebuildstate'.");
+                    StateTreiStatusService.SetFailed($"{StateDestroyedReason} (restore to {targetHeight}); restart with 'rebuildstate'.{wipeFailure}");
                     BlockRollbackUtility.RefreshInMemoryTip(targetHeight); // the tip the block store holds now, not the deleted one
                     ErrorLogUtility.LogError($"[SnapshotRestore] Restore to {targetHeight} failed after the state was wiped; this node stops validating blocks. Restart it with the 'rebuildstate' argument.", "SnapshotRestoreUtility");
                     Console.WriteLine("[SnapshotRestore] FAILED after wiping state: this node stops validating blocks. Restart it with the 'rebuildstate' argument.");

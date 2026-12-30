@@ -133,14 +133,11 @@ namespace VerifiedXCore.Tests
             Assert.True(Globals.ProducerReady);
             Assert.Equal(("true", "true"), Answers());
 
-            for (var i = 0; i < BlockValidatorService.TX_FAIL_RECOVERY_THRESHOLD; i++)
-            {
-                var tx = new VfxTx { FromAddress = Minter.Address, ToAddress = Signers[0].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 1_000M + i, Fee = 0.01M, Nonce = 0 };
-                tx.Build();
-                tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
-                Assert.False(await TakeABlock(tx));
-            }
-            for (var i = 0; i < 200 && StateTreiStatusService.IsSynced(); i++) await Task.Delay(50); // marked on a task of its own
+            await RefuseTransactionsUntilRecovery();
+            // The failed status becomes visible before the recovery releases its interlock.
+            for (var i = 0; i < 200 && (StateTreiStatusService.IsSynced() || ForkRecoveryUtility.IsRecoveryInProgress); i++)
+                await Task.Delay(50);
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
 
             Assert.StartsWith("Repeated TX validation failures", StateTreiStatusService.GetStatus()!.LastFailureReason);
             Assert.False(StateTreiStatusService.NeedsRepair());
@@ -152,6 +149,52 @@ namespace VerifiedXCore.Tests
             await TakeBlocks(1);
             Assert.True(StateTreiStatusService.IsSynced()); // and with it snapshots are taken again
             Assert.True(Globals.ProducerReady);
+            Assert.Equal(("true", "true"), Answers());
+        }
+
+        private async Task RefuseTransactionsUntilRecovery()
+        {
+            for (var i = 0; i < BlockValidatorService.TX_FAIL_RECOVERY_THRESHOLD; i++)
+            {
+                var tx = new VfxTx { FromAddress = Minter.Address, ToAddress = Signers[0].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 1_000M + i, Fee = 0.01M, Nonce = 0 };
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+                Assert.False(await TakeABlock(tx));
+            }
+        }
+
+        [Fact]
+        public async Task RecoveryScheduledByRejectedTransactionsLeavesANewerBlockAlone()
+        {
+            await Start();
+            StateTreiStatusService.SetSynced(Globals.LastBlock.Height);
+            await TakeBlocks(2);
+            StateSnapshotService.InvalidateAbove(-1);
+            var height = Globals.LastBlock.Height;
+            var pending = new List<Func<Task>>();
+            var previous = BlockValidatorService.ScheduleTransactionRecoveryForTests;
+            try
+            {
+                BlockValidatorService.ScheduleTransactionRecoveryForTests = pending.Add;
+                await RefuseTransactionsUntilRecovery();
+            }
+            finally { BlockValidatorService.ScheduleTransactionRecoveryForTests = previous; }
+
+            var recover = Assert.Single(pending);
+            Assert.Equal(height, Globals.LastBlock.Height);
+            Assert.Equal(0, BlockValidatorService.ConsecutiveTxFailures);
+            Assert.True(await TakeABlock());
+            var hash = Globals.LastBlock.Hash;
+            var before = StateTreiStatusService.GetStatus()!;
+            Assert.True(before.IsSynced);
+            await recover();
+            Assert.False(ForkRecoveryUtility.IsRecoveryInProgress);
+            Assert.Equal(height + 1, Globals.LastBlock.Height);
+            Assert.Equal(hash, Globals.LastBlock.Hash);
+            var after = StateTreiStatusService.GetStatus()!;
+            Assert.True(after.IsSynced);
+            Assert.Equal(before.LastSyncTime, after.LastSyncTime);
+            Assert.Equal(before.LastFailureReason, after.LastFailureReason);
             Assert.Equal(("true", "true"), Answers());
         }
 

@@ -77,11 +77,12 @@ namespace VerifiedXCore.Tests
             foreach (var kind in kinds)
                 for (var i = 0; i < each; i++)
                 {
-                    // Signed by the sender and taken in by the pool's own insert, as a peer's or the wallet's is.
+                    // Seed the full historical pool, including rows above the current admission allowance.
                     var row = Row(kind, nonce++, Padded(chars), amount: kind == TransactionType.VFX_SHIELD ? 0.01M : 0M, fee: Fee);
                     row.Build();
                     row.Signature = SignatureService.CreateSignature(row.Hash, SenderKey, SenderPub);
-                    Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(row, Pool, out var refused), refused);
+                    Assert.NotNull(Pool.InsertSafe(row));
+                    MempoolEvictionUtility.NoteInserted(row);
                 }
         }
 
@@ -147,6 +148,10 @@ namespace VerifiedXCore.Tests
             // The producer's overspend check of each transaction it takes (a plain transfer at admission: below).
             DoesNotGrowWithTheData("the producer's overspend check", Fill, () => TransactionData.DoubleSpendReplayCheck(Transfer(1M), skipDebitGuard: true).GetAwaiter().GetResult());
             DoesNotGrowWithTheData("the vBTC transfer limit", Fill, () => MempoolEvictionUtility.SenderLimitRefusal(Row(TransactionType.VBTC_V2_TRANSFER, 2_000, "{}")));
+            // The large historical pool is over the sender byte limit. Exercise the checks
+            // that follow that limit as well, with the very same rows.
+            DoesNotGrowWithTheData("the separate vBTC transfer limit", Fill, () => MempoolEvictionUtility.KindLimitRefusal(Row(TransactionType.VBTC_V2_TRANSFER, 2_000, "{}")));
+            DoesNotGrowWithTheData("the separate bridge lock limit", Fill, () => MempoolEvictionUtility.KindLimitRefusal(Row(TransactionType.VBTC_V2_BRIDGE_LOCK, 2_002, "{}")));
             DoesNotGrowWithTheData("the validator registration limit", Fill, () => MempoolEvictionUtility.SenderLimitRefusal(Row(TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, 2_001, "{}")));
             DoesNotGrowWithTheData("the bridge lock limit", Fill, () => MempoolEvictionUtility.SenderLimitRefusal(Row(TransactionType.VBTC_V2_BRIDGE_LOCK, 2_002, "{}")));
             DoesNotGrowWithTheData("the transfer rating", Fill, () => TransactionRatingService.GetTransactionRating(Transfer(1M)).GetAwaiter().GetResult());

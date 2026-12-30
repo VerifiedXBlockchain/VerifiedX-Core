@@ -15,27 +15,27 @@ namespace VerifiedXCore.Utilities
             JArray? scDataArray = null;
             try
             {
-                scDataArray = JsonConvert.DeserializeObject<JArray>(tx.Data);
+                scDataArray = TextReads.DeserializeArray(tx.Data!);
                 scData = scDataArray[0];
 
                 function = (string?)scData["Function"];
                 scUID = (string?)scData["ContractUID"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) { } // that one is this node's own: it says nothing of the text
 
             try
             {
                 if (!skip)
                 {
-                    var jobj = JObject.Parse(tx.Data);
+                    var jobj = TextReads.ObjectParse(tx.Data!);
                     scUID = jobj["ContractUID"]?.ToObject<string?>();
                     function = jobj["Function"]?.ToObject<string?>();
                     if (function == "TransferCoinMulti()")
                         scUID = "NA"; // this is so the process tx mempool doesn't fail.
                 }
             }
-            catch { }
+            catch (Exception ex) when (!Data.StateData.IsOutOfMemory(ex)) { }
 
             if(!string.IsNullOrEmpty(scUID) && !string.IsNullOrEmpty(function))
             {
@@ -74,7 +74,7 @@ namespace VerifiedXCore.Utilities
                 if (!_object.TryGetValue(tx, out var known))
                 {
                     Reads++;
-                    _object[tx] = known = JObject.Parse(tx.Data);
+                    _object[tx] = known = TextReads.ObjectParse(tx.Data);
                 }
                 return known;
             }

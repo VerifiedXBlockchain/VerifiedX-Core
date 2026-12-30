@@ -530,15 +530,16 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>Refused for <paramref name="because"/> in a block and at admission, without one contract header read.</summary>
-        private static async Task RefusedWithoutHeaderReads(VfxTx tx, string because)
+        /// <param name="atAdmission">Why admission refuses it, where that is not why a block does (a rule of the mempool's only).</param>
+        private static async Task RefusedWithoutHeaderReads(VfxTx tx, string because, string? atAdmission = null)
         {
             var ((inBlock, blockReason), blockReads) = await CountingHeaderReads(() => Verify(tx, Tip + 1));
             Assert.False(inBlock, $"accepted in a block; expected: {because}");
             Assert.Contains(because, blockReason);
             Assert.Equal(0, blockReads);
             var ((admitted, admissionReason), admissionReads) = await CountingHeaderReads(() => TransactionValidatorService.VerifyTX(tx));
-            Assert.False(admitted, $"admitted; expected: {because}");
-            Assert.Contains(because, admissionReason);
+            Assert.False(admitted, $"admitted; expected: {atAdmission ?? because}");
+            Assert.Contains(atAdmission ?? because, admissionReason);
             Assert.Equal(0, admissionReads);
         }
 
@@ -585,7 +586,14 @@ namespace VerifiedXCore.Tests
             var report = Attestation(TransactionType.VBTC_V2_BTC_REPORT, Naming(misspelt, 5_000));
             Assert.True(LedgerIntegrityRules.ReferencedContractUids(report).Count > 5_000);
             await RefusedWithoutHeaderReads(report, "Bitcoin report does not parse");
-            await RefusedWithoutHeaderReads(Attestation(TransactionType.VBTC_V2_BURN_ATTESTATION, Naming(misspelt, 5_000)), "Burn attestation");
+            // A burn attestation nobody signed, naming contracts within the most a mempool takes of one without signatures:
+            // refused by its own validator. Thousands of them are over that most, and admission refuses the size first.
+            var burn = Attestation(TransactionType.VBTC_V2_BURN_ATTESTATION, Naming(misspelt, 30));
+            Assert.InRange(burn.Data.Length, 1, BtcAttestTxValidator.MostCharsOfABurnClaim);
+            Assert.True(LedgerIntegrityRules.ReferencedContractUids(burn).Count > 30);
+            await RefusedWithoutHeaderReads(burn, "Burn attestation");
+            await RefusedWithoutHeaderReads(Attestation(TransactionType.VBTC_V2_BURN_ATTESTATION, Naming(misspelt, 5_000)), "Burn attestation",
+                atAdmission: $"carries at most {BtcAttestTxValidator.MostCharsOfABurnClaim} characters");
             foreach (var type in new[] { TransactionType.VBTC_V2_BTC_REORG, TransactionType.VBTC_V2_BTC_STALLED_REPORT, TransactionType.VBTC_V2_VAULT_REKEY,
                          TransactionType.VBTC_V2_PAYMENT_BOOKED, TransactionType.FINALITY_VOTES })
             {

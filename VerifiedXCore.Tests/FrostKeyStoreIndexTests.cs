@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore;
 using VerifiedXCore.Bitcoin.FROST;
@@ -49,6 +50,21 @@ namespace VerifiedXCore.Tests
                 SmartContractUID = filedUnder, ValidatorAddress = validator, KeyPackage = "share of " + filedUnder, PubkeyPackage = "package of " + filedUnder,
                 GroupPublicKey = groupKey, ParticipantOrderJson = "[\"xA\",\"xB\",\"xC\"]", CreatedTimestamp = made, RestoredFromPeersAt = restored,
             }));
+
+        [Fact]
+        public async Task AShareIsNotReportedSavedUntilTheWriterFinishes()
+        {
+            await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC, () =>
+            {
+                Share("first", Key('a'), Now);
+                return Task.FromResult(true);
+            });
+            await NodeShutdownTests.WaitForCommit(DbContext.DB_vBTC, () =>
+            {
+                Share("first", Key('a'), Now + 1);
+                return Task.FromResult(true);
+            });
+        }
 
         // ---------------------------------------------------------------- the indexes
 

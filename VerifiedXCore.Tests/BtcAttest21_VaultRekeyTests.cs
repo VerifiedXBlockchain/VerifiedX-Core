@@ -1546,11 +1546,16 @@ namespace VerifiedXCore.Tests
             try
             {
                 var newcomer = NewKey();
-                await Refused(SignedBy(holder, newcomer.Address, TransactionType.VBTC_V2_TRANSFER,
-                    new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = holder.Address, ToAddress = newcomer.Address, Amount = 0.0001M }), "the most a vault holds");
-                var (ok, why) = await Verify(SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER,
-                    new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = holder.Address, ToAddress = Minter.Address, Amount = 0.0001M }), Tip + 1);
+                var fresh = SignedBy(holder, newcomer.Address, TransactionType.VBTC_V2_TRANSFER,
+                    new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = holder.Address, ToAddress = newcomer.Address, Amount = 0.0001M });
+                await Refused(fresh, "the most a vault holds");
+                var returning = SignedBy(holder, Minter.Address, TransactionType.VBTC_V2_TRANSFER,
+                    new { Function = "TransferVBTCV2()", ContractUID = vault.Uid, FromAddress = holder.Address, ToAddress = Minter.Address, Amount = 0.0001M });
+                var (ok, why) = await Verify(returning, Tip + 1);
                 Assert.True(ok, why);
+                var quick = new ProposalPrecheck(Tip + 1, new[] { fresh, returning });
+                Assert.Equal("the vault has no room for another holder", quick.DeadReason(fresh));
+                Assert.Null(quick.DeadReason(returning));
             }
             finally { BtcVaultLedger.MaxHoldersOverride = null; }
         }

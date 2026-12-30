@@ -414,27 +414,34 @@ namespace VerifiedXCore.Bitcoin.FROST
                     return false;
                 }
             }
-            if (refusal != "" || !Admitted())
+            IDisposable? send = null;
+            if (refusal == "")
+                try { send = NodeShutdown.BeginSend(); }                    // from the pool to the wallet: an exit waits for all of it, or none is sent
+                catch (InvalidOperationException ex) { refusal = ex.Message; }
+            using (send)
             {
-                LogUtility.Log($"[FROST MPC] Priority fee of {owner} not admitted to the mempool: {refusal}", "DkgPriorityFee.SendAsync");
-                return false;
-            }
-            try
-            {
-                // Not one sent before (MinedAgainAsync) that the wallet still shows: it is off the balance. A rollback gave the amount back and took it out.
-                foreach (var tx in parts.Where(tx => AccountData.GetSingleAccount(tx.FromAddress) != null && TransactionData.GetTxByHash(tx.Hash) == null))
+                if (refusal != "" || !Admitted())
                 {
-                    // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
-                    // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
-                    tx.TransactionStatus = TransactionStatus.Pending;
-                    await TransactionData.AddTxToWallet(tx, true);
-                    await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
+                    LogUtility.Log($"[FROST MPC] Priority fee of {owner} not admitted to the mempool: {refusal}", "DkgPriorityFee.SendAsync");
+                    return false;
                 }
-            }
-            catch (Exception ex)
-            {
-                // Sent all the same, and whole: only what the wallet shows lacks it until it is mined.
-                ErrorLogUtility.LogError($"The priority fee could not be written to the wallet: {ex.Message}", "DkgPriorityFee.SendAsync");
+                try
+                {
+                    // Not one sent before (MinedAgainAsync) that the wallet still shows: it is off the balance. A rollback gave the amount back and took it out.
+                    foreach (var tx in parts.Where(tx => AccountData.GetSingleAccount(tx.FromAddress) != null && TransactionData.GetTxByHash(tx.Hash) == null))
+                    {
+                        // Shown in the owner's wallet, and off its balance, as any transaction this wallet sends: pending until it
+                        // is mined, or given up and its amount back once it is too old to be (TransactionData.UpdateWalletTXTask).
+                        tx.TransactionStatus = TransactionStatus.Pending;
+                        await TransactionData.AddTxToWallet(tx, true);
+                        await AccountData.UpdateLocalBalance(tx.FromAddress, tx.Fee + tx.Amount);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Sent all the same, and whole: only what the wallet shows lacks it until it is mined.
+                    ErrorLogUtility.LogError($"The priority fee could not be written to the wallet: {ex.Message}", "DkgPriorityFee.SendAsync");
+                }
             }
             foreach (var tx in parts)
             {

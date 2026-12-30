@@ -242,6 +242,64 @@ namespace VerifiedXCore.Tests
             Assert.Single(TransactionData.GetPool().Find(x => x.FromAddress == _address && x.TransactionType == TransactionType.RESERVE));
         }
 
+        /// <summary>A second CallBack() of a payment, which every peer refuses while the first waits, is not kept, recorded or sent, and the wallet says so.</summary>
+        [Fact]
+        public async Task ASecondCallBackOfOnePayment_IsSaidNotToBeSent()
+        {
+            await ConnectPeer();
+            var payment = new string('a', 64);
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = 1M, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
+            });
+            async Task<JObject> CallBack() => JObject.Parse(await new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+            string[] Recorded() => TransactionData.GetAll().Find(x => x.FromAddress == _address).Select(x => x.Hash).ToArray();
+
+            var first = await CallBack();
+            Assert.True((bool)first["Success"]!, (string?)first["Message"]);
+            var sent = new[] { (string)first["Hash"]! };
+            await Task.Delay(1_100);                                            // a time of its own, and so another hash
+
+            var second = await CallBack();
+            Assert.False((bool)second["Success"]!, (string?)second["Message"]);
+            Assert.Contains("already waiting to be mined", (string)second["Message"]!);
+            Assert.True(await Within(10, () => PeerHub.Got.Count > 0));
+            Assert.Equal(sent, PeerHub.Got.Select(t => t.Hash).ToArray());
+            Assert.Equal(sent, TransactionData.GetPool().FindAll().Select(x => x.Hash).ToArray());
+            Assert.Equal(sent, Recorded());
+        }
+
+        /// <summary>One whose payment gets another CallBack() into the mempool while it is made: the mempool refuses it, and it is not recorded or sent.</summary>
+        [Fact]
+        public async Task ACallBackTheMempoolRefuses_IsSaidNotToBeSent()
+        {
+            await ConnectPeer();
+            var payment = new string('b', 64);
+            ReserveTransactions.GetReserveTransactionsDb()!.Insert(new ReserveTransactions
+            {
+                Id = Guid.NewGuid(), Hash = payment, FromAddress = _address, ToAddress = "RpayeeA111111111111111111111111111", Amount = 1M, TransactionType = TransactionType.TX,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending, ConfirmTimestamp = TimeUtil.GetTime() + 100_000,
+            });
+            Task<string> made;
+            lock (MempoolEvictionUtility.AdmitLock)
+            {
+                made = Task.Run(() => new RSV1Controller().CallBackReserveAccountTx(payment, Password));
+                Thread.Sleep(4_000);                                            // it is rated and checked by then, and waits for the lock
+                TransactionData.GetPool().InsertSafe(new Transaction
+                {
+                    Hash = "another", FromAddress = _address, ToAddress = "Reserve_Base", Nonce = 0, TransactionType = TransactionType.RESERVE, TransactionRating = TransactionRating.A,
+                    Timestamp = TimeUtil.GetTime(), Signature = "s", Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = payment }),
+                });
+            }
+            var answer = JObject.Parse(await made);
+            Assert.False((bool)answer["Success"]!, (string?)answer["Message"]);
+            Assert.Contains("already waiting to be mined", (string)answer["Message"]!);
+            Assert.Equal("another", Assert.Single(TransactionData.GetPool().FindAll()).Hash);
+            Assert.Empty(TransactionData.GetAll().Find(x => x.FromAddress == _address));
+            Assert.Empty(PeerHub.Got);
+        }
+
         [Fact]
         public async Task NoPeerIsConnected_TheEndpointSaysTheRecoverWentNowhere()
         {
