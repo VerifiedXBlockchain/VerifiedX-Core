@@ -17,7 +17,7 @@ For a full comparison, run the following command with `ilspycmd` on the path. Th
 python3 scripts/LiteDBWriter/verify.py "$scratch/previous.dll"
 ```
 
-The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the nine changed classes and the two new types. Any other changed file, including the project references, fails the check.
+The check compares two builds with the committed assembly, then compares every file in both decompiled trees. It prints the differences in the twelve changed classes and the two new types. Any other changed file, including the project references, fails the check.
 
 ## What the writer waits for
 
@@ -34,3 +34,15 @@ The lookup in `MemoryCache.GetReadablePage` can overlap a cache extension while 
 `WalIndexService.Clear` clears the read version and WAL entries. It keeps the transaction number because a transaction can have taken a number before entering the transaction lock. Recovery still reads transaction numbers from the log.
 
 A failed page release leaves the first exception with the cleanup operation until it has tried the remaining pages. Rollback finishes the dirty and clean batches, closes each snapshot and marks the transaction aborted before reporting the error. This prevents a second release of the same pages. A read snapshot still releases its collection page and a write snapshot gives up its lock on the owning thread. Closing the database on another thread still discards the pending buffers without trying to exit a collection lock owned by the writer. The transaction releases its reader, the monitor removes the transaction and clears the thread slot, and the caller receives the original exception. Exceptions cannot leave the finalizer. The cache, transaction and restart cases run in `StoreLogWriterTests`.
+
+## Allocating a returned page
+
+A writer can start before another collection returns a page. The shared header then names a page that was still in use at the writer’s original read version. Allocation reads the free-list head at the latest confirmed version while holding the header. The transaction’s own dirty pages still take precedence. Ordinary reads and the system dump keep their snapshot version. An empty page cannot link to the header at page zero.
+
+A commit that changes the header holds it until the corresponding log entries are confirmed. This keeps the free list and the version used for allocation in step. Rollback already holds the header through confirmation when returning new pages.
+
+## Opening a collection or a query
+
+A snapshot reads the log version and the collection page number together under the header lock. For a write, the collection lock is already held. The header lock ends before the page read or a call to create a collection. A commit that creates, removes or renames a collection keeps the header locked through confirmation, so the new page number cannot be paired with the older log version. Later reads still use the snapshot’s original version.
+
+The transaction receives a snapshot only after the constructor returns. A failed open after lock acquisition disposes the snapshot inside the constructor. When a query fails during its first read, the caller has no reader to dispose. Remove the cursor if the iterator has not already done so. Only the query that opened a transaction releases it. A caller’s explicit transaction stays open.
