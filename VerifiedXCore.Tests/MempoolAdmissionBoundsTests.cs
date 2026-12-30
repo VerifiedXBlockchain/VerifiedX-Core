@@ -502,6 +502,43 @@ namespace VerifiedXCore.Tests
             Assert.Equal((half, Globals.MaxMempoolEntries - half - 1), (pool.Count(x => x.Data == null), pool.Count(x => x.TransactionType == TransactionType.SC_TX)));
         }
 
+        /// <summary>
+        /// All that make room for one arrival leave in one write of the store, however many they are: every other arrival waits for it, and
+        /// one write for each took most of that time. What they had leaves the byte total with them.
+        /// </summary>
+        [Fact]
+        public void ManyThatMakeRoomForOneArrival_LeaveInOneWrite()
+        {
+            Transaction Call(string hash, int bytes, TransactionRating rating) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Fee = 100M, Timestamp = 1, TransactionType = TransactionType.SC_TX, TransactionRating = rating, Data = new string('d', bytes) };
+            var pool = TransactionData.GetPool();
+            pool.InsertBulk(Enumerable.Range(0, 4_990).Select(i => Call($"c{i}", 10_300, i < 200 ? TransactionRating.D : TransactionRating.A)));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            var store = DbContext.DB_Mempool;
+            var checkpoints = store.CheckpointSize;
+            store.CheckpointSize = 0; // one would start the count of its writes again
+            try
+            {
+                int Writes() => store.GetCollection("$database").FindAll().Single()["currentReadVersion"].AsInt32;
+                var large = Call("large", 700_000, TransactionRating.A);
+                var chosen = MempoolEvictionUtility.ChosenForTests(large)!;
+                Assert.InRange(chosen.Length, 50, 200);
+                var before = Writes();
+                Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(large, pool, out var reason), reason);
+                Assert.Equal(2, Writes() - before); // its own insert, and one for all of them
+                Assert.Equal(4_990 + 1 - chosen.Length, pool.Count());
+                Assert.DoesNotContain(pool.FindAll(), x => chosen.Contains(x.Hash));
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+            }
+            finally
+            {
+                store.CheckpointSize = checkpoints;
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         /// <summary>A full pool makes room from its own rows: that the vBTC store can not be read keeps no payment out.</summary>
         [Fact]
         public void AFullPool_MakesRoomForAPayment_WhileTheVbtcStoreCanNotBeRead()

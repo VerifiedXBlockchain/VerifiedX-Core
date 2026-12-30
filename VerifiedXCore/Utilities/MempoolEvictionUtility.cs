@@ -161,9 +161,7 @@ namespace VerifiedXCore.Utilities
 
         private static void Evict(List<Transaction> victims)
         {
-            if (victims.Count == 0) return;
-            ExecuteEviction(TransactionData.GetPool(), victims, out var freed);
-            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            if (victims.Count > 0) ExecuteEviction(TransactionData.GetPool(), victims);
         }
 
         /// <summary>
@@ -656,8 +654,7 @@ namespace VerifiedXCore.Utilities
                 .ToList();
             if (replaced.Count == 0)
                 return;
-            ExecuteEviction(mempool, replaced, out var freed);
-            lock (AdmissionStatsLock) _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            ExecuteEviction(mempool, replaced);
             LogUtility.Log($"Recover() {tx.Hash} of {tx.FromAddress} takes the place of its {replaced.Count} other waiting transactions.", "MempoolEvictionUtility.GiveWayToRecover()");
         }
 
@@ -861,49 +858,43 @@ namespace VerifiedXCore.Utilities
         /// left (-1: no limit), each part giving what it has above its share of that (<see cref="MempoolParts"/>). Returns the hashes that were evicted.
         /// </summary>
         public static List<string> EvictLowestPriority(int targetCount = -1, long targetSize = -1) =>
-            ExecuteEviction(TransactionData.GetPool(), ReadParts().Excess((targetCount < 0 ? long.MaxValue : targetCount, targetSize < 0 ? long.MaxValue : targetSize)), out _);
+            ExecuteEviction(TransactionData.GetPool(), ReadParts().Excess((targetCount < 0 ? long.MaxValue : targetCount, targetSize < 0 ? long.MaxValue : targetSize)));
 
-        /// <summary>Removes <paramref name="victims"/> from the pool and returns the hashes actually removed.</summary>
-        private static List<string> ExecuteEviction(LiteDB.ILiteCollection<Transaction> mempool, List<Transaction> victims, out long freedBytes)
+        /// <summary>
+        /// Removes <paramref name="victims"/> from the pool, all in one write, takes their bytes off its total and returns their hashes; none when
+        /// nothing was removed. One arrival can take several hundred out: a write for each held up every other arrival for as long.
+        /// </summary>
+        private static List<string> ExecuteEviction(LiteDB.ILiteCollection<Transaction> mempool, List<Transaction> victims)
         {
-            freedBytes = 0;
-            var evictedHashes = new List<string>();
-            var evictedSenders = new List<string?>();
-            long evictedSize = 0;
-            int evictedCount = 0;
+            if (victims.Count == 0 || mempool.DeleteManySafe(DbQuery.In("Hash", victims.Select(x => new LiteDB.BsonValue(x.Hash)))) == 0)
+                return new List<string>(); // none removed: none counted or reported as evicted
 
+            long freed = 0;
+            lock (AdmissionStatsLock) // with no recount under way, as in NoteRemoved: nothing is taken off twice
+            {
+                foreach (var tx in victims)
+                    if (tx.Hash != null && SizeByHash.TryRemove(tx.Hash, out var size)) freed += size;
+                _cachedSizeBytes = Math.Max(0, _cachedSizeBytes - freed);
+            }
             foreach (var tx in victims)
             {
-                // Evict this transaction
                 try
                 {
-                    if (mempool.DeleteManySafe(x => x.Hash == tx.Hash) == 0)
-                        continue; // not removed: neither counted nor reported as evicted
                     Data.CandidateFacts.Forget(tx.Hash); // its facts and its waiting mark go with it
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
-                    evictedSenders.Add(tx.FromAddress);
-                    evictedHashes.Add(tx.Hash);
-                    evictedSize += SizeOf(tx);
-                    evictedCount++;
-                    if (tx.Hash != null)
-                    {
-                        SizeByHash.TryRemove(tx.Hash, out _);
-                        ArrivedAtUtc.TryRemove(tx.Hash, out _);
-                    }
+                    if (tx.Hash != null) ArrivedAtUtc.TryRemove(tx.Hash, out _);
                 }
                 catch (Exception ex)
                 {
-                    ErrorLogUtility.LogError($"Failed to evict transaction {tx.Hash}: {ex.Message}", 
+                    ErrorLogUtility.LogError($"Evicted transaction {tx.Hash}. What follows failed: {ex.Message}",
                         "MempoolEvictionUtility.EvictLowestPriority");
                 }
             }
+            LogEvicted(victims.Count, freed);
 
-            if (evictedCount > 0) LogEvicted(evictedCount, evictedSize);
-
-            freedBytes = evictedSize;
             // A reserve of this wallet among the senders: its balances worked out again, once each (TransactionData.ReconcileReserveWallet).
-            if (evictedSenders.Count > 0) TransactionData.ReconcileReserveWallets(evictedSenders).GetAwaiter().GetResult();
-            return evictedHashes;
+            TransactionData.ReconcileReserveWallets(victims.Select(x => x.FromAddress).ToList<string?>()).GetAwaiter().GetResult();
+            return victims.Select(x => x.Hash).ToList();
         }
 
         private static int _evictedSinceLogged;
