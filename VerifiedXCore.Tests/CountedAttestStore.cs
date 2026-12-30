@@ -23,7 +23,7 @@ namespace VerifiedXCore.Tests
         private long _withTransactions;
         private long _keyPaymentQueries;
         private long _keyLinksWritten;
-        internal Action? CoinRead;
+        internal Action? CoinRead, BeforeCommit;
         public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
         private int _openReaders;
         private int _overlaps;
@@ -33,6 +33,10 @@ namespace VerifiedXCore.Tests
         public int DistinctScripts => _scriptReads.Count;
         internal string? LastKeyLinkEnd;
         public long KeyPaymentQueries => Interlocked.Read(ref _keyPaymentQueries);
+        private readonly ConcurrentDictionary<string, long> _alone = new(StringComparer.Ordinal);
+        [ThreadStatic] private static bool _inTransaction;
+        /// <summary>The writes to a collection that were committed each on its own, outside a transaction.</summary>
+        public long WritesAlone(string collection) => _alone.TryGetValue(collection, out var n) ? n : 0;
 
         private CountedAttestStore() { }
 
@@ -69,6 +73,7 @@ namespace VerifiedXCore.Tests
             _scriptReads.Clear();
             _queries.Clear();
             _documents.Clear();
+            _alone.Clear();
         }
 
         public void Dispose() { }
@@ -89,12 +94,17 @@ namespace VerifiedXCore.Tests
             protected override object? Invoke(MethodInfo? method, object?[]? args)
             {
                 object? result;
-                try { result = method!.Invoke(_inner, args); }
+                if (method!.Name == nameof(ILiteEngine.Commit)) _counts.BeforeCommit?.Invoke();
+                try { result = method.Invoke(_inner, args); }
                 catch (TargetInvocationException ex) when (ex.InnerException != null)
                 {
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                     throw;
                 }
+                if (method.Name == nameof(ILiteEngine.BeginTrans)) _inTransaction = true;
+                if (method.Name is nameof(ILiteEngine.Commit) or nameof(ILiteEngine.Rollback)) _inTransaction = false;
+                if (!_inTransaction && args is { Length: > 0 } && args[0] is string written && method.Name is nameof(ILiteEngine.Insert) or nameof(ILiteEngine.Upsert) or nameof(ILiteEngine.Update))
+                    _counts._alone.AddOrUpdate(written, 1, (_, n) => n + 1);
                 if (args is { Length: > 0 } && args[0] is BtcAttestStore.PaymentKeyScripts
                     && method.Name is nameof(ILiteEngine.Insert) or nameof(ILiteEngine.Upsert) or nameof(ILiteEngine.Update) or nameof(ILiteEngine.DeleteMany))
                     Interlocked.Add(ref _counts._keyLinksWritten, result is int changes ? Math.Max(1, changes) : 1);

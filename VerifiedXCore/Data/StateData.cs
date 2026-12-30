@@ -563,8 +563,9 @@ namespace VerifiedXCore.Data
                 // AddBlock waits while this is set, so a throw anywhere in the apply must still clear it.
                 StateWriteContext.Clear();
                 Globals.TreisUpdating = false;
-                // What the block's matching read of vaults' kept payments is let go with the block (node-local memory only).
+                // What the block's matching read of vaults' kept payments and withdrawals is let go with the block (node-local memory only).
                 Bitcoin.Attestation.KeptPaymentsCache.BlockEnded();
+                Bitcoin.Attestation.BtcWithdrawals.PayoutRows.BlockEnded();
             }
         }
 
