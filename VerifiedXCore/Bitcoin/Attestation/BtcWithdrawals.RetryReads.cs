@@ -797,6 +797,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void ChargePinRead(string scUID, int rows, bool always)
         {
+            if (_sweepVisit != null) { _sweepVisit.Used += rows; return; }
             if (_pinBudget == null || _retryReads == null) return; // only the passes of a block's apply count
             if (!always)
             {
@@ -809,6 +810,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Counts work other than reading coins for the block's budget, from Globals.CoinsInValueOrderHeight, in a pass of its apply.</summary>
         internal static void ChargePinWork(long vfxHeight, int units)
         {
+            if (_sweepVisit != null) { _sweepVisit.Used += units; return; }
             if (_pinBudget == null || _retryReads == null || vfxHeight < Globals.CoinsInValueOrderHeight) return;
             if (_chargingCloses) { _pinBudget.Closes.Used += units; return; }
             _pinBudget.Used += units;
@@ -862,6 +864,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void ChargeHeldCoinRead(string outpointOrRef, int coins, long vfxHeight)
         {
+            if (_sweepVisit != null) { _sweepVisit.Used += coins; return; }
             if (_pinBudget == null || _retryReads == null) return;
             // With the vaults counted, and dropped with them; no contract's id begins so.
             if ((_chargedTakeable ??= new HashSet<string>(StringComparer.Ordinal)).Add("held|" + outpointOrRef)) ChargePinWork(vfxHeight, coins);

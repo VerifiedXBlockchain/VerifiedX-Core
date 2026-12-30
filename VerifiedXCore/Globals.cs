@@ -2014,6 +2014,13 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the block start gives each vault a turn to move coins from replaced keys.
+        /// Reports and key changes leave that work to the next turn. Unset on mainnet and testnet.
+        /// </summary>
+        public static long SweepsInTurnHeight = long.MaxValue;
+        public const long SweepsInTurnTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,

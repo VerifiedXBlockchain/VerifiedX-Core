@@ -16,7 +16,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// <list type="bullet">
     /// <item><b>When.</b> When a key is replaced, and every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks after
     /// that for whatever the old key holds and no transaction holds: change of a withdrawal fixed before the re-key, a
-    /// deposit somebody still sent to the old address.</item>
+    /// deposit somebody still sent to the old address. From Globals.SweepsInTurnHeight the block start alone
+    /// does this work, in turns from each retry block until all the vaults have had their turn.</item>
     /// <item><b>What.</b> The old key's free coins (up to <see cref="BtcCanonicalWithdrawal.MaxInputs"/>, largest first)
     /// in one transaction with one output to the current key, at <see cref="SweepFeeRate"/>. A withdrawal fixed on the
     /// old key's coins that has stopped moving gives its coins up to the sweep as it would to another withdrawal: the
@@ -668,39 +669,67 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void PlanSweeps(string? scUID, long vfxHeight, LiteDatabase? db = null)
         {
+            if (vfxHeight >= Globals.SweepsInTurnHeight || string.IsNullOrEmpty(scUID)) return;
             using var applying = new ApplyingPins(vfxHeight, db);
-            if (string.IsNullOrEmpty(scUID)) return;
+            PlanVaultSweeps(scUID, vfxHeight, db, null);
+        }
+
+        private static void PlanVaultSweeps(string scUID, long vfxHeight, LiteDatabase? db, SweepVisit? visit)
+        {
             var (keysVersion, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the keys: a key written or committed after them is read again
             var (current, several) = BtcAttestStore.EndKey(scUID, newest: true, db);
-            if (current == null || !several) return;
+            if (current == null || !several)
+            {
+                if (visit != null) visit.After = null;
+                return;
+            }
             var outerPlan = _planReads;
             _planReads = new PlanReads(scUID, db, keysVersion, commits, BtcAttestStore.FirstScriptRowForVault(scUID, db));
-            try { PlanSweepsOfKeys(scUID, current, vfxHeight, db); }
+            try { PlanSweepsOfKeys(scUID, current, vfxHeight, db, visit); }
             finally { _planReads = outerPlan; }
         }
 
-        private static void PlanSweepsOfKeys(string scUID, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
+        // The keys of a visit are distinct. Fixing a sweep takes only that key's coins.
+        private sealed class SweepHolders
+        {
+            public readonly List<FixedWithdrawal> Rows;
+            public readonly Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)> Coins;
+            public readonly ILookup<string, FixedWithdrawal> OnKey;
+
+            public SweepHolders(string vault, VaultDepositScriptRow current, LiteDatabase? db, SweepVisit? visit)
+            {
+                Rows = FixedWithdrawal.OfVault(vault, db);
+                var payments = Rows.Where(r => !r.IsSweep).ToList();
+                Coins = CoinsOfFixed(payments.Select(p => (p, (IEnumerable<string>)p.Coins)), db, out _, script => script != current.ScriptHex);
+                // Count the same coins whether their figures were stored with the payment or had to be read.
+                if (visit != null) visit.Used += Rows.Count + payments.Sum(p => (long)p.Coins.Count);
+                OnKey = payments.SelectMany(p => p.Coins.Select(o => Coins.GetValueOrDefault(o).KeyScriptHex)
+                    .Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, Row: p)))
+                    .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
+            }
+        }
+
+        private static void PlanSweepsOfKeys(string scUID, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db, SweepVisit? visit)
         {
             long? market = null;
-            // Its fixed withdrawals, read once for all its replaced keys, and those on each key: a sweep fixed below is on one
-            // key's coins, and changes nothing of another's. Read again for each key, a vault of many keys took them all each time.
-            var fixedRows = FixedWithdrawal.OfVault(scUID, db);
-            var payments = fixedRows.Where(r => !r.IsSweep).ToList();
-            var coinsOfFixed = CoinsOfFixed(payments.Select(p => (p, (IEnumerable<string>)p.Coins)), db, out _, script => script != current.ScriptHex); // a sweep takes none of the current key's
-            var onKey = payments.SelectMany(p => p.Coins.Select(o => coinsOfFixed.GetValueOrDefault(o).KeyScriptHex).Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, Row: p)))
-                .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
+            // The earlier rule includes every key named by a payment. In a turn only a key with
+            // held coins needs the vault's fixed withdrawals, once for the whole visit.
+            var holders = visit == null ? new SweepHolders(scUID, current, db, null) : null;
+            var keys = visit?.Keys(scUID, db)
+                ?? BtcAttestStore.SweepKeys(scUID, current.ScriptHex, holders!.OnKey.Select(group => group.Key), db);
             HeldCoins? held = null;
             // Before value order a plan needs the same stopped withdrawals for each rate
             // and replaced key. A sweep only adds a moving holder to its own inputs.
             List<TakeableFact>? stopped = null;
-            foreach (var old in BtcAttestStore.SweepKeys(scUID, current.ScriptHex, onKey.Select(group => group.Key), db))
+            foreach (var old in keys)
             {
-                var onIt = onKey[old.ScriptHex].ToList();
+                if (visit?.Held == true) holders ??= new SweepHolders(scUID, current, db, visit);
+                var onIt = holders?.OnKey[old.ScriptHex].ToList() ?? new List<FixedWithdrawal>();
                 // What a sweep may take: nothing of a key no withdrawal is fixed on.
                 List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableAt(long feeRate) =>
                     onIt.Count == 0 ? new()
                     : vfxHeight >= Globals.CoinsInValueOrderHeight
-                        ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, fixedRows, coinsOfFixed), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
+                        ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, holders!.Rows, holders.Coins), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
                         : TakeableAtRate(stopped ??= ReadTakeableFacts(scUID, vfxHeight, db), feeRate, old);
                 var marketRate = market ??= SweepRateAt(vfxHeight, db);
                 // A withdrawal on the replaced key that has gone unconfirmed past the stopped window gives its coins up
@@ -710,7 +739,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var rate = marketRate;
                 // One is on the key its newest transaction spends coins of: an exit part can have an earlier one on another key's.
                 var stalled = StalledOnKeyRate(onIt.Where(r => r.Pays != null
-                    && r.NewestCoins.Any(o => !string.IsNullOrEmpty(o) && coinsOfFixed.GetValueOrDefault(o).KeyScriptHex == old.ScriptHex)), vfxHeight, db);
+                    && r.NewestCoins.Any(o => !string.IsNullOrEmpty(o) && holders!.Coins.GetValueOrDefault(o).KeyScriptHex == old.ScriptHex)), vfxHeight, db);
                 List<string> takenFrom = new();
                 string? reason = null;
                 var tx = stalled > marketRate ? BtcCanonicalWithdrawal.BuildSweep(old, current, stalled, vfxHeight, out takenFrom, out reason, db, TakeableAt) : null;
@@ -795,6 +824,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks: the sweeps of every vault with a replaced key.</summary>
         private static void PlanAllSweeps(long vfxHeight, LiteDatabase? db)
         {
+            if (vfxHeight >= Globals.SweepsInTurnHeight)
+            {
+                PlanSweepsInTurn(vfxHeight, db);
+                return;
+            }
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var vaults = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                 .Find(x => x.RetiredAtVfxHeight > 0).Select(x => x.SmartContractUID).Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();

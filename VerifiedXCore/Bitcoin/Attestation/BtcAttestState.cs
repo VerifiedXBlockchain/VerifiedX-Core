@@ -223,6 +223,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// nobody else was charged for them, so they fall on the owner's figure.
         /// </summary>
         public long SweepFeeSats { get; set; }
+        /// <summary>The last replaced key visited in an unfinished sweep round, including the order of siblings.</summary>
+        public string? SweepAfterKey { get; set; }
         /// <summary>
         /// What this vault has paid back to the requesters of settled withdrawals of the share they were not paid
         /// (<see cref="VaultWithdrawalRow.ShareReturnSats"/>), in all. Taken off the owner's figure: a completed
@@ -273,7 +275,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
+        /// <summary>From Globals.SweepsInTurnHeight, the unfinished round, if any.</summary>
+        public SweepPass? Sweeps { get; set; }
         public long LastModifiedHeight { get; set; }
+    }
+
+    /// <summary>A first lap over all vaults, then laps over only those with keys left to visit.</summary>
+    public sealed class SweepPass
+    {
+        public string? AfterVault { get; set; }
+        public bool Continuing { get; set; }
+        public bool More { get; set; }
     }
 
     /// <summary>The original exclusive end of a pass and the last request examined, in request order.</summary>
@@ -1322,6 +1334,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var total = Total(scUID, d);
             total.SweepFeeSats += sats;
+            SaveSweepTotal(total, d);
+        }
+
+        // A fix moves free coins into the pinned total. Read again after the visit before saving its place.
+        internal static void SaveSweepPlace(string vault, string? after, LiteDatabase? db)
+        {
+            var d = db ?? Db;
+            var total = Total(vault, d);
+            total.SweepAfterKey = after;
+            SaveSweepTotal(total, d);
+        }
+
+        private static void SaveSweepTotal(VaultDepositTotalRow total, LiteDatabase d)
+        {
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
             NoteWritten();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
