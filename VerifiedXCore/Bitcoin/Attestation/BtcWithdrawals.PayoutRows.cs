@@ -307,27 +307,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             // ── Which are only still to be closed ─────────────────────────────────────────────────────────
 
-            // The spent coins of every vault that wait for their turn, with their places and what spent them, read once: a payment takes the coins of
-            // thousands of withdrawals, and each of those with all its coins took seconds to read. And which of what spent them the chain never fixed.
-            private Dictionary<string, (string Outpoint, long Place, string Txid)>? _waiting;
+            // The spent coins that wait for their turn, kept for all rows: a payment takes the coins of thousands of withdrawals, and each of those
+            // with all its coins took seconds to read. And which of what spent them the chain never fixed.
+            private WaitingCoins? _waiting;
+            private WaitingCoins WaitingOf(LiteDatabase? db) => _waiting ??= new WaitingCoins(db);
             private readonly Dictionary<(string Vault, string Txid), bool> _neverFixed = new();
-
-            private Dictionary<string, (string Outpoint, long Place, string Txid)> Waiting(LiteDatabase? db)
-            {
-                if (_waiting != null) return _waiting;
-                var waiting = new Dictionary<string, (string Outpoint, long Place, string Txid)>(StringComparer.Ordinal);
-                if (_height >= Globals.WithdrawalWorkInTurnsHeight && BtcAttestStore.LastPlaceToClose(db) != null)
-                {
-                    var spentBy = new Dictionary<string, string>(StringComparer.Ordinal); // one text for all coins of a transaction
-                    foreach (var coin in BtcAttestStore.CoinsToClose(int.MaxValue, db))
-                    {
-                        var txid = coin.SpentByTxid ?? "";
-                        if (!spentBy.TryGetValue(txid, out var one)) spentBy[txid] = one = txid;
-                        waiting[coin.Outpoint] = (coin.Outpoint, coin.HoldersToClose!.Value, one);
-                    }
-                }
-                return _waiting = waiting;
-            }
 
             /// <summary>
             /// An open row as it is kept: without its transactions, but for the coins of each live one that wait, when each has such a coin. Any
@@ -335,19 +319,43 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             private VaultWithdrawalRow AsKept(VaultWithdrawalRow row, LiteDatabase? db)
             {
-                var kept = WithoutTransactions(row);
-                if (!MayBeAsClosed(row, _height)) return kept;
-                var waiting = Waiting(db);
-                var live = row.Pins.Where(p => !p.Dead).Select(p => new VaultPin { Inputs = p.Inputs.Where(waiting.ContainsKey).Select(o => waiting[o].Outpoint).ToList() }).ToList();
-                if (live.All(p => p.Inputs.Count > 0)) kept.Pins = live;
+                var kept = WithCoins(row, null);
+                KeepThoseWaiting(kept, db);
                 return kept;
+            }
+
+            /// <summary>
+            /// The row with only the coins of each live transaction, when it may be only still to be closed (<see cref="KeepThoseWaiting"/>), or with none.
+            /// Given <paramref name="texts"/>, a coin that many rows are on is one text for all of them.
+            /// </summary>
+            private VaultWithdrawalRow WithCoins(VaultWithdrawalRow row, Dictionary<string, string>? texts)
+            {
+                var kept = WithoutTransactions(row);
+                if (MayBeAsClosed(row, _height))
+                    kept.Pins = row.Pins.Where(p => !p.Dead).Select(p => new VaultPin { Inputs = texts == null ? p.Inputs : p.Inputs.Select(One).ToList() }).ToList();
+                return kept;
+
+                string One(string outpoint) => texts.TryGetValue(outpoint, out var one) ? one : texts[outpoint] = outpoint;
+            }
+
+            private void KeepThoseWaiting(VaultWithdrawalRow kept, LiteDatabase? db)
+            {
+                if (kept.Pins == null) return;
+                var waiting = WaitingOf(db);
+                foreach (var pin in kept.Pins)
+                {
+                    pin.Inputs = pin.Inputs.Select(waiting.At).Where(c => c != null).Select(c => c!.Value.Outpoint).ToList();
+                    if (pin.Inputs.Count > 0) continue;
+                    kept.Pins = null!;
+                    return;
+                }
             }
 
             private bool IsAsClosedOf(VaultWithdrawalRow row, LiteDatabase? db)
             {
                 if (row.Pins == null) return false;
-                var waiting = Waiting(db);
-                return AllWait(row.Pins.Select(p => p.Inputs).ToList(), o => waiting.TryGetValue(o, out var coin) ? (coin.Place, coin.Txid) : null, txid =>
+                var waiting = WaitingOf(db);
+                return AllWait(row.Pins.Select(p => p.Inputs).ToList(), o => waiting.At(o) is { } coin ? (coin.Place, coin.Txid) : null, txid =>
                     _neverFixed.TryGetValue((row.SmartContractUID, txid), out var may) ? may
                         : _neverFixed[(row.SmartContractUID, txid)] = MayAwaitABooking(row, txid, _height, db));
             }
@@ -381,10 +389,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void ReadWhole(OfVault kept, string vault, LiteDatabase? db)
             {
                 kept.WholeAfter = 2 * kept.LookUps;
-                Waiting(db); // read before the rows, not in the middle of them
                 var includeHeld = _height >= Globals.SignedPaymentSettlesHeight;
+                // Nothing is looked up in the middle of the rows: unless all coins that wait are known, once they are read.
+                var texts = _height < Globals.WithdrawalWorkInTurnsHeight || WaitingOf(db).AllKnown ? null : new Dictionary<string, string>(StringComparer.Ordinal);
+                Func<VaultWithdrawalRow, VaultWithdrawalRow> cut = texts == null ? row => AsKept(row, db) : row => WithCoins(row, texts);
                 // Those held for a booking are kept already, as a rule.
-                if (BtcAttestStore.OpenPayoutsOf(vault, includeHeld && kept.Held == null, RowsPerLookUp * kept.LookUps, row => AsKept(row, db), db) is not { } rows) return;
+                if (BtcAttestStore.OpenPayoutsOf(vault, includeHeld && kept.Held == null, RowsPerLookUp * kept.LookUps, cut, db) is not { } rows) return;
+                if (texts != null) rows.ForEach(row => KeepThoseWaiting(row, db));
                 if (includeHeld && kept.Held != null) rows.AddRange(kept.Held.Values.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex)));
                 kept.OpenWhole = true;
                 foreach (var row in rows)

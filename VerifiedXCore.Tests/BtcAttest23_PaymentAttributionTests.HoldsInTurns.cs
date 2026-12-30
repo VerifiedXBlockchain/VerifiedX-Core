@@ -395,14 +395,19 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Key holders vouch for a payment they signed for a settled withdrawal while many equal ones asked for before the open one wait to be closed. The payment is owed to
         /// the open one, and none of those that wait is read again whole, with all its coins: thousands of them took a block many seconds. One of them that has a
-        /// transaction left, or that will be held, is as open as any, and first.
+        /// transaction left, or that will be held, is as open as any, and first. With thousands of <paramref name="others"/> it is the same, whether the vault's open rows are read
+        /// by their address or all together, and few of the coins are read.
         /// </summary>
         [Theory]
-        [InlineData("all are closed at their turn")]
-        [InlineData("one can still confirm")]
-        [InlineData("one will be held")]
-        [InlineData("one is held at the later of its coins")]
-        public async Task ABookingWhileManyWaitToBeClosed_LooksPastThem_WithoutReadingEachAgain(string among)
+        [InlineData("all are closed at their turn", 0)]
+        [InlineData("one can still confirm", 0)]
+        [InlineData("one will be held", 0)]
+        [InlineData("one is held at the later of its coins", 0)]
+        [InlineData("all are closed at their turn", 4_000)]
+        [InlineData("one can still confirm", 4_000)]
+        [InlineData("one will be held", 4_000)]
+        [InlineData("one is held at the later of its coins", 4_000)]
+        public async Task ABookingWhileManyWaitToBeClosed_LooksPastThem_WithoutReadingEachAgain(string among, int others)
         {
             const int waiting = 12;
             static string FakeTxid() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
@@ -464,6 +469,25 @@ namespace VerifiedXCore.Tests
                     Txid = IdOf(payment), SmartContractUID = vault.Uid, TxHex = payment.ToHex(), InputSats = free.ValueSats, SeenAtVfxHeight = Tip,
                     Outputs = payment.Outputs.Select(o => new BtcTxOutput { ScriptHex = o.ScriptPubKey.ToHex(), Sats = o.Value.Satoshi }).ToList(),
                 };
+                // Before them all, so that none of theirs is among the first read. One withdrawal is on all those coins: only when all rows are read together does it count.
+                if (others > 0)
+                {
+                    var theirs = BtcAttestStore.CoinsToClose(int.MaxValue).Select(c => c.Outpoint).ToList();
+                    ManyOthersWait(vault.Uid, closing, others, others);
+                    using (StateWriteContext.WritingAt(Tip)) BtcAttestStore.SavePlacesToClose(theirs, BtcAttestStore.LastPlaceToClose() + 1);
+                    foreach (var beforeWhole in new[] { 16, 0 })
+                        using (VaultFigureReads.Open())
+                        {
+                            var before = BtcWithdrawals.WaitingCoins.CoinsReadForTests;
+                            using (new PutBack(() => BtcWithdrawals.PayoutRows.LookUpsBeforeWhole = 16))
+                            {
+                                BtcWithdrawals.PayoutRows.LookUpsBeforeWhole = beforeWhole;
+                                Assert.Equal(different != "" ? different : Row(open, vault.Uid).Ref, BtcWithdrawals.OwedInstead(Row(settled, vault.Uid), kept, Tip + 1, null)?.Ref);
+                            }
+                            var (least, most) = beforeWhole == 0 ? (others, others + 200) : (1, BtcWithdrawals.WaitingCoins.Page * 7);
+                            Assert.InRange(BtcWithdrawals.WaitingCoins.CoinsReadForTests - before, least, most);
+                        }
+                }
                 using (VaultFigureReads.Open())
                 {
                     var (paid, owedTo) = (Row(settled, vault.Uid), different != "" ? different : Row(open, vault.Uid).Ref);
@@ -475,6 +499,108 @@ namespace VerifiedXCore.Tests
                 }
             }
             finally { Globals.SignedExitPaymentSettlesHeight = prior; }
+        }
+
+        /// <summary>
+        /// Many coins wait for their turn, each held by a withdrawal that needs others of them, and are written as they would be left: none of them concerns what a test then
+        /// does. Returns their outpoints, the first places first, after those of <paramref name="vault"/> that wait already.
+        /// </summary>
+        private List<string> ManyOthersWait(string vault, VfxTx like, int coins, int each = 100)
+        {
+            static string FakeTxid() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var all = new List<string>();
+            var first = (BtcAttestStore.LastPlaceToClose() ?? Tip * 1_000_000) + 1;
+            using (StateWriteContext.WritingAt(Tip))
+                for (var i = 0; i < coins / each; i++)
+                {
+                    var row = Row(like, vault);
+                    var (inputs, by) = (Enumerable.Range(0, each).Select(_ => $"{FakeTxid()}:0").ToList(), FakeTxid());
+                    var one = Coin(row.Pins[0].Inputs[0]);
+                    (row.Ref, row.RequestHash, row.DestinationScriptHex) = ($"{i:x8}ffffffff{row.Ref[16..]}", $"{i:x8}ffffffff{row.RequestHash[16..]}", "0014" + new string('e', 40));
+                    (row.Pins[0].Txid, row.Pins[0].Inputs) = (FakeTxid(), inputs);
+                    BtcAttestStore.SaveWithdrawal(row);
+                    foreach (var outpoint in inputs)
+                    {
+                        (one.Outpoint, one.PinnedToRef, one.AlsoPinnedTo, one.Status, one.SpentByTxid, one.HoldersToClose) = (outpoint, row.Ref, null, VaultCoinStatus.Spent, by, first + all.Count);
+                        BtcAttestStore.SaveCoin(one, null);
+                        all.Add(outpoint);
+                    }
+                }
+            return all;
+        }
+
+        /// <summary>
+        /// Which coins wait is found by looking up those asked for, and by reading the rest a page at a time as more are asked for: a few cost a few, and all of them no more than
+        /// one read of all that wait besides. Whatever the order, each answer is what the store has, for a coin that waits, one that does not and one there is none of.
+        /// </summary>
+        [Fact]
+        public async Task WhichCoinsWait_CostsByTheCoinsAskedFor_AndEveryAnswerIsTheStores()
+        {
+            using var rules = ClosesInTurns(inTurns: true, units: 0);
+            await Start();
+            var vault = await FixedOnCoinsOfTheirOwn(2, 2);
+            var its = vault.Requests.SelectMany(r => Row(r, vault.Uid).Pins.Single().Inputs).ToList();                                      // fixed, and not spent
+            long Read(Action ask)
+            {
+                var before = BtcWithdrawals.WaitingCoins.CoinsReadForTests;
+                ask();
+                return BtcWithdrawals.WaitingCoins.CoinsReadForTests - before;
+            }
+            Assert.Equal(0, Read(() => Assert.All(its, o => Assert.Null(new BtcWithdrawals.WaitingCoins(null).At(o)))));                   // none waits: none is read
+
+            const int page = BtcWithdrawals.WaitingCoins.Page;
+            var many = ManyOthersWait(vault.Uid, vault.Requests[0], 1_500);
+            var stored = BtcAttestStore.CoinsToClose(int.MaxValue).ToDictionary(c => c.Outpoint, c => ((string, long, string)?)(c.Outpoint, c.HoldersToClose!.Value, c.SpentByTxid!));
+            Assert.Equal(many, stored.Keys);
+            var few = new[] { many[^1], its[0], many[0], "none:0", many[page] };
+            var waiting = new BtcWithdrawals.WaitingCoins(null);
+            Assert.InRange(Read(() => Assert.All(few.Concat(few), o => Assert.Equal(stored.GetValueOrDefault(o), waiting.At(o)))), page, page + 4);
+
+            foreach (var asked in new[] { many.Concat(its), its.Concat(Enumerable.Reverse(many)) })
+            {
+                waiting = new BtcWithdrawals.WaitingCoins(null);
+                Assert.InRange(Read(() => Assert.All(asked, o => Assert.Equal(stored.GetValueOrDefault(o), waiting.At(o)))), many.Count, many.Count + 2 * BtcWithdrawals.WaitingCoins.LookUpsForAPage);
+                Assert.True(waiting.AllKnown);
+            }
+        }
+
+        /// <summary>
+        /// A report that shows the payment of one withdrawal looks up the coins of that one and of those it is compared with, however many others wait to be closed, and
+        /// leaves what it leaves when none does.
+        /// </summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(3_000)]
+        public async Task AReportWhileManyWaitToBeClosed_ReadsOnlyThoseItNeeds(int others)
+        {
+            using var rules = ClosesInTurns(inTurns: true, units: 0);
+            using var bookings = Bookings(true);
+            await Start();
+            var vault = await FixedOnCoinsOfTheirOwn(3, 2);
+            var rows = vault.Requests.Select(r => Row(r, vault.Uid)).ToList();
+            // The first needs a coin of the second's, which that one's own transaction spends, and waits to be closed for it.
+            var (its, taken) = (rows[0].Pins.Single().Inputs, rows[1].Pins.Single().Inputs[0]);
+            rows[0].Pins[0].Inputs = new List<string> { its[0], taken };
+            BtcAttestStore.SaveWithdrawal(rows[0]);
+            var (coin, was) = (Coin(taken), Coin(taken));
+            coin.AlsoPinnedTo = new List<string> { rows[0].Ref };
+            BtcAttestStore.SaveCoin(coin, was);
+            await MineAndReport(BtcTx.Parse(rows[1].Pins.Single().TxHex, Network.Main));
+            Assert.Equal((VaultWithdrawalState.Pinned, VaultWithdrawalState.Settled), (Row(vault.Requests[0], vault.Uid).State, Row(vault.Requests[1], vault.Uid).State));
+
+            // Before it so many others: this block's turn is theirs.
+            if (others > 0)
+                using (StateWriteContext.WritingAt(Tip))
+                {
+                    ManyOthersWait(vault.Uid, vault.Requests[2], others);
+                    BtcAttestStore.SavePlacesToClose(new[] { taken }, BtcAttestStore.LastPlaceToClose() + 1);
+                }
+            var read = BtcWithdrawals.WaitingCoins.CoinsReadForTests;
+            var payment = PaymentOf(new[] { its[0] }, OneCoin, vault.Script, 38_000, 3_000);                        // of the other coin of the first, elsewhere than it is owed
+            await MineAndReport(payment);
+            Assert.InRange(BtcWithdrawals.WaitingCoins.CoinsReadForTests - read, 1, BtcWithdrawals.WaitingCoins.Page * 3);
+            Assert.NotNull(Coin(taken).HoldersToClose);
+            Assert.Equal((VaultWithdrawalState.Pinned, VaultWithdrawalState.Pinned), (Row(vault.Requests[0], vault.Uid).State, Row(vault.Requests[2], vault.Uid).State));
         }
     }
 }

@@ -1290,9 +1290,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string PlaceToCloseIndexExpression = "IIF($.HoldersToClose = null, 0, $.HoldersToClose)";
         internal const string PlaceToCloseIndexName = "PlaceToClose";
 
-        /// <summary>The coins whose withdrawals are still to be closed, the first places first, at most <paramref name="most"/>.</summary>
-        internal static List<VaultCoinRow> CoinsToClose(int most, LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, 1L, long.MaxValue))
+        /// <summary>The coins whose withdrawals are still to be closed, the first places after <paramref name="after"/> first, at most <paramref name="most"/>.</summary>
+        internal static List<VaultCoinRow> CoinsToClose(int most, LiteDatabase? db = null, long after = 0) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, after + 1, long.MaxValue))
                 .OrderBy(BsonExpression.Create(PlaceToCloseIndexExpression)).Limit(most).ToList();
 
         /// <summary>The last place given to a coin whose withdrawals are still to be closed; null when there is none.</summary>

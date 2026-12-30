@@ -66,13 +66,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class ReportCloses
         {
             private readonly LiteDatabase? _db;
-            public ReportCloses(LiteDatabase? db) => _db = db;
+            public ReportCloses(LiteDatabase? db) => (_db, _fromBefore) = (db, new WaitingCoins(db));
 
             /// <summary>The spent coins still held for withdrawals their transaction did not pay, in the order of the spends.</summary>
             public readonly List<string> Coins = new();
             // With the place each has and the transaction that spent it, those left behind all that waited when the report began.
             private readonly Dictionary<string, (long Place, string Txid)> _left = new(StringComparer.Ordinal);
-            private Dictionary<string, (long Place, string Txid)>? _fromBefore; // no place is given or taken before the report's spends are through
+            private readonly WaitingCoins _fromBefore; // no place is given or taken before the report's spends are through
             private readonly HashSet<string> _paidByItself = new(StringComparer.Ordinal);
             private int _heldAtOnce;
             private readonly HashSet<string> _answered = new(StringComparer.Ordinal);
@@ -133,16 +133,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             public List<VaultPin> CanConfirm(VaultWithdrawalRow row, IReadOnlyCollection<string>? spending = null)
             {
-                return row.Pins.Where(p => !p.Dead && !p.Inputs.Any(o => Waits(o) != null && spending?.Contains(o) != true)).ToList();
+                return row.Pins.Where(p => !p.Dead && !p.Inputs.Any(o => spending?.Contains(o) != true && Waits(o) != null)).ToList();
             }
 
             /// <summary>The place of a spent coin that waits for its turn, and the transaction that spent it; null for any other coin.</summary>
-            public (long Place, string Txid)? Waits(string outpoint)
-            {
-                _fromBefore ??= BtcAttestStore.LastPlaceToClose(_db) == null ? new(StringComparer.Ordinal)
-                    : BtcAttestStore.CoinsToClose(int.MaxValue, _db).ToDictionary(c => c.Outpoint, c => (c.HoldersToClose!.Value, c.SpentByTxid ?? ""), StringComparer.Ordinal);
-                return _left.TryGetValue(outpoint, out var left) || _fromBefore.TryGetValue(outpoint, out left) ? left : null;
-            }
+            public (long Place, string Txid)? Waits(string outpoint) =>
+                _left.TryGetValue(outpoint, out var left) ? left : _fromBefore.At(outpoint) is { } coin ? (coin.Place, coin.Txid) : null;
 
             private readonly Dictionary<string, HashSet<string>> _spends = new(StringComparer.Ordinal);
 
