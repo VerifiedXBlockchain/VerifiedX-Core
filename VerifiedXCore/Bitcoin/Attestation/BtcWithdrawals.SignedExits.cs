@@ -75,7 +75,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own), again);
                 if (owed == null) return null;
                 if (BtcAttestStore.Withdrawal(owed, db) is { } whole && BtcAttestStore.IsOpenPayout(whole.State, vfxHeight >= Globals.SignedPaymentSettlesHeight)
-                    && PaidWhateverItsFee(whole, payment, vfxHeight, db, ref figure, ref leftTheVault)) return whole;
+                    && PaidWhateverItsFee(whole, payment, vfxHeight, db, ref figure, ref leftTheVault) && !IsAsClosed(whole, vfxHeight, db)) return whole;
                 if (again) throw new System.IO.IOException($"Withdrawal {owed} on vault {settled.SmartContractUID} changed while payment {payment.Txid} was matched to it.");
                 (figure, leftTheVault) = (null, null);
             }

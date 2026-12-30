@@ -2039,6 +2039,16 @@ namespace VerifiedXCore
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
+        /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe
+        /// (BtcWithdrawals.ShareTurns), and closing the withdrawals whose coins another Bitcoin transaction spent
+        /// (BtcWithdrawals.CloseTurns). A report still settles every withdrawal it shows as paid in its own block. A
+        /// Bitcoin transaction that spends coins of several vaults is no withdrawal's payment from it. Before it, one block did all there
+        /// was of either, and such a transaction was taken for a payment in each of the vaults. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalWorkInTurnsHeight = long.MaxValue;
+        public const long WithdrawalWorkInTurnsTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
         /// the API, a key ceremony) from the next block's. Below it the texts went into one table for the whole process that
