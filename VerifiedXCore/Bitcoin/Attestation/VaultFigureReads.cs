@@ -25,6 +25,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public readonly Dictionary<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> Kept = new();
             public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
+            public readonly BtcWithdrawals.PayoutRows PayoutRows = new();
             public long Reads;
             public bool Admission;
         }
@@ -47,6 +48,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             _scope.Value = new Scope { Admission = admission };
             return new Closer();
         }
+
+        /// <summary>The withdrawal rows this flow's scope keeps for judging payments (<see cref="BtcWithdrawals.PayoutRows"/>); null outside one.</summary>
+        internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value?.PayoutRows;
 
         /// <summary>Whether this flow's scope is one transaction's admission alone, which other threads may write beside.</summary>
         internal static bool InAdmission => _scope.Value?.Admission == true;

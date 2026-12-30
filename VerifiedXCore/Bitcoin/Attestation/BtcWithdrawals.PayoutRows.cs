@@ -1,0 +1,365 @@
+using LiteDB;
+using VerifiedXCore.Bitcoin.Models;
+
+namespace VerifiedXCore.Bitcoin.Attestation
+{
+    public static partial class BtcWithdrawals
+    {
+        /// <summary>
+        /// The rows of a vault that a payment's booking is judged by, read once for one operation (a block's check, its apply, one
+        /// admission: <see cref="VaultFigureReads"/>): those held for a booking, and the open ones at an address a payment pays. Every
+        /// booking of a block read all of them again, twice when it was applied, and for each held one the whole payment it waits
+        /// for: a block with a hundred bookings on a vault with thousands of held withdrawals took every node minutes.
+        ///
+        /// <para>What is kept is what a read now would give. <see cref="BtcAttestStore.PayoutWrites"/> moves before and after every write of
+        /// a withdrawal row or a kept payment, after every write of a vault's key, and with every rollback, wipe and restore. The
+        /// operation's own writes are taken over as they are saved, in between (<see cref="NoteSaved(ValueTuple{long, long}, LiteDatabase, IReadOnlyCollection{VaultWithdrawalRow})"/>);
+        /// after any other everything is read again. Nothing kept is ever charged for less: the block's budget counts what the
+        /// rows hold, not what was read (<see cref="AwaitedRead"/>).</para>
+        ///
+        /// <para>A step of a block's apply keeps them with the block's budget (<see cref="ApplyingPins"/>), where no reader on another thread
+        /// reaches, not one the step started either. Elsewhere such a reader may share the operation's: whoever comes while another
+        /// thread is at them reads for itself (<see cref="Enter"/>).</para>
+        ///
+        /// <para>The rows are copies without their transactions, never changed and never saved (<see cref="WithdrawalsInShort"/>).</para>
+        /// </summary>
+        internal sealed class PayoutRows
+        {
+            /// <summary>The most rows kept of all vaults together before what other vaults keep is let go. A vault is kept whole.</summary>
+            internal static int MostKept = 50_000;
+
+            private long _seen = -1, _commits, _height;
+            private LiteDatabase? _store;
+            private int _kept;
+            private readonly Dictionary<string, OfVault> _vaults = new(StringComparer.Ordinal); // by VaultKeyOf
+
+            internal sealed class OfVault
+            {
+                public SortedDictionary<string, VaultWithdrawalRow>? Held;
+                /// <summary><see cref="Held"/> as last asked for; null once it changed.</summary>
+                public VaultWithdrawalRow[]? HeldNow;
+                /// <summary>How many of <see cref="Held"/> each address has.</summary>
+                public readonly Dictionary<string, int> HeldAt = new(StringComparer.OrdinalIgnoreCase);
+                /// <summary>
+                /// What the held ones wait for, by the vault as it was asked for (another spelling of it is worked out apart), whole, with what it
+                /// is charged for: it stands until a held row, a key of the vault, or a payment it was worked out from is written.
+                /// </summary>
+                public readonly Dictionary<string, AwaitedRead> Awaited = new(StringComparer.Ordinal);
+                public readonly Dictionary<string, AtAddress> Open = new(StringComparer.Ordinal); // by OpenPayoutKeyOf
+                public readonly Dictionary<string, (AtAddress At, OpenRow Row)> ByRef = new(StringComparer.Ordinal);
+                /// <summary>The held ones of <see cref="Open"/> by the payment they are held for: it is read once for all of them.</summary>
+                public readonly Dictionary<string, HashSet<OpenRow>> ByPayment = new(StringComparer.Ordinal);
+                public int Kept;
+            }
+
+            internal sealed class AtAddress
+            {
+                /// <summary>Rows with a least payout of at most this are read; none yet with -1.</summary>
+                public long ReadTo = -1;
+                public readonly SortedDictionary<(long Height, string Ref), OpenRow> OldestFirst = new(ByAge);
+            }
+
+            internal sealed class OpenRow
+            {
+                public VaultWithdrawalRow Row = null!;
+                public string? Payment;
+                /// <summary>Whether the payment it is held for is kept and pays it, by the share it was saved with; null when not asked since either changed.</summary>
+                public bool? ItsPaymentIsKept;
+            }
+
+            private static readonly Comparer<(long Height, string Ref)> ByAge = Comparer<(long Height, string Ref)>.Create((a, b) =>
+                a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
+
+            /// <summary>The rows kept for the operation this flow is in; null outside one.</summary>
+            private static PayoutRows? Kept(long vfxHeight, LiteDatabase? db) =>
+                VaultFigureReads.OffForTests || PaymentIndexOffForTests ? null
+                : _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) ? budget.Payouts
+                : VaultFigureReads.PayoutRows;
+
+            // The managed id of the thread that is at them, 0 for none, and how many times over it is.
+            private int _thread, _depth;
+
+            private bool Enter()
+            {
+                var me = Environment.CurrentManagedThreadId;
+                if (Volatile.Read(ref _thread) != me && Interlocked.CompareExchange(ref _thread, me, 0) != 0) return false;
+                _depth++;
+                return true;
+            }
+
+            private void Leave()
+            {
+                if (--_depth == 0) Volatile.Write(ref _thread, 0);
+            }
+
+            /// <summary>What <paramref name="ask"/> says of the rows kept for the operation; of none kept, outside one or while another thread is at them.</summary>
+            private static T Ask<T>(long vfxHeight, LiteDatabase? db, Func<PayoutRows, T> ask)
+            {
+                if (Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return ask(new PayoutRows());
+                try { return ask(rows); }
+                finally { rows.Leave(); }
+            }
+
+            /// <summary>The vault's withdrawals held for a booking (<see cref="HeldRows(string, long, LiteDatabase?)"/>).</summary>
+            public static IReadOnlyCollection<VaultWithdrawalRow> HeldOf(string vault, long vfxHeight, LiteDatabase? db) => Ask(vfxHeight, db, rows => rows.Held(vault, vfxHeight, db));
+
+            /// <summary>
+            /// What the vault's held withdrawals wait for, as the operation keeps it: it stands across the writes that cannot change it. And where
+            /// it is kept, asked for before it is worked out: if another flow writes meanwhile, that place is no longer looked in.
+            /// </summary>
+            public static (AwaitedRead? Read, OfVault? Place) AwaitedOf(string vault, long vfxHeight, LiteDatabase? db)
+            {
+                if (Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return default;
+                try { return rows.Of(vault, vfxHeight, db) is { } place ? (place.Awaited.GetValueOrDefault(vault), place) : default; }
+                finally { rows.Leave(); }
+            }
+
+            public static void Keep(string vault, AwaitedRead read, OfVault? place, long vfxHeight, LiteDatabase? db)
+            {
+                if (place == null || Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return;
+                try { place.Awaited[vault] = read; }
+                finally { rows.Leave(); }
+            }
+
+            private OfVault? Of(string vault, long vfxHeight, LiteDatabase? db)
+            {
+                var store = db ?? BtcAttestStore.Db;
+                // A commit too: rows read before one were another thread's as they stood before its writes.
+                var (writes, commits) = (BtcAttestStore.PayoutWrites, BtcAttestStore.Commits);
+                if (writes != _seen || commits != _commits || vfxHeight != _height || !ReferenceEquals(store, _store))
+                {
+                    Forget();
+                    (_seen, _commits, _height, _store) = (writes, commits, vfxHeight, store);
+                }
+                if (string.IsNullOrEmpty(vault)) return null; // no vault: nothing to keep it under
+                var key = VaultKeyOf(store, vault);
+                if (!_vaults.TryGetValue(key, out var kept)) _vaults[key] = kept = new OfVault();
+                return kept;
+            }
+
+            private void Forget()
+            {
+                _vaults.Clear();
+                (_seen, _kept) = (-1, 0);
+            }
+
+            private void Count(OfVault vault, int rows)
+            {
+                vault.Kept += rows;
+                _kept += rows;
+                if (rows <= 0 || _kept <= MostKept || _kept == vault.Kept) return;
+                foreach (var (key, _) in _vaults.Where(v => !ReferenceEquals(v.Value, vault)).ToList()) _vaults.Remove(key);
+                _kept = vault.Kept;
+            }
+
+            // ── What held withdrawals wait for ────────────────────────────────────────────────────────────
+
+            private IReadOnlyCollection<VaultWithdrawalRow> Held(string vault, long vfxHeight, LiteDatabase? db)
+            {
+                if (vfxHeight < Globals.SignedPaymentSettlesHeight) return Array.Empty<VaultWithdrawalRow>();
+                if (Of(vault, vfxHeight, db) is not { } kept) return HeldRows(vault, vfxHeight, db);
+                if (kept.Held == null)
+                {
+                    var held = HeldRows(vault, vfxHeight, db);
+                    kept.Held = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
+                    foreach (var row in held) TakeHeld(kept, WithoutTransactions(row));
+                }
+                return kept.HeldNow ??= kept.Held.Values.ToArray();
+            }
+
+            private void TakeHeld(OfVault kept, VaultWithdrawalRow row)
+            {
+                DropHeld(kept, row.Ref);
+                kept.HeldNow = null;
+                kept.Held![row.Ref] = row;
+                if (!string.IsNullOrEmpty(row.DestinationScriptHex)) kept.HeldAt[row.DestinationScriptHex] = kept.HeldAt.GetValueOrDefault(row.DestinationScriptHex) + 1;
+                Count(kept, 1);
+            }
+
+            private bool DropHeld(OfVault kept, string reference)
+            {
+                if (!kept.Held!.Remove(reference, out var was)) return false;
+                kept.HeldNow = null;
+                if (!string.IsNullOrEmpty(was.DestinationScriptHex) && --kept.HeldAt[was.DestinationScriptHex] == 0) kept.HeldAt.Remove(was.DestinationScriptHex);
+                Count(kept, -1);
+                return true;
+            }
+
+            // ── Whom a payment is owed to ─────────────────────────────────────────────────────────────────
+
+            /// <summary>
+            /// Of the vault's open rows at the addresses the payment pays, the one it is owed to: of those <paramref name="pays"/> takes,
+            /// one whose own payment is not kept before one whose is, then the oldest, then by reference. <paramref name="pays"/> is given a
+            /// copy it may change, and the vault's own scripts among the row's destination. <paramref name="again"/>: of rows read now.
+            /// </summary>
+            public static string? OwedTo(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays, bool again) =>
+                again ? new PayoutRows().FirstOwed(vault, payment, vfxHeight, db, pays) : Ask(vfxHeight, db, rows => rows.FirstOwed(vault, payment, vfxHeight, db, pays));
+
+            private string? FirstOwed(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays)
+            {
+                if (Of(vault, vfxHeight, db) is not { } kept) return null;
+                var paid = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                foreach (var output in payment.Outputs)
+                    if (!string.IsNullOrEmpty(output.ScriptHex) && output.Sats >= BtcCanonicalWithdrawal.DustSats)
+                        paid[output.ScriptHex] = Math.Max(output.Sats, paid.GetValueOrDefault(output.ScriptHex));
+
+                OpenRow? other = null, itsOwn = null; // the first not held for a payment that is kept, and the first that is
+                static bool Before(OpenRow? first, OpenRow row) => first != null && ByAge.Compare((first.Row.RequestVfxHeight, first.Row.Ref), (row.Row.RequestVfxHeight, row.Row.Ref)) < 0;
+                foreach (var address in paid.GroupBy(p => BtcAttestStore.OpenPayoutKeyOf(p.Key), StringComparer.Ordinal))
+                {
+                    HashSet<string>? own = null;
+                    var asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var row in At(kept, vault, address.Key, address.Max(p => p.Value), db).OldestFirst.Values)
+                    {
+                        if (Before(other, row)) break; // and every later one here
+                        if (!paid.TryGetValue(row.Row.DestinationScriptHex, out var most) || row.Row.MinPayoutShareSats > most) continue;
+                        // Its own payment is judged by the share it was saved with, before the one this payment would leave it.
+                        if (row.ItsPaymentIsKept == true && (other != null || Before(itsOwn, row))) continue;
+                        // Whether an address is the vault's own is the same for every row there.
+                        if (asked.Add(row.Row.DestinationScriptHex) && PaysOwnVault(row.Row, row.Row.DestinationScriptHex, vfxHeight, db))
+                            (own ??= new(StringComparer.OrdinalIgnoreCase)).Add(row.Row.DestinationScriptHex);
+                        if (!pays(WithoutTransactions(row.Row), own ?? NoScripts)) continue;
+                        if (!ItsPaymentIsKeptOf(kept, row, vfxHeight, db)) { other = row; break; }
+                        if (other == null && !Before(itsOwn, row)) itsOwn = row;
+                    }
+                }
+                return (other ?? itsOwn)?.Row.Ref;
+            }
+
+            private static readonly HashSet<string> NoScripts = new();
+
+            private AtAddress At(OfVault kept, string vault, string key, long most, LiteDatabase? db)
+            {
+                if (!kept.Open.TryGetValue(key, out var at))
+                {
+                    kept.Open[key] = at = new AtAddress();
+                    Count(kept, 1); // an address nothing is open at is kept too
+                }
+                if (at.ReadTo >= most) return at;
+                var includeHeld = _height >= Globals.SignedPaymentSettlesHeight;
+                foreach (var row in BtcAttestStore.OpenPayoutsAt(vault, key, at.ReadTo, most, includeHeld, db)) Put(kept, at, WithoutTransactions(row));
+                at.ReadTo = most;
+                return at;
+            }
+
+            private void Put(OfVault kept, AtAddress at, VaultWithdrawalRow row)
+            {
+                TakeOut(kept, row.Ref);
+                var open = new OpenRow { Row = row };
+                if (row.State == VaultWithdrawalState.Held)
+                {
+                    open.Payment = VaultKeyOf(_store!, VaultPaymentRow.IdOf(row.HeldForTxid ?? "", row.SmartContractUID));
+                    if (!kept.ByPayment.TryGetValue(open.Payment, out var group)) kept.ByPayment[open.Payment] = group = new HashSet<OpenRow>();
+                    group.Add(open);
+                }
+                else open.ItsPaymentIsKept = false; // held for none
+                at.OldestFirst[(row.RequestVfxHeight, row.Ref)] = open;
+                kept.ByRef[row.Ref] = (at, open);
+                Count(kept, 1);
+            }
+
+            private void TakeOut(OfVault kept, string reference)
+            {
+                if (!kept.ByRef.Remove(reference, out var was)) return;
+                was.At.OldestFirst.Remove((was.Row.Row.RequestVfxHeight, reference));
+                if (was.Row.Payment is { } payment && kept.ByPayment.TryGetValue(payment, out var group) && group.Remove(was.Row) && group.Count == 0)
+                    kept.ByPayment.Remove(payment);
+                Count(kept, -1);
+            }
+
+            private static bool ItsPaymentIsKeptOf(OfVault kept, OpenRow row, long vfxHeight, LiteDatabase? db)
+            {
+                if (row.ItsPaymentIsKept is { } known) return known;
+                var payment = BtcAttestStore.Payment(row.Row.HeldForTxid ?? "", row.Row.SmartContractUID, db);
+                foreach (var held in kept.ByPayment[row.Payment!])
+                    held.ItsPaymentIsKept ??= IsKeptFor(held.Row, payment, vfxHeight, db);
+                return row.ItsPaymentIsKept!.Value;
+            }
+
+            // ── The operation's own writes ────────────────────────────────────────────────────────────────
+
+            /// <summary>This flow saved withdrawal rows, as they stand now: what it keeps follows.</summary>
+            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, IReadOnlyCollection<VaultWithdrawalRow> rows) => Note(kept => kept.Saved(write, store, rows));
+
+            /// <summary>This flow saved a kept payment (<see cref="Saved(ValueTuple{long, long}, LiteDatabase, VaultPaymentRow, bool)"/>).</summary>
+            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, VaultPaymentRow payment, bool sameWindow) => Note(kept => kept.Saved(write, store, payment, sameWindow));
+
+            /// <summary>This flow saved a key of the vault.</summary>
+            public static void NoteKeySaved(long written, LiteDatabase store, string vault) => Note(kept => kept.KeySaved((written, written), store, vault));
+
+            // Not followed, by the writer's own or by one another thread is at, all of it is read again when next asked for.
+            private static void Note(Action<PayoutRows> note)
+            {
+                foreach (var kept in new[] { _pinBudget?.Payouts, VaultFigureReads.PayoutRows })
+                    if (kept != null && kept.Enter())
+                        try { note(kept); }
+                        finally { kept.Leave(); }
+            }
+
+            /// <summary>Whether nothing but this write was made since the rows were read: what is kept then follows it.</summary>
+            private bool Follows((long Began, long Ended) write)
+            {
+                if (_seen < 0 || _seen != write.Began - 1 || write.Ended > write.Began + 1) return false; // all of it is read again when next asked for
+                _seen = write.Ended;
+                return true;
+            }
+
+            private void Saved((long Began, long Ended) write, LiteDatabase store, IReadOnlyCollection<VaultWithdrawalRow> rows)
+            {
+                if (!Follows(write) || _vaults.Count == 0 || !ReferenceEquals(store, _store)) return;
+                foreach (var row in rows)
+                {
+                    if (string.IsNullOrEmpty(row.SmartContractUID) || !_vaults.TryGetValue(VaultKeyOf(store, row.SmartContractUID), out var kept)) continue;
+                    if (kept.Held == null) kept.Awaited.Clear(); // worked out from rows read elsewhere: whether it was one of them is not known
+                    else
+                    {
+                        var held = DropHeld(kept, row.Ref);
+                        if (row.State == VaultWithdrawalState.Held)
+                        {
+                            TakeHeld(kept, WithoutTransactions(row));
+                            held = true;
+                        }
+                        if (held) kept.Awaited.Clear();
+                    }
+                    TakeOut(kept, row.Ref);
+                    if (!string.IsNullOrEmpty(row.DestinationScriptHex) && BtcAttestStore.IsOpenPayout(row.State, _height >= Globals.SignedPaymentSettlesHeight)
+                        && kept.Open.TryGetValue(BtcAttestStore.OpenPayoutKeyOf(row.DestinationScriptHex), out var at) && row.MinPayoutShareSats <= at.ReadTo)
+                        Put(kept, at, WithoutTransactions(row));
+                }
+            }
+
+            /// <summary>
+            /// A kept payment was saved: the rows held for it are asked again whether it is kept for them. <paramref name="sameWindow"/>: it
+            /// was there before, seen in the same block and of the same size. What the held rows wait for is then worked out again only if it
+            /// pays an address one of them is held at: any other is counted by its size alone, whether claimed, dropped or neither.
+            /// </summary>
+            private void Saved((long Began, long Ended) write, LiteDatabase store, VaultPaymentRow payment, bool sameWindow)
+            {
+                if (!Follows(write) || _vaults.Count == 0 || !ReferenceEquals(store, _store) || string.IsNullOrEmpty(payment.SmartContractUID)
+                    || !_vaults.TryGetValue(VaultKeyOf(store, payment.SmartContractUID), out var kept)) return;
+                if (kept.Awaited.Count > 0 && (!sameWindow || kept.Held == null || payment.Outputs?.Any(o => o.ScriptHex != null && kept.HeldAt.ContainsKey(o.ScriptHex)) == true))
+                    kept.Awaited.Clear();
+                if (kept.ByPayment.TryGetValue(VaultKeyOf(store, payment.Id), out var group))
+                    foreach (var row in group) row.ItsPaymentIsKept = null;
+            }
+
+            /// <summary>A key of the vault was saved: a payment to it now pays the vault itself.</summary>
+            private void KeySaved((long Began, long Ended) write, LiteDatabase store, string vault)
+            {
+                if (!Follows(write) || _vaults.Count == 0 || !ReferenceEquals(store, _store) || !_vaults.TryGetValue(VaultKeyOf(store, vault), out var kept)) return;
+                kept.Awaited.Clear();
+                foreach (var row in kept.ByPayment.Values.SelectMany(g => g)) row.ItsPaymentIsKept = null;
+            }
+
+            /// <summary>What judging a payment reads of a row (<see cref="PaidOutput"/> for a vouched payment, <see cref="ShareLeftUnpaid(VaultWithdrawalRow, VaultShortfall, long)"/>).</summary>
+            private static VaultWithdrawalRow WithoutTransactions(VaultWithdrawalRow row) => new()
+            {
+                Ref = row.Ref, SmartContractUID = row.SmartContractUID, DestinationScriptHex = row.DestinationScriptHex, AmountSats = row.AmountSats,
+                ShortfallShareSats = row.ShortfallShareSats, MinPayoutShareSats = row.MinPayoutShareSats, RequestVfxHeight = row.RequestVfxHeight,
+                IsBridgeExit = row.IsBridgeExit, IsSweep = row.IsSweep, State = row.State, HeldForTxid = row.HeldForTxid, Pins = null!,
+                ShareGivenBackOnLocks = row.ShareGivenBackOnLocks is not { Count: > 0 } given ? null
+                    : given.ConvertAll(a => new PoolUnlockAllocation { LockId = a.LockId, UnlockAmount = a.UnlockAmount, SmartContractUID = a.SmartContractUID }),
+            };
+        }
+    }
+}

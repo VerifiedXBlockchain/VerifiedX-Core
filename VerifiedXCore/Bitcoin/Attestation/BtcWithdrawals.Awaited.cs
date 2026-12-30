@@ -11,7 +11,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // Counts the contents of the ranges, including skipped entries, regardless of what is in memory.
         // Only a completed lookup can be used by the owner figure, a mark or a booking.
-        private sealed class AwaitedRead
+        internal sealed class AwaitedRead
         {
             public readonly Dictionary<string, long> Payments = new(StringComparer.Ordinal);
             public long Units, Work;
@@ -102,7 +102,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 IReadOnlyCollection<VaultWithdrawalRow> held = !PaymentIndexOffForTests && _reportOpenRows != null
                     && _height >= Globals.SignedPaymentSettlesHeight && _reportHeight >= Globals.SignedPaymentSettlesHeight
                     && ReportOpenRowsOf(vault, db) is var report && report.Of(db)
-                    ? report.HeldForShortfall() : HeldRows(vault, _height, db);
+                    ? report.HeldForShortfall() : PayoutRows.HeldOf(vault, _height, db);
                 if (held.Count == 0) return true;
                 bool Fits() => Units <= units && Work <= work && Charge <= allowance;
                 Units += held.Count;
@@ -189,15 +189,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var pass = RetryReadsOf(vault, db);
             var block = _pinBudget?.Height == height && ReferenceEquals(_pinBudget.Db, db) ? _pinBudget : null;
+            // What the operation keeps stands across the writes that cannot change it (PayoutRows); the others until any write.
+            var (operations, place) = PayoutRows.AwaitedOf(vault, height, db);
             var kept = block?.Awaited.GetValueOrDefault(vault) ?? pass?.Awaited ?? _decisionReads?.GetValueOrDefault(vault);
+            if (kept?.Current(height, db) != true) kept = operations;
             // A short allowance stops at the very same entry on a warm node as on a cold one.
-            if (kept != null && kept.Current(height, db) && kept.Charge <= allowance && kept.Units <= units && kept.Work <= work)
+            if (kept != null && kept.Charge <= allowance && kept.Units <= units && kept.Work <= work)
             {
                 read = kept;
                 return true;
             }
             read = new AwaitedRead(height, db);
             if (!read.Read(vault, db, allowance, units, work)) return false;
+            PayoutRows.Keep(vault, read, place, height, db);
             if (pass != null) pass.Awaited = read;
             if (block != null) block.Awaited[vault] = read;
             else if (_decisionReads != null) _decisionReads[vault] = read;
@@ -226,7 +230,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return !complete;
         }
 
-        private static AwaitedRead FullAwaited(string vault, long vfxHeight, LiteDatabase? db)
+        internal static AwaitedRead FullAwaited(string vault, long vfxHeight, LiteDatabase? db)
         {
             if (!TryAwaited(vault, vfxHeight, db, out var read)) throw new InvalidOperationException("Unlimited payment lookup stopped.");
             return read;

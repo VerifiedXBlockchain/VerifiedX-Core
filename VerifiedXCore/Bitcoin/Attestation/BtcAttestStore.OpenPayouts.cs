@@ -12,38 +12,35 @@ namespace VerifiedXCore.Bitcoin.Attestation
             "IIF(LENGTH($.DestinationScriptHex) <= 84, LOWER($.DestinationScriptHex), '|long') + '|' + " + VaultKeyExpression +
             " + '|' + FORMAT(IIF($.MinPayoutShareSats > 0, $.MinPayoutShareSats, 0), 'D19'), null)";
 
-        internal static List<VaultWithdrawalRow> OpenPayouts(string vault, IReadOnlyList<BtcTxOutput> outputs, bool includeHeld, LiteDatabase? db)
+        /// <summary>The bucket of a destination: its own, or one shared by every script longer than a standard destination.</summary>
+        internal static string OpenPayoutKeyOf(string script) => script.Length <= 84 ? script.ToLowerInvariant() : "|long";
+
+        /// <summary>Whether a row can be paid by a payment to its destination while it is in this state.</summary>
+        internal static bool IsOpenPayout(VaultWithdrawalState state, bool includeHeld) =>
+            state is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned || includeHeld && state == VaultWithdrawalState.Held;
+
+        /// <summary>
+        /// The vault's open rows of one bucket (<see cref="OpenPayoutKeyOf"/>) whose least payout is over <paramref name="over"/> (from the
+        /// first with -1) and at most <paramref name="upTo"/>. In no particular order.
+        /// </summary>
+        internal static List<VaultWithdrawalRow> OpenPayoutsAt(string vault, string key, long over, long upTo, bool includeHeld, LiteDatabase? db)
         {
             var store = db ?? Db;
             var rows = store.GetCollection<VaultWithdrawalRow>(Withdrawals);
-            var paid = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            foreach (var output in outputs)
-                if (!string.IsNullOrEmpty(output.ScriptHex) && output.Sats >= BtcCanonicalWithdrawal.DustSats)
-                    paid[output.ScriptHex] = Math.Max(output.Sats, paid.GetValueOrDefault(output.ScriptHex));
-
-            // A script longer than a standard destination or a long vault ID shares a bucket.
-            // Check the complete values below. Finish each read before opening another.
+            // A long vault ID shares a bucket too. Check the complete values. Finish each read before opening another.
             var result = new Dictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
-            var prefixes = new Dictionary<string, long>(StringComparer.Ordinal);
-            foreach (var (script, sats) in paid)
-            {
-                var key = script.Length <= 84 ? script.ToLowerInvariant() : "|long";
-                prefixes[key] = Math.Max(sats, prefixes.GetValueOrDefault(key));
-            }
-            foreach (var (script, sats) in prefixes)
-            {
-                Read(script + "|" + VaultKeyOf(vault) + "|", sats);
-                if (vault.Length <= 200) Read(script + "||long|", sats);
-            }
+            if (upTo <= over) return new();
+            Read(key + "|" + VaultKeyOf(vault) + "|");
+            if (vault.Length <= 200) Read(key + "||long|");
             return result.Values.ToList();
 
-            void Read(string prefix, long highest)
+            void Read(string prefix)
             {
-                foreach (var row in rows.Find(DbQuery.Between(OpenPayoutExpression, prefix + D19(0), prefix + D19(highest))))
-                    if ((row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned || includeHeld && row.State == VaultWithdrawalState.Held)
+                foreach (var row in rows.Find(DbQuery.Between(OpenPayoutExpression, prefix + D19(over + 1), prefix + D19(upTo))))
+                    if (IsOpenPayout(row.State, includeHeld)
                         && !string.IsNullOrEmpty(row.SmartContractUID) && store.Collation.Compare(row.SmartContractUID, vault) == 0
-                        && !string.IsNullOrEmpty(row.DestinationScriptHex) && paid.TryGetValue(row.DestinationScriptHex, out var most)
-                        && row.MinPayoutShareSats <= most)
+                        && !string.IsNullOrEmpty(row.DestinationScriptHex) && OpenPayoutKeyOf(row.DestinationScriptHex) == key
+                        && Math.Max(0, row.MinPayoutShareSats) > over && row.MinPayoutShareSats <= upTo)
                         result.TryAdd(row.Ref, row);
             }
         }

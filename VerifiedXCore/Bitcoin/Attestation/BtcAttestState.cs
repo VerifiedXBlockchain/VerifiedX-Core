@@ -930,8 +930,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
+            var written = Interlocked.Increment(ref _payoutWrites);
+            if (vault != null && (db ?? Db) is { } store) BtcWithdrawals.PayoutRows.NoteKeySaved(written, store, vault);
             NoteWritten();
         }
+
+        /// <summary>
+        /// Moves on before and after every write of a withdrawal row (a waiting reason alone included) or a kept payment, after every write
+        /// of a vault's key, and with every rollback, wipe and restore: what one operation keeps of those rows (BtcWithdrawals.PayoutRows)
+        /// is read again once it has moved by any write but the operation's own, which it takes over. Node-local; never stored.
+        /// </summary>
+        internal static long PayoutWrites => Interlocked.Read(ref _payoutWrites);
+        private static long _payoutWrites;
 
         /// <summary>Moves on when the key rows of every vault may have changed (a wipe, a snapshot restore, a rollback). Node-local.</summary>
         public static long AllKeysVersion => Interlocked.Read(ref _allKeysVersion);
@@ -1340,6 +1350,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.Pins == null) throw new ArgumentException($"Withdrawal {row.Ref} was read without its transactions; saved, it would lose them."); // WithdrawalsInShort
             Interlocked.Increment(ref _withdrawalWrites);
+            var began = Interlocked.Increment(ref _payoutWrites);
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
             if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
@@ -1365,6 +1376,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!stillWaits) FixedFigures.RowWritten(row, inStep, db);
             VaultClaims.OnWithdrawalSaved(before, row);
             BtcWithdrawals.NoteRowSaved(row, db); // the open rows a report being applied keeps take it as saved
+            var ended = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, new[] { row }); // and those the operation keeps
             if (!(reasonOnly && row.State == VaultWithdrawalState.Waiting)) NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
@@ -1376,10 +1389,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static void SaveWaitingReasons(IReadOnlyCollection<VaultWithdrawalRow> rows, LiteDatabase? db)
         {
             Interlocked.Increment(ref _withdrawalWrites);
+            var began = Interlocked.Increment(ref _payoutWrites);
             foreach (var row in rows) { row.LastModifiedHeight = StateWriteContext.WriteHeight; TagFromTheHeight(row); }
             BtcWithdrawals.RowsSaved();
             (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Update(rows);
             BtcWithdrawals.NoteRowsWritten(); // the open rows a report being applied keeps are read again
+            var ended = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, rows);
         }
 
         /// <summary>
@@ -1872,6 +1888,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
             KeptPaymentsCache.NoteWriting(row, db);
+            var beganPayout = Interlocked.Increment(ref _payoutWrites);
             row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
@@ -1897,6 +1914,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 throw;
             }
             BtcWithdrawals.NoteReportPaymentWritten(row, db);
+            var endedPayout = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((beganPayout, endedPayout), store, row,
+                sameWindow: stored is { } earlier && earlier.Vault == row.SmartContractUID && earlier.SeenAt == row.SeenAtVfxHeight && earlier.Items == PaymentItems(row));
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
             NoteWritten(); // and after, as for a coin
         }

@@ -52,8 +52,18 @@ namespace VerifiedXCore.Tests
                                 outputs.Any(o => o.Sats >= BtcCanonicalWithdrawal.DustSats && o.Sats >= r.MinPayoutShareSats &&
                                     string.Equals(o.ScriptHex, r.DestinationScriptHex, StringComparison.OrdinalIgnoreCase)))
                             .Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal).ToArray();
-                        var actual = BtcAttestStore.OpenPayouts(vault, outputs, includeHeld, db);
-                        Assert.Equal(expected, actual.Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal));
+                        // As a payment's outputs are looked for: an address at a time, up to the most it pays there, whole or in two reads.
+                        foreach (var cut in new long[] { -1, 0, 5_000, 5_001, 13_999, 14_000 })
+                        {
+                            var actual = outputs.Where(o => o.Sats >= BtcCanonicalWithdrawal.DustSats).GroupBy(o => BtcAttestStore.OpenPayoutKeyOf(o.ScriptHex!))
+                                .SelectMany(at =>
+                                {
+                                    var most = at.Max(o => o.Sats);
+                                    return BtcAttestStore.OpenPayoutsAt(vault, at.Key, -1, Math.Min(cut, most), includeHeld, db)
+                                        .Concat(BtcAttestStore.OpenPayoutsAt(vault, at.Key, Math.Min(cut, most), most, includeHeld, db));
+                                }).Where(r => outputs.Any(o => o.Sats >= r.MinPayoutShareSats && string.Equals(o.ScriptHex, r.DestinationScriptHex, StringComparison.OrdinalIgnoreCase))); // long ones share a bucket
+                            Assert.Equal(expected, actual.Select(r => r.Ref).OrderBy(r => r, StringComparer.Ordinal));
+                        }
                     }
             }
 
