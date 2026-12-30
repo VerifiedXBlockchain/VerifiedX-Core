@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
@@ -182,6 +183,130 @@ namespace VerifiedXCore.Tests
             BtcAttestStore.SaveScript(d);
             BtcVaultKeys.CheckHealth(At + 300);
             Assert.Equal(At + 300, DueSince("ee"));
+        }
+
+        /// <summary>
+        /// From Globals.KeyClassRecordedHeight the count goes through a bounded number of keys a block. A count that takes them all in
+        /// its first block moves keys off the pair one at a time, least room first, as below the height.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_ACountOfEveryKeyInOneBlock_MovesKeysOffThePairAsBefore()
+        {
+            var prior = Globals.KeyClassRecordedHeight;
+            try
+            {
+                Globals.KeyClassRecordedHeight = 1;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);
+                BtcVaultKeys.CountHealthSlice(At);
+                Assert.Equal((At, 0L), (DueSince("dd"), DueSince("ee")));
+                BtcVaultKeys.CountHealthSlice(At + 100);
+                BtcVaultKeys.CountHealthSlice(At + 200);
+                Assert.Equal((At, 0L), (DueSince("dd"), DueSince("ee")));
+                var d = BtcAttestStore.ScriptRow("dd")!;
+                d.RetiredAtVfxHeight = At + 250;
+                BtcAttestStore.SaveScript(d);
+                BtcVaultKeys.CountHealthSlice(At + 300);
+                Assert.Equal(At + 300, DueSince("ee"));
+            }
+            finally { Globals.KeyClassRecordedHeight = prior; }
+        }
+
+        /// <summary>
+        /// From Globals.KeyClassRecordedHeight a key recorded before it (no class on its row) whose vault a count reads for its class, here
+        /// for the pick of the key off the pair, keeps the class from that block: each such vault is read once, and no later count, nor
+        /// the first after a start, reads it or runs its code again. What the keys are judged does not change.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_AKeyRecordedBeforeIt_KeepsItsVaultsClass_ReadOnce_AndNotAgainAfterAStart()
+        {
+            var prior = Globals.KeyClassRecordedHeight;
+            var priorHook = VBTCChainView.ShorteningForTests;
+            var runs = 0;
+            try
+            {
+                for (var i = 0; i < 6; i++)
+                    Key($"v{i}:1", $"{(char)('a' + i)}{(char)('a' + i)}", _seats.Take(55).ToList(), 29, isS3C: i % 2 == 0); // all off the pair
+                Assert.All(BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), k => Assert.Null(k.S3C));
+                Globals.KeyClassRecordedHeight = 1;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                VBTCChainView.ShorteningForTests = () => System.Threading.Interlocked.Increment(ref runs);
+                long Reads(long height, bool started = false)
+                {
+                    if (started)
+                        foreach (var kept in new[] { typeof(VBTCChainView), typeof(VBTCService) }.SelectMany(t => t.GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static))
+                                     .Where(f => f.FieldType.Name.StartsWith("ConcurrentDictionary") || f.FieldType.Name.StartsWith("TwoGenerationCache")))
+                            kept.FieldType.GetMethod("Clear")!.Invoke(kept.GetValue(null), null);
+                    runs = 0;
+                    var before = BtcVaultKeys.HealthVaultReadsForTests;
+                    BtcVaultKeys.CountHealthSlice(height);
+                    return BtcVaultKeys.HealthVaultReadsForTests - before;
+                }
+                Assert.Equal(6, Reads(At, started: true));
+                Assert.Equal(6, runs);
+                for (var i = 0; i < 6; i++)
+                {
+                    var row = BtcAttestStore.ScriptRow($"{(char)('a' + i)}{(char)('a' + i)}")!;
+                    Assert.Equal(i % 2 == 0, row.S3C);
+                }
+                var dueAfterFirst = new[] { "aa", "bb", "cc", "dd", "ee", "ff" }.Select(DueSince).ToList();
+                Assert.Equal(0, Reads(At + 100));
+                Assert.Equal((0L, 0), (Reads(At + 200, started: true), runs));
+                Assert.Equal(dueAfterFirst.Select(d => d > 0), new[] { "aa", "bb", "cc", "dd", "ee", "ff" }.Select(s => DueSince(s) > 0));
+                Assert.All(new[] { "aa", "cc", "ee" }, s => Assert.Equal(0, DueSince(s)));   // S3C keys are never due by the rooms
+            }
+            finally
+            {
+                VBTCChainView.ShorteningForTests = priorHook;
+                Globals.KeyClassRecordedHeight = prior;
+            }
+        }
+
+        /// <summary>
+        /// A count over several blocks picks the key off the pair the count before found, as its blocks left the keys: still one key
+        /// off the pair due at a time (a key it made due holds the next pick back), the first such count picking none.
+        /// </summary>
+        [Fact]
+        public void FromTheHeight_ACountOverSeveralBlocks_StillMovesOneKeyOffThePairAtATime()
+        {
+            var prior = (Globals.KeyClassRecordedHeight, BtcVaultKeys.HealthRowsPerBlockForTests);
+            try
+            {
+                Globals.KeyClassRecordedHeight = 1;
+                BtcVaultKeys.HealthRowsPerBlockForTests = 1;
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                Key("d:1", "dd", _seats.Take(55).ToList(), 29);           // room 6
+                Key("e:1", "ee", _seats.Take(58).ToList(), 30);           // room 8
+                Key("f:1", "ff", _seats.Take(59).ToList(), 30);           // room 9
+                int DueOffThePair() => new[] { "aa", "dd", "ee", "ff" }.Count(s => BtcAttestStore.ScriptRow(s) is { RetiredAtVfxHeight: 0, RekeyDueSinceVfxHeight: > 0 });
+                void CountFrom(long start)
+                {
+                    var h = start;
+                    do
+                    {
+                        BtcVaultKeys.CountHealthSlice(h++);
+                        Assert.InRange(DueOffThePair(), 0, 1);
+                    }
+                    while (BtcAttestStore.GetMeta()!.Health!.Since != 0);     // one key a block, to the last
+                }
+                CountFrom(At);
+                Assert.Equal(0, DueOffThePair());                          // the first such count has no pick of its own
+                Key("a:1", "aa", _seats.Take(56).ToList(), 30);           // room 6, as dd's, and first by script: the next least room
+                CountFrom(At + 100);                                       // dd, the pick of the count before, in the block that counts it
+                Assert.Equal((0L, At + 101, 0L, 0L), (DueSince("aa"), DueSince("dd"), DueSince("ee"), DueSince("ff")));
+                CountFrom(At + 200);                                       // dd is due: nothing else is picked
+                Assert.Equal((0L, 0L, 0L), (DueSince("aa"), DueSince("ee"), DueSince("ff")));
+
+                var d = BtcAttestStore.ScriptRow("dd")!;                    // dd's re-key done
+                d.RetiredAtVfxHeight = At + 250;
+                BtcAttestStore.SaveScript(d);
+                CountFrom(At + 300);                                       // the count at 200 found dd due: no pick yet
+                Assert.Equal(0L, DueSince("aa"));
+                CountFrom(At + 400);                                       // aa, least room of the rest, in the block that counts it
+                Assert.Equal((At + 400, 0L, 0L), (DueSince("aa"), DueSince("ee"), DueSince("ff")));
+            }
+            finally { (Globals.KeyClassRecordedHeight, BtcVaultKeys.HealthRowsPerBlockForTests) = prior; }
         }
 
         /// <summary>

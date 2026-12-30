@@ -89,10 +89,11 @@ namespace VerifiedXCore.Tests
             var first = await VaultOfKeys(4);
             var second = await CreateVault(Tip + 1, keyHolders: _pool, isS3C: true);
             await AddKey(second.Uid);
-            var prior = (Globals.RetiredKeyHealthHeight, Globals.CeremonyLivenessHeight, Globals.SeatRolesHeight);
+            var prior = (Globals.RetiredKeyHealthHeight, Globals.CeremonyLivenessHeight, Globals.SeatRolesHeight, BtcVaultKeys.ReadEveryVaultForTests);
             try
             {
                 Globals.RetiredKeyHealthHeight = Globals.CeremonyLivenessHeight = Globals.SeatRolesHeight = 1;
+                BtcVaultKeys.ReadEveryVaultForTests = true; // each key asks for its vault: still one lookup a vault
                 var keys = new[] { first.Uid, second.Uid }.SelectMany(uid => BtcAttestStore.ScriptRowsForVault(uid)).ToList();
                 Assert.Equal(6, keys.Count);
                 Assert.Equal(4, keys.Count(k => k.RetiredAtVfxHeight > 0));
@@ -111,7 +112,7 @@ namespace VerifiedXCore.Tests
                     }
                 }
             }
-            finally { (Globals.RetiredKeyHealthHeight, Globals.CeremonyLivenessHeight, Globals.SeatRolesHeight) = prior; }
+            finally { (Globals.RetiredKeyHealthHeight, Globals.CeremonyLivenessHeight, Globals.SeatRolesHeight, BtcVaultKeys.ReadEveryVaultForTests) = prior; }
         }
 
         [Fact]
