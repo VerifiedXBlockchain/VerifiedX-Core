@@ -106,14 +106,15 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Why a reserve account's CallBack() costs too much or leaves its reserve too little, or null. It may go below the 0.5 VFX
         /// the reserve's sends must leave (<see cref="ReserveFloorRefusal"/>), but not so far that the reserve could no longer pay for a
-        /// Recover(). Several transactions of one reserve in a block leave the 0.5 VFX between them (SameBlockDebitGuard.CommittedBalance).
+        /// Recover(). What it brings back to the balance counts (<paramref name="payment"/>), so that a reserve with little left can still take back a large payment. Several transactions of one reserve in a block leave the 0.5 VFX between them (SameBlockDebitGuard.CommittedBalance).
         /// In a block from Globals.CallBackCostHeight; a mempool and a proposal (<paramref name="blockHeight"/> null) at every height, and
         /// the block producer's precheck asks it too (Data.ProposalPrecheck).
         /// </summary>
-        internal static string? CallBackCostRefusal(Transaction tx, decimal balance, long? blockHeight) =>
+        /// <param name="payment">The payment it calls back; null when it names none.</param>
+        internal static string? CallBackCostRefusal(Transaction tx, decimal balance, long? blockHeight, ReserveTransactions? payment) =>
             blockHeight < Globals.CallBackCostHeight ? null
             : tx.Fee > CallBackRest ? $"A CallBack() pays a fee of at most {CallBackRest} VFX."
-            : balance - (tx.Fee + tx.Amount) < CallBackRest ? $"A CallBack() leaves its Reserve Account at least {CallBackRest} VFX, for a Recover()."
+            : balance - (tx.Fee + tx.Amount) + (payment?.TransactionType == TransactionType.TX ? payment.Amount : 0M) < CallBackRest ? $"A CallBack() leaves its Reserve Account at least {CallBackRest} VFX, for a Recover()."
             : null;
 
         /// <summary>Why a transaction from an address with no account is refused.</summary>
@@ -3264,8 +3265,7 @@ namespace VerifiedXCore.Services
                                     if(function == "CallBack()")
                                     {
                                         runReserveCheck = false;
-                                        if (CallBackCostRefusal(txRequest, from.Balance, blockHeight) is { } costsTooMuch)
-                                            return (txResult, costsTooMuch);
+                                        ReserveTransactions? payment = null;
                                         string hash = jobj["Hash"].ToObject<string>();
                                         if(!string.IsNullOrEmpty(hash))
                                         {
@@ -3354,7 +3354,10 @@ namespace VerifiedXCore.Services
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");
+                                            payment = rTx;
                                         }
+                                        if (CallBackCostRefusal(txRequest, from.Balance, blockHeight, payment) is { } costsTooMuch)
+                                            return (txResult, costsTooMuch);
                                     }
 
                                     if (function == "Recover()")

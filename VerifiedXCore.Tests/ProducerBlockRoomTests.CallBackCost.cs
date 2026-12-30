@@ -71,19 +71,23 @@ namespace VerifiedXCore.Tests
             finally { (Globals.CallBackCostHeight, Globals.PathAuditRulesHeight) = prior; }
         }
 
-        /// <summary>From the height a block's CallBack() costs at most 0.01 VFX and leaves at least as much. A block below it is judged as before.</summary>
+        /// <summary>
+        /// From the height a block's CallBack() costs at most 0.01 VFX and leaves at least as much, what it brings back included: 0.00000001 VFX here. A block below
+        /// it is judged as before.
+        /// </summary>
         [Theory]
         [InlineData("0.01", "0.02", null)]
-        [InlineData("0.01", "0.01999999", LeavesTooLittle)]
+        [InlineData("0.01", "0.01999999", null)]
+        [InlineData("0.01", "0.01999998", LeavesTooLittle)]
         [InlineData("0.01000001", "900", CostsTooMuch)]
         [InlineData("0.99", "900", CostsTooMuch)]
-        [InlineData("0.00001", "0.01001", null)]
-        [InlineData("0.00001", "0.01", LeavesTooLittle)]
+        [InlineData("0.00001", "0.01000999", null)]
+        [InlineData("0.00001", "0.01000998", LeavesTooLittle)]
         [InlineData("0.00001", "0.00001", LeavesTooLittle)]
         public async Task ABlocksCallBack_IsHeldToWhatItCostsAndLeaves_FromTheHeight(string fee, string balance, string? refusal) => await WithTheRuleFrom(() => long.MaxValue, async () =>
         {
             var r = AReserve();
-            var payments = await OnTheirWay(r, 5M, 6M);
+            var payments = await OnTheirWay(r, 0.00000001M, 0.00000001M);
             var (held, costs) = (decimal.Parse(balance, System.Globalization.CultureInfo.InvariantCulture), decimal.Parse(fee, System.Globalization.CultureInfo.InvariantCulture));
             foreach (var (payment, below) in payments.Zip(new[] { true, false }))
             {
@@ -146,7 +150,7 @@ namespace VerifiedXCore.Tests
                 return await new TXV1Controller().VerifyRawTransaction(body);                    // the one that says why
             }
             var r = AReserve();
-            var payments = await OnTheirWay(r, 5M, 6M, 7M);
+            var payments = await OnTheirWay(r, 0.0000001M, 6M, 0.0000001M);
 
             var dear = CallsBack(r, payments[0], 0.0101M);
             Assert.False(await PeerTakes(dear));
@@ -169,6 +173,49 @@ namespace VerifiedXCore.Tests
             Holds(r, 0.0100001M);
             Assert.DoesNotContain((await CraftAndRelay()).Transactions, t => t.Hash == waits.Hash);
             Assert.Equal(0, TransactionData.GetPool().Count(x => x.Hash == waits.Hash));
+        });
+
+        /// <summary>
+        /// The owner of a reserve that someone else emptied down to what call-backs must leave takes the large payment back, with no need of the recovery account: pools, a
+        /// proposal and a block take the CallBack(), though it could not be paid for and leave as much without what it brings back.
+        /// </summary>
+        [Fact]
+        public async Task TheOwner_TakesALargePaymentBack_HoweverLittleTheReserveHasLeft() => await WithTheRuleFrom(() => Tip + 1, async () =>
+        {
+            var r = AReserve();
+            var stolen = (await OnTheirWay(r, 999.4M))[0];
+            Holds(r, 0.0100001M);
+            var own = CallsBack(r, stolen);
+            Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(own));
+            Assert.True(await PeerTakes(own));
+            Assert.Contains((await CraftAndRelay()).Transactions, t => t.Hash == own.Hash);
+            Assert.Equal(0.0100001M - own.Fee + 999.4M, StateOf(r.Address).Balance);
+            Assert.Equal(ReserveTransactionStatus.CalledBack, ReserveTransactions.GetTransactions(stolen.Hash).ReserveTransactionStatus);
+        });
+
+        /// <summary>A CallBack() of what brings no VFX back (a contract's transfer), or that names no payment, has to leave the reserve enough by itself.</summary>
+        [Theory]
+        [InlineData(TransactionType.TX, true)]
+        [InlineData(TransactionType.NFT_TX, false)]
+        [InlineData(TransactionType.VBTC_V2_TRANSFER, false)]
+        [InlineData(null, false)]
+        public async Task ACallBackThatBringsNoVfxBack_LeavesEnoughByItself(TransactionType? type, bool taken) => await WithTheRuleFrom(() => Tip + 1, async () =>
+        {
+            var r = AReserve();
+            var payment = (await OnTheirWay(r, 5M))[0];
+            var row = ReserveTransactions.GetTransactions(payment.Hash)!;
+            row.TransactionType = type ?? TransactionType.TX;
+            ReserveTransactions.GetReserveTransactionsDb()!.UpdateSafe(row);
+            foreach (var hash in type == null ? new[] { "", null } : new[] { payment.Hash })
+                foreach (var (balance, enough) in new[] { (0.0100001M, taken), (0.0101M, true) })
+                {
+                    Holds(r, balance);
+                    var call = OfReserve(r, TransactionType.RESERVE, "Reserve_Base", 0M, new { Function = "CallBack()", Hash = hash });
+                    var why = enough ? null : LeavesTooLittle;
+                    var pool = await TransactionValidatorService.VerifyTX(call);
+                    var block = await TransactionValidatorService.VerifyTX(call, false, true, false, null, false, Tip + 1, Now);
+                    Assert.Equal((why, enough, why, enough, why), (new ProposalPrecheck(Tip + 1).DeadReason(call), pool.Item1, pool.Item1 ? null : pool.Item2, block.Item1, block.Item1 ? null : block.Item2));
+                }
         });
 
         /// <summary>What a CallBack() must leave pays for the largest Recover() a mempool takes, several times over.</summary>

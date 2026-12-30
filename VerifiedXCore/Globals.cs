@@ -1998,7 +1998,7 @@ namespace VerifiedXCore
         public static long RecoverySameAccountHeight = long.MaxValue;
         public const long RecoverySameAccountTestnetHeight = long.MaxValue;
         /// <summary>
-        /// From this height a reserve's CallBack() in a block costs at most, and leaves its reserve at least,
+        /// From this height a reserve's CallBack() in a block costs at most, and leaves its reserve at least (what it brings back included),
         /// TransactionValidatorService.CallBackRest: enough for the Recover() that brings everything back. A mempool and a proposal hold
         /// it to that at every height. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>

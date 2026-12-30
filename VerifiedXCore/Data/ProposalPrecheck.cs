@@ -142,8 +142,11 @@ namespace VerifiedXCore.Data
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
                 if (from != null && tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function == "CallBack()"
-                    && TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null) is { } costsTooMuch)
-                    return costsTooMuch;
+                    && TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null, null) != null) // the payment it brings back is read only where it decides
+                {
+                    var payment = facts.Clock.CallBackHash is { Length: > 0 } called ? ReserveTransactions.GetTransactions(called) : null;
+                    if (TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null, payment) is { } costsTooMuch) return costsTooMuch;
+                }
                 // The sender became a validator since: what it sends may no longer touch the bonded stake.
                 if (ValidatorBond.SpendRefusal(tx, _height, facts.Debits) is { } bonded)
                     return bonded;
