@@ -414,7 +414,7 @@ namespace VerifiedXCore.Data
 
         private void MoveLogIfFarPast()
         {
-            if (_inTransaction!()) return; // its commit moves it
+            if (_inTransaction!() || Volatile.Read(ref _held) != 0) return; // its commit moves it; a log held for the next start is not
             var limit = _store.Pragma("CHECKPOINT").AsInt32 * 8192L;
             if (limit <= 0 || _logLength!() <= LogFarPastTimes * limit) return;
             lock (_gate)
@@ -568,6 +568,7 @@ namespace VerifiedXCore.Data
             Services.NodeShutdown.BeginStoreWrite();
             try
             {
+                HoldLogIfLarge();
                 if (changesData && _transactionWritten.IsValueCreated && _transactionWritten.Value == false)
                 {
                     _transactionWritten.Value = true;
@@ -652,6 +653,7 @@ namespace VerifiedXCore.Data
             Services.NodeShutdown.BeginStoreWrite();
             try
             {
+                HoldLogIfLarge();
                 bool ended;
                 try
                 {
@@ -722,7 +724,77 @@ namespace VerifiedXCore.Data
         public bool DropIndex(string collection, string name) => Moved(Write(() => _store.DropIndex(collection, name)));
         public BsonValue Pragma(string name) => _store.Pragma(name);
         public bool Pragma(string name, BsonValue value) => Write(() => _store.Pragma(name, value));
-        public int Checkpoint() => _store.Checkpoint();
+        public int Checkpoint() => Volatile.Read(ref _held) != 0 ? 0 : _store.Checkpoint(); // a held log is the next start's
+
+        // ── A log left to the next start ─────────────────────────────────────────────────────────
+        // A move of a log cannot stop halfway, and the engine moves the whole of it after any commit while nobody reads the store.
+        // On the way out a log above a size (HoldLogsAbove, set by the exit) is held for the next start, which moves every log: one
+        // transaction that writes nothing is kept open on it, as a reader would be, so no commit moves it. It takes one thread for all.
+
+        /// <summary>The size above which a store's log is held for the next start; none while the node is not on its way out.</summary>
+        internal static long HoldLogsAbove = long.MaxValue;
+
+        private int _held;
+        private static readonly System.Collections.Concurrent.BlockingCollection<Action> HolderWork = new();
+        private static readonly List<StoreRoom> Held = new();
+        private static Thread? _holder;
+
+        /// <summary>Holds this store's log for the next start when it is above <see cref="HoldLogsAbove"/>. Whether it is held.</summary>
+        internal bool HoldLogIfLarge()
+        {
+            if (Volatile.Read(ref _held) != 0) return true;
+            if (_logLength == null || Volatile.Read(ref HoldLogsAbove) == long.MaxValue || _logLength() <= Volatile.Read(ref HoldLogsAbove)) return false;
+            if (Interlocked.Exchange(ref _held, 1) != 0) return true;
+            using var taken = new ManualResetEventSlim();
+            OnHolder(() =>
+            {
+                try
+                {
+                    _store.BeginTrans();
+                    lock (Held) Held.Add(this);
+                }
+                catch (Exception ex)
+                {
+                    Volatile.Write(ref _held, 0);
+                    ErrorLogUtility.LogError($"A store's log could not be held for the next start: {ex.Message}", "StoreRoom.HoldLogIfLarge()");
+                }
+                finally { taken.Set(); }
+            });
+            taken.Wait(1_000);
+            return Volatile.Read(ref _held) != 0;
+        }
+
+        private static void OnHolder(Action work)
+        {
+            lock (HolderWork)
+                if (_holder == null)
+                {
+                    _holder = new Thread(() => { foreach (var next in HolderWork.GetConsumingEnumerable()) next(); }) { IsBackground = true, Name = "Logs held for the next start" };
+                    _holder.Start();
+                }
+            HolderWork.Add(work);
+        }
+
+        /// <summary>Tests: no log is held any more, and none is held from here on.</summary>
+        internal static void ReleaseHeldLogsForTests()
+        {
+            Volatile.Write(ref HoldLogsAbove, long.MaxValue);
+            using var released = new ManualResetEventSlim();
+            OnHolder(() =>
+            {
+                lock (Held)
+                {
+                    foreach (var room in Held)
+                    {
+                        try { room._store.Rollback(); } catch (Exception) { } // a store closed meanwhile
+                        Volatile.Write(ref room._held, 0);
+                    }
+                    Held.Clear();
+                }
+                released.Set();
+            });
+            released.Wait(5_000);
+        }
 
         // Only at exit. The bundled engine uses TryCheckpoint after a commit.
         // Its public Checkpoint can wait a full minute behind a single reader.

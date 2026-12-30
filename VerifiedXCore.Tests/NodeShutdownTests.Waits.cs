@@ -31,18 +31,23 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The checkpoint before every 150th block holds the block lock while it waits for a reader of a store to leave, with nothing
         /// of the block written. An exit then does not wait for it: the shutdown is marked clean, and the block is not taken. Also when
-        /// the block came by a request the exit waits for (a caster's catch-up push), and another request waits for the lock behind it.
+        /// the block came by a request the exit waits for (a caster's catch-up push), and another request waits for the lock behind it,
+        /// and when the reader is in a store the exit reads itself (the blocks, or the settings where the mark goes): the checkpoint
+        /// holds no store's reads behind it, and stops once the node is on its way out.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock(bool byRequest)
+        [InlineData(false, "peers")]
+        [InlineData(true, "peers")]
+        [InlineData(false, "blocks")]
+        [InlineData(false, "settings")]
+        public async Task AnExitWhileTheCheckpointBeforeABlockWaitsForAReader_IsMarkedClean_AndTakesNoBlock(bool byRequest, string readIn)
         {
             await Start();
             await Apply(149);
             var block = NextBlock(null, null, Transfer());
             Assert.Equal(0, block.Height % 150);
-            var rows = DbContext.DB_Peers.GetCollection("at_exit");
+            var store = readIn switch { "blocks" => DbContext.DB, "settings" => DbContext.DB_Settings, _ => DbContext.DB_Peers };
+            var rows = store.GetCollection("at_exit");
             rows.Insert(new BsonDocument { ["_id"] = 1 });
             rows.Insert(new BsonDocument { ["_id"] = 2 });
 
@@ -50,7 +55,7 @@ namespace VerifiedXCore.Tests
             var reading = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var reader = Task.Factory.StartNew(() =>
             {
-                using var cursor = DbContext.DB_Peers.GetCollection("at_exit").FindAll().GetEnumerator();
+                using var cursor = store.GetCollection("at_exit").FindAll().GetEnumerator();
                 Assert.True(cursor.MoveNext());
                 reading.SetResult(true);
                 Assert.True(release.Wait(60_000));
@@ -75,7 +80,6 @@ namespace VerifiedXCore.Tests
                 await NodeShutdown.ExitAsync(0, "test");
                 await Ended(15);
                 Assert.True(_markAtTheEnd);
-                Assert.False(applying.IsCompleted);
             }
             finally { release.Set(); }
             await reader;
@@ -203,6 +207,64 @@ namespace VerifiedXCore.Tests
             {
                 file.BeforeWrite = null;
                 NodeShutdown.MostLogMovedAtExit = priorMost;
+                DbContext.DB_Peers = saved;
+            }
+        }
+        /// <summary>
+        /// The engine moves a store's whole log after any commit once nobody reads the store. On the way out a log above the size an
+        /// exit moves is held for the next start: a write that lands during the exit does not move it, and the exit ends clean in time.
+        /// Here the log grew while a reader held it, and the disk is so slow that moving it outlasts the exit.
+        /// </summary>
+        [Fact]
+        public async Task AWriteDuringTheExit_DoesNotMoveALogAboveTheSizeAnExitMoves_AndTheShutdownIsClean()
+        {
+            using var file = new DataFile();
+            using var peers = file.Open();
+            var saved = DbContext.DB_Peers;
+            var priorMost = NodeShutdown.MostLogMovedAtExit;
+            DbContext.DB_Peers = peers;
+            try
+            {
+                peers.Pragma("CHECKPOINT", 1);                                                  // every commit moves the log, once nobody reads
+                var rows = peers.GetCollection("rows");
+                using (var release = new ManualResetEventSlim())
+                using (var reading = new ManualResetEventSlim())
+                {
+                    var reader = Task.Factory.StartNew(() =>
+                    {
+                        using var cursor = peers.GetCollection("entries").FindAll().GetEnumerator();
+                        Assert.True(cursor.MoveNext());
+                        reading.Set();
+                        Assert.True(release.Wait(30_000));
+                    }, TaskCreationOptions.LongRunning);
+                    Assert.True(reading.Wait(10_000));
+                    for (var i = 2; i < 66; i++) rows.Insert(new BsonDocument { ["_id"] = i, ["text"] = new string('a', 16_000) });
+                    release.Set();
+                    await reader;
+                }
+                peers.WaitForLog();
+                var room = Assert.IsType<StoreRoom>(StoreRoom.EngineAtExit(peers));
+                var logBytes = room.LogForTests.LogBytes;
+                Assert.True(logBytes > 1L << 20, $"{logBytes}");
+
+                NodeShutdown.MostLogMovedAtExit = 512L << 10;
+                NodeShutdown.Limit = TimeSpan.FromSeconds(3);
+                var moved = 0;
+                file.BeforeWrite = () => { if (Interlocked.Increment(ref moved) == 1) Thread.Sleep(5_000); }; // a disk too slow for it
+                NodeShutdown.BeforeStoresCloseForTests = () => rows.Insert(new BsonDocument { ["_id"] = 100 });   // a write during the exit
+                await NodeShutdown.ExitAsync(0, "test");
+                await Ended(20);
+                Assert.True(_markAtTheEnd);
+                Assert.Equal(0, moved);
+                Assert.True(room.LogForTests.LogBytes >= logBytes);                             // the whole log, for the next start
+                Assert.NotNull(rows.FindById(100));
+            }
+            finally
+            {
+                file.BeforeWrite = null;
+                NodeShutdown.BeforeStoresCloseForTests = null;
+                NodeShutdown.MostLogMovedAtExit = priorMost;
+                NodeShutdown.ResetForTests();
                 DbContext.DB_Peers = saved;
             }
         }

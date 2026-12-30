@@ -315,6 +315,9 @@ namespace VerifiedXCore.Services
                 LogUtility.Log($"Closing the node: {why}.", "NodeShutdown.CloseAsync()");
                 _begun = true;
                 _begins.TrySetResult();
+                // From here no commit moves a log above what an exit moves: the next start does (StoreRoom.HoldLogsAbove).
+                Volatile.Write(ref StoreRoom.HoldLogsAbove, MostLogMovedAtExit);
+                foreach (var (_, db) in DbContext.Stores()) (StoreRoom.EngineAtExit(db) as StoreRoom)?.HoldLogIfLarge();
                 Globals.StopAllTimers = true;
                 RequestGate.Refuse(RequestGate.Side.Api);
                 if (keepSeat) ValidatorService.KeepSeatOnExit();
@@ -563,6 +566,7 @@ namespace VerifiedXCore.Services
             Volatile.Write(ref _verdict, 0);
             RequestGate.ResetForTests();
             BlockValidatorService.ResetBlockLockForExitForTests();
+            StoreRoom.ReleaseHeldLogsForTests();
             if (BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0) BlockValidatorService.ValidateBlockSemaphore.Release();
             DbBackgroundWork.ReopenForTests();
             Settings.StartRecorded = false;

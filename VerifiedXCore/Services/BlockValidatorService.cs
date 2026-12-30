@@ -40,7 +40,7 @@ namespace VerifiedXCore.Services
             {
                 var wait = left();
                 if (await ValidateBlockSemaphore.WaitAsync(wait < look ? wait : look)) return true;
-                lock (CheckpointBeforeBlock) if (_inCheckpointBeforeBlock) return _lockKeptForExit = true;
+                lock (CheckpointBeforeBlock) if (_inCheckpointBeforeBlock || _lockKeptForExit) return _lockKeptForExit = true;
                 if (left() == TimeSpan.Zero) return false;
             }
         }
@@ -1046,8 +1046,12 @@ namespace VerifiedXCore.Services
                 if (block?.Height % 150 == 0)
                 {
                     lock (CheckpointBeforeBlock) _inCheckpointBeforeBlock = true;
-                    try { using (RequestGate.AsideWhile()) await DbContext.CheckPoint(); }
-                    finally { lock (CheckpointBeforeBlock) (_inCheckpointBeforeBlock, lockKeptForExit) = (false, _lockKeptForExit); }
+                    try { using (RequestGate.AsideWhile()) await DbContext.CheckPointBeforeBlockAsync(); }
+                    finally
+                    {
+                        // Once the node is on its way out, the block is given up here and the lock kept for the exit.
+                        lock (CheckpointBeforeBlock) (_inCheckpointBeforeBlock, lockKeptForExit) = (false, _lockKeptForExit = _lockKeptForExit || NodeShutdown.Stopping);
+                    }
                     if (lockKeptForExit) return false; // the exit holds the lock from here on, and nothing of this block is written
                 }
 

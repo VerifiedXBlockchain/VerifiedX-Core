@@ -849,6 +849,28 @@ namespace VerifiedXCore.Data
             DB_Snapshot.Dispose();
         }
 
+        /// <summary>How long the checkpoint before a block waits for a store's readers, as the engine's lock would.</summary>
+        internal static TimeSpan CheckPointBeforeBlockWait = TimeSpan.FromMinutes(1);
+
+        /// <summary>
+        /// The checkpoint before every 150th block: each store's log is moved once no reader holds the store. It never waits for the
+        /// store's exclusive lock, which would hold the store's new reads behind it, and it stops once the node is on its way out.
+        /// </summary>
+        internal static async Task CheckPointBeforeBlockAsync()
+        {
+            foreach (var (_, db) in Stores())
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (!Services.NodeShutdown.Stopping)
+                {
+                    try { if (StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(db))) break; }
+                    catch (Exception) { break; } // as the checkpoint before: the next one, or the next start, moves it
+                    if (clock.Elapsed >= CheckPointBeforeBlockWait) break;
+                    await Task.Delay(10);
+                }
+            }
+        }
+
         public static async Task CheckPoint()
         {
             try
