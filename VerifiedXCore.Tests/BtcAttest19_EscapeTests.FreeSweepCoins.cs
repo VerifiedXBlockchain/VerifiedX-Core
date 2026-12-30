@@ -170,10 +170,10 @@ namespace VerifiedXCore.Tests
             {
                 BtcAttestStore.SaveCoinHolders(new[] { Pin(early) });
                 Assert.NotEqual(before, Check(n + 1));
-                Check(0);
+                Check(n + 1); // A load in this transaction stays private, including after the pin.
             }
             finally { Assert.True(db.Rollback()); }
-            Assert.Equal(before, Check(n + 2));
+            Assert.Equal(before, Check(0)); // The original set still belongs to the committed mark.
             BtcAttestStore.SaveCoinHolders(new[] { Pin(named) });
             Check(n + 1);
             BtcAttestStore.SaveCoinHolders(new[] { (named, BtcAttestStore.Coin(named.Outpoint)!), Pin(other) });

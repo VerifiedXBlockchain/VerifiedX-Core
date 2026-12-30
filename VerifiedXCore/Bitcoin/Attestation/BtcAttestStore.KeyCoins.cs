@@ -177,7 +177,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var id = (vault, script, first);
             if (!VaultFigureReads.OffForTests && cache.TryGet(id, out var kept) && kept.Named == named && kept.Early == early)
                 return kept;
-            var set = new FreeSet(named, early, FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
+            // LiteDB gives each collection its own snapshot. Even a caller that writes may
+            // have opened Coins before the mark changed. Keep only a load in a fresh view.
+            FreeSet Load() => new(named, early, FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
+            if (!d.BeginTrans()) return Load();
+            FreeSet set;
+            try { set = Load(); }
+            finally { d.Commit(); }
             if (!VaultFigureReads.OffForTests && named == Mark(script) && (!first || early == Mark(null)))
                 cache.Set(id, set);
             return set;
