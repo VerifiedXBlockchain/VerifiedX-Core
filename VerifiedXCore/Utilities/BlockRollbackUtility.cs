@@ -520,7 +520,7 @@ namespace VerifiedXCore.Utilities
                 // Fall back to genesis state
                 Globals.LastBlock = new Block { Height = -1 };
             }
-            VreeElection.ForgetArrivalsFrom(Globals.LastBlock.Height);
+            VreeElection.TipMovedBackTo(Globals.LastBlock.Height);
             Nodes.BlockcasterNode.ForgetAcceptedAbove(Globals.LastBlock.Height);
 
             var queueKeysToRemove = Globals.NetworkBlockQueue.Keys.Where(k => k > targetHeight).ToList();

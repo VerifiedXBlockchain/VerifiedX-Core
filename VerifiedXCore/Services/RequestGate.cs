@@ -61,6 +61,28 @@ namespace VerifiedXCore.Services
         internal static void NotWaitedFor() => End(OfThisFlow.Value);
 
         /// <summary>
+        /// The request this is called from is not waited for until the scope ends, and is again after it: for a step an exit waits
+        /// for on its own, and no longer than it must (the block lock: <see cref="BlockValidatorService.TakeBlockLockForExitAsync"/>).
+        /// </summary>
+        internal static IDisposable AsideWhile()
+        {
+            var request = OfThisFlow.Value;
+            lock (Gate) if (request == null || !UnderWay.Remove(request)) return new Aside(null);
+            return new Aside(request);
+        }
+
+        private sealed class Aside : IDisposable
+        {
+            private Request? _request;
+            public Aside(Request? request) => _request = request;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _request, null) is not { } request) return;
+                lock (Gate) if (!request.Ended) UnderWay.Add(request);
+            }
+        }
+
+        /// <summary>
         /// Waits for the requests under way. Those still there after <paramref name="patience"/> have their connection cut,
         /// which ends one that waits for a slow sender or reader. False when some are left at the end of <paramref name="left"/>.
         /// </summary>

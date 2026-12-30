@@ -100,6 +100,23 @@ namespace VerifiedXCore.Services
         internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
             ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
 
+        /// <summary>The most a reserve's CallBack() costs, and the least it leaves: many times the fee of the largest Recover().</summary>
+        internal const decimal CallBackRest = 0.01M;
+
+        /// <summary>
+        /// Why a reserve account's CallBack() costs too much or leaves its reserve too little, or null. It may go below the 0.5 VFX
+        /// the reserve's sends must leave (<see cref="ReserveFloorRefusal"/>), but not so far that the reserve could no longer pay for a
+        /// Recover(). What it brings back to the balance counts (<paramref name="payment"/>), so that a reserve with little left can still take back a large payment. Several transactions of one reserve in a block leave the 0.5 VFX between them (SameBlockDebitGuard.CommittedBalance).
+        /// In a block from Globals.CallBackCostHeight; a mempool and a proposal (<paramref name="blockHeight"/> null) at every height, and
+        /// the block producer's precheck asks it too (Data.ProposalPrecheck).
+        /// </summary>
+        /// <param name="payment">The payment it calls back; null when it names none.</param>
+        internal static string? CallBackCostRefusal(Transaction tx, decimal balance, long? blockHeight, ReserveTransactions? payment) =>
+            blockHeight < Globals.CallBackCostHeight ? null
+            : tx.Fee > CallBackRest ? $"A CallBack() pays a fee of at most {CallBackRest} VFX."
+            : balance - (tx.Fee + tx.Amount) + (payment?.TransactionType == TransactionType.TX ? payment.Amount : 0M) < CallBackRest ? $"A CallBack() leaves its Reserve Account at least {CallBackRest} VFX, for a Recover()."
+            : null;
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -529,9 +546,9 @@ namespace VerifiedXCore.Services
                 // Evidence at admission: the cheap structural checks first (size, form, kind, window, the signer's bond, the
                 // offence's record), before the sender's account and signature, and long before the check's own signature and
                 // membership reads below. Node-local: a block is judged as before, by SlashingEvidence.Check.
-                // A Recover() larger than a wallet writes one is not taken into a mempool or a proposal (node-local).
-                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.RecoverOverItsSize(txRequest) is { } recoverTooLarge)
-                    return (false, recoverTooLarge);
+                // A reserve's Recover() or CallBack() is taken into a mempool or a proposal only as a wallet writes one (node-local).
+                if (blockHeight == null && !blockVerify && !blockDownloads && SameBlockDebitGuard.ReserveCallRefusal(txRequest) is { } reserveCall)
+                    return (false, reserveCall);
                 // Nor one whose own text no producer takes (TransactionData.NoProducerTakes): it would only use a proposal's check.
                 if (blockHeight == null && !blockVerify && !blockDownloads && TransactionData.NoProducerTakes(txRequest) is { } noProducerTakes)
                     return (false, noProducerTakes);
@@ -3249,6 +3266,7 @@ namespace VerifiedXCore.Services
                                     if(function == "CallBack()")
                                     {
                                         runReserveCheck = false;
+                                        ReserveTransactions? payment = null;
                                         string hash = jobj["Hash"].ToObject<string>();
                                         if(!string.IsNullOrEmpty(hash))
                                         {
@@ -3327,16 +3345,15 @@ namespace VerifiedXCore.Services
                                             if (rTx.FromAddress != txRequest.FromAddress)
                                                 return (txResult, "From address does not match the reserve tx from address. Cannot call back.");
 
-                                            // A row can wait for a settlement turn after its unlock time. The block's own
-                                            // timestamp must be before the unlock time (with the margin): after a halt
-                                            // across the unlock time, the first block would otherwise still carry a
-                                            // call-back of a payment whose time had passed. The clock is read only at
-                                            // admission, so that a call-back past its time is not sent.
-                                            if (ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow, dataReaderHeight))
+                                            // Use this block's height for both the signed wait and the parent's settlement cutoff.
+                                            if (ClockRules.CallBackPassed(rTx, blockTime, callBackNow, dataReaderHeight))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");
+                                            payment = rTx;
                                         }
+                                        if (CallBackCostRefusal(txRequest, from.Balance, blockHeight, payment) is { } costsTooMuch)
+                                            return (txResult, costsTooMuch);
                                     }
 
                                     if (function == "Recover()")

@@ -45,6 +45,9 @@ namespace VerifiedXCore.Models
         /// </summary>
         internal const string DueIndexExpression = "IIF($.ReserveTransactionStatus = 'Pending', $.ConfirmTimestamp, 9223372036854775807)";
         internal const string DueIndexName = "ReserveDue";
+        /// <summary>The same key for the rows alone that hand a vault over after a recovery (StateData.HandoverHash), so that payments waiting past their time are not read for them.</summary>
+        internal const string HandoverIndexExpression = "IIF($.ReserveTransactionStatus = 'Pending' AND IS_MATCH($.Hash, '^" + StateData.HandoverHash + "') = true, $.ConfirmTimestamp, 9223372036854775807)";
+        internal const string HandoverIndexName = "ReserveHandover";
 
         /// <summary>
         /// The pending rows whose unlock time is before <paramref name="before"/> (the order is the caller's). Without those a recovery
@@ -61,6 +64,12 @@ namespace VerifiedXCore.Models
                     .Select(row => row["_id"]).ToList().Select(id => col.FindById(id)).Where(x => x != null);
             return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
         }
+
+        /// <summary>Whether a pending row's unlock time is before <paramref name="before"/>.</summary>
+        internal static bool AnyDue(LiteDB.ILiteCollection<ReserveTransactions> col, long before) => col.Exists(DbQuery.LT(DueIndexExpression, before));
+
+        /// <summary>The pending rows whose time is before <paramref name="before"/> that hand a vault over after a recovery (StateData.LockedForHandoverWhileYoung); no recovery takes one back.</summary>
+        internal static List<ReserveTransactions> HandoversDue(LiteDB.ILiteCollection<ReserveTransactions> col, long before) => col.Find(DbQuery.LT(HandoverIndexExpression, before)).ToList();
 
         public static LiteDB.ILiteCollection<ReserveTransactions>? GetReserveTransactionsDb()
         {

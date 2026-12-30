@@ -1847,7 +1847,7 @@ namespace VerifiedXCore.Data
 
         /// <param name="keepTransferPending">Only for the historical mainnet callbacks in
         /// HistoricalTransactionExceptions: refund as usual but leave the reserve row Pending, as the network applied them.</param>
-        private static async Task CallBackReserveAccountTx(string? callBackHash, bool keepTransferPending = false, long height = 0)
+        private static async Task CallBackReserveAccountTx(string? callBackHash, bool keepTransferPending, long height)
         {
             try
             {
@@ -1857,7 +1857,7 @@ namespace VerifiedXCore.Data
                     if (rTX != null)
                     {
                         // HAL-070 Fix: Idempotence guard - skip if already processed
-                        if (rTX.ConfirmTimestamp < ReserveSettlement.ParentTime(height)) return;
+                        if (ReserveSettlement.PastCallBack(rTX, height)) return;
                         if (rTX.ReserveTransactionStatus != ReserveTransactionStatus.Pending)
                         {
                             ErrorLogUtility.LogError($"CallBack skipped for hash {callBackHash} - status is {rTX.ReserveTransactionStatus}, not Pending", "StateData.CallBackReserveAccountTx()");
@@ -2397,8 +2397,10 @@ namespace VerifiedXCore.Data
                             // Left only when its settlement is judged by the same rules (still covered, still stands): a row that
                             // fell due just before the activation block, settling under the older rules, was paid to its payee
                             // after the sweep below had moved the vBTC behind it (round 30).
+                            // From SignedReserveWaitHeight what still waits is the reserve's (TakesBack).
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
-                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
+                                || !PathAuditRulesAtTime(x.ConfirmTimestamp)
+                                || (height >= Globals.SignedReserveWaitHeight && !x.Hash.StartsWith(HandoverHash, StringComparison.Ordinal))).ToList();
                     
                         using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)

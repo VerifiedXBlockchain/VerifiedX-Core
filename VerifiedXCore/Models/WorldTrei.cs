@@ -24,6 +24,7 @@ namespace VerifiedXCore.Models
 
         /// <summary>The last turn taken by delayed sends. A snapshot keeps it with the balances and the pending rows.</summary>
         public long? ReserveSettledAt { get; set; }
+        public long? ReserveDueBefore { get; set; }
         public string? AfterReserve { get; set; }
         public string? AfterDelayedSend { get; set; }
 

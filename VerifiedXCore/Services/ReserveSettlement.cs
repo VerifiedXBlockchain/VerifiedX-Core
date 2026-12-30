@@ -20,20 +20,32 @@ namespace VerifiedXCore.Services
         private const string Place = "FORMAT($.ConfirmTimestamp, 'D19') + '|' + FORMAT($.Height, 'D19') + '|' + $.Hash";
         internal const string ByTime = "IIF($.ReserveTransactionStatus = 'Pending', " + Place + ", null)";
         internal const string ByReserve = "IIF($.ReserveTransactionStatus = 'Pending', $.FromAddress + '|' + " + Place + ", null)";
+        // A recovery handover waits for coins, never for signed dates. Break ties before limiting the page.
+        private const string ByHandover = "IIF($.ReserveTransactionStatus = 'Pending' AND IS_MATCH($.Hash, '^" + StateData.HandoverHash + "') = true, " + Place + ", null)";
         private static string At(ReserveTransactions r) => ChangeOrder.Number(r.ConfirmTimestamp) + "|" + ChangeOrder.Number(r.Height) + "|" + r.Hash;
 
         // Before the first limited block, every due send already had a turn.
         internal static long? ParentTime(long height) => height <= Globals.ReserveSettlementHeight ? null
-            : NodeStateFaultException.OnRead("the parent time for reserve payments", () => BlockchainData.StoredBlockTimeAt(height - 1)
-                ?? throw new IOException($"Missing parent of block {height} for reserve payments."));
+            : height > Globals.SignedReserveWaitHeight
+                ? NodeStateFaultException.OnRead("the signed cutoff for reserve payments", () => WorldTrei.GetWorldTreiRecord()?.ReserveDueBefore)
+                : NodeStateFaultException.OnRead("the parent time for reserve payments", () => BlockchainData.StoredBlockTimeAt(height - 1)
+                    ?? throw new IOException($"Missing parent of block {height} for reserve payments."));
+
+        // A transfer held for coins already had its turn. Recovery can take it back, and under signed waits so can a call-back.
+        internal static bool WaitsForItsTurn(ReserveTransactions row, long? before, bool mayRecallHeld) =>
+            row.ConfirmTimestamp < before && !(mayRecallHeld && row.WaitedForCoins);
+
+        internal static bool PastCallBack(ReserveTransactions row, long height) =>
+            WaitsForItsTurn(row, ParentTime(height), mayRecallHeld: height >= Globals.SignedReserveWaitHeight);
 
         internal static void EnsureIndexes(ILiteCollection<ReserveTransactions> rows)
         {
             rows.EnsureIndex("SettlementTime", ByTime);
             rows.EnsureIndex("SettlementReserve", ByReserve);
+            rows.EnsureIndex("SettlementHandover", ByHandover);
         }
 
-        internal static async Task<bool> Settle(ILiteCollection<ReserveTransactions>? rows, Block block, Action<Block>? beforeFirst)
+        internal static async Task<bool> Settle(ILiteCollection<ReserveTransactions>? rows, Block block, long before, Action<Block>? beforeFirst)
         {
             try
             {
@@ -41,11 +53,13 @@ namespace VerifiedXCore.Services
                 var world = WorldTrei.GetWorldTreiRecord() ?? new WorldTrei { StateRoot = block.StateRoot };
                 if (world.ReserveSettledAt == block.Height) return true;
                 if (world.ReserveSettledAt > block.Height) throw new IOException("Reserve settlement is ahead of the block being applied.");
-                var batch = ForBlock(rows, block.Timestamp, world, block.Height);
+                var batch = ForBlock(rows, before, world, block.Height, block.Timestamp);
                 if (batch.Count == 0) return true;
 
                 beforeFirst?.Invoke(block);
                 if (!await StateData.UpdateTreiFromReserve(batch, block)) return false;
+                // A vote in the next block can move the signed dates before a call-back in that block is applied.
+                if (block.Height >= Globals.SignedReserveWaitHeight) world.ReserveDueBefore = before;
                 world.ReserveSettledAt = block.Height;
                 WorldTrei.GetWorldTrei().Upsert(world);
                 return true;
@@ -57,7 +71,7 @@ namespace VerifiedXCore.Services
             }
         }
 
-        internal static List<ReserveTransactions> ForBlock(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world, long height = 0)
+        internal static List<ReserveTransactions> ForBlock(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world, long height = 0, long? handoversBefore = null)
         {
             var sizes = new BlockWriteLimit.RowSizes(height);
             var prices = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -66,13 +80,23 @@ namespace VerifiedXCore.Services
 
             // Close each reader before opening another. The upper bound is before the first send of that second.
             var end = ChangeOrder.Number(before);
+            var handoverEnd = ChangeOrder.Number(handoversBefore ?? before);
+            // The two ranges do not overlap. The second contains only handovers after the signed cutoff.
+            IEnumerable<ReserveTransactions> Candidates(string start, int limit)
+            {
+                if (string.CompareOrdinal(start, end) < 0)
+                    foreach (var row in rows.Query().Where(DbQuery.Between(ByTime, start, end)).OrderBy(BsonExpression.Create(ByTime)).Limit(limit).ToEnumerable())
+                        yield return row;
+                var from = string.CompareOrdinal(start, end) > 0 ? start : end;
+                if (string.CompareOrdinal(from, handoverEnd) < 0)
+                    foreach (var row in rows.Query().Where(DbQuery.Between(ByHandover, from, handoverEnd)).OrderBy(BsonExpression.Create(ByHandover)).Limit(limit).ToEnumerable())
+                        yield return row;
+            }
             List<ReserveTransactions> Page(string start, int units, bool includeNext = false)
             {
                 var page = new List<ReserveTransactions>();
-                // The block clock can move back past the last handover tried.
-                if (string.CompareOrdinal(start, end) >= 0) return page;
                 long left = units;
-                foreach (var row in rows.Query().Where(DbQuery.Between(ByTime, start, end)).OrderBy(BsonExpression.Create(ByTime)).Limit(units + 1).ToEnumerable())
+                foreach (var row in Candidates(start, units + 1))
                 {
                     if (page.Count == 0 && At(row) == start) continue;
                     left -= Cost(row);
@@ -110,7 +134,7 @@ namespace VerifiedXCore.Services
 
             Take(oldest, Units / 2);
             if (room <= 0) return chosen;
-            Take(ReserveTurns(rows, before, world), Units / 4, firstTurn: true);
+            Take(ReserveTurns(rows, before, handoversBefore ?? before, world), Units / 4, firstTurn: true);
             // A recovery can claim a waiting row, and a change of hands can wait for a deposit to mature.
             // In either case keep advancing through the rest, even if the oldest page never changes.
             if (ReserveRecovery.AnyOpen() || oldest.Any(r => r.TransactionType != TransactionType.TX && r.TransactionType != TransactionType.VBTC_V2_TRANSFER))
@@ -133,7 +157,7 @@ namespace VerifiedXCore.Services
         // Only a reserve with a due send uses a turn. Seek past all of one sender's rows, and
         // pass future senders a page at a time. Bound the search separately from the turns. If the
         // search fills, continue after the last sender next block even when none was due.
-        private static IEnumerable<ReserveTransactions> ReserveTurns(ILiteCollection<ReserveTransactions> rows, long before, WorldTrei world)
+        private static IEnumerable<ReserveTransactions> ReserveTurns(ILiteCollection<ReserveTransactions> rows, long before, long handoversBefore, WorldTrei world)
         {
             var start = world.AfterReserve;
             var wrapped = false;
@@ -143,7 +167,7 @@ namespace VerifiedXCore.Services
             {
                 var after = world.AfterReserve ?? "0";
                 var heads = rows.Query().Where(DbQuery.GT(ByReserve, after)).OrderBy(BsonExpression.Create(ByReserve))
-                    .Select("{ id: $._id, sender: $.FromAddress, due: $.ConfirmTimestamp }").Limit(Math.Min(page, reads)).ToList();
+                    .Select("{ id: $._id, sender: $.FromAddress, due: $.ConfirmTimestamp, hash: $.Hash }").Limit(Math.Min(page, reads)).ToList();
                 if (heads.Count == 0)
                 {
                     if (wrapped || start == null) yield break;
@@ -159,7 +183,8 @@ namespace VerifiedXCore.Services
                     if (order.Compare(last, world.AfterReserve ?? "0") <= 0) continue;
                     if (wrapped && order.Compare(last, start) > 0) yield break;
                     senders++;
-                    if (head["due"].AsInt64 < before)
+                    if (head["due"].AsInt64 < before || (head["due"].AsInt64 < handoversBefore
+                        && head["hash"].AsString.StartsWith(StateData.HandoverHash, StringComparison.Ordinal)))
                     {
                         // Take stops enumerating when the row does not fit. Move the position only
                         // when it asks for the next row, so that a refused turn is still due.

@@ -79,7 +79,8 @@ namespace VerifiedXCore.Utilities
         {
             if (string.IsNullOrEmpty(tx.FromAddress) || pool == null) return null;
             var kind = Room(tx);
-            if (kind == Kind.Separate || SameBlockDebitGuard.IsReserveRecover(tx)) return null;
+            // What saves a reserve is not kept out by what whoever has its key sends. One Recover() of it waits, and one CallBack() of each payment on its way.
+            if (kind == Kind.Separate || SameBlockDebitGuard.IsReserveRecover(tx) || MempoolSizeUtility.ReserveCallOf(tx) == "CallBack()") return null;
 
             var places = kind == Kind.Vote ? VotePlaces : Places;
             var left = places - (entering?.Count ?? 1);

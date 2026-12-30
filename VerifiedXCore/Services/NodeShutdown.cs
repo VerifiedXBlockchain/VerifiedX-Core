@@ -315,6 +315,9 @@ namespace VerifiedXCore.Services
                 LogUtility.Log($"Closing the node: {why}.", "NodeShutdown.CloseAsync()");
                 _begun = true;
                 _begins.TrySetResult();
+                // From here no commit moves a log above what an exit moves: the next start does (StoreRoom.HoldLogsAbove).
+                Volatile.Write(ref StoreRoom.HoldLogsAbove, MostLogMovedAtExit);
+                foreach (var (_, db) in DbContext.Stores()) (StoreRoom.EngineAtExit(db) as StoreRoom)?.HoldLogIfLarge();
                 Globals.StopAllTimers = true;
                 RequestGate.Refuse(RequestGate.Side.Api);
                 if (keepSeat) ValidatorService.KeepSeatOnExit();
@@ -335,7 +338,7 @@ namespace VerifiedXCore.Services
                 // What was asked before is answered, with what it saves saved.
                 if (!await RequestGate.WaitForThoseUnderWayAsync(RequestPatience, Left)) return NotClean("a request under way did not end in time");
                 // Held to the end of the process: the block under way is stored and applied in full, and no other begins.
-                if (!await BlockValidatorService.ValidateBlockSemaphore.WaitAsync(Left()))
+                if (!await BlockValidatorService.TakeBlockLockForExitAsync(Left))
                     return NotClean("the block being applied was not finished in time");
                 // A block whose write landed although the store reported it failed is stored and not applied.
                 if (Settings.StartRecorded && BlockchainData.GetHeight() is var stored && stored > (Globals.LastBlock?.Height ?? -1))
@@ -470,6 +473,9 @@ namespace VerifiedXCore.Services
             return "the stores did not close in time";
         }
 
+        /// <summary>The largest log an exit moves into its store's data file: a few seconds of a slow disk. (Tests lower it.)</summary>
+        internal static long MostLogMovedAtExit = 128L << 20;
+
         // Don't start more moves once the shared budget expires. Finish any
         // write already under way so its result always precedes the clean mark.
         private static string? MoveLogs(List<(string Name, LiteDB.LiteDatabase Db)> stores, TimeSpan budget)
@@ -484,7 +490,11 @@ namespace VerifiedXCore.Services
                 }
                 try
                 {
-                    if (!StoreRoom.MoveLogIfIdle(StoreRoom.EngineAtExit(store.Db)))
+                    var engine = StoreRoom.EngineAtExit(store.Db);
+                    // A move cannot stop halfway: one that may outlast what is left of the exit is the next start's, as a busy store's is.
+                    if (StoreRoom.LogBytes(engine) is var bytes && bytes > MostLogMovedAtExit)
+                        LogUtility.Log($"{store.Name}: leaving its log of {bytes / (1 << 20):N0} MB for startup.", "NodeShutdown.CloseStores()");
+                    else if (!StoreRoom.MoveLogIfIdle(engine))
                         LogUtility.Log($"{store.Name}: leaving the busy store's log for startup.", "NodeShutdown.CloseStores()");
                 }
                 catch (LiteDB.LiteException ex) when (ex.ErrorCode == LiteDB.LiteException.LOCK_TIMEOUT)
@@ -555,6 +565,8 @@ namespace VerifiedXCore.Services
             }
             Volatile.Write(ref _verdict, 0);
             RequestGate.ResetForTests();
+            BlockValidatorService.ResetBlockLockForExitForTests();
+            StoreRoom.ReleaseHeldLogsForTests();
             if (BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 0) BlockValidatorService.ValidateBlockSemaphore.Release();
             DbBackgroundWork.ReopenForTests();
             Settings.StartRecorded = false;

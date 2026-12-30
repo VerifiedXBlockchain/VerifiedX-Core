@@ -73,7 +73,7 @@ namespace VerifiedXCore.Services
     /// one voter with a wrong commitment costs only its own vote, while a node that diverged cannot go on quietly.</item>
     /// </list>
     /// Recorded only until Globals.FinalityEnforceHeight; <see cref="IsFinal"/> and <see cref="LastFinal"/> are the only
-    /// readers of the outcome.
+    /// readers of the outcome, and <see cref="SignedDateBefore"/> of the dates the validators signed with it.
     /// </summary>
     public static class Finality
     {
@@ -126,6 +126,36 @@ namespace VerifiedXCore.Services
         /// <summary>The newest justified checkpoint in state, or null. Read from the newest down, and a row is there only once it is justified.</summary>
         public static FinalityCheckpointRow? LastJustified(LiteDatabase? db = null) =>
             Checkpoints(db).Query().OrderByDescending(x => x.Epoch).ToEnumerable().FirstOrDefault(x => x.Justified);
+
+        /// <summary>
+        /// The date of the newest signed checkpoint dated <paramref name="seconds"/> or more before the newest signed one of all, both from Globals.SignedReserveWaitHeight on; null
+        /// when there is none. Read from the state and the chain alone, so every node finds the same after a block.
+        /// </summary>
+        internal static long? SignedDateBefore(long seconds, LiteDatabase? db = null) => NodeStateFaultException.OnRead("the dates of the signed checkpoints", () =>
+        {
+            if (Globals.FinalityEpochBlocks <= 0 || Globals.SignedReserveWaitHeight == long.MaxValue || LastJustified(db) is not { } newest) return (long?)null;
+            // The first checkpoint of all is signed by nobody.
+            var first = Math.Max(FirstEpoch + 1, FinalityVote.EpochOf(Globals.SignedReserveWaitHeight + Globals.FinalityEpochBlocks - 1));
+            long DateOf(long epoch) => BlockchainData.StoredBlockTimeAt(FinalityVote.HeightOf(epoch))
+                ?? throw new NodeStateFaultException($"Checkpoint {FinalityVote.HeightOf(epoch)} of this chain is not held on this node.");
+            var until = DateOf(newest.Epoch) - seconds;
+            // The dates never fall with the height: from the newest back in doubling steps to one early enough, then the last of those.
+            long early = newest.Epoch, late = early;
+            for (long step = 1; DateOf(early) > until; step *= 2)
+            {
+                if (early <= first) return null;
+                late = early;
+                early = Math.Max(first, early - step);
+            }
+            while (late - early > 1)
+            {
+                var middle = early + (late - early) / 2;
+                if (DateOf(middle) > until) late = middle;
+                else early = middle;
+            }
+            var signed = Checkpoints(db).Query().Where(DbQuery.Between("_id", first, early)).OrderByDescending(x => x.Epoch).ToEnumerable().FirstOrDefault(x => x.Justified);
+            return signed == null ? null : DateOf(signed.Epoch);
+        });
 
         /// <summary>The newest final checkpoint in state, or null.</summary>
         public static FinalityCheckpointRow? LastFinal(LiteDatabase? db = null) => NewestFinal(long.MaxValue, db);

@@ -392,7 +392,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The parts of a block's room that are kept while there is something for them, a quarter each: for what reserves' owners
-        /// recover, for what the bridge pays out, and for withdrawals. What they leave, the others take, a half of it kept for
+        /// recover or call back, for what the bridge pays out, and for withdrawals. What they leave, the others take, a half of it kept for
         /// payments and other small calls, or a few dear calls would leave them no room; and what those leave, they.
         /// </summary>
         internal enum Share { Recovery, Bridge, Withdrawal, Small, Other }
@@ -403,7 +403,7 @@ namespace VerifiedXCore.Services
         internal const int UnitsOfASmallCall = 12;
 
         internal static Share ShareOf(Transaction tx) =>
-            MempoolSizeUtility.ReserveCallOf(tx) == "Recover()" ? Share.Recovery
+            MempoolSizeUtility.ReserveCallOf(tx).Length > 0 ? Share.Recovery
             : MempoolSizeUtility.IsCasterBridgeTransaction(tx) ? Share.Bridge
             : tx.TransactionType is TransactionType.VBTC_V2_WITHDRAWAL_REQUEST or TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE or TransactionType.VBTC_V2_WITHDRAWAL_CANCEL
                 or TransactionType.VBTC_V2_WITHDRAWAL_VOTE or TransactionType.VBTC_V2_COIN_PIN or TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL ? Share.Withdrawal
@@ -415,6 +415,13 @@ namespace VerifiedXCore.Services
 
         /// <summary>How many that do not fit in what is left are passed over for a smaller one before a part of the block counts as full.</summary>
         private const int MostPassedOver = 50;
+
+        /// <summary>The units a producer keeps for reserves' calls in every block, whatever else it has: a quarter of what the chain itself leaves at least (<see cref="RoomBeside"/>).</summary>
+        internal const int KeptForReserveCalls = MaxUnits / 2 / 4;
+        /// <summary>The most units a Recover() counts for: four times the row of an account with all the tokens one may hold, and its own.</summary>
+        internal static readonly long MostOfARecover = 5 + 4 * Large(LedgerIntegrityRules.MaxTokenAccountTextChars, LedgerIntegrityRules.MaxTokenAccounts);
+        /// <summary>The most units a CallBack() counts for: a contract's row of 15 MB, about what the database keeps in one.</summary>
+        internal const int MostOfACallBack = 650;
 
         /// <summary>
         /// What a producer takes of <paramref name="chosen"/> (each sender's in nonce order) for a block at
@@ -501,15 +508,15 @@ namespace VerifiedXCore.Services
         /// Each share's transactions in the order they are taken: one of every sender's after the other, the senders in an order drawn
         /// for the height, a sender's own in nonce order, each with its place among them and where it is in the order of all. A few that a sender sent before one
         /// of an earlier share, or before a sign of life, go with it (<see cref="BlockWithdrawalCap.GoAlong"/>); one with more before
-        /// it waits with them.
+        /// it waits with them. None goes with a reserve's call: a block without that call shows whether it had room by the calls it has (ReserveCallsLeftOut.TakenUp).
         /// </summary>
         private static List<(Transaction Tx, string Sender, int Place, int At)>[] InTurn(List<Transaction> given, long height)
         {
             var inTurn = new List<(Transaction Tx, string Sender, Share Share, int Place, string Turn)>(given.Count);
-            foreach (var own in given.GroupBy(t => LedgerIntegrityRules.ProposalCutSender(t) ?? "\u001f" + t.Hash, StringComparer.Ordinal))
+            foreach (var own in given.GroupBy(t => SenderOf(t) ?? "\u001f" + t.Hash, StringComparer.Ordinal))
             {
                 var sent = own.ToList();
-                var shares = sent.Select(t => IsNetworkMade(t) ? Share.Recovery : ShareOf(t)).ToArray();
+                var shares = sent.Select(t => IsNetworkMade(t) ? Share.Bridge : ShareOf(t)).ToArray();
                 var with = (Share[])shares.Clone();
                 foreach (var share in Kept.Reverse()) // the earlier share last: it is the one kept
                 {
@@ -526,9 +533,19 @@ namespace VerifiedXCore.Services
                     if (!IsNetworkMade(sent[i])) inTurn.Add((sent[i], own.Key, with[i], place++, turn));
                 }
             }
-            var ordered = inTurn.OrderBy(t => t.Place).ThenBy(t => t.Turn, StringComparer.Ordinal).Select((t, at) => (t.Tx, t.Sender, t.Place, At: at, t.Share)).ToList();
+            // Of the reserves' calls at a place a Recover() and a CallBack() by turns, and first the one at every other height: however many wait of the one kind, and
+            // however dear they are, they hold up none of the other.
+            var ordered = inTurn.GroupBy(t => (t.Place, Call: MempoolSizeUtility.ReserveCallOf(t.Tx)))
+                .SelectMany(kind => kind.OrderBy(t => t.Turn, StringComparer.Ordinal).Select((t, nth) => (Of: t, Nth: nth, Later: kind.Key.Call == (height % 2 == 0 ? "Recover()" : "CallBack()"))))
+                .OrderBy(t => t.Of.Place).ThenBy(t => t.Nth).ThenBy(t => t.Later).Select((t, at) => (t.Of.Tx, t.Of.Sender, t.Of.Place, At: at, t.Of.Share)).ToList();
             return Enum.GetValues<Share>().Select(share => ordered.Where(t => t.Share == share).Select(t => (t.Tx, t.Sender, t.Place, t.At)).ToList()).ToArray();
         }
+
+        /// <summary>
+        /// Whose turn a transaction takes, and whose later ones wait for it: its sender's. A reserve's Recover() and its CallBack()s have a turn of their own each: what
+        /// its key sent before them, whoever has that, would hold them back (MempoolSizeUtility.BlockCut offers them in that order too).
+        /// </summary>
+        private static string? SenderOf(Transaction tx) => MempoolSizeUtility.ReserveCallOf(tx) is { Length: > 0 } call ? call + tx.FromAddress : LedgerIntegrityRules.ProposalCutSender(tx);
 
         /// <summary><paramref name="given"/> without those that were not <paramref name="taken"/>, nor what their senders sent after them.</summary>
         private static List<Transaction> WithoutTheRest(List<Transaction> given, HashSet<Transaction> taken)
@@ -537,7 +554,7 @@ namespace VerifiedXCore.Services
             var kept = new List<Transaction>(given.Count);
             foreach (var tx in given)
             {
-                var sender = LedgerIntegrityRules.ProposalCutSender(tx);
+                var sender = SenderOf(tx);
                 if (sender != null && gapIn.Contains(sender)) continue;
                 if (taken.Contains(tx)) kept.Add(tx);
                 else if (sender != null) gapIn.Add(sender);

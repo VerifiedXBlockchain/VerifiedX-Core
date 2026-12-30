@@ -89,6 +89,14 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, ReserveTransactions.DueRows(col, 1_200).Count);       // 1,000..1,190: the 20 rows, half pending
             var plan = string.Join(" ", DbContext.DB_Reserve.Execute($"EXPLAIN SELECT $ FROM {DbContext.RSRV_RESERVE_TRANSACTIONS} WHERE {ReserveTransactions.DueIndexExpression} < 1200").ToEnumerable().Select(d => d.ToString()));
             Assert.Contains(ReserveTransactions.DueIndexName, plan);
+
+            // Of the rows due, those that hand a vault over after a recovery, through an index of their own.
+            foreach (var (n, status) in new[] { (1, ReserveTransactionStatus.Pending), (2, ReserveTransactionStatus.Confirmed), (3, ReserveTransactionStatus.Pending) })
+                col.Insert(new ReserveTransactions { Id = Guid.NewGuid(), Hash = StateData.HandoverHash + n, ConfirmTimestamp = 1_000 * n, ReserveTransactionStatus = status });
+            Assert.Equal(StateData.HandoverHash + 1, Assert.Single(ReserveTransactions.HandoversDue(col, 3_000)).Hash);
+            Assert.Equal(2, ReserveTransactions.HandoversDue(col, 3_001).Count);
+            plan = string.Join(" ", DbContext.DB_Reserve.Execute($"EXPLAIN SELECT $ FROM {DbContext.RSRV_RESERVE_TRANSACTIONS} WHERE {ReserveTransactions.HandoverIndexExpression} < 1200").ToEnumerable().Select(d => d.ToString()));
+            Assert.Contains(ReserveTransactions.HandoverIndexName, plan);
         }
 
         [Fact]

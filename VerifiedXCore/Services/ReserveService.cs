@@ -25,19 +25,48 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Settle after every block, live or replayed. Recover() can leave a vault handover pending
-        /// without a delayed send. A due send can wait for another block from ReserveSettlementHeight.
+        /// without a delayed send. Only the due index tells us which rows to try for this block.
         /// </summary>
         /// <param name="beforeFirst">Runs before the first row is settled, when any is due.</param>
         internal static async Task<bool> SettleDue(Block block, Action<Block>? beforeFirst = null)
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb();
-            if (block.Height >= Globals.ReserveSettlementHeight)
-                return await ReserveSettlement.Settle(rows, block, beforeFirst);
+            if (rows == null && block.Height < Globals.ReserveSettlementHeight) return true;
+            var before = block.Timestamp;
+            if (block.Height >= Globals.SignedReserveWaitHeight)
+            {
+                if (rows != null && !ReserveTransactions.AnyDue(rows, before)) return true;
+                try { before = SettlesBefore(); }
+                catch (Exception ex) when (StateData.IsNodeLocalFault(ex))
+                {
+                    // The other nodes settle what is due now.
+                    StateTreiStatusService.SetIncompleteApply($"What settles after block {block.Height} could not be read on this node: {ex.Message}");
+                    return false;
+                }
+            }
+            if (block.Height >= Globals.ReserveSettlementHeight) return await ReserveSettlement.Settle(rows, block, before, beforeFirst);
             if (rows == null) return true;
-            var due = ReserveTransactions.DueRows(rows, block.Timestamp);
+            // A vault handover waits for coins, not for signatures.
+            var handovers = block.Height >= Globals.SignedReserveWaitHeight
+                ? ReserveTransactions.HandoversDue(rows, block.Timestamp) : new List<ReserveTransactions>();
+            var due = ReserveTransactions.DueRows(rows, before);
+            due.AddRange(handovers.Where(row => row.ConfirmTimestamp >= before));
             if (due.Count == 0) return true;
             beforeFirst?.Invoke(block);
             return await StateData.UpdateTreiFromReserve(due, block);
+        }
+
+        /// <summary>
+        /// From Globals.SignedReserveWaitHeight a payment due before this time settles: the date of a checkpoint the validators signed, and the wait after it, once they signed
+        /// another one dated so long after the first. A block's date is its maker's word, and a validator signs none that is far from its own clock
+        /// (FinalityVoteService). A payment is due no sooner than the wait after its own block (ClockRules.ReserveUnlockTimeRefusal), so it was in the chain before the
+        /// first of the two. Nothing settles while there are no two such checkpoints.
+        /// </summary>
+        private static long SettlesBefore()
+        {
+            const long wait = ClockRules.ReserveWaitSeconds - LedgerIntegrityRules.BlockTimeMarginSeconds;
+            using var room = StoreRoom.ForABlock();
+            return Finality.SignedDateBefore(wait) is { } date ? date + wait : 0;
         }
 
         public static async Task RunUnlockWipe()

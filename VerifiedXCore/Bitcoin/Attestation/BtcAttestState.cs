@@ -294,6 +294,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// among the held rows (BtcWithdrawals.TurnsForCoinReads); the next block goes on after it. Null until one has had one, so the row reads, and commits, as it did.
         /// </summary>
         public string? CoinTurnsAfter { get; set; }
+        /// <summary>The same for the round of the vaults with exits held so, which have one of their own (BtcWithdrawals.TurnsForCoinReads).</summary>
+        public string? ExitCoinTurnsAfter { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -535,8 +537,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public bool? WaitsForCoinReads { get; set; }
         /// <summary>
-        /// Its place in the round of the vaults whose rows wait so: its vault's tag, then since when it is held as 19 digits, then '1' and its own
-        /// tag (a whole key: BtcAttestStore.CoinTurnKeyOf). Null on every row that does not wait so.
+        /// Its place in the round of the vaults whose rows wait so: its vault's tag ('2' before it on an exit's part, whose round is another), then since
+        /// when it is held as 19 digits, then '1' and its own tag (a whole key: BtcAttestStore.CoinTurnKeyOf). Null on every row that does not wait so.
         /// </summary>
         public string? CoinTurnKey { get; set; }
         /// <summary>
@@ -2110,33 +2112,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal const string CoinTurnIndexName = "CoinTurn";
 
         internal static string CoinTurnKeyOf(VaultWithdrawalRow row) =>
-            OrderTagOf(row.SmartContractUID) + "|" + D19(row.HeldSinceVfxHeight ?? 0) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+            RoundOf(row.IsBridgeExit) + OrderTagOf(row.SmartContractUID) + "|" + D19(row.HeldSinceVfxHeight ?? 0) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+
+        /// <summary>What the keys of a round begin with before the vault's tag, itself 0 or 1 first: the exits' round is apart from the requests'.</summary>
+        private static string RoundOf(bool exits) => exits ? "2" : "";
 
         /// <summary>
-        /// The next vaults with rows held for coin reads, from the one after the tag <paramref name="after"/> on and round to it, each once, at most
-        /// <paramref name="most"/>: each one's tag, and of its <paramref name="looked"/> rows held longest the first that <paramref name="take"/>
-        /// accepts. Tags are digits alone, which every node's store orders alike; the UIDs are not: a creator chooses their length, and where ':'
-        /// comes among digits is up to the machine.
+        /// The next vaults with requests (or, with <paramref name="exits"/>, with exits' parts) held for coin reads, from the one after the tag
+        /// <paramref name="after"/> on and round to it, each once, at most <paramref name="most"/>: each one's tag, and of its
+        /// <paramref name="looked"/> such rows held longest the first that <paramref name="take"/> accepts. Tags are digits alone, which every
+        /// node's store orders alike; the UIDs are not: a creator chooses their length, and where ':' comes among digits is up to the machine.
         /// </summary>
-        internal static List<(string Tag, VaultWithdrawalRow? Row)> CoinTurns(string? after, int most, int looked, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
+        internal static List<(string Tag, VaultWithdrawalRow? Row)> CoinTurns(bool exits, string? after, int most, int looked, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
         {
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             IEnumerable<VaultWithdrawalRow> Rows(string from, string to) =>
                 InKeyOrder(col, CoinTurnIndexExpression, from, to, x => x.CoinTurnKey is { } key ? (key, key) : null, null, () => { });
             var turns = new List<(string Tag, VaultWithdrawalRow? Row)>();
-            var (from, to) = (after == null ? "0" : AboveAll(after), "2"); // a tag begins with 0 or 1
+            var round = RoundOf(exits);
+            var (from, to) = (round + (after == null ? "0" : AboveAll(after)), round + "2"); // a tag begins with 0 or 1
             var wrapped = after == null;
             while (turns.Count < most)
             {
                 if (Rows(from, to).FirstOrDefault() is not { } first)
                 {
                     if (wrapped) break;
-                    (from, to, wrapped) = ("0", AboveAll(after!), true);
+                    (from, to, wrapped) = (round + "0", round + AboveAll(after!), true);
                     continue;
                 }
                 var tag = OrderTagOf(first.SmartContractUID);
-                turns.Add((tag, Rows(tag, AboveAll(tag)).Take(looked).FirstOrDefault(take)));
-                from = AboveAll(tag);
+                turns.Add((tag, Rows(round + tag, round + AboveAll(tag)).Take(looked).FirstOrDefault(take)));
+                from = round + AboveAll(tag);
             }
             return turns;
         }

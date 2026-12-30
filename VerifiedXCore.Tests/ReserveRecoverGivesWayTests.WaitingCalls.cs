@@ -142,10 +142,10 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task AWaitingCallBackThatNamesNoPayment_KeepsNoOtherOut()
         {
-            Transaction Naming(string? hash, int padding) => Sign(new Transaction
+            Transaction Naming(string? hash, int nonce) => Sign(new Transaction
             {
-                FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = 0, TransactionType = TransactionType.RESERVE,
-                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = hash, Pad = new string('p', padding) }),
+                FromAddress = _reserve, ToAddress = "Reserve_Base", Amount = 0M, Nonce = nonce, TransactionType = TransactionType.RESERVE,
+                Data = JsonConvert.SerializeObject(new { Function = "CallBack()", Hash = hash }),
             }, _vault);
             var none = Naming(null, 0);
             Assert.False(await PeerTakes(none));

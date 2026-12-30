@@ -30,13 +30,16 @@ namespace VerifiedXCore.Services
         /// <summary>Outside a block: the transaction's timestamp is older than the hour it is valid for, or too far ahead (TransactionData.IsTxTimestampStale).</summary>
         public static bool TimestampStale(Transaction tx) => TransactionData.IsTxTimestampStale(tx, allowHistorical: false).GetAwaiter().GetResult();
 
+        /// <summary>How long a reserve account's payment waits at the least: 24 hours less the three the rule has always allowed.</summary>
+        internal const long ReserveWaitSeconds = 21 * 3600;
+
         /// <summary>Why a reserve account's transaction does not unlock late enough, by its block's time or this node's clock; null when it does.</summary>
         public static string? ReserveUnlockTimeRefusal(Transaction tx, long? blockTime)
         {
             if (tx.UnlockTime == null) return "There must be an unlock time for this transaction";
             const string tooSoon = "Unlock time does not meet 24 hour requirement.";
-            // 24 hours less the three the rule has always allowed, from the block's timestamp.
-            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + 21 * 3600 ? tooSoon : null;
+            // From the block's timestamp.
+            if (blockTime != null) return tx.UnlockTime.Value < LedgerIntegrityRules.NowForAgeRules(blockTime) + ReserveWaitSeconds ? tooSoon : null;
             if (Globals.BlocksDownloadSlim.CurrentCount == 0 || Globals.BlocksDownloadV2Slim.CurrentCount == 0) return null;
             return tx.UnlockTime.Value < TimeUtil.GetReserveTime(-3) ? tooSoon : null;
         }
@@ -67,14 +70,15 @@ namespace VerifiedXCore.Services
         public static long CallBackClock() => TimeUtil.GetTime();
 
         /// <summary>
-        /// Judge a pending payment by the block's time less its margin, or by the local clock at admission.
-        /// A call-back cannot use the margin to recall a payment that only the line kept pending in the parent.
+        /// The parent can have left an eligible payment waiting only for a settlement turn. Until it qualifies,
+        /// a signed wait keeps the payment open to a call-back. Before signed waits, use the block or admission clock.
         /// </summary>
-        public static bool CallBackPassed(long confirmTimestamp, long? blockTime, long now, long height = 0)
+        public static bool CallBackPassed(ReserveTransactions payment, long? blockTime, long now, long height)
         {
-            if (confirmTimestamp < ReserveSettlement.ParentTime(height)) return true;
-            if (blockTime != null) return confirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime);
-            if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return confirmTimestamp <= now;
+            if (ReserveSettlement.PastCallBack(payment, height)) return true;
+            if (height >= Globals.SignedReserveWaitHeight) return false;
+            if (blockTime != null) return payment.ConfirmTimestamp <= LedgerIntegrityRules.NowForAgeRules(blockTime);
+            if (Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0) return payment.ConfirmTimestamp <= now;
             return false;
         }
 
@@ -101,9 +105,13 @@ namespace VerifiedXCore.Services
         /// Why <paramref name="tx"/>, judged now by this node's clock outside a block, fails one of the <see cref="Dying"/> rules,
         /// or null: each read from the transaction and at most one state row, as VerifyTX reads it.
         /// </summary>
-        public static string? ProducerRefusal(Transaction tx) => ProducerRefusal(tx, ReadClockFacts(tx));
+        public static string? ProducerRefusal(Transaction tx)
+        {
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            return ProducerRefusal(tx, ReadClockFacts(tx, next), next);
+        }
 
-        /// <summary>What <see cref="ProducerRefusal(Transaction, ClockFacts)"/> reads of a transaction's Data, read once from its text.</summary>
+        /// <summary>What <see cref="ProducerRefusal(Transaction, ClockFacts, long)"/> reads of a transaction's Data, read once from its text.</summary>
         internal sealed record ClockFacts(string? Function, string? BtcMessage, string? BtcToMessage, string? TopicUid, string? CallBackHash, long? RecoverSignedAt, bool IsRecover);
 
         /// <summary>
@@ -122,11 +130,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary><see cref="ProducerRefusal(Transaction)"/> from what was read of the transaction's Data once (<see cref="ReadClockFacts"/>).</summary>
-        internal static string? ProducerRefusal(Transaction tx, ClockFacts f)
+        internal static string? ProducerRefusal(Transaction tx, ClockFacts f, long next)
         {
             if (TimestampStale(tx))
                 return "The timestamp of this transaction is too old or too far in the future.";
-            var next = (Globals.LastBlock?.Height ?? 0) + 1;
             var function = f.Function;
             if ((tx.FromAddress ?? "").StartsWith("xRBX") && tx.UnlockTime != null
                 && (tx.TransactionType != TransactionType.RESERVE || function is not ("Register()" or "CallBack()" or "Recover()"))
@@ -151,7 +158,8 @@ namespace VerifiedXCore.Services
                 && TopicVotingEnded(topic.VotingEndDate, next >= Globals.PathAuditRulesHeight, null))
                 return "Voting for this topic has ended.";
             var callBackNow = CallBackClock();
-            if (f.CallBackHash is { Length: > 0 } paymentHash && MempoolEvictionUtility.CallBackDeadlineOf(paymentHash) is { } settles && CallBackPassed(settles, null, callBackNow, next))
+            if (f.CallBackHash is { Length: > 0 } paymentHash && ReserveTransactions.GetTransactions(paymentHash) is { } payment
+                && (payment.ReserveTransactionStatus != ReserveTransactionStatus.Pending || CallBackPassed(payment, null, callBackNow, next)))
                 return "This TX has already passed and can no longer be called back.";
             if (f.IsRecover && f.RecoverSignedAt is { } signedAt && RecoverExpired(signedAt, null, forPool: true))
                 return "Recover request has expired.";

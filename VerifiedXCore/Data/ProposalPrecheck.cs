@@ -141,6 +141,12 @@ namespace VerifiedXCore.Data
                             return "its sender's token balance does not cover the debit";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
+                if (from != null && tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function == "CallBack()"
+                    && TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null, null) != null) // the payment it brings back is read only where it decides
+                {
+                    var payment = facts.Clock.CallBackHash is { Length: > 0 } called ? ReserveTransactions.GetTransactions(called) : null;
+                    if (TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null, payment) is { } costsTooMuch) return costsTooMuch;
+                }
                 // The sender became a validator since: what it sends may no longer touch the bonded stake.
                 if (ValidatorBond.SpendRefusal(tx, _height, facts.Debits) is { } bonded)
                     return bonded;
@@ -151,7 +157,7 @@ namespace VerifiedXCore.Data
                     return "its sender no longer holds the balance a vote needs";
             }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
-            if (ClockRules.ProducerRefusal(tx, facts.Clock) is { } byTheClock)
+            if (ClockRules.ProducerRefusal(tx, facts.Clock, _height) is { } byTheClock)
                 return byTheClock;
             // A creation of a contract the state already holds (another's, a burned one's, a watched vault's, one minted): the
             // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.

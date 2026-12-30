@@ -232,14 +232,17 @@ namespace VerifiedXCore.Data
         /// <summary>
         /// Whether the recovery takes this waiting row back, now or when it comes to it: it does not go out meanwhile. Not a VFX payment
         /// that had fallen due when the reserve was recovered: its amount had left the balance, and it is its payee's (fifth review,
-        /// rounds 29 and 30). Once settlement takes turns, protect every kind of send due in the parent until it has had a turn.
-        /// A vault that had to wait for young deposits can still be recovered. Never recall a recovery's own later handover.
+        /// rounds 29 and 30). Once a signed wait applies, the reserve can take back a payment still waiting for
+        /// checkpoints. Once the parent qualified it for settlement, only the line has delayed it and the payee comes
+        /// first. A transfer held for coins remains recoverable. The recovery's own handover is never recalled.
         /// </summary>
         internal static bool TakesBack(ReserveRecovery r, ReserveTransactions row) =>
-            !PayeeComesFirst(r, row) && (row.TransactionType != TransactionType.TX || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
+            !PayeeComesFirst(r, row)
+            && (r.Height >= Globals.SignedReserveWaitHeight || row.TransactionType != TransactionType.TX
+                || row.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(r.Timestamp) || !PathAuditRulesAtTime(row.ConfirmTimestamp))
             && !row.Hash.StartsWith(HandoverHash, StringComparison.Ordinal);
 
         private static bool PayeeComesFirst(ReserveRecovery r, ReserveTransactions row) =>
-            row.ConfirmTimestamp < r.PayBefore && !row.WaitedForCoins;
+            ReserveSettlement.WaitsForItsTurn(row, r.PayBefore, mayRecallHeld: true);
     }
 }

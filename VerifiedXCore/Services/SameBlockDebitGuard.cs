@@ -861,16 +861,47 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// Whether <paramref name="incoming"/>, a reserve's verified Recover(), takes the place of <paramref name="waiting"/>, a
         /// Recover() of the same reserve already in the pool: when the waiting one can no longer be valid (its recovery
-        /// signature is more than ten minutes old, as VerifyTX judges it) or the incoming one's recovery signature is newer.
-        /// A copy signed at the same time does not displace the one waiting. Node-local (the pool's).
+        /// signature is more than ten minutes old, as VerifyTX judges it) or the incoming one is good for longer (<see cref="CallLapsesAt"/>), as one
+        /// signed later is. A copy signed at the same time does not displace the one waiting. Node-local (the pool's).
         /// </summary>
         public static bool ReplacesWaitingRecover(Transaction incoming, Transaction waiting)
         {
             var waitingSigned = RecoverSignatureTime(waiting);
             if (waitingSigned == null || TimeUtil.GetTime(-600) > waitingSigned.Value)
                 return true;
-            return RecoverSignatureTime(incoming) is { } incomingSigned && incomingSigned > waitingSigned.Value;
+            return RecoverSignatureTime(incoming) != null && CallLapsesAt(incoming) > CallLapsesAt(waiting);
         }
+
+        /// <summary>From when no producer takes a reserve's CallBack() or Recover(), by its own times: an hour after it was made, or ten minutes after its recovery was signed.</summary>
+        internal static long CallLapsesAt(Transaction tx) =>
+            Math.Min(tx.Timestamp + Globals.MaxTxAgeSeconds, IsReserveRecover(tx) && RecoverSignatureTime(tx) is { } signed ? signed + 600 : long.MaxValue);
+
+        /// <summary>The most a mempool and a proposal take as the fee of a reserve's CallBack() or Recover(): hundreds of times what a wallet pays for one.</summary>
+        internal const decimal MostCallFee = TransactionValidatorService.CallBackRest;
+
+        /// <summary>
+        /// Why a mempool and a proposal do not take a reserve's CallBack() or Recover() in its form, or null. They take it as a wallet writes it: within its size
+        /// (<see cref="RecoverOverItsSize"/>, <see cref="Utilities.MempoolSizeUtility.MostCallBackChars"/>), with the fields it has and no other, without an amount, and at a fee any reserve that may pay at all can pay.
+        /// So each is one that a producer takes at its turn. Another may be void by the time it comes: its contract is made meanwhile, or the reserve has spent what it
+        /// takes. Until then it keeps out the good one, which its own waiting leaves no place for. Node-local: a block is judged as before.
+        /// </summary>
+        internal static string? ReserveCallRefusal(Transaction tx, bool forCache = false)
+        {
+            if (RecoverOverItsSize(tx) is { } tooLarge) return tooLarge;
+            var call = tx == null ? "" : Utilities.MempoolSizeUtility.ReserveCallOf(tx, forCache);
+            if (call.Length == 0) return null;
+            if (call == "CallBack()" && tx!.Data.Length > Utilities.MempoolSizeUtility.MostCallBackChars)
+                return $"A CallBack() carries at most {Utilities.MempoolSizeUtility.MostCallBackChars} characters of data.";
+            if (tx!.Fee > MostCallFee) return $"A {call} pays a fee of at most {MostCallFee} VFX.";
+            if (tx.Amount != 0M) return $"A {call} carries no amount.";
+            var fields = call == "CallBack()" ? FieldsOfACallBack : FieldsOfARecover;
+            return ConsensusData.TryRead(tx.Data, out var data, out _) && data is JObject its && its.Descendants().OfType<JProperty>().All(p => fields.Contains(p.Name))
+                ? null : $"A {call} names nothing but what a wallet writes in one: {string.Join(", ", fields)}.";
+        }
+
+        /// <summary>The names in the Data of the two calls, those inside a Recover()'s <see cref="RecoveryTokens.Field"/> among them. Every one in the history of the main network and of testnet has these alone.</summary>
+        private static readonly string[] FieldsOfACallBack = { "Function", "Hash" };
+        private static readonly string[] FieldsOfARecover = { "Function", "RecoveryAddress", "RecoverySigScript", "SignatureTime", RecoveryTokens.Field, nameof(RecoveryTokens.Take), nameof(RecoveryTokens.Leave) };
 
         /// <summary>
         /// The most characters of Data a mempool and a proposal take for a Recover(): its fields as a wallet writes them

@@ -59,6 +59,7 @@ namespace VerifiedXCore.Services
             var targetHeight = FinalityVote.HeightOf(targetEpoch);
             // The same test counting applies: a voter of the link, its bond held at the target.
             if (!Finality.Countable(self, Finality.VotersFor(source.Epoch, targetEpoch), targetHeight, null)) return "not a voter of this link";
+            if (targetHeight >= Globals.SignedReserveWaitHeight && LongDatedAsItCame(targetHeight)) return "the checkpoint was dated long before it came";
             var targetHash = BlockchainData.StoredBlockHashAt(targetHeight);
             var commitment = CheckpointCommitment.At(targetHeight)?.Commitment;
             if (targetHash == null || string.IsNullOrEmpty(commitment)) return "the checkpoint or its commitment is not held";
@@ -72,6 +73,14 @@ namespace VerifiedXCore.Services
             await SendAsync(vote, signature, tip, self);
             return vote.Text;
         }
+
+        /// <summary>
+        /// Whether the block at <paramref name="height"/> was dated more than <see cref="TermEnd.UnsignedSeconds"/> before this node took it, or before now when it did not note that.
+        /// Its maker chose the date, and what waits by the chain's dates waits as long only if the validators signed them near their own time (Finality.SignedDateBefore). A chain that
+        /// stood still after the block makes no difference to a node that noted it; one that did not signs the next checkpoint.
+        /// </summary>
+        private static bool LongDatedAsItCame(long height) =>
+            (VreeElection.DatedBackBy(height, height) ?? TimeUtil.GetTime() - BlockchainData.StoredBlockTimeAt(height)) > TermEnd.UnsignedSeconds;
 
         /// <summary>Seconds between sends of a vote no block has carried yet.</summary>
         public const int ResendSeconds = 60;
