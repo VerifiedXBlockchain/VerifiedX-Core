@@ -873,7 +873,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // so that it can take that one's coins without having to be requested again.
                         if (!waitedForByVault.TryGetValue(row.SmartContractUID, out var waitedFor))
                             waitedForByVault[row.SmartContractUID] = waitedFor =
-                                LowestRateWaitedFor(row.SmartContractUID, FixedWithdrawal.OfVault(row.SmartContractUID, db), vfxHeight);
+                                LowestRateWaitedFor(row.SmartContractUID, KeptFixedRows.Of(row.SmartContractUID, db), vfxHeight);
                         if (waitedFor < row.FeeRate && CanWaitForTakeover(row, vfxHeight)) continue;
                         if (CheckPaymentBeforeRefund(row, vfxHeight, db)) { closed++; continue; }
                         Close(row, VaultWithdrawalState.Expired, vfxHeight, db, $"it could not be pinned within {VBTCWithdrawalRequest.EXPIRY_BLOCKS} blocks ({row.WaitingReason})");

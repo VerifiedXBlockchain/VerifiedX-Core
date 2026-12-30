@@ -476,7 +476,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             // Only those the rule raises are read with their transactions.
-            foreach (var due in FixedWithdrawal.RaisedByRule(db)
+            foreach (var due in FixedWithdrawal.DueForRaise(vfxHeight, db)
                          // A sweep is raised sooner: the key it empties is one whose holders are leaving (plan 8.8).
                          .Where(r => r.Pays != null && vfxHeight >= r.Says.NewestAt + (r.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks))
                          .OrderBy(r => r.Ref, StringComparer.Ordinal))
@@ -509,9 +509,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static (BtcCanonicalTx Tx, long Rate)? NextExitRaise(FixedWithdrawal part, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coins = null)
         {
-            if (part.Says.LivePayments >= MaxPins || part.Pays is not { } pays) return null;
-            if (NextRuleRate(pays, part.IsSweep) is not { } rate) return null;
-            if (!BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats)) return null;
+            if (NextRuleRateOf(part) is not { } rate) return null;
             var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, part.PayableSats, rate, part.NewestCoins, part.Ref, out _, db, coins);
             // Not below the part's share of the holder's least payout: the raises stop there (and the part may be taken).
             if (replacement != null && part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats) return null;
@@ -519,6 +517,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The rate after <paramref name="pays"/> in the rule's raises: twice it, or null past the cap.</summary>
+        private static long? NextRuleRateOf(FixedWithdrawal part) =>
+            part.Says.LivePayments >= MaxPins || part.Pays is not { } pays || NextRuleRate(pays, part.IsSweep) is not { } rate
+                || !BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats) ? null : rate;
+
+        /// <summary>Whether the rule may raise it once more, as far as it says itself: its coins are read only then.</summary>
+        internal static bool RuleMayRaise(FixedWithdrawal row) => (row.IsBridgeExit || row.IsSweep) && NextRuleRateOf(row) != null;
+
         private static long? NextRuleRate(long pays, bool isSweep)
         {
             long rate;

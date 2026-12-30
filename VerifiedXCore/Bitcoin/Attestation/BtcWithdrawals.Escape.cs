@@ -239,7 +239,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// The vault's fixed withdrawals. One whose transactions are read later than this (<see cref="FixedWithdrawal.Whole"/>) is
             /// still as it was: a fix these are kept across changes no row but its own.
             /// </summary>
-            public Dictionary<string, FixedWithdrawal> Rows = new(StringComparer.Ordinal);
+            public VaultFixedRows Rows = null!;
+            private readonly Dictionary<string, FixedWithdrawal?> _opened = new(StringComparer.Ordinal);
+            /// <summary>The row of a coin's holder, opened once; null when it is not fixed on the vault.</summary>
+            public FixedWithdrawal? Holder(string reference)
+            {
+                if (!_opened.TryGetValue(reference, out var row)) _opened[reference] = row = Rows.Find(reference);
+                return row;
+            }
             public readonly Dictionary<string, bool> Stopped = new(StringComparer.Ordinal);
             /// <summary>The coins read from the store so far; null for one that cannot be taken at any rate.</summary>
             public readonly Dictionary<string, TakeableFact?> Read = new(StringComparer.Ordinal);
@@ -251,17 +258,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <paramref name="known"/> what <see cref="CoinsOfFixed"/> gives for them: no coin it leaves out is among those chosen from).
         /// Their transactions are not read.
         /// </summary>
-        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db, List<FixedWithdrawal>? rows = null,
+        private static HeldCoins ReadHeldCoins(string scUID, long vfxHeight, LiteDatabase? db, VaultFixedRows? rows = null,
             Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)>? known = null)
         {
             if (rows == null)
             {
                 PinnedSetReads++;
-                rows = FixedWithdrawal.OfVault(scUID, db);
+                rows = KeptFixedRows.Of(scUID, db);
             }
             var coins = new Dictionary<string, (long MaxHolderPays, bool Moving)>(StringComparer.Ordinal);
-            // In one order on every node (the store gives them in none), whatever two rows say of a coin both hold.
-            var paying = rows.Where(r => r.Pays != null).OrderBy(r => r.Ref, StringComparer.Ordinal)
+            // In one order on every node, that of their references (the store gives them in none), whatever two rows say of a coin both hold.
+            // The summed sweeps are not gone through: none ever stops moving, and only a coin of another's that one spends too is asked of them.
+            var paying = rows.NotSummed().Where(r => r.Pays != null)
                 .Select(r => (Row: r, Moving: !PastItsMoving(r, vfxHeight))).ToList();
             // A stopped one's not on its row yet (one fixed before the height, in the first blocks from it on) are read from the store.
             var read = 0;
@@ -276,12 +284,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             // Counted as when each was read whole: every transaction a row holds, dead and replaced ones too, with the coins each names.
-            ChargeTakeableRead(scUID, vfxHeight, rows.Sum(r => Math.Max(1, r.Says.Transactions)) + rows.Sum(r => r.Says.CoinsNamed) / HeldCoinsPerUnit + read);
-            var byValue = coins.Where(c => !c.Value.Moving && known.TryGetValue(c.Key, out var coin) && coin.Sats > 0)
+            ChargeTakeableRead(scUID, vfxHeight, checked((int)rows.Transactions) + checked((int)rows.CoinsNamed) / HeldCoinsPerUnit + read);
+            var swept = rows.SweptAmong(coins.Where(c => !c.Value.Moving).Select(c => c.Key));
+            var byValue = coins.Where(c => !c.Value.Moving && !swept.Contains(c.Key) && known.TryGetValue(c.Key, out var coin) && coin.Sats > 0)
                 .Select(c => new HeldCoin(c.Key, known[c.Key].Sats, known[c.Key].MadeAtBitcoinHeight, known[c.Key].KeyScriptHex, c.Value.MaxHolderPays)).ToArray();
             Array.Sort(byValue, (a, b) => a.Sats != b.Sats ? b.Sats.CompareTo(a.Sats)
                 : a.MadeAtBitcoinHeight != b.MadeAtBitcoinHeight ? a.MadeAtBitcoinHeight.CompareTo(b.MadeAtBitcoinHeight) : string.CompareOrdinal(a.Outpoint, b.Outpoint));
-            return new HeldCoins { Vault = scUID, ByValue = byValue, Rows = rows.ToDictionary(r => r.Ref, StringComparer.Ordinal) };
+            return new HeldCoins { Vault = scUID, ByValue = byValue, Rows = rows };
         }
 
         /// <summary>
@@ -306,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var coin = coins.GetValueOrDefault(outpoint);
                 if (coin == null || coin.Status != VaultCoinStatus.Pinned || coin.SmartContractUID != held.Vault || coin.ValueSats <= 0) continue;
                 // As HoldersOf reads them, from the vault's fixed withdrawals read already.
-                var holders = RefsOn(coin).Select(r => string.IsNullOrEmpty(r) ? null : held.Rows.GetValueOrDefault(r))
+                var holders = RefsOn(coin).Select(r => string.IsNullOrEmpty(r) ? null : held.Holder(r))
                     .Where(r => r != null && r.Coins.Contains(coin.Outpoint)).Select(r => r!).ToList();
                 if (holders.Count == 0 || !holders.All(Stopped)) continue;
                 var pays = holders.Select(h => h.Pays!.Value).ToList();
@@ -444,6 +453,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         internal static long LowestRateWaitedFor(string scUID, IEnumerable<FixedWithdrawal> pinnedOnTheVault, long vfxHeight) =>
             UnderCurrentKey(scUID, PinsWaitedFor(pinnedOnTheVault, vfxHeight).Where(p => p.Until >= vfxHeight).OrderBy(p => p.Pays))
+                .Select(p => p.Pays).DefaultIfEmpty(long.MaxValue).First();
+
+        /// <summary>The same from all the vault's fixed rows, only those opened that can be the one.</summary>
+        private static long LowestRateWaitedFor(string scUID, VaultFixedRows fixedOnTheVault, long vfxHeight) =>
+            UnderCurrentKey(scUID, PinsWaitedFor(fixedOnTheVault.MovingFrom(vfxHeight - BtcAttestRules.StuckPinBlocks - BtcAttestRules.TakeRetryBlocks), vfxHeight))
                 .Select(p => p.Pays).DefaultIfEmpty(long.MaxValue).First();
 
         /// <summary>Whether a waiting withdrawal may take another's coins at all, and so waits for them.</summary>

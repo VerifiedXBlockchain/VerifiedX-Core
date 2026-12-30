@@ -21,11 +21,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // A compound expression on the payment itself needs the document in LiteDB. Keep one
         // local primary key per occupied height so even the first payment need never be loaded.
-        private static string HeightPrefix(LiteDatabase db, string uid)
+        private static string HeightPrefix(LiteDatabase db, string uid) => VaultKey(db, uid) + "|";
+
+        /// <summary>One key of bounded length for every spelling of a vault the store takes for the same.</summary>
+        internal static string VaultKey(LiteDatabase db, string uid)
         {
             var collation = db.Collation;
             var key = collation.Culture.CompareInfo.GetSortKey(uid, collation.SortOptions).KeyData;
-            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key)) + "|";
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key));
         }
 
         private static string OrderedHeight(long height) =>

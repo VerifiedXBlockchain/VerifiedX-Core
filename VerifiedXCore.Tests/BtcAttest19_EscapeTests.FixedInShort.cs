@@ -44,7 +44,11 @@ namespace VerifiedXCore.Tests
         /// </summary>
         private static void AsAnotherReleaseLeftThem(bool started)
         {
-            if (!started) KeptInShort.DeleteAll();
+            if (!started)
+            {
+                KeptInShort.DeleteAll();
+                FixedFigures.NoteAllWorkedOut(false);
+            }
             else
             {
                 var stale = KeptInShort.FindAll().ToList();
@@ -177,6 +181,7 @@ namespace VerifiedXCore.Tests
         [InlineData("nothing kept")]
         [InlineData("another release, and a start since")]
         [InlineData("this release, without the index")]
+        [InlineData("this release, one row's figures not written after it")]
         public async Task TheFeesRaisedByRule_AreFoundWithoutReadingEveryFixedWithdrawal(string savedBy)
         {
             try
@@ -215,6 +220,16 @@ namespace VerifiedXCore.Tests
                 ByRule(vault.Uid, "evensmall", 10, 1, shape: r => r.AmountSats = fee + BtcCanonicalWithdrawal.DustSats);
                 var inShort = savedBy != "nothing kept";
                 if (!savedBy.StartsWith("this release")) AsAnotherReleaseLeftThem(started: savedBy == "another release, and a start since");
+                if (savedBy.EndsWith("not written after it"))
+                {
+                    var due = BtcAttestStore.Withdrawal($"due-0|{vault.Uid}")!;
+                    due.Pins[0].PinnedAtVfxHeight = Tip;
+                    BtcAttestStore.SaveWithdrawal(due);
+                    due.Pins[0].PinnedAtVfxHeight = 1;
+                    FixedFigures.FailBetweenForTests = () => throw new System.IO.IOException("disk full");
+                    Assert.Throws<System.IO.IOException>(() => BtcAttestStore.SaveWithdrawal(due));
+                    FixedFigures.FailBetweenForTests = null;
+                }
                 var before = BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Pinned).ToDictionary(r => r.Ref, r => r.Pins.Count);
 
                 var counts = CountedAttestStore.Install();
