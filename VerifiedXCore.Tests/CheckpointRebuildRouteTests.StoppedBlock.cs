@@ -334,6 +334,30 @@ namespace VerifiedXCore.Tests
             Assert.False(StateTreiStatusService.NeedsRepair());
         }
 
+        /// <summary>While the state waits for a repair no block is recorded as done, so the record still tells where a write was lost.</summary>
+        [Fact]
+        public async Task ABlockTakenWhileTheStateWaitsForARepair_IsNotRecordedAsDone()
+        {
+            await StartTheChain();
+            await BlocksThrough(SentAt);
+            Assert.Equal(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+            StateTreiStatusService.SetIncompleteApply("A block's writes may be missing.");
+            await BlocksThrough(SentAt + 1);
+            Assert.Equal(SentAt + 1, Tip);
+            Assert.NotEqual(BlockApplyRecord.Tip.Done, BlockApplyRecord.Of(Globals.LastBlock));
+        }
+
+        /// <summary>The node's own start finishes the last block as soon as it is read, before anything reads the state or takes a block.</summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void TheNodesStart_FinishesTheLastBlock_AsSoonAsItIsRead()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null && !File.Exists(Path.Combine(dir.FullName, "VerifiedXCore", "Program.cs"))) dir = dir.Parent;
+            var program = File.ReadAllText(Path.Combine(dir!.FullName, "VerifiedXCore", "Program.cs"));
+            Assert.Matches(@"\n\s*StartupService\.SetLastBlock\(\);[^\n]*\n\s*await StartupService\.FinishLastBlockAsync\(\);", program);
+        }
+
         [Fact]
         public async Task AStateHoldingABlockTheStoreLost_IsFlaggedForARepair()
         {
