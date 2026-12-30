@@ -214,6 +214,87 @@ namespace VerifiedXCore.Services
         /// <summary>The longest signature an entry may carry (a signature and its public key are about 190 characters).</summary>
         public const int MaxAttestationSignatureChars = 512;
 
+        /// <summary>Direct validation judges the received list first. If trimming changes it, or it still
+        /// holds more entries than are taken unread (<see cref="Signers"/>),
+        /// keep the entries that counted, even when an older rule counted a later entry
+        /// for the same address or the committee's entries followed the storage limit.
+        /// Entries no more than the committee has members are cut only when the ones left still certify the block.
+        /// An entry with witnesses keeps those its release proof is made of (<see cref="KeepProvingWitnesses"/>).</summary>
+        internal static void TrimStoredCertificate(Block block)
+        {
+            var certificate = block.ConsensusCertificate;
+            if (certificate?.Attestations is not { Count: > 0 } original) return;
+            TrimCertificate(block);
+            if (!ConsensusCertificateVerifier.Required(block)) return;
+            var verified = new Dictionary<(string, string, string), bool>(); // no witness's signature is checked twice for one block
+            KeepCountedEntries(block, certificate, original, verified);
+            KeepProvingWitnesses(block, certificate, verified);
+        }
+
+        private static void KeepCountedEntries(Block block, ConsensusCertificate certificate, List<CasterAttestation> original,
+            Dictionary<(string, string, string), bool> verified)
+        {
+            var whole = ReferenceEquals(original, certificate.Attestations);
+            var (needed, most) = Signers(block);
+            if (whole && original.Count <= needed) return;
+
+            var counted = VreeService.CountedEntries(block, original, MaxCertificateEntries, verified);
+            if (counted.Count == 0 || whole && original.Count <= most && counted.Count < needed) return;
+            // A vote already verified at an earlier height may need the node's shorter
+            // spelling to fit on disk. Keep all other signatures exactly as received.
+            if (!SignatureSpelling.StrictAt(block.Height))
+            {
+                for (var i = 0; i < counted.Count; i++)
+                {
+                    var entry = counted[i];
+                    if (entry.Signature.Length <= MaxAttestationSignatureChars) continue;
+                    // The original entry is still needed by the local watcher.
+                    counted[i] = new CasterAttestation
+                    {
+                        CasterAddress = entry.CasterAddress, Signature = SignatureSpelling.NodeForm(entry.Signature),
+                        Timestamp = entry.Timestamp, Text = entry.Text, Proof = entry.Proof
+                    };
+                }
+            }
+            certificate.Attestations = counted;
+            TrimCertificate(block);
+        }
+
+        /// <summary>
+        /// Neither the block's hash nor a vote's signature covers the witnesses beside the vote, so whoever passes a block on, or the
+        /// vote's own signer, can add some that prove nothing. The verifier passes over them; the stored copy keeps, for each block a vote
+        /// names as given up, only one proving witness of each other member (<see cref="ReleaseProof.Proving"/>). A vote whose judges cannot be read
+        /// here, or whose witnesses do not prove what it names, is left as it is. The entries received are not changed.
+        /// </summary>
+        private static void KeepProvingWitnesses(Block block, ConsensusCertificate certificate, Dictionary<(string, string, string), bool> verified)
+        {
+            var entries = certificate.Attestations;
+            if (!entries.Any(a => a.Proof is { Count: > 0 })) return;
+            using var judging = ConsensusCertificateVerifier.JudgingFromV2(block);
+            if (AttestationV2.ExpectedFor(block) is not { } expected || ReleaseProof.JudgesAt(block, expected.Committee) is not { } judges) return;
+            var kept = entries.Select(a =>
+            {
+                if (a.Proof is not { Count: > 0 } || !AttestationV2.TryParse(a.Text, out var text) || !AttestationV2.Names(text!, expected)) return a;
+                var proving = ReleaseProof.Proving(text!, a.CasterAddress, a.Proof, judges, verified);
+                return proving == null || proving.Count == a.Proof.Count ? a : new CasterAttestation
+                {
+                    CasterAddress = a.CasterAddress, Signature = a.Signature, Timestamp = a.Timestamp, Text = a.Text, Proof = proving.Count > 0 ? proving : null
+                };
+            }).ToList();
+            if (!kept.SequenceEqual(entries)) certificate.Attestations = kept;
+        }
+
+        /// <summary>
+        /// How many entries this block's certificate needs, and the most its committee can have signed. Where the membership chain gives
+        /// the committee, it is the same on every node, and an entry beside the needed ones is read before it is stored: it need not be a
+        /// member's, and one naming a given-up block can carry some 30,000 characters of witnesses.
+        /// Elsewhere this node's own records give it, and a node still catching up can hold older ones than the block's signers: an honest
+        /// certificate of a larger committee than it knows is stored as it came, so only what no committee reaches is too many.
+        /// </summary>
+        private static (int Needed, int Most) Signers(Block block) => MembershipChain.ActiveAt(block.Height)
+            ? (ConsensusCertificateVerifier.RequiredAttestationsFor(block), ConsensusCertificateVerifier.AttestorSetFor(block).Count)
+            : (VreeService.MaxProbeAttestations, VreeService.MaxProbeAttestations);
+
         /// <summary>
         /// Cuts a block's certificate down to entries that could count: named and signed, no longer than an address and a
         /// signature can be, one per address, at most <see cref="MaxCertificateEntries"/>. The certificate is not covered by the block's hash, so whoever passes a block

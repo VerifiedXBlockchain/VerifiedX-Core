@@ -900,9 +900,19 @@ namespace VerifiedXCore.Data
                 if (blocks.Exists(DbQuery.EQ("Height", block.Height)))
                     throw new BlockNotStoredException(block.Height, $"the store already holds block {StoredBlockHashAt(block.Height)} at this height, ahead of the tip {Globals.LastBlock?.Height}; a restart reads the tip from the store");
 
+                // The watcher checks the received entries after a successful write. Only the
+                // reduced certificate belongs on disk and on the tip.
+                var received = block.ConsensusCertificate?.Attestations;
+                Services.BlockStaging.TrimStoredCertificate(block);
+
                 // The membership records it carries are noted first: a block is never stored without them, and a failure
                 // here leaves the block unwritten and the tip where it was (MembershipChain.WriteRow).
+                // The election or reset it carries is outside its hash, signatures included; a run's signatures are part of it.
+                if (block.MembershipRecord is { } carried)
+                    block.MembershipRecord = Services.MembershipRecordForm.Stored(carried, Services.MembershipRecordForm.SignersOf(carried, null));
+                block.MembershipRun = block.MembershipRun?.Select(r => r == null ? r! : Services.MembershipRecordForm.WithoutUnsignedFields(r)).ToList();
                 Services.MembershipChain.WriteRow(block);
+                Services.BlockApplyRecord.BeforeStoring(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
 
                 // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.
@@ -935,7 +945,7 @@ namespace VerifiedXCore.Data
                 _ = ValidatorService.UpdateActiveValidators(block);
 
                 Services.MembershipChain.AfterCommit(block); // this node's records and caster pool follow the chain
-                Services.EvidenceWatcher.SawBlock(block);    // node-local: the certificate's texts against those this node holds
+                Services.EvidenceWatcher.SawBlock(block, received);
 
                 if (notifyCLI)
                 {

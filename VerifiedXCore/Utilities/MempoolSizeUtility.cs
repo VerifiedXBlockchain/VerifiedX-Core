@@ -676,12 +676,7 @@ namespace VerifiedXCore.Utilities
                 // Keep the payments share for ordinary sends. The credit check can read a watched vault's
                 // ledger even when the payment reads no contract code (BtcVaultLedger). Multi-transfer
                 // inputs can name the vault without a top-level id.
-                bool PaymentThatReads(Transaction x)
-                {
-                    if (x.TransactionType != TransactionType.TX) return false;
-                    var facts = Data.CandidateFacts.Of(x);
-                    return facts.MayReadCode || facts.MayReadVaultLedger;
-                }
+                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).PaymentReads;
                 // Split before assigning sender places. Each lane ranks its senders once.
                 var ordinary = new List<Transaction>();
                 var waiting = new List<Transaction>();
@@ -746,7 +741,11 @@ namespace VerifiedXCore.Utilities
             /// <summary>Whether a row of the rest lane is a reader: one that may read contract code (CandidateFacts.ProposalReadsCode).</summary>
             public bool IsReader(Transaction tx) => _readers.Contains(tx);
 
-            /// <summary>The kind whose half of the rest lane's part holds a row: true the readers', false the others', null neither (a withdrawal, or a row of another lane).</summary>
+            /// <summary>
+            /// The kind whose half of the rest lane's part holds a row: true the readers', false the others', null neither (a row of
+            /// another lane, or a withdrawal: what withdrawals take of the part comes out of what is left for the readers, whose
+            /// turns come after the others').
+            /// </summary>
             public bool? HalfOf(Transaction tx) => IsReader(tx) ? true
                 : LaneOf(tx) != Lane.Rest || tx.TransactionType == TransactionType.VBTC_V2_WITHDRAWAL_REQUEST ? null : false;
 

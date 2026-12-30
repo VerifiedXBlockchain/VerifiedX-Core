@@ -64,6 +64,53 @@ namespace VerifiedXCore.Tests
             Assert.True(InPool(next));
         }
 
+        /// <summary>
+        /// What a block takes leaves the pool's byte total with it and not at the next recount, so a pool full by bytes has that room for
+        /// the next arrival; and the block waits for no recount, which reads the whole pool. A copy that comes back later takes nothing more off.
+        /// </summary>
+        [Fact]
+        public async Task WhatABlockTakes_LeavesTheByteTotalWithIt_AndTheBlockWaitsForNoRecount()
+        {
+            await Start();
+            var sender = Funded();
+            var payments = Enumerable.Range(0, 6).Select(i => Pay(sender, i)).ToArray();
+            var ttl = MempoolEvictionUtility.AdmissionSizeCacheTtl;
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            MempoolEvictionUtility.GetAdmissionStats();
+            MempoolEvictionUtility.AdmissionSizeCacheTtl = TimeSpan.FromHours(1);
+            using var recounted = new System.Threading.ManualResetEventSlim();
+            using var counting = new System.Threading.ManualResetEventSlim();
+            try
+            {
+                foreach (var tx in payments) Assert.True(await PeerTakes(tx));
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+
+                // Another removal holds the total for as long as the block takes, as a recount does while it reads the pool.
+                Assert.Equal(1, TransactionData.RemoveRefusedFromPool(TransactionData.GetPool(), payments[5]));
+                MempoolEvictionUtility.NoteRemovedForTests = () => { counting.Set(); recounted.Wait(TimeSpan.FromMinutes(1)); };
+                var recount = Task.Factory.StartNew(() => MempoolEvictionUtility.NoteRemoved(payments[5]), TaskCreationOptions.LongRunning);
+                Assert.True(counting.Wait(TimeSpan.FromSeconds(30)));
+                var block = Relayed(NextBlock(null, null, payments[..4]));
+                var taken = Task.Run(() => BlockValidatorService.ValidateBlock(block, false));
+                Assert.Same(taken, await Task.WhenAny(taken, Task.Delay(TimeSpan.FromSeconds(50))));
+                Assert.True(await taken);
+                recounted.Set();
+                await recount;
+
+                Assert.Equal((1, MempoolEvictionUtility.CalculateTransactionSize(TransactionData.GetPool().FindAll().Single())), MempoolEvictionUtility.GetAdmissionStats());
+                Assert.False(await PeerTakes(payments[0]));
+                TransactionData.ReleasePrivateMempoolNullifiersForTx(payments[0].Hash);
+                Assert.Equal(MempoolEvictionUtility.GetMempoolStats(), MempoolEvictionUtility.GetAdmissionStats());
+            }
+            finally
+            {
+                recounted.Set();
+                MempoolEvictionUtility.NoteRemovedForTests = null;
+                MempoolEvictionUtility.AdmissionSizeCacheTtl = ttl;
+                MempoolEvictionUtility.InvalidateAdmissionStats();
+            }
+        }
+
         private async Task SecondWaitsForAnotherProposal(Transaction first, Transaction second)
         {
             Assert.True(await PeerTakes(first));

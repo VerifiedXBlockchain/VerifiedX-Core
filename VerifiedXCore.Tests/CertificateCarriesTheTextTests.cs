@@ -305,7 +305,8 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// From the V2 height an entry keeps a text no longer than MaxTextBytes, and witnesses only beside a text that names
         /// blocks given up at the height: at most MaxProofWitnesses, each no longer than an entry's fields may be. A relayed
-        /// certificate is staged, judged and stored so; what is removed is counted by no rule.
+        /// certificate is staged, judged and stored so; what is removed is counted by no rule. An entry beside the quorum that
+        /// doesn't count is not stored at all.
         /// </summary>
         [Fact]
         public async Task AtTheV2Height_AnEntryKeepsABoundedText_AndWitnessesOnlyBesideAGivenUpBlock()
@@ -324,6 +325,7 @@ namespace VerifiedXCore.Tests
             var relayed = Relayed(b);
             Assert.True(BlockStaging.TryStageGossip(relayed, "10.0.0.9"));
             var staged = BlockDownloadService.BlockDict[b.Height].Single(x => x.block.Hash == b.Hash).block;
+            Assert.Null(staged.ConsensusCertificate!.Attestations.Single(a => a.CasterAddress == _members[^1].Address).Text);
             Assert.True(await BlockValidatorService.ValidateBlock(staged, false));
             Assert.Equal(b.Height, Tip);
 
@@ -332,8 +334,8 @@ namespace VerifiedXCore.Tests
             Assert.Equal(entries[1].Text, stored[_members[1].Address].Text);
             Assert.Equal(entries[1].Proof!.Skip(1).Take(AttestationV2.MaxProofWitnesses - 1).Select(w => w.Signature),
                 stored[_members[1].Address].Proof!.Select(w => w.Signature));
-            Assert.Null(stored[_members[^1].Address].Text);
             Assert.Equal(entries[2].Text, stored[_members[2].Address].Text);
+            Assert.DoesNotContain(_members[^1].Address, stored.Keys);
         }
 
         /// <summary>

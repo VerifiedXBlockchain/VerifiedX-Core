@@ -418,8 +418,8 @@ namespace VerifiedXCore.Tests
             await Mine(Request(vault, 0.004M));
             await Apply(Tip + 400);
 
-            // A store's own row numbers go on over a restore, and the time of the last block is the clock's.
-            static List<string> State() => AllRowsOfState().Where(row => !row.Contains(" state_trei_status: ", StringComparison.Ordinal))
+            // A store's own row numbers go on over a restore, the time of the last block is the clock's, and only the restore notes here that its block is done.
+            static List<string> State() => AllRowsOfState().Where(row => !row.Contains(" state_trei_status: ", StringComparison.Ordinal) && !row.Contains($" {BlockApplyRecord.Collection}: ", StringComparison.Ordinal))
                 .Select(row => System.Text.RegularExpressions.Regex.Replace(row, "(?<=(consumed_burns|withdrawal_requests): [{])\"_id\":([0-9]+|[{][^}]*[}]),", "")).OrderBy(row => row, StringComparer.Ordinal).ToList();
             var (without, blocks) = (State(), AppliedBlocks.ToList());
             Assert.Contains(without, row => row.Contains($"\"SettledTxid\":\"{Newest(burn).Txid}\"", StringComparison.Ordinal));
