@@ -775,6 +775,65 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A reserve's transaction and its later Recover() wait together as nonces come to be enforced. While a Recover() may be
+        /// taken its reserve's others are withheld; this one is what the Recover() waits for, so it is in the first block and the
+        /// Recover() in the second.
+        /// </summary>
+        [Fact]
+        public async Task WithNoncesEnforced_ARecover_DoesNotKeepTheTransactionItWaitsForOut()
+        {
+            var priorNonces = Globals.TXHeightRule4;
+            try
+            {
+                ClockStandsStill();
+                await Start();
+                var reserve = AReserve();
+                var (earlier, recover) = (ReserveRow(reserve, 0, Now - 20, 0), Recover(reserve, nonce: 1, timestamp: Now - 10));
+                foreach (var t in new[] { earlier, recover }) Assert.True(await PeerTakes(t));
+                Globals.TXHeightRule4 = Tip - 1;
+
+                foreach (var t in new[] { earlier, recover })
+                    Assert.Equal(t.Hash, Assert.Single((await CraftAndRelay()).Transactions.Where(x => x.FromAddress == reserve.Address)).Hash);
+            }
+            finally { Globals.TXHeightRule4 = priorNonces; RestoreLanes(); }
+        }
+
+        /// <summary>
+        /// A sender's payment and its later vault creation of about 200 KB wait together as nonces come to be enforced, beside
+        /// more rows that read no code than the part holds and a full payments lane. Offered at the first place of the block that
+        /// takes the payment, the creation waits for its nonce alone: it may take that place again, and does at the next even height.
+        /// </summary>
+        [Fact]
+        public async Task WithNoncesEnforced_ALargeCreationThatWaitedForItsNonce_TakesTheFirstPlaceNext()
+        {
+            var (priorNonces, priorSize) = (Globals.TXHeightRule4, Globals.VbtcVaultTxSizeHeight);
+            try
+            {
+                ClockStandsStill();
+                ContractReadRules();
+                await Start();
+                Globals.VbtcVaultTxSizeHeight = 1;
+                if (Tip % 2 == 0) await NextTip(); // the next height is even
+                var sender = Funded();
+                var (payment, creation) = (Pay(sender, 0, Now - 30), AVaultCreation(440, 1M, sender, nonce: 1));
+                foreach (var t in new[] { payment, creation }) Assert.True(await PeerTakes(t));
+                Globals.TXHeightRule4 = Tip - 1;
+                var others = new HashSet<string>();
+
+                var blocks = new List<List<Transaction>>();
+                for (var i = 0; i < 3; i++)
+                {
+                    await PeersTopUp(others, 270, 1_100, "shop");
+                    blocks.Add((await CraftAndRelay()).Transactions.ToList());
+                }
+
+                Assert.Contains(blocks[0], t => t.Hash == payment.Hash);
+                Assert.Contains(blocks[2], t => t.Hash == creation.Hash);
+            }
+            finally { (Globals.TXHeightRule4, Globals.VbtcVaultTxSizeHeight) = (priorNonces, priorSize); RestoreLanes(); }
+        }
+
+        /// <summary>
         /// A block crafted with the crowd, a full payments lane and twenty mints waiting holds the mints, keeps within its room,
         /// and a peer takes and applies it.
         /// </summary>

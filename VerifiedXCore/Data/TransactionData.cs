@@ -1479,6 +1479,7 @@ namespace VerifiedXCore.Data
             // A row left out only because of another transaction stays in the pool. Count it
             // against the sender's skipped rows in this proposal, just like a combined overspend.
             var waitsBesideOthers = new HashSet<string>(StringComparer.Ordinal);
+            Transaction? waitsForItsNonce = null; // the last one checked that waits for its sender's earlier ones (nonces enforced)
 
             // One place a proposal before the rest lane's other rows: the reader that pays the highest fee (by its price for its
             // reads, one that reads nothing would always hold it), counted or not, among those whose reads (for one not counted
@@ -1542,7 +1543,7 @@ namespace VerifiedXCore.Data
                         yield return (tx, false);
                         atFirstPlace = null;
                         if (firstPlaceDone = Approved(tx)) { firstTaken = facts; break; }
-                        if (budget.Checks(lane) > checks) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
+                        if (budget.Checks(lane) > checks && !ReferenceEquals(waitsForItsNonce, tx)) facts.WaitedAt = CandidateFacts.TipNow(); // checked and not taken: not first again
                     }
                 if (time == null)
                 {
@@ -2447,6 +2448,12 @@ namespace VerifiedXCore.Data
                                         // removes it if they never come.
                                         LogUtility.Log($"[ProcessTxPool] Skipping {tx.Hash} for this block: {txVerify.Item2}", "TransactionData.ProcessTxPool()");
                                         waitsBesideOthers.Add(tx.Hash);
+                                        waitsForItsNonce = tx;
+                                        if (CandidateFacts.Of(tx).Clock.IsRecover)
+                                        {
+                                            cut.Release(tx.FromAddress); // its reserve's earlier ones, withheld beside it, are what it waits for
+                                            restTurns = null;
+                                        }
                                     }
                                     else
                                     {
