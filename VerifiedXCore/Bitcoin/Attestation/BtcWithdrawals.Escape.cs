@@ -635,6 +635,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (budget != null) budget.InRetry = true;
             try
             {
+                // A row that needs what its vault spent lately read goes to the held rows, for the vault's turn there: tried here, one vault
+                // that spent thousands of coins ended the pass's share with one row a block, and the pass never came to its end.
+                using (LeavingCoinReads())
                 using (RetryReadsOnce(db))
                     foreach (var waiting in rows)
                     {

@@ -231,6 +231,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
+        /// Whether the vault spent more than <paramref name="few"/> coins in the Bitcoin blocks a <see cref="Reading"/> reads them from now; no
+        /// more than that many and one are <paramref name="looked"/> at.
+        /// </summary>
+        internal static bool SpentMoreLately(string scUID, int few, LiteDatabase? db, out int looked)
+        {
+            looked = 0;
+            return BtcAttestStore.GetMeta(db) is { } meta
+                && BtcAttestStore.SpentMoreAbove(scUID, few, Math.Max(0, meta.EventsThroughHeight + BtcAttestRules.Depth - MostRequired), db, out looked);
+        }
+
+        /// <summary>
         /// Sats of the vault's held coins (unspent or pinned) not yet buried as deep as they need. Only recent coins are
         /// read: none waits more than <see cref="MostRequired"/> blocks past its own block, change included (it waits for
         /// coins older than itself). A coin under a stranded retired key is left out:

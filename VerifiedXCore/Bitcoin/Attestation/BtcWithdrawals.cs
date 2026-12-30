@@ -1129,13 +1129,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static bool TryPin(VaultWithdrawalRow row, long vfxHeight, LiteDatabase? db, bool periodicRetry = false)
         {
-            if (_pinBudget is not { } budget) return TryPinRow(row, vfxHeight, db, periodicRetry);
-            var (before, counted) = (budget.Used, MatchBudgeted(vfxHeight, db));
-            budget.TryReads = 0;
-            bool result;
-            try { result = TryPinRow(row, vfxHeight, db, periodicRetry); }
-            finally { budget.TryReads = null; }
-            if (counted && budget.Used > before)
+            if (!MatchBudgeted(vfxHeight, db)) return TryPinRow(row, vfxHeight, db, periodicRetry);
+            var budget = _pinBudget!;
+            var before = budget.Used;
+            var result = TryPinRow(row, vfxHeight, db, periodicRetry);
+            if (budget.Used > before)
             {
                 var key = (row.SmartContractUID, budget.InRetry);
                 budget.Tries[key] = budget.Tries.GetValueOrDefault(key) + budget.Used - before;
@@ -1196,6 +1194,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             ChargePinWork(vfxHeight, PinTryCharge);
+            if (WaitsForCoinReads(row.SmartContractUID, vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
             ChargeVaultRead(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
@@ -1239,9 +1242,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
         internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
 
-        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db)
+        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db, bool forCoinReads = false)
         {
-            if (row.WaitingReason == reason) return;
+            if (row.WaitingReason == reason)
+            {
+                if (!forCoinReads || row.WaitsForCoinReads != null) return;
+                row.WaitsForCoinReads = true; // held already, for something else: it keeps its place
+                if (!KeepNote(row, vfxHeight, db)) BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
+                return;
+            }
+            row.WaitsForCoinReads = forCoinReads ? true : null;
             // From Globals.WithdrawalMatchBudgetHeight, when it was first held back by the budget (HeldInTurn); none once it waits for anything else.
             if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight)
                 // A row waiting again for its large vault's turn keeps the place its mark held.

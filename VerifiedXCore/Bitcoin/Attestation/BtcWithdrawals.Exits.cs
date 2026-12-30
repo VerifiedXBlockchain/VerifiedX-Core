@@ -373,6 +373,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
+            // Fixed on all of its vaults' coins or on none, so it waits as a whole for the turn of any of them.
+            if (parts.Any(p => p.State == VaultWithdrawalState.Waiting && WaitsForCoinReads(p.SmartContractUID, vfxHeight, db)))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
 
             var built = new List<(VaultWithdrawalRow Row, BtcCanonicalTx? Tx, string? Reason)>();
             foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting))

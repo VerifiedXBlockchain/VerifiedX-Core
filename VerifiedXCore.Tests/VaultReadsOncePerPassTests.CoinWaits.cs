@@ -119,7 +119,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A payment made coins under a vault's replaced key and under its present one. The block with its report plans the sweep of the first and then
-        /// fixes a request on the second: what the request reads counts for the block's budget, though the sweep has read the same.
+        /// fixes a request on the second: what the request reads is counted, though the sweep has read the same.
         /// </summary>
         [Fact]
         public async Task ARequestAfterASweepInItsBlock_CountsWhatItReadsOfHowLongCoinsWait()
@@ -142,7 +142,6 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Pinned), r => r.IsSweep);
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(request, vault.Uid).State);
                 Assert.Equal(1 + CoinsSpent, BtcWithdrawals.CoinWaitsReadForTests);
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > CoinsSpent, $"{BtcWithdrawals.PinBudgetUsedForTests}");
             }
             finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, Globals.DepositMaturityHeight, Globals.DepthAtCreditHeight) = prior; }
         }

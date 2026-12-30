@@ -712,20 +712,20 @@ namespace VerifiedXCore.Tests
             Assert.Equal(230_500L, Globals.CoinsInValueOrderHeight);
         }
 
-        /// <summary>What a block reads to tell how long coins wait counts only where a block has a budget and reads coins in value order.</summary>
+        /// <summary>What a block reads to tell how long coins wait is counted only where held rows keep their place, from WithdrawalMatchBudgetHeight.</summary>
         [Fact]
-        public void CoinWaitsCounted_IsUnsetOnBothPublicNetworks_AndNeverStartsBeforeTheBudgetItCountsFor()
+        public void CoinWaitsCounted_IsUnsetOnBothPublicNetworks_AndNeverStartsBeforeHeldRowsKeepTheirPlace()
         {
-            var prior = (Globals.CoinWaitsCountedHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight);
+            var prior = (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight);
             try
             {
                 Globals.IsTestNet = false;
                 Globals.IsCustomTestNet = false;
                 Globals.ApplyNetworkHeights();
                 Assert.Equal(long.MaxValue, Globals.CoinWaitsCountedHeight);
-                foreach (var (order, budget, starts) in new[] { (700L, 600L, 700L), (500L, 800L, 800L), (400L, 300L, 500L) })
+                foreach (var (held, starts) in new[] { (700L, 700L), (400L, 500L), (long.MaxValue, long.MaxValue) })
                 {
-                    (Globals.CoinWaitsCountedHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (500, order, budget);
+                    (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (500, held, 1, 1);
                     Globals.ApplyNetworkHeights();
                     Assert.Equal(starts, Globals.CoinWaitsCountedHeight);
                 }
@@ -733,9 +733,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(long.MaxValue, Globals.CoinWaitsCountedHeight);
                 StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
                 Assert.Equal(Globals.CustomTestNetCoinWaitsCountedHeight, Globals.CoinWaitsCountedHeight);
-                Assert.True(Globals.CoinWaitsCountedHeight >= Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
+                Assert.True(Globals.CoinWaitsCountedHeight >= Globals.WithdrawalMatchBudgetHeight);
             }
-            finally { (Globals.CoinWaitsCountedHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = prior; }
+            finally { (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = prior; }
         }
 
         /// <summary>

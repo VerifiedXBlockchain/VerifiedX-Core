@@ -30,18 +30,21 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Ten requests on a vault whose coins one payment of 1,000 coins made: their block fixes each and reads the 1,000 once. From the
-        /// height they count once for the budget too, and the same when what the node held is let go between two rows.
+        /// Ten requests on a vault whose coins one payment of many coins made: their block fixes each and reads the many once. From the
+        /// height those of a vault that spent few count once for the budget, the others for an allowance of their own, and the same when what
+        /// the node held is let go between two rows.
         /// </summary>
-        [Fact]
-        public async Task RequestsOnCoinsOnePaymentMade_ReadWhatItSpentOnce_AndCountItOnce_FromTheHeight()
+        [Theory]
+        [InlineData(1_000, 0)]
+        [InlineData(BtcWithdrawals.FewCoins, 1 + BtcWithdrawals.FewCoins)]
+        public async Task RequestsOnCoinsOnePaymentMade_ReadWhatItSpentOnce_AndCountItOnce_FromTheHeight(int spent, int forTheBudget)
         {
-            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.CoinWaitsCountedHeight);
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight);
             try
             {
                 await Start();
-                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = 0;
-                const int spent = 1_000, asked = 10;
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = Globals.WithdrawalMatchBudgetHeight = 0;
+                const int asked = 10;
                 async Task<(long Read, long Counted, string Fixed)> Block(bool counted, bool letGo)
                 {
                     Globals.CoinWaitsCountedHeight = counted ? Tip : long.MaxValue;
@@ -63,16 +66,16 @@ namespace VerifiedXCore.Tests
                 var from = await Block(counted: true, letGo: false);
                 var readAgain = await Block(counted: true, letGo: true);
 
-                Assert.InRange(from.Read, spent, 2 * spent);
+                Assert.InRange(from.Read, spent, spent + 1_000);
                 Assert.Equal(before.Read, from.Read);
                 Assert.True(readAgain.Read > from.Read, "nothing was let go");
-                Assert.Equal(before.Counted + 1 + spent, from.Counted);
+                Assert.Equal(before.Counted + forTheBudget, from.Counted);
                 Assert.Equal(from.Counted, readAgain.Counted);
                 Assert.Equal("0,1,2,3,4,5,6,7,8,9", from.Fixed);                                               // the smallest that cover it, one each
                 Assert.Equal(before.Fixed, from.Fixed);
                 Assert.Equal(from.Fixed, readAgain.Fixed);
             }
-            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.CoinWaitsCountedHeight) = prior; }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight) = prior; }
         }
 
         /// <summary>
@@ -82,11 +85,11 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task CoinsThatTakeMoreThanABlocksBudgetToTell_HoldBackNeitherAnotherVaultNorTheirOwnForGood()
         {
-            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.CoinWaitsCountedHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
+            var prior = (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, BtcWithdrawals.PinCoinReadBudgetForTests);
             try
             {
                 await Start();
-                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = Globals.CoinWaitsCountedHeight = 0;
+                Globals.VaultPinBudgetHeight = Globals.CoinsInValueOrderHeight = Globals.WithdrawalMatchBudgetHeight = Globals.CoinWaitsCountedHeight = 0;
                 var (large, other) = (await CreateVault(H1 + 1, keyHolders: Signers), await CreateVault(Tip + 1, keyHolders: Signers));
                 foreach (var vault in new[] { large, other })
                 {
@@ -100,7 +103,7 @@ namespace VerifiedXCore.Tests
                 var (own, another) = (Enumerable.Range(0, 3).Select(_ => Ask(large.Uid)).ToList(), Ask(other.Uid));
                 await Apply(Tip + 1, own.Append(another).ToArray());
                 Assert.Equal(1_501, BtcWithdrawals.CoinWaitsReadForTests);
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > 1_501);
+                Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests, 1, 1_500);                                // counted apart from the budget
                 int Fixed() => own.Count(r => Row(r, large.Uid).State == VaultWithdrawalState.Pinned);
                 Assert.Equal((3, VaultWithdrawalState.Pinned), (Fixed(), Row(another, other.Uid).State));
 
@@ -112,11 +115,11 @@ namespace VerifiedXCore.Tests
                 {
                     var before = Fixed();
                     await Apply(Tip + 1);
-                    Assert.True(Fixed() > before, "a block fixed none of them");
+                    Assert.True(Fixed() > before || Tip % BtcAttestRules.TakeRetryBlocks == 0, "a block fixed none of them"); // held rows have no turn in that one
                 }
                 Assert.Equal(own.Count, Fixed());
             }
-            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.CoinWaitsCountedHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
+            finally { (Globals.VaultPinBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinWaitsCountedHeight, BtcWithdrawals.PinCoinReadBudgetForTests) = prior; }
         }
     }
 }

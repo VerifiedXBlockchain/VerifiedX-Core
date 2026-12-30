@@ -77,8 +77,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
             var key = (kind, scUID, height);
-            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' own).
-            var version = ofCoins ? BtcAttestStore.CoinsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
+            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.

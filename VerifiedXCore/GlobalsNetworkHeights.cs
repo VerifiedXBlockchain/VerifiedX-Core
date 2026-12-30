@@ -364,7 +364,8 @@ namespace VerifiedXCore
             Globals.WithdrawalMatchBudgetHeight = Math.Max(Globals.WithdrawalMatchBudgetHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
             // What a block leaves of either goes on by the block's budget and in the order of the rows' tags, both kept from that height: on any network.
             Globals.WithdrawalWorkInTurnsHeight = Math.Max(Globals.WithdrawalWorkInTurnsHeight, Globals.WithdrawalMatchBudgetHeight);
-            Globals.CoinWaitsCountedHeight = Math.Max(Globals.CoinWaitsCountedHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight));
+            // Counted apart from the block's budget, and what it has no room for waits its turn among the held rows, kept from that height: on any network.
+            Globals.CoinWaitsCountedHeight = Math.Max(Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight);
             // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
             // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
             // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)

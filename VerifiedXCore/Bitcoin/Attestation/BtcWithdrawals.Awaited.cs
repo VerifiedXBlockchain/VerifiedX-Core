@@ -157,7 +157,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (read.Charge > 0)
             {
                 budget.AwaitedTurns.Add(turn);
-                if (!start && !_chargingCloses) NoteNewRead(budget, read.Charge);
+                if (!start && !_chargingCloses) budget.LargestNewRead = Math.Max(budget.LargestNewRead, read.Charge);
                 ChargeMatch(vault, read.Charge);
             }
             return !complete;

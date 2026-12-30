@@ -94,7 +94,7 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// A transfer of the owner, a request and ten of each, in blocks as a peer sends them, on a vault that paid itself any number of
         /// times: each block reads what the vault spent of late once for its owner's figure and once for its requests, in as many reads of
-        /// the store as after a single payment. The requests' share of it counts for the block's budget, once.
+        /// the store as after a single payment. The requests' share of it is counted once.
         /// </summary>
         [Theory]
         [InlineData(1)]
@@ -129,7 +129,6 @@ namespace VerifiedXCore.Tests
                 Assert.InRange(counts.Queries(BtcAttestStore.Coins), 1, 20 + 4 * count);
                 Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Pinned, Row(r, vault).State));
                 Assert.Equal(1 + spent, BtcWithdrawals.CoinWaitsReadForTests);
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > 1 + spent);
             }
         }
 
@@ -219,7 +218,8 @@ namespace VerifiedXCore.Tests
                 await OutsideARetryBlock();
                 var (taken, why) = await InPeerBlock(NewKey(), own.Append(another).ToArray());
                 Assert.True(taken, why);
-                Assert.True(BtcWithdrawals.PinBudgetUsedForTests > 1_600);
+                Assert.True(BtcWithdrawals.CoinWaitsReadForTests > SpentOfLate(many));
+                Assert.InRange(BtcWithdrawals.PinBudgetUsedForTests, 1, 1_500);
                 int Fixed() => own.Count(r => Row(r, many).State == VaultWithdrawalState.Pinned);
                 Assert.Equal(VaultWithdrawalState.Pinned, Row(another, other).State);
                 Assert.InRange(Fixed(), 1, 3);
@@ -236,7 +236,7 @@ namespace VerifiedXCore.Tests
                 {
                     var before = Fixed();
                     await Apply(Tip + 1);
-                    Assert.True(Fixed() > before, "a block fixed none of them");
+                    Assert.True(Fixed() > before || Tip % BtcAttestRules.TakeRetryBlocks == 0, "a block fixed none of them"); // held rows have no turn in that one
                 }
                 Assert.Equal(own.Count, Fixed());
             }
