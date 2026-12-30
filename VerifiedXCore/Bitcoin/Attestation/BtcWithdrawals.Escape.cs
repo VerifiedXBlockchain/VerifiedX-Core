@@ -615,6 +615,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// it ends at the last row. A pass still running at the next 30th block goes on. Rows this retry does not try (an exit part not
         /// reopened, before Globals.DepthAtCreditHeight) are passed over, no more read than four times the rows it may try. Read from the
         /// top each time, rows that can never be paid at a high rate kept every row behind them from this retry for good.
+        /// From Globals.CoinWaitsCountedHeight a block's part does not end with its share: it holds the other rows of its page for their
+        /// turn (<see cref="HoldForItsTurn"/>). A page is more rows than a block can carry requests
+        /// (BlockWithdrawalCap.MaxWithdrawalsPerBlock), so the pass comes to its end whatever is asked meanwhile. Stopped at its share, it
+        /// got on by six rows a block among requests on vaults of two thousand young coins each, fewer than came in.
         /// </summary>
         private static void RetryPass(long vfxHeight, LiteDatabase? db)
         {
@@ -649,12 +653,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (budget != null) budget.InRetry = true;
             try
             {
+                // A row that needs what its vault spent lately read goes to the held rows, for the vault's turn there: tried here, one vault
+                // that spent thousands of coins ended the pass's share with one row a block, and the pass never came to its end.
+                using (LeavingCoinReads())
                 using (RetryReadsOnce(db))
                     foreach (var waiting in rows)
                     {
-                        if (budget != null && budget.StartWork >= share) { stopped = true; break; }
+                        var shareCounted = budget != null && budget.StartWork >= share;
+                        var holds = vfxHeight >= Globals.CoinWaitsCountedHeight && MatchBudgeted(vfxHeight, db);
+                        if (shareCounted && !holds) { stopped = true; break; }
                         last = BtcAttestStore.RetryOrderKey(waiting) ?? last;
                         if (!Tried(waiting)) continue;
+                        if (shareCounted) { HoldForItsTurn(waiting, budget!, vfxHeight, db); continue; }
                         BeginRowReads();
                         var before = budget?.Used ?? 0;
                         TryPin(waiting, vfxHeight, db, periodicRetry: true);
@@ -670,6 +680,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SaveMeta(meta, db);
         }
 
+        /// <summary>
+        /// A waiting row the retry comes to with its share counted: held, an exit whole, as if the block's budget had held it back. The held rows' tries
+        /// go by the longest held and by the vaults in turn, and one held is not closed before it is tried or its window is over; one held past its
+        /// window (kept for another withdrawal's coins) is not closed before it is tried (<see cref="ClosesUntried"/>). Not one held already, which keeps its place.
+        /// </summary>
+        private static void HoldForItsTurn(VaultWithdrawalRow row, PinBudget budget, long vfxHeight, LiteDatabase? db)
+        {
+            if (row.State != VaultWithdrawalState.Waiting || HeldSince(row) != null || row.CancelRequestedAtVfxHeight != null
+                || string.IsNullOrEmpty(row.DestinationScriptHex)) return;
+            var held = new List<VaultWithdrawalRow> { row };
+            if (row.IsBridgeExit)
+            {
+                if (!FirstTryOfExit(row)) return;
+                held = BtcAttestStore.ExitParts(row.RequestHash, row.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
+                if (held.Any(p => p.CancelRequestedAtVfxHeight != null)) return;
+            }
+            foreach (var part in held.Where(p => p.State == VaultWithdrawalState.Waiting))
+            {
+                budget.Used += HoldCharge;
+                budget.StartWork += HoldCharge;
+                NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
+            }
+        }
+
+        /// <summary>What holding a row for its turn counts (<see cref="HoldForItsTurn"/>): one write, and nothing of its vault read.</summary>
+        private const int HoldCharge = 1;
 
         /// <summary>Tests only: the rows the retry pass has read.</summary>
         internal static long RetryPassRowsForTests;

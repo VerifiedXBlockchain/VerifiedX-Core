@@ -373,11 +373,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db);
                 return false;
             }
+            // Fixed on all of its vaults' coins or on none, so it waits as a whole for the turn of any of them.
+            if (parts.Any(p => p.State == VaultWithdrawalState.Waiting && WaitsForCoinReads(p.SmartContractUID, vfxHeight, db)))
+            {
+                foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting)) NoteWaiting(part, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
 
             var built = new List<(VaultWithdrawalRow Row, BtcCanonicalTx? Tx, string? Reason)>();
             foreach (var part in parts.Where(p => p.State == VaultWithdrawalState.Waiting))
             {
-                tried?.Add((part.Ref, _pinBudget?.Used ?? 0));
+                tried?.Add((part.Ref, CountedByEveryTry));
                 ChargePinWork(vfxHeight, PinTryCharge);
                 ChargeVaultRead(part.SmartContractUID, vfxHeight, db);
                 // A part reopened after its transactions were voided waits until the voiding spend is buried: its earlier
@@ -744,6 +750,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        /// <summary>What the budget has counted, less what it counts once a block whoever asks (<see cref="CoinWaits"/>): another try of the same counts the difference again.</summary>
+        private static long CountedByEveryTry => _pinBudget is { } budget ? budget.Used - budget.UsedOnceABlock : 0;
+
         /// <summary>Tests only: the exit is read and tried again for each of its parts, as before it was read once for all of them.</summary>
         internal static bool ReadExitForEachPartForTests;
 
@@ -820,7 +829,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var before = BtcAttestStore.WritesVersion;
                 var tried = new List<(string Ref, long UsedBefore)>();
                 TryPinExitCounted(part, _height, _db, tried);
-                var used = _pinBudget?.Used ?? 0;
+                var used = CountedByEveryTry;
                 _lastTry = null;
                 if (BtcAttestStore.WritesVersion == before)
                     _lastTry = (heldBack, tried.Select((t, i) => (t.Ref, Counted: (i + 1 < tried.Count ? tried[i + 1].UsedBefore : used) - t.UsedBefore))

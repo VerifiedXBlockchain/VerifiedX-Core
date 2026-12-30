@@ -283,6 +283,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// and commits, as it did.
         /// </summary>
         public string? ShareRoundAfter { get; set; }
+        /// <summary>
+        /// From Globals.CoinWaitsCountedHeight: the last vault that spent many coins to have had its turn among the held rows
+        /// (BtcWithdrawals.TurnsForCoinReads); the next block goes on after it. Null until one has had one, so the row reads, and commits, as it did.
+        /// </summary>
+        public string? CoinTurnsAfter { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -492,6 +497,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long? HeldSinceVfxHeight { get; set; }
         /// <summary>
+        /// From Globals.CoinWaitsCountedHeight, on a held row: true when it waits for its vault's turn to have the coins read that the vault
+        /// spent lately (BtcWithdrawals.WaitsForCoinReads). Null on every other row and before the height, so such a row reads, and commits, as it did.
+        /// </summary>
+        public bool? WaitsForCoinReads { get; set; }
+        /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the block its requester's cancel was taken in, for a held row
         /// (BtcWithdrawals.ApplyCancel). From then on it is never fixed on coins: at its vault's turn among the held rows it is matched
         /// to the vault's kept payments first, settled when one pays it, and otherwise cancelled and refunded in full. Null on every
@@ -689,7 +699,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
             coins.EnsureIndex(x => x.SpentInHeight);
-            coins.EnsureIndex(x => x.SpentByTxid); // a change coin's inputs: the coins its transaction spent
+            coins.EnsureIndex(x => x.SpentByTxid); // the coins one transaction spent
             coins.EnsureIndex(x => x.LastModifiedHeight);
             // A vault's recent coins are read without every other vault's.
             try { coins.EnsureIndex(CoinVaultCreatedIndexName, CoinVaultCreatedIndexExpression); }
@@ -813,12 +823,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static AttestationMetaRow? GetMeta(LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<AttestationMetaRow>(Meta).FindById(AttestationMetaRow.TheId);
 
-        public static void SaveMeta(AttestationMetaRow meta, LiteDatabase? db = null)
+        /// <remarks><paramref name="placeOnly"/>: only how far a pass has got changed, which says nothing of a coin or Bitcoin's height (<see cref="CoinsVersion"/>).</remarks>
+        public static void SaveMeta(AttestationMetaRow meta, LiteDatabase? db = null, bool placeOnly = false)
         {
             meta.Id = AttestationMetaRow.TheId;
             meta.LastModifiedHeight = StateWriteContext.WriteHeight;
             try { (db ?? Db).GetCollection<AttestationMetaRow>(Meta).Upsert(meta); }
-            finally { NoteWritten(); VaultFigureReads.TransferInputsChanged(db ?? Db); }
+            finally
+            {
+                if (placeOnly) NoteWrittenNotOfCoins(); else NoteWritten();
+                VaultFigureReads.TransferInputsChanged(db ?? Db);
+            }
         }
 
         // ── Headers ─────────────────────────────────────────────────────────────────────────────────────────
@@ -998,7 +1013,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _heldKeyVersion);
             var written = Interlocked.Increment(ref _payoutWrites);
             if (vault != null && (db ?? Db) is { } store) BtcWithdrawals.PayoutRows.NoteKeySaved(written, store, vault);
-            NoteWritten();
+            NoteWritten(keepsHeldCoins: false, ofCoins: vault == null);
         }
 
         /// <summary>
@@ -1041,6 +1056,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long LedgerWrites => Interlocked.Read(ref _ledgerWrites);
         private static long _ledgerWrites;
 
+        /// <summary>A vault's ledger entry is written: it says nothing of a coin, so <see cref="CoinsVersion"/> stays, and every other version moves.</summary>
         internal static void NoteLedgerWritten()
         {
             NotePaymentWrite();
@@ -1048,12 +1064,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// A pin or withdrawal does not move this version. A pinned coin is still held.
-        /// Ledger entries, completed totals and shallow budget use do not change which coins
-        /// are held or their maturity either.
+        /// Moves with <see cref="WritesVersion"/>, except for the writes no figure of a vault's held coins reads: a coin saved
+        /// with nothing changed but its pins (unspent and pinned are both held), and a withdrawal row. A vault's backing
+        /// (BtcVaultKeys.BackingSats) is kept under it: kept under every write, a block's pins read it again for each
+        /// withdrawal the block fixed. Accounting alone also leaves this version unchanged.
+        /// Node-local; never stored.
         /// </summary>
         public static long HeldCoinsVersion => Interlocked.Read(ref _heldCoinsVersion);
         private static long _heldCoinsVersion;
+
+        /// <summary>
+        /// Moves with <see cref="HeldCoinsVersion"/>, except for the writes that say nothing of a coin or Bitcoin's height: a vault's
+        /// ledger entries, its totals other than what its coins move, its kept payments, a key of one vault, and a spent coin of which
+        /// only the holders changed (a withdrawal settled by the payment that spent it). How long coins wait (BtcDepositMaturity) is kept
+        /// under it, and with <see cref="ScriptsVersion"/> a vault's young sats: kept under the others, a block read the same coins again after
+        /// each transfer, each key it kept and each withdrawal it fixed or settled, and a node after each block with a transfer of any vault.
+        /// Node-local; never stored.
+        /// </summary>
+        public static long CoinsVersion => Interlocked.Read(ref _coinsVersion);
+        private static long _coinsVersion;
 
         /// <summary>
         /// How many times this thread has moved <see cref="WritesVersion"/>: a reader that keeps something across writes of its
@@ -1070,8 +1099,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void NoteWritten() => NoteWritten(keepsHeldCoins: false);
 
-        private static void NoteWritten(bool keepsHeldCoins)
+        /// <summary>A write that says nothing of a coin or Bitcoin's height (<see cref="CoinsVersion"/>).</summary>
+        internal static void NoteWrittenNotOfCoins() => NoteWritten(keepsHeldCoins: false, ofCoins: false);
+
+        private static void NoteWritten(bool keepsHeldCoins, bool ofCoins = true)
         {
+            if (!keepsHeldCoins && ofCoins) Interlocked.Increment(ref _coinsVersion);
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
             Interlocked.Increment(ref _sweepWrites);
             NoteAccountingWrite();
@@ -1079,7 +1112,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static void NotePaymentWrite()
         {
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             if (VaultFigureReads.CurrentBooking is { } booking) booking.PaymentWrites++;
         }
 
@@ -1100,11 +1133,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static readonly string[] PinFields =
             { nameof(VaultCoinRow.Status), nameof(VaultCoinRow.PinnedToRef), nameof(VaultCoinRow.AlsoPinnedTo), nameof(VaultCoinRow.FreeOf), nameof(VaultCoinRow.LastModifiedHeight) };
 
+        private static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
+
         /// <summary>Whether <paramref name="coin"/> differs from <paramref name="previous"/> only in its pins, held before and after.</summary>
-        private static bool PinsOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
+        private static bool PinsOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d) => Held(coin.Status) && HoldersOnly(coin, previous, d);
+
+        /// <summary>The same, or not held before nor after (<see cref="CoinsVersion"/>).</summary>
+        private static bool HoldersOnly(VaultCoinRow coin, VaultCoinRow? previous, LiteDatabase d)
         {
-            static bool Held(VaultCoinStatus s) => s is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned;
-            if (previous == null || !Held(previous.Status) || !Held(coin.Status)) return false;
+            if (previous == null || coin.Status != previous.Status && !(Held(previous.Status) && Held(coin.Status))) return false;
             if (previous.Status == VaultCoinStatus.Unspent && (previous.FreeOf == null || d.Collation.Compare(previous.FreeOf, previous.SmartContractUID) != 0))
                 return false;
             return SameApartFromPins(coin, previous, d);
@@ -1277,10 +1314,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coin.FreeOf = coin.Status == VaultCoinStatus.Unspent ? coin.SmartContractUID : null;
             coin.LastModifiedHeight = StateWriteContext.WriteHeight;
             GiveBackLocks.CoinWritten(coin, previous);
-            var pinsOnly = PinsOnly(coin, previous, d);
-            var spentHolder = coin.Status == VaultCoinStatus.Spent && previous?.Status == VaultCoinStatus.Spent
-                && VaultFigureReads.CurrentBooking != null && SameApartFromPins(coin, previous, d);
-            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly);
+            var holdersOnly = HoldersOnly(coin, previous, d);
+            var pinsOnly = holdersOnly && Held(coin.Status);
+            var spentHolder = holdersOnly && coin.Status == VaultCoinStatus.Spent && VaultFigureReads.CurrentBooking != null;
+            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly, ofCoins: !holdersOnly);
             WithKeyCoins(d, () =>
             {
                 var changes = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
@@ -1293,7 +1330,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             VaultFigureReads.TransferInputsChanged(d, coin.SmartContractUID);
             if (previous != null && previous.SmartContractUID != coin.SmartContractUID)
                 VaultFigureReads.TransferInputsChanged(d, previous.SmartContractUID);
-            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            if (spentHolder) NotePaymentWrite(); else NoteWritten(pinsOnly, ofCoins: !holdersOnly); // and after: a figure read meanwhile by another flow is read again
             if (previous != null && previous.CreatedInHeight != coin.CreatedInHeight)
             {
                 if (newHeights != null) newHeights.Add(coin);
@@ -1421,9 +1458,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.SettledExitSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddReleaseFee(string scUID, long sats, LiteDatabase? db = null)
@@ -1432,9 +1469,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var total = Total(scUID, d);
             total.ReleaseFeeSats += sats;
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         public static void AddShareReturn(string scUID, long sats, LiteDatabase? db = null)
@@ -1486,9 +1523,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void SaveSweepTotal(VaultDepositTotalRow total, LiteDatabase d)
         {
             total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten();
+            NoteWrittenNotOfCoins();
             d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(); // and after: a figure read meanwhile by another flow is read again
+            NoteWrittenNotOfCoins(); // and after: a figure read meanwhile by another flow is read again
         }
 
         // ── Signer sets ─────────────────────────────────────────────────────────────────────────────────────
@@ -1537,7 +1574,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var began = Interlocked.Increment(ref _payoutWrites);
             GiveBackLocks.PartWritten(row);
             if (!reasonOnly) BtcWithdrawals.DropNote(row.Ref);
-            if (row.State != VaultWithdrawalState.Waiting) row.HeldSinceVfxHeight = null; // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
+            if (row.State != VaultWithdrawalState.Waiting) (row.HeldSinceVfxHeight, row.WaitsForCoinReads) = (null, null); // held only while waiting (set from Globals.WithdrawalMatchBudgetHeight)
             if (row.State != VaultWithdrawalState.Waiting) row.MatchMark = null; // and marked: a row reopened is matched at its vault's next turn
             if (row.State != VaultWithdrawalState.Waiting) row.TurnKey = null; // and out of the turns
             BtcWithdrawals.RowSaved(row);
@@ -2238,17 +2275,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             var col = d.GetCollection<VaultCoinRow>(Coins);
             var collation = d.Collation;
-            // The range starts a height below and ends past every height, as in PaymentsOfSeenSince: each coin is judged below.
-            static string From(string vault, long height) => height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
-            static string To(string vault) => vault + "|" + new string('9', 20);
             var spent = string.IsNullOrEmpty(scUID) || scUID.Length > 200
                 ? col.Find(DbQuery.GT(nameof(VaultCoinRow.SpentInHeight), aboveHeight))
-                : col.Find(DbQuery.Between(CoinVaultSpentIndexExpression, From(scUID, aboveHeight), To(scUID)))
-                    .Concat(col.Find(DbQuery.Between(CoinVaultSpentIndexExpression, From("|long", aboveHeight), To("|long"))));
+                : col.Find(DbQuery.Between(CoinVaultSpentIndexExpression, SpentFrom(scUID, aboveHeight), SpentTo(scUID)))
+                    .Concat(col.Find(DbQuery.Between(CoinVaultSpentIndexExpression, SpentFrom("|long", aboveHeight), SpentTo("|long"))));
             return spent.GroupBy(c => c.Outpoint, StringComparer.Ordinal).Select(g => g.First())
                 .Where(c => c.SpentByTxid != null && c.SpentInHeight > aboveHeight && !string.IsNullOrEmpty(c.SmartContractUID) && collation.Compare(c.SmartContractUID, scUID) == 0)
                 .ToList();
         }
+
+        /// <summary>
+        /// Whether Bitcoin transactions above <paramref name="aboveHeight"/> spent more than <paramref name="few"/> coins of the vault, as far as
+        /// <see cref="CoinsOfVaultSpentAbove"/> reads them; no more of them are looked at than it takes to tell. A UID the index does not key has.
+        /// </summary>
+        internal static bool SpentMoreAbove(string scUID, int few, long aboveHeight, LiteDatabase? db, out int looked)
+        {
+            looked = 0;
+            if (string.IsNullOrEmpty(scUID) || scUID.Length > 200) return true;
+            var d = db ?? Db;
+            looked = d.GetCollection(Coins).Query().Where(DbQuery.Between(CoinVaultSpentIndexExpression, SpentFrom(scUID, aboveHeight), SpentTo(scUID))).Limit(few + 1).ToEnumerable().Count();
+            return looked > few;
+        }
+
+        // The range starts a height below and ends past every height, as in PaymentsOfSeenSince: each coin is judged once it is read.
+        private static string SpentFrom(string vault, long height) =>
+            height <= 0 ? vault + "|" : vault + "|" + (height - 1).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
+        private static string SpentTo(string vault) => vault + "|" + new string('9', 20);
 
         /// <summary>The coins, of any vault, that the Bitcoin transaction <paramref name="txid"/> spent (indexed).</summary>
         internal static List<VaultCoinRow> CoinsSpentBy(string txid, LiteDatabase? db = null) =>

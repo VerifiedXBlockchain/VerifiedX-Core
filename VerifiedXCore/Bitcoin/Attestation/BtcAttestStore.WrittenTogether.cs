@@ -169,7 +169,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _rows.Add(row);
                 _vaults.Add(row.SmartContractUID);
                 _chars += row.TxHex.Length + (long)CharsPerOutput * (row.Outputs.Count + row.Inputs.Count);
-                NoteWritten();
+                NoteWrittenNotOfCoins();
             }
 
             internal List<VaultPaymentRow> Take()

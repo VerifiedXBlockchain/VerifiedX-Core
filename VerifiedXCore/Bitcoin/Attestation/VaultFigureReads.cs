@@ -77,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long ReadsForTests => Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;
 
-        public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null)
+        public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
@@ -98,21 +98,31 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 lock (entry.Values)
                 {
                     if (entry.Values.TryGetValue((kind, height), out var known)) return known;
+                    // Young sats outlast the tip: what any admission read of them holds until a coin, a key or Bitcoin's height is written.
+                    var coins = BtcAttestStore.CoinsVersion;
+                    if (ofCoins && _acrossAdmissions.TryGet((kind, scUID, height), out var young) && young.Version == coins && ReferenceEquals(young.Db, storeForTransfer))
+                        return entry.Values[(kind, height)] = young.Value;
                     scope.Reads++;
                     Interlocked.Increment(ref _readsForTests);
-                    return entry.Values[(kind, height)] = read();
+                    var figure = entry.Values[(kind, height)] = read();
+                    if (ofCoins) _acrossAdmissions.Set((kind, scUID, height), (storeForTransfer, coins, figure));
+                    return figure;
                 }
             }
             var key = (kind, scUID, height);
-            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf).
-            var version = versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
+            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.
-            if (scope.Settling) version -= BtcAttestStore.LedgerWrites;
-            // Ledger, payment and spent-holder writes never affect the inputs, even inside a booking.
-            version -= scope.BookedPayments + (scope.Booking?.PaymentWrites ?? 0);
-            if (kind == "sweepfees") version -= scope.BookedRequests;
+            // The coin version already excludes all these writes. Subtracting them could hide a later credit.
+            if (!ofCoins)
+            {
+                if (scope.Settling) version -= BtcAttestStore.LedgerWrites;
+                // Ledger, payment and spent-holder writes never affect the inputs, even inside a booking.
+                version -= scope.BookedPayments + (scope.Booking?.PaymentWrites ?? 0);
+                if (kind == "sweepfees") version -= scope.BookedRequests;
+            }
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             // Across admissions the store itself is compared (not the argument, null for the node's own): reopened, it is another.
             var store = scope.Admission ? db ?? BtcAttestStore.Db : null;
