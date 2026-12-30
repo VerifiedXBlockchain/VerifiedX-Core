@@ -14,9 +14,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// from the store first and takes what is kept only under that mark. So a write that is taken back takes its mark with it, and another
     /// thread that does not see a transaction's writes yet does not see its mark either: both read the rows again. A row whose write did not
     /// end (<see cref="FixedFigures.RowChanges"/>) leaves its vault unkept until the next start. A wipe, a restore and a start, which
-    /// write rows without their writer, let go of everything (<see cref="Forget"/>). All kept take at most <see cref="MaxBytes"/>; a vault is
-    /// let go for another only when no block has asked for it lately, so that vaults that do not fit together do not push each other out in turn, each
-    /// read again every time: the rest are then read when asked for, as all were before.
+    /// write rows without their writer, let go of everything (<see cref="Forget"/>). Above <see cref="MaxBytes"/> only idle vaults make room.
+    /// Memory follows the fixed rows, about 500 bytes each for a typical payment on one coin. A block can use several
+    /// large vaults together. Refusing even one would read all its rows again every block.
     /// </remarks>
     internal static class KeptFixedRows
     {
@@ -49,6 +49,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The vaults with a row being written, and those one was not written to its end of: how many each.</summary>
         private static readonly Dictionary<string, int> _changing = new(StringComparer.Ordinal);
         private static long _bytes;
+        private static long? _trimmedAt;
         /// <summary>Moves on when everything is let go: a read that began before is not kept.</summary>
         private static long _forgotten;
         // A rollback drops the entries but does not end another thread's write. Only Forget clears those.
@@ -79,6 +80,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (_byVault.TryGetValue(key, out var kept) && kept.Mark == mark)
                     {
                         (kept.HandedOut, kept.UsedAt) = (true, Now);
+                        Trim(kept.UsedAt);
                         if (CheckForTests) Check(kept.Rows, FromStore(scUID, store), scUID);
                         return kept.Rows;
                     }
@@ -89,7 +91,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rows = FromStore(scUID, store);
             if (MarkOf(store, scUID) != mark) return rows; // written while they were read
             lock (Gate)
-                if (forgotten == _forgotten && !_changing.ContainsKey(key)) Keep(key, new Entry { Mark = mark, Rows = rows, HandedOut = true, UsedAt = Now });
+                if (forgotten == _forgotten && !_changing.ContainsKey(key)) Keep(key, new Entry { Mark = mark, Rows = rows, HandedOut = true });
             return rows;
         }
 
@@ -175,6 +177,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _forgotten++;
                 _byVault.Clear();
                 _bytes = 0;
+                _trimmedAt = null;
             }
         }
 
@@ -188,6 +191,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _writesReset++;
                 _changing.Clear();
                 _bytes = 0;
+                _trimmedAt = null;
             }
         }
 
@@ -195,17 +199,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void Keep(string key, Entry entry)
         {
             Remove(key, out _);
-            var needed = entry.Bytes;
-            if (needed > Limit) return;
-            if (_bytes + needed > Limit)
-                foreach (var idle in _byVault.Where(e => e.Value.UsedAt < Now - KeptForBlocks).OrderBy(e => e.Value.UsedAt).Select(e => e.Key).ToList())
-                {
-                    Remove(idle, out _);
-                    if (_bytes + needed <= Limit) break;
-                }
-            if (_bytes + needed > Limit) return;
+            entry.UsedAt = Now;
             _byVault[key] = entry;
-            _bytes += needed;
+            _bytes += entry.Bytes;
+            Trim(entry.UsedAt);
+            // Only fixed rows can exceed the target. A vault with just waiting requests has none.
+            if (_bytes > Limit && entry.Rows.Count == 0) Remove(key, out _);
+        }
+
+        // Active vaults can stay above the target. Look for idle ones just once per block, even on reads alone.
+        private static void Trim(long height)
+        {
+            if (_bytes <= Limit || _trimmedAt == height) return;
+            _trimmedAt = height;
+            foreach (var idle in _byVault.Where(e => e.Value.UsedAt < height - KeptForBlocks).OrderBy(e => e.Value.UsedAt).Select(e => e.Key).ToList())
+            {
+                Remove(idle, out _);
+                if (_bytes <= Limit) break;
+            }
         }
 
         private static void Remove(string key, out Entry? was)

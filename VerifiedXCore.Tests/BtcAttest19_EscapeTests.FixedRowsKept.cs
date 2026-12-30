@@ -82,9 +82,17 @@ namespace VerifiedXCore.Tests
                     Assert.InRange(FixedRowsRead(counts), 0, most);
                     Assert.Equal(VaultWithdrawalState.Waiting, Row(kept, vault.Uid).State);
                 }
-                await Block(1_000);                                                                              // the store was opened anew: read once
+                KeptFixedRows.MaxBytesForTests = 2_000; // even this vault alone exceeds the target
+                KeptFixedRows.Forget();
+                await Block(1_000);
+                Assert.True(KeptFixedRows.BytesForTests > KeptFixedRows.MaxBytesForTests.Value);
+                var reads = KeptFixedRows.StoreReadsForTests;
                 await Block(20);
+                Assert.Equal(reads, KeptFixedRows.StoreReadsForTests);
+                Assert.Equal(0, counts.Documents(FixedFigures.Collection));
                 counts.Reset();
+                Assert.Equal(401, KeptFixedRows.Of(vault.Uid).Count);
+                Assert.Equal(0, FixedRowsRead(counts));
                 var fees = BtcWithdrawals.SweepFeesAhead(vault.Uid, null, Tip + 1);
                 Assert.InRange(FixedRowsRead(counts), 0, 20);
                 KeptFixedRows.OffForTests = true;
@@ -100,6 +108,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 KeptFixedRows.OffForTests = false;
+                KeptFixedRows.MaxBytesForTests = null;
                 BtcAttestRules.StuckPinBlocksOverride = null;
             }
         }
@@ -208,35 +217,49 @@ namespace VerifiedXCore.Tests
             finally { FixedFigures.FailBetweenForTests = null; }
         }
 
-        /// <summary>
-        /// A vault that does not fit is read when asked for. One asked for lately is not let go for another: of two that do not fit
-        /// together one stays kept.
-        /// </summary>
+        /// <summary>Vaults in use can exceed the target together. Only the one left idle makes way for the next.</summary>
         [Fact]
-        public async Task WhatIsKeptOfFixedRowsHasALimit_AndTheVaultInUseStays()
+        public async Task FixedRowsStayForEachVaultInUse_AndAnIdleVaultMakesRoom()
         {
             using var heights = new FixedRowHeights();
             try
             {
                 await Start();
-                var (first, second) = (await CreateVault(H1 + 1, keyHolders: Signers), await CreateVault(H1 + 1, keyHolders: Signers));
-                FixedOnOneCoinEach(first.Uid, 60, sweeps: true, "a");
-                FixedOnOneCoinEach(second.Uid, 60, sweeps: true, "b");
+                var first = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+                var second = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+                var third = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+                var empty = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+                FixedOnOneCoinEach(first, 60, sweeps: true, "a");
+                FixedOnOneCoinEach(second, 60, sweeps: true, "b");
+                FixedOnOneCoinEach(third, 60, sweeps: true, "c");
                 KeptFixedRows.Forget();
-                KeptFixedRows.MaxBytesForTests = KeptFixedRows.Of(first.Uid).Bytes + 3_000;
                 long Reads(string uid)
                 {
                     var before = KeptFixedRows.StoreReadsForTests;
                     Assert.Equal(60, KeptFixedRows.Of(uid).Count);
-                    Assert.InRange(KeptFixedRows.BytesForTests, 0, KeptFixedRows.MaxBytesForTests!.Value);
                     return KeptFixedRows.StoreReadsForTests - before;
                 }
-                Assert.Equal(new long[] { 1, 0, 1, 0 }, new[] { second.Uid, first.Uid, second.Uid, first.Uid }.Select(Reads));
-                await AdvanceTo(Tip + 3 * BtcAttestRules.TakeRetryBlocks);
-                Assert.Equal(new long[] { 1, 0, 1, 0 }, new[] { second.Uid, second.Uid, first.Uid, second.Uid }.Select(Reads));
-                KeptFixedRows.MaxBytesForTests = 2_000;
-                KeptFixedRows.Forget();
-                Assert.Equal(new long[] { 1, 1 }, new[] { first.Uid, first.Uid }.Select(Reads));
+                Assert.Equal(1, Reads(first));
+                var one = KeptFixedRows.BytesForTests;
+                KeptFixedRows.MaxBytesForTests = one + 3_000;
+                Assert.Equal(1, Reads(second));
+                Assert.True(KeptFixedRows.BytesForTests > KeptFixedRows.MaxBytesForTests.Value);
+                var both = KeptFixedRows.BytesForTests;
+                Assert.Equal(0, KeptFixedRows.Of(empty).Count);
+                Assert.Equal(both, KeptFixedRows.BytesForTests);
+                await Apply(Tip + 1);
+                Assert.Equal(0, Reads(second));
+                Assert.Equal(0, Reads(first));
+                await AdvanceTo(Tip + BtcAttestRules.TakeRetryBlocks + 1);
+                Assert.Equal(0, Reads(first));
+                await AdvanceTo(Tip + BtcAttestRules.TakeRetryBlocks + 1);
+                Assert.Equal(0, KeptFixedRows.Of(empty).Count);
+                Assert.True(KeptFixedRows.BytesForTests <= KeptFixedRows.MaxBytesForTests.Value);
+                Assert.Equal(1, Reads(third));
+                Assert.Equal(0, Reads(first));
+                Assert.Equal(0, Reads(third));
+                Assert.Equal(1, Reads(second));
+                Assert.Equal(0, Reads(first));
             }
             finally { KeptFixedRows.MaxBytesForTests = null; }
         }
