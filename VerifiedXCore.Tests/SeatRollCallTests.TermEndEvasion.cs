@@ -996,6 +996,7 @@ namespace VerifiedXCore.Tests
                     var anchor = StateSnapshotService.AnchorDue(tip);
                     (anchor != 0 ? StateSnapshotService.UpdateAnchorCycleAsync(tip, Globals.LastBlock.Hash, anchor, rebuildInBackground: true)
                         : StateSnapshotService.UpdateCycleAsync(tip, Globals.LastBlock.Hash, rebuildInBackground: true)).GetAwaiter().GetResult();
+                    StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30)); // the slot it rolls forward off the block path
                 });
                 Assert.Equal(movesOn ? 620 : 610, Finality.FinalThrough());
                 Assert.Equal(new[] { 640L, 830, 840 }, StateSnapshotService.GetSlots().Take(SnapshotManifest.SlotCount).Select(s => s.Height).OrderBy(h => h));
@@ -1134,6 +1135,8 @@ namespace VerifiedXCore.Tests
             StateTreiStatusService.SetSynced(height - 1);
             var (taken, step) = await Takes(RealBlock(Office));
             Assert.True(taken, step);
+            StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); // copied off the block path, and finished at its block
+            StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30));
             Assert.Equal(slot, StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Sum(s => s.Height)); // no other one
         }
 
