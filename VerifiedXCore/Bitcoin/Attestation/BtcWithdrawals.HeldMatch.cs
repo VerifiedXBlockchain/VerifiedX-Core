@@ -25,52 +25,70 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private readonly List<VaultWithdrawalRow> _rows;
                 private readonly long _height;
                 private readonly bool _pays; // no payment to the vault's own address pays anybody
-                private FixedByAmount? _amounts;
-                private bool _asked;
-                private string? _taken; // while there is no tree: one search has taken at most one
+                private FixedByAmount? _amounts; // built once, for every match after it too
+
+                // As one match goes: the first search walks the rows, and later ones too while no more than four are left; then the tree is asked.
+                // Which of them a search did is charged for (AwaitedRead.AssignmentSteps), so every match begins again with a walk, whatever is built.
+                private bool _asked, _byTree;
+                private readonly List<string> _taken = new(); // while the rows are walked: a few at most
+                private string _firstInTree = "";
 
                 public AtAddress(List<VaultWithdrawalRow> rows, HashSet<string> own, long height) =>
                     (_rows, _height, _pays) = (rows, height, !PaysOwnVault(rows[0], rows[0].DestinationScriptHex, height, null, own));
 
-                public int Remaining => _amounts?.Count ?? _rows.Count - (_taken == null ? 0 : 1);
+                /// <summary>How many rows are left.</summary>
+                public int Remaining => _byTree ? _amounts!.Count : _rows.Count - _taken.Count;
+
+                private IEnumerable<VaultWithdrawalRow> Left => _taken.Count == 0 ? _rows : _rows.Where(r => !_taken.Contains(r.Ref));
 
                 /// <summary>
                 /// The first of the rows left that one of the outputs pays, if it comes before <paramref name="before"/>; an output is given with
                 /// the fee and without. And how many rows a walk would have tried, the found one too: past <paramref name="room"/>, only that it is more.
+                /// <paramref name="steps"/> goes up by the rows walked and the amounts asked of the tree. There is a row left.
                 /// </summary>
-                public (string? Reference, int Tried) First(ReadOnlySpan<(long Amount, long Sats)> outputs, string? before, int room)
+                public (string? Reference, int Tried) First(ReadOnlySpan<(long Amount, long Sats)> outputs, string? before, int room, ref long steps)
                 {
-                    if (before != null && string.CompareOrdinal(_rows[0].Ref, before) >= 0) return (null, 0);
-                    // Most often there is one payment, and one walk costs less than the tree.
-                    if (_amounts == null && !_asked)
+                    if (before != null && string.CompareOrdinal(_byTree ? _firstInTree : Left.First().Ref, before) >= 0) return (null, 0);
+                    if (_asked && !_byTree && Remaining > 4) AskTheTree();
+                    if (!_byTree)
                     {
                         _asked = true;
                         var tried = 0;
-                        foreach (var row in _rows)
+                        foreach (var row in Left)
                         {
                             if (before != null && string.CompareOrdinal(row.Ref, before) >= 0) break;
                             if (++tried > room) break;
+                            steps++;
                             RowsWalkedForTests++;
                             if (_pays && Accepts(row, outputs)) return (row.Ref, tried);
                         }
                         return (null, tried);
                     }
+                    string? first = null;
+                    if (_pays)
+                        foreach (var (amount, sats) in outputs)
+                        {
+                            steps++;
+                            if (_amounts!.OldestAccepting(amount, sats) is { } reference && (first == null || string.CompareOrdinal(reference, first) < 0)) first = reference;
+                        }
+                    if (first != null && (before == null || string.CompareOrdinal(first, before) < 0)) return (first, _amounts!.CountBefore(0, first) + 1);
+                    return (null, before == null ? Remaining : _amounts!.CountBefore(0, before));
+                }
+
+                private void AskTheTree()
+                {
+                    _firstInTree = Left.First().Ref;
                     if (_amounts == null)
                     {
                         _amounts = new FixedByAmount(_height, booking: true);
                         foreach (var row in _rows) _amounts.Add(row);
-                        if (_taken != null) _amounts.Take(_taken);
                     }
-                    string? first = null;
-                    if (_pays)
-                        foreach (var (amount, sats) in outputs)
-                            if (_amounts.OldestAccepting(amount, sats) is { } reference && (first == null || string.CompareOrdinal(reference, first) < 0)) first = reference;
-                    if (first != null && (before == null || string.CompareOrdinal(first, before) < 0)) return (first, _amounts.CountBefore(0, first) + 1);
-                    return (null, before == null ? Remaining : _amounts.CountBefore(0, before));
+                    foreach (var reference in _taken) _amounts.Take(reference);
+                    _byTree = true;
                 }
 
                 /// <summary>Tests only (<see cref="PaymentIndexOffForTests"/>): by trying the whole payment on every row left, one after the other. For one match alone.</summary>
-                public (string? Reference, int Tried) FirstByTryingEach(HeldMatch match, int i, string? before, int room)
+                public (string? Reference, int Tried) FirstByTryingEach(HeldMatch match, int i, string? before, int room, ref long steps)
                 {
                     var payment = KeptPaymentsCache.ForBooking(match.Set, match.Order[i]);
                     var tried = 0;
@@ -78,6 +96,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     {
                         if (before != null && string.CompareOrdinal(row.Ref, before) >= 0) break;
                         if (++tried > room) break;
+                        steps++;
                         RowsWalkedForTests++;
                         if (PaidOutput(row, payment.Outputs, payment.InputSats, _height, null, match.OwnScripts, atLeastItsOwn: false) != null) return (row.Ref, tried);
                     }
@@ -97,22 +116,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public void Take(string reference)
                 {
                     if (PaymentIndexOffForTests) Remove(reference);
-                    else if (_amounts != null) _amounts.Take(reference);
-                    else _taken = reference;
+                    else if (_byTree) _amounts!.Take(reference);
+                    else _taken.Add(reference);
                 }
 
+                /// <summary>For the next match: every row is left, and none was asked for yet.</summary>
                 public void PutBack()
                 {
-                    _taken = null;
+                    (_asked, _byTree) = (false, false);
+                    _taken.Clear();
                     _amounts?.PutBack();
                 }
 
+                /// <summary>Between two matches: the row is none of them any more.</summary>
                 public void Remove(string reference)
                 {
                     var at = _rows.FindIndex(r => r.Ref == reference);
                     if (at < 0) return;
                     _rows.RemoveAt(at);
-                    if (_taken == reference) _taken = null;
+                    _taken.Remove(reference);
                     _amounts?.Remove(reference);
                 }
             }

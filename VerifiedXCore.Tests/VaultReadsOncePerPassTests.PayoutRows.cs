@@ -63,6 +63,115 @@ namespace VerifiedXCore.Tests
             $"{read.Units} {read.Work} {read.Charge}: {string.Join(",", read.Payments.Select(p => $"{p.Key[^4..]}={p.Value}"))}";
 
         /// <summary>
+        /// The search for what each kept payment pays, written out plainly: the first at an address walks its rows, and so does each while no
+        /// more than four are left; from then on every amount is one step. A report is charged for these steps, so every node must count the same.
+        /// </summary>
+        private static (string Assigned, long Work, long Steps, int ByAmount) MatchedPlainly(string uid, long height)
+        {
+            var own = BtcAttestStore.ScriptRowsForVault(uid).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var held = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal)
+                .GroupBy(r => r.DestinationScriptHex, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+            var walked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var byAmount = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // the first row there was as the amounts were first asked
+            var assigned = new List<string>();
+            long work = 0, steps = 0;
+            var open = BtcAttestStore.PaymentsOfSeenSince(uid, height - BtcAttestRules.RememberedPaymentBlocks).Where(p => !p.Dropped && p.ClaimedByRef == null);
+            foreach (var payment in open.OrderBy(p => p.BitcoinHeight).ThenBy(p => p.Txid, StringComparer.Ordinal))
+            {
+                (string Ref, string Script)? chosen = null;
+                // A script longer than any address is nobody's destination, in a kept payment too.
+                var paid = payment.Outputs.Where(o => o.Sats >= BtcCanonicalWithdrawal.DustSats && o.ScriptHex.Length <= BtcAttestStore.AddressScriptChars).ToList();
+                foreach (var script in paid.Select(o => o.ScriptHex).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!held.TryGetValue(script, out var left) || left.Count == 0) continue;
+                    if (chosen is { } first && string.CompareOrdinal(byAmount.GetValueOrDefault(script) ?? left[0].Ref, first.Ref) >= 0) continue;
+                    var before = chosen is { } c ? left.Where(r => string.CompareOrdinal(r.Ref, c.Ref) < 0).ToList() : left;
+                    var found = before.FindIndex(r => BtcWithdrawals.PaidOutput(r, payment.Outputs, payment.InputSats, height, null, own, atLeastItsOwn: false) != null);
+                    var tried = found < 0 ? before.Count : found + 1;
+                    if (!byAmount.ContainsKey(script) && walked.Contains(script) && left.Count > 4) byAmount[script] = left[0].Ref;
+                    walked.Add(script);
+                    if (!byAmount.ContainsKey(script)) steps += tried;
+                    else if (payment.InputSats >= payment.Outputs.Sum(o => o.Sats) && !(own.Contains(script) && height >= Globals.WithdrawalOwnScriptAttributionHeight))
+                        steps += paid.Count(o => string.Equals(o.ScriptHex, script, StringComparison.OrdinalIgnoreCase));
+                    work += tried;
+                    if (found >= 0) chosen = (before[found].Ref, script);
+                }
+                if (chosen is not { } taken) continue;
+                held[taken.Script].RemoveAll(r => r.Ref == taken.Ref);
+                assigned.Add($"{payment.Txid[^4..]}={taken.Ref}");
+            }
+            return (string.Join(",", assigned), work, steps, byAmount.Count);
+        }
+
+        private static string Matched(string uid, long height)
+        {
+            var assigned = new List<string>();
+            BtcWithdrawals.BookingChosenForTests = (reference, txid) => assigned.Add($"{txid[^4..]}={reference}");
+            try
+            {
+                var read = new BtcWithdrawals.AwaitedRead(height, null);
+                Assert.True(read.Read(uid, null, long.MaxValue, long.MaxValue, long.MaxValue));
+                return $"{read.Work} {read.AssignmentSteps} {string.Join(",", assigned)}";
+            }
+            finally { BtcWithdrawals.BookingChosenForTests = null; }
+        }
+
+        /// <summary>
+        /// The steps of a match are those of the first one a node makes, by walking and then by amount, however many matches were made from
+        /// what an operation keeps, and while payments are claimed and rows paid between them.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public async Task StepsOfAMatch_AreThoseOfAFirstOneHoweverOftenItIsMade(int seed)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string uid = "vault";
+            const long height = 1_000;
+            var draw = new Random(seed);
+            T One<T>(params T[] of) => of[draw.Next(of.Length)];
+            var addresses = Enumerable.Range(1, 5).Select(BookingAddress).ToArray(); // the last is the vault's own
+            BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = addresses[^1], SmartContractUID = uid, CreatedAtVfxHeight = 1 });
+            for (var n = 0; n < 50; n++)
+            {
+                var row = HeldForBooking(uid, $"{draw.Next(1 << 16):x4}-{n}", addresses[One(0, 0, 0, 0, 1, 1, 1, 2, 3, 4)], One(20_000L, 20_000L, 20_300L, 26_000L, 90_000L));
+                (row.MinPayoutShareSats, row.ShortfallShareSats) = (One(0L, 0L, 0L, 12_000L, 19_000L), One(0L, 0L, 700L));
+                BtcAttestStore.SaveWithdrawal(row);
+            }
+            var payments = Enumerable.Range(0, 60).Select(n => BookingPayment(uid, n, draw.Next(9), height,
+                Enumerable.Range(0, 1 + draw.Next(4)).Select(_ => (One(addresses), One(400L, 12_000L, 18_900L, 19_000L, 19_000L, 19_300L, 25_000L))).ToArray())).ToList();
+            foreach (var payment in payments)
+            {
+                if (draw.Next(10) == 0) payment.InputSats -= 2_000; // less than it paid out: no fee can be read
+                BtcAttestStore.SavePayment(payment);
+            }
+
+            using var write = StateWriteContext.WritingAt(height);
+            using var operation = VaultFigureReads.Open();
+            int walked = 0, byAmount = 0;
+            for (var step = 0; step < 30; step++)
+            {
+                var plainly = MatchedPlainly(uid, height);
+                var expected = $"{plainly.Work} {plainly.Steps} {plainly.Assigned}";
+                Assert.Equal(expected, Matched(uid, height));
+                Assert.Equal(expected, Matched(uid, height));
+                (walked, byAmount) = (walked + (plainly.Steps > 0 && plainly.ByAmount < 4 ? 1 : 0), byAmount + plainly.ByAmount);
+                // As a booking: a payment is claimed, and most times a row is paid with it.
+                var claimed = One(payments.Where(p => p.ClaimedByRef == null).ToArray());
+                claimed.ClaimedByRef = "taken";
+                BtcAttestStore.SavePayment(claimed);
+                if (draw.Next(4) == 0) continue;
+                var paid = One(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).ToArray());
+                paid.State = VaultWithdrawalState.Settled;
+                BtcAttestStore.SaveWithdrawal(paid);
+            }
+            Assert.True(walked > 0 && byAmount > 30, $"{walked} matches had an address that was only walked, {byAmount} addresses were asked by amount");
+        }
+
+        /// <summary>
         /// Rows, payments and keys are written in any order while one operation goes on, by it, by another flow or taken back, and after every
         /// write whom each payment is owed to, with what share, and what the held rows wait for, with what it is charged, are as a node that
         /// keeps nothing works them out: in a check, and in a step of a block's apply. With room for a few rows only as well.
@@ -227,6 +336,8 @@ namespace VerifiedXCore.Tests
                         return $"{whole} {Text(read)}";
                     }
                     Assert.Equal(ByWalking(Limited), Limited());
+                    var plainly = Cold(() => MatchedPlainly(uid, height));
+                    Assert.Equal($"{plainly.Work} {plainly.Steps} {plainly.Assigned}", Matched(uid, height));
                 }
             }
 

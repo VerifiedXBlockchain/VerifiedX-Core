@@ -983,7 +983,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// it settled one. Nothing happens below the height, or for a spend-only event (no outputs to read).
         /// </summary>
         /// <paramref name="unmatched"/>: the transactions of this report an earlier coin matched to no open row, each with the
-        /// store's <see cref="BtcAttestStore.WritesVersion"/> after it was kept. A later coin of one of them, with nothing
+        /// store's write count after it was kept. A later coin of one of them, with nothing
         /// written since, would match the same rows to the same outputs and find the same kept payment, so it is not matched
         /// again: each coin of a release used to read and sort every open withdrawal of its vault once more.
         private static bool AttributeSpend(VaultCoinRow coin, BtcCoinEffect spend, IReadOnlyList<BtcCoinEffect> effects, Transaction report, long vfxHeight, LiteDatabase? db,
@@ -994,7 +994,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // One transaction pays one: an earlier coin of this transaction settled a row already.
             if (PaidAlready(vault, spend.Txid, db)) return true;
             var key = vault + "|" + spend.Txid;
-            if (unmatched != null && unmatched.TryGetValue(key, out var keptAt) && keptAt == BtcAttestStore.WritesVersion) return false;
+            // The report applies synchronously. A rollback elsewhere must not make a
+            // second coin pay to match the same transaction again.
+            long Writes() => ReportBudgeted(vfxHeight, db) ? BtcAttestStore.WritesOnThisThread : BtcAttestStore.WritesVersion;
+            if (unmatched != null && unmatched.TryGetValue(key, out var keptAt) && keptAt == Writes()) return false;
             var (inputs, inputSats) = ReportSpendsOf(spend.Txid, vault, effects);
             bool? inPlaceOfAnother = null;
             IEnumerable<VaultWithdrawalRow> open;
@@ -1149,7 +1152,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (keptAlready)
             {
                 // Kept, and open, since an earlier coin of it in this report: as reading it again would find it.
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
 
@@ -1158,7 +1161,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (_reportKept != null && _reportKept.Contains(key))
             {
                 MarkKeptOpen(key);
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
             _reportKept?.Add(key); // kept below, or found kept and open
@@ -1171,7 +1174,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!kept.Dropped)
                 {
                     MarkKeptOpen(key);
-                    if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                    if (unmatched != null) unmatched[key] = Writes();
                     return false;
                 }
                 var wasSeenAt = kept.SeenAtVfxHeight;
@@ -1183,7 +1186,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(false, wasSeenAt));
                 HoldOnFor(kept, vfxHeight, db);
                 MarkKeptOpen(key);
-                if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+                if (unmatched != null) unmatched[key] = Writes();
                 return false;
             }
             ChargeReport(vfxHeight, db, 1 + spend.Outputs.Count + inputs.Count); // from Globals.WithdrawalMatchBudgetHeight, its size (SizeOf)
@@ -1196,7 +1199,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             BtcAttestStore.SavePayment(kept, db, new BtcAttestStore.PaymentWas(true, 0)); // none was kept (read above)
             HoldOnFor(kept, vfxHeight, db);
             MarkKeptOpen(key);
-            if (unmatched != null) unmatched[key] = BtcAttestStore.WritesVersion;
+            if (unmatched != null) unmatched[key] = Writes();
             SCLogUtility.Log($"Vault {vault}: Bitcoin transaction {spend.Txid} spent its coins and paid nothing open on it; kept for a request or exit part for what it paid, for {BtcAttestRules.RememberedPaymentBlocks} blocks.", "BtcWithdrawals.AttributeSpend()");
             return false;
         }

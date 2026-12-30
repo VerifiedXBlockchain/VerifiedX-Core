@@ -31,13 +31,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (held.Count == 0) return NoBookings;
                 var budget = _reportBudget;
                 var counted = budget != null && budget.Height == _vfxHeight && Of(budget.Db);
-                var version = (counted ? default : KeptPaymentsCache.ChangedVersion(_vault, _db), BtcAttestStore.AllKeysVersion, BtcAttestStore.ScriptsVersion);
+                // A report never changes keys. A pool rollback on another thread can move
+                // both key versions. Only the report's own writes may restart charged work.
+                var version = counted ? default : (KeptPaymentsCache.ChangedVersion(_vault, _db), BtcAttestStore.AllKeysVersion, BtcAttestStore.ScriptsVersion);
                 if (_bookings == null || _bookings.Version != version)
                 {
                     var set = PaymentsSeenSince(_vault, _vfxHeight - BtcAttestRules.RememberedPaymentBlocks, _vfxHeight, _db);
                     var bookings = new ReportBookings(version, set, new AwaitedRead(_vfxHeight, _db));
                     if (!bookings.Read.Match(new HeldMatch(held, set, OwnScripts, _vfxHeight), long.MaxValue, long.MaxValue, bookings.Assigned.Add))
                         throw new InvalidOperationException("Unlimited report payment lookup stopped.");
+                    if (counted) ChargeFigure(budget!, steps: bookings.Read.AssignmentSteps);
                     _bookings = bookings;
                 }
                 var before = _bookingSteps;

@@ -15,6 +15,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             public readonly Dictionary<string, long> Payments = new(StringComparer.Ordinal);
             public long Units, Work;
+            // A report charges only the rows visited and amount searches performed.
+            // Work still includes the skipped rows for the block's ordered walk.
+            public long AssignmentSteps;
             public long Charge => (Units + PartUnitsPerCharge - 1) / PartUnitsPerCharge + Work / PartWorkPerCharge;
             private readonly long _version = BtcAttestStore.WritesVersion;
             private readonly long _keys = BtcAttestStore.AllKeysVersion;
@@ -70,8 +73,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var pays = match.PaysAt(at);
                         if (pays.Rows.Remaining == 0) continue;
                         var room = RowsLeft(pays.Rows.Remaining, allowance, work);
-                        var (reference, tried) = PaymentIndexOffForTests ? pays.Rows.FirstByTryingEach(match, i, chosen, room)
-                            : pays.Rows.First(match.Outputs(pays.From, pays.To), chosen, room);
+                        var (reference, tried) = PaymentIndexOffForTests ? pays.Rows.FirstByTryingEach(match, i, chosen, room, ref AssignmentSteps)
+                            : pays.Rows.First(match.Outputs(pays.From, pays.To), chosen, room, ref AssignmentSteps);
                         Work += Math.Min(tried, room + 1L);
                         if (tried > room) return false;
                         if (reference != null) (chosen, source) = (reference, pays.Rows);
