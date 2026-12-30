@@ -1998,6 +1998,13 @@ namespace VerifiedXCore
         public static long RecoverySameAccountHeight = long.MaxValue;
         public const long RecoverySameAccountTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a reserve's CallBack() in a block costs at most, and leaves its reserve at least,
+        /// TransactionValidatorService.CallBackRest: enough for the Recover() that brings everything back. A mempool and a proposal hold
+        /// it to that at every height. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CallBackCostHeight = long.MaxValue;
+        public const long CallBackCostTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
         /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin

@@ -141,6 +141,9 @@ namespace VerifiedXCore.Data
                             return "its sender's token balance does not cover the debit";
                 if (from != null && ReserveFloorApplies(tx, facts) && TransactionValidatorService.ReserveFloorRefusal(tx, from.Balance) is { } belowTheFloor)
                     return belowTheFloor;
+                if (from != null && tx.TransactionType == TransactionType.RESERVE && facts.Clock.Function == "CallBack()"
+                    && TransactionValidatorService.CallBackCostRefusal(tx, from.Balance, null) is { } costsTooMuch)
+                    return costsTooMuch;
                 // The sender became a validator since: what it sends may no longer touch the bonded stake.
                 if (ValidatorBond.SpendRefusal(tx, _height, facts.Debits) is { } bonded)
                     return bonded;

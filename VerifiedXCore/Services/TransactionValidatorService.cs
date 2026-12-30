@@ -100,6 +100,22 @@ namespace VerifiedXCore.Services
         internal static string? ReserveFloorRefusal(Transaction tx, decimal balance) => balance - (tx.Fee + tx.Amount) < 0.5M
             ? "This transaction will make the balance too low. Must maintain a balance above 0.5 VFX with a Reserve Account." : null;
 
+        /// <summary>The most a reserve's CallBack() costs, and the least it leaves: many times the fee of the largest Recover().</summary>
+        internal const decimal CallBackRest = 0.01M;
+
+        /// <summary>
+        /// Why a reserve account's CallBack() costs too much or leaves its reserve too little, or null. It may go below the 0.5 VFX
+        /// the reserve's sends must leave (<see cref="ReserveFloorRefusal"/>), but not so far that the reserve could no longer pay for a
+        /// Recover(). Several transactions of one reserve in a block leave the 0.5 VFX between them (SameBlockDebitGuard.CommittedBalance).
+        /// In a block from Globals.CallBackCostHeight; a mempool and a proposal (<paramref name="blockHeight"/> null) at every height, and
+        /// the block producer's precheck asks it too (Data.ProposalPrecheck).
+        /// </summary>
+        internal static string? CallBackCostRefusal(Transaction tx, decimal balance, long? blockHeight) =>
+            blockHeight < Globals.CallBackCostHeight ? null
+            : tx.Fee > CallBackRest ? $"A CallBack() pays a fee of at most {CallBackRest} VFX."
+            : balance - (tx.Fee + tx.Amount) < CallBackRest ? $"A CallBack() leaves its Reserve Account at least {CallBackRest} VFX, for a Recover()."
+            : null;
+
         /// <summary>Why a transaction from an address with no account is refused.</summary>
         public const string NewAccountNoBalanceReason = "This is a new account with no balance, or your wallet does not have all the blocks in the chain.";
 
@@ -3248,6 +3264,8 @@ namespace VerifiedXCore.Services
                                     if(function == "CallBack()")
                                     {
                                         runReserveCheck = false;
+                                        if (CallBackCostRefusal(txRequest, from.Balance, blockHeight) is { } costsTooMuch)
+                                            return (txResult, costsTooMuch);
                                         string hash = jobj["Hash"].ToObject<string>();
                                         if(!string.IsNullOrEmpty(hash))
                                         {
