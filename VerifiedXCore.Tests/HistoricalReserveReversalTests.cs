@@ -38,6 +38,7 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
         private readonly bool _priorIsTestNet;
+        private readonly bool _custom = Globals.IsCustomTestNet;
         private readonly Block _priorLastBlock;
 
         public HistoricalReserveReversalTests()
@@ -49,13 +50,16 @@ namespace VerifiedXCore.Tests
             _priorLastBlock = Globals.LastBlock;
             Globals.CustomPath = _tempRoot;
             Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
             DbContext.Initialize();
+            BlockchainData.GetBlocks().Insert(new Block { Height = 0, Transactions = Array.Empty<Transaction>(), Hash = "417ccd2bc8062876261b42609c55527c6fab6f873063086ca5b8403b2ad52f81" });
         }
 
         public void Dispose()
         {
             try { DbContext.CloseDB(); } catch { }
             Globals.LastBlock = _priorLastBlock;
+            Globals.IsCustomTestNet = _custom;
             Globals.IsTestNet = _priorIsTestNet;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -104,6 +108,15 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task TheSameCallBackOnAnotherChain_EndsTheTransfer()
+        {
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height == 0);
+            BlockchainData.GetBlocks().Insert(new Block { Height = 0, Transactions = Array.Empty<Transaction>(), Hash = new string('d', 64) });
+            await SendThenCallBack(CallBackHeight);
+            Assert.Equal(ReserveTransactionStatus.CalledBack, StatusOf(TransferHash));
+        }
+
+        [Fact]
         public async Task AnyOtherCallBack_KeepsTheFix()
         {
             await SendThenCallBack(CallBackHeight + 1);              // same transaction, not its historical block
@@ -114,10 +127,16 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task TheListedRecovery_LeavesBothTransfersPending_OnlyAtItsBlock(bool listed)
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task TheListedRecovery_LeavesBothTransfersPending_OnlyAtItsBlock(bool listed, bool originalChain)
         {
+            if (!originalChain)
+            {
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 0);
+                BlockchainData.GetBlocks().Insert(new Block { Height = 0, Transactions = Array.Empty<Transaction>(), Hash = new string('d', 64) });
+            }
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = RecSender, Balance = 10000M, Nonce = 0, RecoveryAccount = RecoveryAddress });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = RecRecipient, Balance = 0M, Nonce = 0 });
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = RecoveryAddress, Balance = 0M, Nonce = 0 });
@@ -128,7 +147,7 @@ namespace VerifiedXCore.Tests
                 data: "{\"Function\":\"Recover()\",\"RecoveryAddress\":\"" + RecoveryAddress + "\",\"RecoverySigScript\":\"x\"}"));
             Assert.True(Account(RecoveryAddress).Balance >= 9994.98M);   // the recovery redirect happens either way
             await SettleAfter(UnlockTime + 1);
-            Assert.Equal(listed ? 9994.98M : 0M, Account(RecRecipient).Balance);
+            Assert.Equal(listed && originalChain ? 9994.98M : 0M, Account(RecRecipient).Balance);
         }
 
         [Fact]
