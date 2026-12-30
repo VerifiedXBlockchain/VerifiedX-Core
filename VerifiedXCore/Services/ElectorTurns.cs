@@ -1,3 +1,4 @@
+using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
@@ -11,7 +12,8 @@ namespace VerifiedXCore.Services
     /// turn the others go over to the block of the one whose turn it is. In the turn of an honest one all honest electors stand on one
     /// block, and they elect in the rest of it. That holds only if all of them go, also from a higher block to a lower one: one elector the
     /// committee gave a block more can be the one that is missing. Everything taken is judged in full, as any other block, and what is
-    /// final is never taken back.
+    /// final is never taken back. A branch longer than a turn is taken in several: a node stays as far up as it came, on a block that any
+    /// elector could have named as its own, and goes on from there.
     /// </summary>
     internal static class ElectorTurns
     {
@@ -29,18 +31,30 @@ namespace VerifiedXCore.Services
         private static long _takenBackIn = -1;
         /// <summary>The turn in which it could not go over: the branch lies too far away, or was not given or valid.</summary>
         private static long _failedIn = -1;
+        /// <summary>The height this node was on its way to when a turn ended before the branch did: the next one goes on up to there.</summary>
+        private static long _onTheWayTo = -1;
+        /// <summary>When this node was last done going over (long.MaxValue while it does).</summary>
+        private static long _wentOverAt;
 
         internal static void ResetForTests()
         {
-            _takenBackIn = _failedIn = -1;
+            _wentOverAt = 0;
+            _takenBackIn = _failedIn = _onTheWayTo = -1;
             Now = () => TimeUtil.GetTime();
         }
 
-        /// <summary>How long what the electors answered counts for <see cref="Decide"/>: longer than a survey takes, and than the next one of a tip this node just went over to.</summary>
+        /// <summary>
+        /// How long what the electors answered counts for <see cref="Decide"/>: longer than a survey takes, and than the next one of a tip this node just went over to. No survey
+        /// is made while it goes over, so it is counted from the end of that too, however long it took.
+        /// </summary>
         private const long AnsweredSeconds = 120;
-        /// <summary>The blocks of its own a node keeps for the way back, and their size. One that would have to take back more stays where it is.</summary>
-        internal const int KeptBlocks = 300;
-        internal const long KeptBytes = 64L * 1_048_576;
+        /// <summary>
+        /// How many blocks of a branch an elector names one after the other, from the top, before this node goes over: so few that there is time for them
+        /// (TermEndService.BranchSeconds) however slowly each is given. Where a branch begins that parts further down is searched for (<see cref="BranchAsync"/>).
+        /// </summary>
+        internal const int NamedBlocks = 15;
+        /// <summary>This node's own blocks while it goes over (<see cref="KeepOwn"/>). As many as the branches are long, so not in memory.</summary>
+        internal static string OwnBlocksFile => Path.Combine(GetPathUtility.GetDatabasePath(), "ElectorTurnsOwnBlocks.txt");
 
         /// <summary>
         /// Whether an election is open here in which this node takes turns: then nothing else takes back a block of its chain, neither a
@@ -52,7 +66,8 @@ namespace VerifiedXCore.Services
         {
             var self = Globals.ValidatorAddress;
             if (string.IsNullOrEmpty(self) || !Globals.IsChainSynced || Globals.IsResyncing || Globals.StopAllTimers) return false;
-            if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) || VreeService.LastTips(AnsweredSeconds) is not { } tips) return false;
+            if (VreeService.CurrentView() is not { } view || !Open(view) || !view.Epoch.Electors.ContainsKey(self) 
+                || VreeService.LastTips(TimeUtil.GetTime() - _wentOverAt < AnsweredSeconds ? long.MaxValue : AnsweredSeconds) is not { } tips) return false;
             var now = Now();
             return !(_failedIn == now / TurnSeconds && now % TurnSeconds >= BeginSeconds)
                 && view.Epoch.Electors.Count(e => e.Key != self && TipOf(e.Value, tips) != null) >= VreeElection.MinElectors - 1;
@@ -86,12 +101,14 @@ namespace VerifiedXCore.Services
         /// Goes over to the block of the elector whose turn it is, higher or lower, when it is not on this node's chain. Not away from a tip
         /// whose election was ratified and has not begun, unless that elector has a certified block above this node's. When the branch
         /// cannot be taken this node goes back to its own blocks, unless it took a block with an election on the way (<see cref="PutBackAsync"/>).
+        /// When only the time was up it stays where it came to, and goes on in a later turn, but not after it left a tip with such an election.
         /// True when the chain was changed.
         /// </summary>
         internal static async Task<bool> TakeTurnAsync(VreeElection.ElectionView view, string self)
         {
             var now = Now();
             var turn = now / TurnSeconds;
+            if (view.TipHeight + 1 >= _onTheWayTo) _onTheWayTo = -1; // it got there
             // One that began late in the last turn may wait for blocks nobody gives: it must not hold this node up in this turn too.
             if (now % TurnSeconds < BeginSeconds && Open(view) && ForkRecoveryUtility.IsRecoveryInProgress) BlockDownloadService.RequestAbort();
             if (now % TurnSeconds >= BeginSeconds || turn == _takenBackIn || !Open(view) || VreeService.SurveyedTips(view) is not { } tips || KeptThrough(view.TipHeight) is not long kept) return false;
@@ -102,9 +119,10 @@ namespace VerifiedXCore.Services
                 if (TipOf(view.Epoch.Electors[address], tips) is not { } tip || tip.Height <= kept) continue; // no answer, or it still catches up
                 if (tip.Height <= view.TipHeight && Ratified(view)) return false;
                 // One block above this node's at most: that it is ahead is only a word until it gives that block. The rest comes as to any node that is behind.
-                var height = Math.Min(tip.Height, view.TipHeight + 1);
+                // But on the way up a long branch as high as this node was before: its peers may all have the branch it left.
+                var height = Math.Min(tip.Height, Math.Max(view.TipHeight + 1, _onTheWayTo));
                 var hash = tip.Height == height ? tip.Hash : await ForkDetectionService.GetPeerHashAtHeightAsync(tip.Ip, height);
-                return string.IsNullOrEmpty(hash) ? Failed(turn) : await GoOverAsync(view.TipHash, height, hash, tip.Ip, kept, turn);
+                return string.IsNullOrEmpty(hash) ? Failed(turn) : await GoOverAsync(view, height, hash, tip.Ip, kept, turn);
             }
             return false;
         }
@@ -118,35 +136,84 @@ namespace VerifiedXCore.Services
         /// <summary>As <see cref="Failed(long)"/>, but not when the chain went on here meanwhile: that says nothing about how far away the branch is.</summary>
         private static bool Failed(long turn, string tipHash) => Globals.LastBlock.Hash == tipHash && Failed(turn);
 
-        private static async Task<bool> GoOverAsync(string tipHash, long height, string hash, string ip, long kept, long turn)
+        private static async Task<bool> GoOverAsync(VreeElection.ElectionView view, long height, string hash, string ip, long kept, long turn)
         {
+            var (tipHash, tipHeight, ratified) = (view.TipHash, view.TipHeight, Ratified(view));
             using var unit = DbBackgroundWork.Enter(); // closing the stores waits for it
             if (!unit.Entered || ForkRecoveryUtility.IsRecoveryInProgress || RecoverySourcePolicy.IsActive) return false;
-            if (await TermEndService.BranchDownAsync(height, hash, kept, ip) is not { } branch) return Failed(turn, tipHash);
-            if (branch.Count == 0 || branch.Peek().Height > Globals.LastBlock.Height) return false; // on this node's own chain
-            if (OwnFrom(branch.Peek().Height) is not { } own) return Failed(turn);
+            if (await BranchAsync(height, hash, kept, ip) is not { } branch) return Failed(turn, tipHash);
+            // On this node's own chain, unless it is on its way up there.
+            if (branch.Count == 0 || (branch[0].Height > Globals.LastBlock.Height && height <= tipHeight + 1)) return false;
+            _wentOverAt = long.MaxValue;
+            try
+            {
+                if (!KeepOwn(branch[0].Height)) return Failed(turn);
 
-            // Not when the chain went on here while the elector was asked.
-            var times = StateData.TimesTakenBack;
-            var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => _takenBackIn == turn || Globals.LastBlock.Hash == tipHash, _ => _takenBackIn = turn);
-            CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
-            if (StateData.TimesTakenBack == times) return taken || Failed(turn, tipHash);
-            if (taken) return true;
-            try { await PutBackAsync(own); }
-            finally { Failed(turn); } // not before its own blocks are back: from then on others may take back blocks here
-            return true;
+                // Not when the chain went on here while the elector was asked.
+                var times = StateData.TimesTakenBack;
+                var taken = await TermEndService.TakeBranchAsync(branch, ip, "ElectorTurns", _ => _takenBackIn == turn || Globals.LastBlock.Hash == tipHash, _ => _takenBackIn = turn);
+                CasterLogUtility.Log($"VREE: {taken switch { TermEndService.BranchTaken.All => "went over", TermEndService.BranchTaken.PartWay => $"came as far as block {Globals.LastBlock.Height} on the way", _ => "did not get over" }} from block {tipHeight} of this node to {height} {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
+                if (StateData.TimesTakenBack == times) return taken == TermEndService.BranchTaken.All || Failed(turn, tipHash);
+                if (taken == TermEndService.BranchTaken.All) return true;
+                if (taken == TermEndService.BranchTaken.PartWay && !ratified)
+                {
+                    _onTheWayTo = Math.Max(height, _onTheWayTo);
+                    return true;
+                }
+                try { await PutBackAsync(File.ReadLines(OwnBlocksFile).Select(TermEndService.BlockFrom).OfType<Block>()); }
+                finally { Failed(turn); } // not before its own blocks are back: from then on others may take back blocks here
+                return true;
+            }
+            finally
+            {
+                _wentOverAt = TimeUtil.GetTime();
+                try { File.Delete(OwnBlocksFile); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // written anew the next time
+            }
         }
 
-        /// <summary>This node's blocks from a height on, kept for the way back, as nobody may have them once every elector went over. Null when they are too many.</summary>
-        private static List<Block>? OwnFrom(long from)
+        /// <summary>
+        /// The heights of an elector's branch from the one after the last common block up to <paramref name="height"/>, the lowest first, each with its hash when it is short. Of a long
+        /// one only the place where it parts from this node's chain is known, by a few hashes in between (GetBlockHash): a wrong answer leads to a block that does not follow on this
+        /// node's, and nothing is taken back for that. Null when the elector does not say, or does not give the block it named, or they part at <paramref name="kept"/> or below it.
+        /// </summary>
+        private static async Task<List<(long Height, string? Hash)>?> BranchAsync(long height, string hash, long kept, string ip)
         {
-            var (own, bytes) = (new List<Block>(), 0L);
-            for (var height = from; height <= Globals.LastBlock.Height; height++)
+            async Task<bool?> SameAt(long at) =>
+                await ForkDetectionService.GetPeerHashAtHeightAsync(ip, at) is { Length: > 0 } its ? its == BlockchainData.GetBlockHashByHeight(at) : null;
+
+            var (same, other) = (kept, height - NamedBlocks);
+            if (other <= kept || await SameAt(other) != false)
+                return (await TermEndService.BranchDownAsync(height, hash, kept, ip))?.Select(b => (b.Height, (string?)b.Hash)).ToList();
+            if (await TermEndService.NamedAsync(ip, height, hash) == null || await SameAt(kept) != true) return null;
+            while (other - same > 1)
             {
-                if (own.Count >= KeptBlocks || BlockchainData.GetBlockByHeight(height) is not { } block || (bytes += BlockStaging.LocalSize(block)) > KeptBytes) return null;
-                own.Add(block);
+                var middle = same + (other - same) / 2;
+                if (await SameAt(middle) is not { } common) return null;
+                if (common) same = middle; else other = middle;
             }
-            return own;
+            var branch = new List<(long Height, string? Hash)>();
+            for (; other <= height; other++) branch.Add((other, null));
+            return branch;
+        }
+
+        /// <summary>Writes this node's blocks from a height on to a file for the way back, one a line, as nobody may have them once every elector went over. False when it cannot.</summary>
+        private static bool KeepOwn(long from)
+        {
+            try
+            {
+                using var file = File.CreateText(OwnBlocksFile);
+                for (var height = from; height <= Globals.LastBlock.Height; height++)
+                {
+                    if (BlockchainData.GetBlockByHeight(height) is not { } block) return false;
+                    file.WriteLine(JsonConvert.SerializeObject(block));
+                }
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                CasterLogUtility.Log($"VREE: this node does not go over, as its own blocks could not be kept: {ex.Message}", "VREE");
+                return false;
+            }
         }
 
         /// <summary>
@@ -154,10 +221,11 @@ namespace VerifiedXCore.Services
         /// branch, when the lowest of this node's own blocks carries none that matches or outranks it: nodes on that block never leave it for
         /// this branch (VreeElection.CrossingRefusal), so this one stays there, and the elected committee's blocks follow.
         /// </summary>
-        private static async Task PutBackAsync(List<Block> own)
+        private static async Task PutBackAsync(IEnumerable<Block> own)
         {
             foreach (var block in own)
             {
+                if (DbBackgroundWork.CloseRequested) return; // it waits for no more than the block under way
                 bool Back() => Globals.LastBlock.Height >= block.Height && BlockchainData.GetBlockHashByHeight(block.Height) == block.Hash;
                 // Twice, as another block may take its place while it is judged: that one makes room then.
                 for (var tries = 0; tries < 2 && !Back(); tries++)

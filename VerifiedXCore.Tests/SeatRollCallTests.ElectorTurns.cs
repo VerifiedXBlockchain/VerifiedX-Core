@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -26,9 +27,9 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Every seat says it is at <paramref name="tips"/> by its place (at this node's tip otherwise) and serves its chain from
         /// <paramref name="blocks"/>, and this node surveys and takes its turn of the loop; <paramref name="between"/> happens between the two.
-        /// Nobody signs for it unless <paramref name="signs"/>.
+        /// Nobody signs for it unless <paramref name="signs"/>. <paramref name="asked"/> is told each path a seat is asked for, and may answer in its place.
         /// </summary>
-        private async Task Turn(Dictionary<int, Shown> tips, IEnumerable<Block> blocks, bool signs = false, Func<Task>? between = null)
+        private async Task Turn(Dictionary<int, Shown> tips, IEnumerable<Block> blocks, bool signs = false, Func<Task>? between = null, Func<string, string?>? asked = null)
         {
             var served = blocks.GroupBy(b => b.Hash).ToDictionary(g => g.Key, g => g.First());
             Block? At(int seat, long height)
@@ -45,7 +46,8 @@ namespace VerifiedXCore.Tests
                 if (between != null) await between();
                 await VreeService.TickAsync();
             }, (seat, path, _) =>
-                path == "Health" ? JsonConvert.SerializeObject(tips.TryGetValue(seat, out var t) ? new { t.Height, TipHash = t.Hash, Casting = seat < 5 } : new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 })
+                asked?.Invoke(path) is { } instead ? instead
+                : path == "Health" ? JsonConvert.SerializeObject(tips.TryGetValue(seat, out var t) ? new { t.Height, TipHash = t.Hash, Casting = seat < 5 } : new { Globals.LastBlock.Height, TipHash = Globals.LastBlock.Hash, Casting = seat < 5 })
                 : path.StartsWith("GetBlock/") && At(seat, long.Parse(path[9..])) is { } b ? JsonConvert.SerializeObject(b)
                 : path.StartsWith("GetBlockHash/") && At(seat, long.Parse(path[13..])) is { } h ? JsonConvert.SerializeObject(new { h.Hash, h.Validator, h.Height, Committed = true })
                 : path.StartsWith("GetElectionSignature/") ? (signs ? null : "") : "0");
@@ -270,6 +272,185 @@ namespace VerifiedXCore.Tests
             Assert.Equal(wentBack, StateData.TimesTakenBack != before);
             Assert.Equal((mine.Height, wentBack && !broken ? theirs[^1].Hash : mine.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
             Assert.Equal(mine.Height, StateData.StateAppliedThrough);
+        }
+
+        // ── Branches longer than a turn ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The committee ran two chains side by side from 700 on, <paramref name="deep"/> blocks each, and then stopped both. This node holds the first. What the
+        /// electors on the other serve: that branch, with <paramref name="bad"/> of its blocks (from 0) one no node can take, and the blocks below it.
+        /// </summary>
+        private async Task<(List<Block> Mine, List<Block> Theirs, List<Block> Served)> LongSplit(int deep, int? bad = null)
+        {
+            await NetworkThatEndsTerms();
+            Globals.VreeRungReplaceHeight = Start;
+            if (deep > 500) Globals.DrawnCommitteeHeight = long.MaxValue;                          // the terms of this network are shorter
+            await RunCommittee(700, _ => _seats, Honest, Snapshots);
+            var ago = 1_000L + deep * 10;
+            TipMade(ago + 10);
+            var (mine, theirs) = (new List<Block>(), new List<Block>());
+            for (var i = 0; i < deep; i++)
+            {
+                var next = Above(i == 0 ? Globals.LastBlock : theirs[^1], ago - 5 - i * 10);
+                theirs.Add(i == bad ? Altered(next, false) : next);
+            }
+            for (var i = 0; i < deep; i++)
+            {
+                mine.Add(RealBlock(Office, made: TimeUtil.GetTime() - ago + i * 10));
+                var (taken, why) = await Takes(mine[i]);
+                Assert.True(taken, why);
+            }
+            Stands(610);
+            return (mine, theirs, BlockchainData.GetBlocks().Find(x => x.Height <= 700).Concat(theirs).ToList());
+        }
+
+        /// <summary>The next turn of the elector at this place after <paramref name="turn"/>, five seconds into it.</summary>
+        private long NextTurnOf(int seat, long turn)
+        {
+            var electors = _seats.Skip(5).Select(s => s.Address).ToList();
+            do turn++; while (ElectorTurns.OrderIn(turn, VreeService.CurrentView()!.Epoch.Seed, electors)[0] != _seats[seat].Address);
+            ElectorTurns.Now = () => turn * ElectorTurns.TurnSeconds + 5;
+            return turn;
+        }
+
+        /// <summary>
+        /// The branches part so far down that a turn is too short for all of the other one: the time is up after <paramref name="aTurn"/> blocks, or an elector gives no more than those.
+        /// This node begins at the first turn, stays where that took it, and goes on from there in the next turn of any elector on the branch. Nothing takes it back meanwhile, though the turn
+        /// took longer than its last survey counts for and most casters have the branch it left.
+        /// </summary>
+        [Theory]
+        [InlineData(95, 60, false)]
+        [InlineData(350, 200, false)]
+        [InlineData(350, 200, true)]
+        [InlineData(1_000, 600, false)]
+        public async Task ElectorsOnTwoLongBranches_ComeTogetherInTwoTurns(int deep, int aTurn, bool givesNoMore)
+        {
+            var (mine, theirs, served) = await LongSplit(deep);
+            var tip = new Shown(700 + deep, theirs[^1].Hash);
+            var (turn, times, before) = (0L, StateData.TimesTakenBack, 0);
+            foreach (var (seat, reached) in new[] { (8, 700 + aTurn), (7, 700 + deep) })
+            {
+                turn = NextTurnOf(seat, turn);
+                await Turn(new() { [7] = tip, [8] = tip }, served, asked: path =>
+                {
+                    if (StateData.TimesTakenBack == times) before++;
+                    if (seat != 8 || !path.StartsWith("GetBlock/") || long.Parse(path[9..]) is var height && height < reached) return null;
+                    if (height == reached && StateData.TimesTakenBack != times)
+                    {
+                        SurveyWasMade(TermEndService.HeldSeconds + 10);
+                        if (!givesNoMore) _seconds += TermEndService.HeldSeconds;                   // it still gives this one
+                    }
+                    return givesNoMore && height > reached && height < tip.Height ? "0" : null;
+                });
+                Assert.InRange(before, 1, 60);                                                       // looked for, not walked down to
+                Assert.Equal((reached, theirs[reached - 701].Hash, reached), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
+                Assert.InRange(VreeElection.StallSeconds(), 610, 1_000);
+                Assert.False(File.Exists(ElectorTurns.OwnBlocksFile));
+
+                Assert.True(ElectorTurns.Decide());
+                await WithSeats(async _ =>
+                {
+                    Globals.HttpClientFactory = new ClientsOf(NodeHttp.PeerHandlerForTests!);
+                    typeof(ForkDetectionService).GetField("_nextAttemptUtc", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, DateTime.MinValue);
+                    for (var i = 0; i < 2; i++) await ForkDetectionService.CheckAsync("test");
+                }, (_, path, _) =>
+                {
+                    if (path.StartsWith("GetBlockHeight")) return $"{tip.Height}";
+                    var its = path.StartsWith("GetBlock") ? long.Parse(path[(path.IndexOf('/') + 1)..]) is var h && h > 700 ? mine[(int)h - 701] : BlockchainData.GetBlockByHeight(h) : null;
+                    return its == null ? "0" : JsonConvert.SerializeObject(path.StartsWith("GetBlockHash/") ? new { its.Hash, its.Validator, its.Height, Committed = true } : its);
+                });
+                Assert.Equal((reached, theirs[reached - 701].Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                if (reached == 700 + aTurn) (times, before) = (-1, 1);                               // it is taken back once
+            }
+        }
+
+        /// <summary>This node's last survey was made this many seconds earlier than it was.</summary>
+        private static void SurveyWasMade(long earlier)
+        {
+            var field = typeof(VreeService).GetField("_survey", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var at = field.FieldType.GetProperty("At")!;
+            at.SetValue(field.GetValue(null), (long)at.GetValue(field.GetValue(null))! - earlier);
+        }
+
+        /// <summary>Few enough blocks are named one after the other that there is time for them however slowly each is given.</summary>
+        [Fact]
+        public void TheBlocksNamedOneAfterTheOther_FitTheTimeForThem() =>
+            Assert.True(ElectorTurns.NamedBlocks * TermEndService.ReplyTimeout.TotalSeconds <= TermEndService.BranchSeconds);
+
+        /// <summary>
+        /// An election was ratified on this node's block and has not begun. An elector on a long branch says that it is a block higher. When it does not give that block this node is
+        /// not taken back at all, and when the time is up on the way it gets its own blocks back. It leaves its block only for the one above it.
+        /// </summary>
+        [Fact]
+        public async Task ATipWithARatifiedElection_IsNotLeftForPartOfALongBranch()
+        {
+            var (mine, theirs, served) = await LongSplit(60);
+            TurnOf(5);
+            await Turn(new(), Array.Empty<Block>(), signs: true);
+            var ratified = CasterMembershipStore.GetCurrent()!;
+            Assert.Equal(VreeElection.EmergencyElectionChangeType, ratified.ChangeType);
+            var up = Above(theirs[^1], 830);
+            var turn = 0L;
+            foreach (var how in new[] { "the block is not given", "the time is up", "all is given" })
+            {
+                VreeElection.NoteRatified(ratified.EpochHash, $"{Guid.NewGuid()}", TimeUtil.GetTime() - 200);
+                turn = NextTurnOf(8, turn);
+                var times = StateData.TimesTakenBack;
+                await Turn(new() { [8] = new(761, up.Hash) }, served.Append(up), asked: path =>
+                {
+                    if (how == "the time is up" && path == "GetBlock/720" && StateData.TimesTakenBack != times) _seconds += TermEndService.HeldSeconds;
+                    return how == "the block is not given" && path == "GetBlock/761" ? "0" : null;
+                });
+                Assert.Equal(how == "the block is not given", StateData.TimesTakenBack == times);
+                Assert.Equal(how == "all is given" ? up.Hash : mine[^1].Hash, Globals.LastBlock.Hash);
+            }
+        }
+
+        /// <summary>A block far up the other branch is one no node can take. This node gets its own blocks back, more than it would keep in memory.</summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(40)]
+        public async Task ALongBranchThatIsBad_LeavesTheNodeOnAllItsOwnBlocks(int bad)
+        {
+            var (mine, theirs, served) = await LongSplit(320, bad);
+            NextTurnOf(8, 0);
+            var times = StateData.TimesTakenBack;
+            await Turn(new() { [8] = new(1_020, theirs[^1].Hash) }, served);
+            Assert.NotEqual(times, StateData.TimesTakenBack);
+            Assert.Equal((1_020, mine[^1].Hash, 1_020), (Globals.LastBlock.Height, Globals.LastBlock.Hash, StateData.StateAppliedThrough));
+            Assert.All(mine, b => Assert.Equal(b.Hash, BlockchainData.GetBlockHashByHeight(b.Height)));
+            Assert.False(File.Exists(ElectorTurns.OwnBlocksFile));
+        }
+
+        /// <summary>
+        /// An elector says that its branch parts from this node's further up than it does, or at the last final block, or stops saying where, or this node cannot keep its own
+        /// blocks for the way back. Nothing is taken back, and the rest of the turn is left to other repairs.
+        /// </summary>
+        [Theory]
+        [InlineData("further up")]
+        [InlineData("at the last final block")]
+        [InlineData("not said")]
+        [InlineData("own blocks not kept")]
+        public async Task ALongBranchThatCannotBeTaken_TakesNothingBack(string how)
+        {
+            var (mine, theirs, served) = await LongSplit(320);
+            NextTurnOf(8, 0);
+            var began = ElectorTurns.Now();
+            var (times, asked, final) = (StateData.TimesTakenBack, 0, Finality.FinalThrough()!.Value);
+            if (how == "own blocks not kept") Directory.CreateDirectory(ElectorTurns.OwnBlocksFile);
+            await Turn(new() { [8] = new(1_020, theirs[^1].Hash) }, served, asked: path =>
+            {
+                if (!path.StartsWith("GetBlockHash/")) return null;
+                var height = long.Parse(path[13..]);
+                asked++;
+                return how == "further up" && height is > 700 and < 800 ? JsonConvert.SerializeObject(new { mine[(int)height - 701].Hash, Validator = "", Height = height, Committed = true })
+                    : how == "at the last final block" && height == final ? JsonConvert.SerializeObject(new { Hash = Hex(1), Validator = "", Height = height, Committed = true })
+                    : how == "not said" && height < 900 ? "0" : null;
+            });
+            Assert.True(asked > 1);
+            Assert.Equal((times, mine[^1].Hash), (StateData.TimesTakenBack, Globals.LastBlock.Hash));
+            ElectorTurns.Now = () => began + 100;
+            Assert.False(ElectorTurns.Decide());
         }
 
         /// <summary>
