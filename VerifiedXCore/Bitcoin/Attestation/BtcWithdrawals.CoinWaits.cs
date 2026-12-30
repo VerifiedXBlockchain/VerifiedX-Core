@@ -118,7 +118,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// At a block's start, before the other held rows: the turns of the vaults whose rows wait for coin reads, one row of each, while the
         /// block has room (<see cref="CoinReadsAllowance"/>). The first has its turn whatever the block's start has counted; the next ones until
-        /// one of them finds no room or their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their ids, from the one after the last that had a turn
+        /// one of them finds no room or their tries have counted half of what the start has left (<see cref="StartShare"/>), so the other held rows keep the rest. The vaults go round in the order of their tags (BtcAttestStore.OrderTagOf), the same on every node, from the one after the last that had a turn
         /// (<see cref="AttestationMetaRow.CoinTurnsAfter"/>), so each has one before any has its second, however many rows it holds, how long it has held them
         /// and what is asked or cancelled meanwhile; of a vault's rows the longest held is first. With more held rows than a
         /// block's page the round goes by the vaults, not by the page: a part of them in each block, looked up from its place on. While a vault still waits for its turn no new request
@@ -133,13 +133,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A request past its window is only to be closed, at its page. An exit is fixed or failed at its turn all the same.
             bool Waits(VaultWithdrawalRow r) => r.WaitsForCoinReads == true && !done.Contains(r.Ref) && r.State == VaultWithdrawalState.Waiting
                 && r.CancelRequestedAtVfxHeight == null && (r.IsBridgeExit || !ClosesUntried(r, vfxHeight));
-            var vaults = partial ? BtcAttestStore.FirstHeldRowsByVault(TurnVaultsForTests ?? HeldDrawVaultLimit, db, after).Select(r => r.SmartContractUID).ToList() : null;
-            var waiting = (vaults?.SelectMany(v => BtcAttestStore.OldestHeldOf(v, 1, Waits, db, TurnRowsLookedAt)) ?? inTurn.Where(Waits)).ToList();
+            var vaults = partial ? BtcAttestStore.CoinTurns(after, TurnVaultsForTests ?? HeldDrawVaultLimit, TurnRowsLookedAt, Waits, db) : null;
+            var waiting = vaults?.Where(v => v.Row != null).Select(v => (v.Tag, Row: v.Row!)) ?? LongestHeldFirst(inTurn.Where(Waits)).Select(r => (Tag: BtcAttestStore.OrderTagOf(r.SmartContractUID), Row: r));
             var until = (start.StartWork + StartShareNow) / 2;
             var left = false;
             var last = after;
-            foreach (var held in LongestHeldFirst(waiting).OrderBy(r => string.CompareOrdinal(r.SmartContractUID, after) > 0 ? 0 : 1)
-                         .ThenBy(r => r.SmartContractUID, StringComparer.Ordinal))
+            foreach (var (tag, held) in waiting.OrderBy(r => string.CompareOrdinal(r.Tag, after) > 0 ? 0 : 1).ThenBy(r => r.Tag, StringComparer.Ordinal).ToList())
             {
                 var vault = held.SmartContractUID;
                 if (had.Contains(vault) || waits.Counted(vault)) continue;
@@ -152,9 +151,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 TryHeld(held, drawn: had.Count == 0, start, vfxHeight, db);
                 // Held back again before a coin was read, by what the vaults before it left: no turn, so it is first in the next block, which has room for it.
                 if (had.Count > 0 && !waits.Counted(vault) && HeldSince(held) != null) { left = true; break; }
-                had.Add(last = vault);
+                had.Add(vault);
+                last = tag;
             }
-            if (!left && vaults?.Count == (TurnVaultsForTests ?? HeldDrawVaultLimit)) last = vaults[^1]; // the next block goes on behind them
+            if (!left && vaults?.Count == (TurnVaultsForTests ?? HeldDrawVaultLimit)) last = vaults[^1].Tag; // the next block goes on behind them
             if (last != after && BtcAttestStore.GetMeta(db) is { } meta)
             {
                 meta.CoinTurnsAfter = last;

@@ -282,8 +282,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public string? ShareRoundAfter { get; set; }
         /// <summary>
-        /// From Globals.CoinWaitsCountedHeight: the last vault that spent many coins to have had its turn among the held rows
-        /// (BtcWithdrawals.TurnsForCoinReads); the next block goes on after it. Null until one has had one, so the row reads, and commits, as it did.
+        /// From Globals.CoinWaitsCountedHeight: the tag (BtcAttestStore.OrderTagOf) of the last vault that spent many coins to have had its turn
+        /// among the held rows (BtcWithdrawals.TurnsForCoinReads); the next block goes on after it. Null until one has had one, so the row reads, and commits, as it did.
         /// </summary>
         public string? CoinTurnsAfter { get; set; }
 
@@ -481,6 +481,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// spent lately (BtcWithdrawals.WaitsForCoinReads). Null on every other row and before the height, so such a row reads, and commits, as it did.
         /// </summary>
         public bool? WaitsForCoinReads { get; set; }
+        /// <summary>
+        /// Its place in the round of the vaults whose rows wait so: its vault's tag, then since when it is held as 19 digits, then '1' and its own
+        /// tag (a whole key: BtcAttestStore.CoinTurnKeyOf). Null on every row that does not wait so.
+        /// </summary>
+        public string? CoinTurnKey { get; set; }
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight: the block its requester's cancel was taken in, for a held row
         /// (BtcWithdrawals.ApplyCancel). From then on it is never fixed on coins: at its vault's turn among the held rows it is matched
@@ -733,6 +738,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal share turn index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(ShareWithNoPlaceIndexName, ShareWithNoPlaceIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal share place index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The rows held for coin reads, vault by vault.
+            try { withdrawals.EnsureIndex(CoinTurnIndexName, CoinTurnIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal coin turn index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
             try { withdrawals.EnsureIndex("ReportRetryOrder", ReportRetryExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Report retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1662,23 +1670,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// One row per held vault for a block's draw when the age page is incomplete. Seek past
         /// each vault's entire range. The number of seeks is independent of the rows in that range.
-        /// Given <paramref name="from"/>, the vaults after that one come first, then those before it and itself: each vault once.
         /// </summary>
-        internal static IEnumerable<VaultWithdrawalRow> FirstHeldRowsByVault(int most, LiteDatabase? db, string? from = null)
+        internal static IEnumerable<VaultWithdrawalRow> FirstHeldRowsByVault(int most, LiteDatabase? db)
         {
             var store = db ?? Db;
             var col = store.GetCollection<VaultWithdrawalRow>(Withdrawals);
             var order = BsonExpression.Create(HeldVaultIndexExpression);
-            var after = string.IsNullOrEmpty(from) ? "" : AboveAll(VaultKeyOf(from) + "|" + D19(long.MaxValue));
-            var round = after.Length > 0 ? new HashSet<string>(StringComparer.Ordinal) : null;
+            var after = "";
             for (var i = 0; i < most; i++)
             {
                 var first = col.Query().Where(DbQuery.GT(HeldVaultIndexExpression, after)).OrderBy(order).FirstOrDefault();
-                if (first == null && round != null && after.Length > 0) // past the last vault: on from the first
-                    first = col.Query().Where(DbQuery.GT(HeldVaultIndexExpression, after = "")).OrderBy(order).FirstOrDefault();
                 if (first == null) yield break;
                 var key = VaultKeyOf(first.SmartContractUID);
-                if (round?.Add(key) == false) yield break;
                 // Older rows can have no tag. Break a tie on the stored key by ordinal UID,
                 // including equivalent spellings and the shared prefix of long names.
                 if (first.OrderTag == null)
@@ -1837,6 +1840,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag ??= OrderTagOf(row.Ref);
             // Whatever wrote it: it has a place among the shares owed back while one of its own is, and none otherwise.
             if (row.LastModifiedHeight >= Globals.WithdrawalWorkInTurnsHeight) row.ShareTurnKey = StillOwesAShare(row) ? ShareTurnKeyOf(row) : null;
+            row.CoinTurnKey = row.WaitsForCoinReads == true && BtcWithdrawals.HeldSince(row) != null ? CoinTurnKeyOf(row) : null; // the mark is set from its height only
         }
 
         /// <summary>The end of a whole key in an index: '1' and the tag, or '0' for a row with none.</summary>
@@ -1936,6 +1940,42 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The place after every share owed by the vault of <paramref name="key"/> (<see cref="ShareTurnKeyOf"/>), and before the next vault's first.</summary>
         internal static string AfterItsVaultsShares(string key) => AboveAll(key[..key.IndexOf('|')]);
+
+        /// <summary>The index on a held row's place in the round of the vaults that wait for coin reads (<see cref="VaultWithdrawalRow.CoinTurnKey"/>); '' for every other row.</summary>
+        internal const string CoinTurnIndexExpression = "IIF($.CoinTurnKey = null, '', $.CoinTurnKey)";
+        internal const string CoinTurnIndexName = "CoinTurn";
+
+        internal static string CoinTurnKeyOf(VaultWithdrawalRow row) =>
+            OrderTagOf(row.SmartContractUID) + "|" + D19(row.HeldSinceVfxHeight ?? 0) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+
+        /// <summary>
+        /// The next vaults with rows held for coin reads, from the one after the tag <paramref name="after"/> on and round to it, each once, at most
+        /// <paramref name="most"/>: each one's tag, and of its <paramref name="looked"/> rows held longest the first that <paramref name="take"/>
+        /// accepts. Tags are digits alone, which every node's store orders alike; the UIDs are not: a creator chooses their length, and where ':'
+        /// comes among digits is up to the machine.
+        /// </summary>
+        internal static List<(string Tag, VaultWithdrawalRow? Row)> CoinTurns(string? after, int most, int looked, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
+        {
+            var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
+            IEnumerable<VaultWithdrawalRow> Rows(string from, string to) =>
+                InKeyOrder(col, CoinTurnIndexExpression, from, to, x => x.CoinTurnKey is { } key ? (key, key) : null, null, () => { });
+            var turns = new List<(string Tag, VaultWithdrawalRow? Row)>();
+            var (from, to) = (after == null ? "0" : AboveAll(after), "2"); // a tag begins with 0 or 1
+            var wrapped = after == null;
+            while (turns.Count < most)
+            {
+                if (Rows(from, to).FirstOrDefault() is not { } first)
+                {
+                    if (wrapped) break;
+                    (from, to, wrapped) = ("0", AboveAll(after!), true);
+                    continue;
+                }
+                var tag = OrderTagOf(first.SmartContractUID);
+                turns.Add((tag, Rows(tag, AboveAll(tag)).Take(looked).FirstOrDefault(take)));
+                from = AboveAll(tag);
+            }
+            return turns;
+        }
 
         /// <summary>The next shares owed back after the place <paramref name="after"/> (null: from the first), at most <paramref name="most"/>.</summary>
         internal static List<VaultWithdrawalRow> SharesInTurn(string? after, int most, LiteDatabase? db = null) =>
