@@ -198,6 +198,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// reads, and commits, as it did.
         /// </summary>
         public bool? ShallowBudget { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalWorkInTurnsHeight, on a spent coin whose withdrawals are still to be closed: its place among such coins
+        /// (BtcWithdrawals.CloseTurns), one of its own, the lower ones first. Null on every other coin, so its row reads, and commits, as it did.
+        /// </summary>
+        public long? HoldersToClose { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -270,6 +275,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public string? RetryPassAfter { get; set; }
         public string? HeldPassAfter { get; set; }
+        /// <summary>
+        /// From Globals.WithdrawalWorkInTurnsHeight: how far the running round of paying shares back has got (BtcWithdrawals.ShareTurns), as the
+        /// last place done (<see cref="VaultWithdrawalRow.ShareTurnKey"/>), "0" before the first. Null when none is running, so the row reads,
+        /// and commits, as it did.
+        /// </summary>
+        public string? ShareRoundAfter { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -480,6 +491,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public string? TurnKey { get; set; }
         /// <summary>
+        /// From Globals.WithdrawalWorkInTurnsHeight, on a settled row whose share is still owed back: its place in the turns the shares are paid
+        /// back in (BtcWithdrawals.ShareTurns), its vault's tag, then the Bitcoin height it is due at as 19 digits, then '1' and its own tag
+        /// (a whole key: BtcAttestStore.ShareTurnKeyOf). Null on every other row and below the height.
+        /// </summary>
+        public string? ShareTurnKey { get; set; }
+        /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, on every row written from then on: its place among rows whose order keys are otherwise
         /// equal (<see cref="BtcAttestStore.OrderTagOf"/> of its ref). Null on a row last written below the height, so such a row reads,
         /// and commits, as it did.
@@ -514,6 +531,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public long? HeldUntilVfxHeight { get; set; }
         /// <summary>For a held withdrawal: the Bitcoin transaction that took its coins, its own payment or another's. Null for any other row.</summary>
         public string? HeldForTxid { get; set; }
+        /// <summary>
+        /// For a held withdrawal, from Globals.WithdrawalWorkInTurnsHeight: true until the coins that payment left it are freed, at the turn of one
+        /// the payment spent (<see cref="VaultCoinRow.HoldersToClose"/>). Null once they are, and for any other row.
+        /// </summary>
+        public bool? CoinsToFree { get; set; }
         public long LastModifiedHeight { get; set; }
     }
 
@@ -640,6 +662,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var coins = db.GetCollection<VaultCoinRow>(Coins);
             coins.EnsureIndex(x => x.SmartContractUID);
             coins.EnsureIndex(x => x.FreeOf);
+            try { coins.EnsureIndex(PlaceToCloseIndexName, PlaceToCloseIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coins to close index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { coins.EnsureIndex("SweepCoins", SweepCoinsExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
@@ -694,6 +718,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal turn vault index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { withdrawals.EnsureIndex(PassIndexName, PassIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal pass index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            // The shares owed back in the order they are paid back in, and those owed since before they had a place in it.
+            try { withdrawals.EnsureIndex(ShareTurnIndexName, ShareTurnIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal share turn index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { withdrawals.EnsureIndex(ShareWithNoPlaceIndexName, ShareWithNoPlaceIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Withdrawal share place index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             // The waiting rows in the order a 30th block's retry tries them in: it reads as many as it can try.
             try { withdrawals.EnsureIndex("ReportRetryOrder", ReportRetryExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Report retry order index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
@@ -1222,16 +1251,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (coin.Status == VaultCoinStatus.Unspent) unspent += coin.ValueSats;
             else if (coin.Status == VaultCoinStatus.Pinned) pinned += coin.ValueSats;
             if (coin.BacksNothing && coin.Status is VaultCoinStatus.Unspent or VaultCoinStatus.Pinned) unbacked += coin.ValueSats;
-            if (unspent == 0 && pinned == 0 && unbacked == 0) return;
-
-            var total = Total(coin.SmartContractUID, d);
-            total.UnspentSats += unspent;
-            total.PinnedSats += pinned;
-            total.UnbackedSats += unbacked;
-            total.LastModifiedHeight = StateWriteContext.WriteHeight;
-            NoteWritten(pinsOnly);
-            d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
-            NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            if (unspent != 0 || pinned != 0 || unbacked != 0)
+            {
+                var total = Total(coin.SmartContractUID, d);
+                total.UnspentSats += unspent;
+                total.PinnedSats += pinned;
+                total.UnbackedSats += unbacked;
+                total.LastModifiedHeight = StateWriteContext.WriteHeight;
+                NoteWritten(pinsOnly);
+                d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
+                NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
+            }
+            if (coin.HoldersToClose != previous?.HoldersToClose) Interlocked.Increment(ref _placesToCloseWrites);
+            _coinsTogether?.Wrote(coin, previous);
         }
 
         /// <summary>
@@ -1272,6 +1304,46 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 total.LastModifiedHeight = StateWriteContext.WriteHeight;
                 d.GetCollection<VaultDepositTotalRow>(Totals).Upsert(total);
             }
+            NoteWritten(keepsHeldCoins: true); // and after, as for a coin
+        }
+
+        /// <summary>The index on a coin's place among those whose withdrawals are still to be closed (<see cref="VaultCoinRow.HoldersToClose"/>); 0 for every other coin.</summary>
+        internal const string PlaceToCloseIndexExpression = "IIF($.HoldersToClose = null, 0, $.HoldersToClose)";
+        internal const string PlaceToCloseIndexName = "PlaceToClose";
+
+        /// <summary>The coins whose withdrawals are still to be closed, the first places after <paramref name="after"/> first, at most <paramref name="most"/>.</summary>
+        internal static List<VaultCoinRow> CoinsToClose(int most, LiteDatabase? db = null, long after = 0) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, after + 1, long.MaxValue))
+                .OrderBy(BsonExpression.Create(PlaceToCloseIndexExpression)).Limit(most).ToList();
+
+        /// <summary>The last place given to a coin whose withdrawals are still to be closed; null when there is none.</summary>
+        internal static long? LastPlaceToClose(LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, 1L, long.MaxValue))
+                .OrderByDescending(BsonExpression.Create(PlaceToCloseIndexExpression)).Limit(1).ToList().FirstOrDefault()?.HoldersToClose;
+
+        /// <summary>Moves on after every write of a coin's place (<see cref="VaultCoinRow.HoldersToClose"/>). Node-local; never stored.</summary>
+        internal static long PlacesToCloseWrites => Interlocked.Read(ref _placesToCloseWrites);
+        private static long _placesToCloseWrites;
+
+        /// <summary>
+        /// Gives these coins the places from <paramref name="first"/> on, in their order, or takes their places away (null), in one write.
+        /// Nothing else of them changes: each is spent, so no total moves, and what the parts it paid give back stays as it was.
+        /// </summary>
+        internal static void SavePlacesToClose(IReadOnlyList<string> outpoints, long? first, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var stored = CoinsAt(outpoints, d);
+            var coins = new List<VaultCoinRow>();
+            foreach (var outpoint in outpoints)
+            {
+                if (!stored.TryGetValue(outpoint, out var coin)) continue;
+                coin.HoldersToClose = first + coins.Count;
+                coin.LastModifiedHeight = StateWriteContext.WriteHeight;
+                coins.Add(coin);
+            }
+            NoteWritten(keepsHeldCoins: true);
+            d.GetCollection<VaultCoinRow>(Coins).Update(coins);
+            Interlocked.Increment(ref _placesToCloseWrites);
             NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
@@ -1395,7 +1467,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 row.CoinSats = row.CoinHeights = null;
                 row.CoinsKeyScriptHex = null;
             }
-            if (row.State != VaultWithdrawalState.Held) (row.HeldUntilVfxHeight, row.HeldForTxid) = (null, null); // whatever ended the wait
+            if (row.State != VaultWithdrawalState.Held) (row.HeldUntilVfxHeight, row.HeldForTxid, row.CoinsToFree) = (null, null, null); // whatever ended the wait
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             TagFromTheHeight(row);
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
@@ -1747,6 +1819,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void TagFromTheHeight(VaultWithdrawalRow row)
         {
             if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag ??= OrderTagOf(row.Ref);
+            // Whatever wrote it: it has a place among the shares owed back while one of its own is, and none otherwise.
+            if (row.LastModifiedHeight >= Globals.WithdrawalWorkInTurnsHeight) row.ShareTurnKey = StillOwesAShare(row) ? ShareTurnKeyOf(row) : null;
         }
 
         /// <summary>The end of a whole key in an index: '1' and the tag, or '0' for a row with none.</summary>
@@ -1828,6 +1902,38 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>A row's place in the turns from <paramref name="height"/>: that height as 19 digits, then '1' and its tag (a whole key).</summary>
         internal static string TurnKeyOf(long height, VaultWithdrawalRow row) => D19(height) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+
+        /// <summary>The index on a row's place among the shares owed back (<see cref="VaultWithdrawalRow.ShareTurnKey"/>); '' for every other row.</summary>
+        internal const string ShareTurnIndexExpression = "IIF($.ShareTurnKey = null, '', $.ShareTurnKey)";
+        internal const string ShareTurnIndexName = "ShareTurn";
+        /// <summary>
+        /// The index on the rows whose share is owed back (<see cref="StillOwesAShare"/>) since before Globals.WithdrawalWorkInTurnsHeight and that
+        /// have no place yet: the Bitcoin height it is due at, then the row's tag; '' for every other row.
+        /// </summary>
+        internal const string ShareWithNoPlaceIndexExpression = "IIF($.ShareReturnDueBitcoinHeight > 0 AND $.ShareReturnSats > 0 AND $.ShareReturnedAtVfxHeight = 0 AND $.State = 'Settled' AND $.ShareTurnKey = null, "
+            + "FORMAT($.ShareReturnDueBitcoinHeight, 'D19') + '|' + " + TagEndExpression + ", '')";
+        internal const string ShareWithNoPlaceIndexName = "ShareWithNoPlace";
+
+        /// <summary>A row's place among the shares owed back: vault by vault (the tag of its UID), in each the one due first, then by the rows' tags.</summary>
+        internal static string ShareTurnKeyOf(VaultWithdrawalRow row) =>
+            OrderTagOf(row.SmartContractUID) + "|" + D19(row.ShareReturnDueBitcoinHeight) + "|1" + (row.OrderTag ?? OrderTagOf(row.Ref));
+
+        /// <summary>The place after every share owed by the vault of <paramref name="key"/> (<see cref="ShareTurnKeyOf"/>), and before the next vault's first.</summary>
+        internal static string AfterItsVaultsShares(string key) => AboveAll(key[..key.IndexOf('|')]);
+
+        /// <summary>The next shares owed back after the place <paramref name="after"/> (null: from the first), at most <paramref name="most"/>.</summary>
+        internal static List<VaultWithdrawalRow> SharesInTurn(string? after, int most, LiteDatabase? db = null) =>
+            InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), ShareTurnIndexExpression, after ?? "0", "2", // a tag begins with 0 or 1
+                x => x.ShareTurnKey is { } key ? (key, key) : null, after, () => Interlocked.Increment(ref _sharesRead)).Take(most).ToList();
+
+        /// <summary>The first shares owed back that have no place yet, at most <paramref name="most"/>, the same on every node.</summary>
+        internal static List<VaultWithdrawalRow> SharesWithNoPlace(int most, LiteDatabase? db = null) =>
+            InKeyOrder((db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals), ShareWithNoPlaceIndexExpression, "0", AboveAll(D19(long.MaxValue)),
+                x => x.ShareTurnKey == null && StillOwesAShare(x) ? Keys(D19(x.ShareReturnDueBitcoinHeight), x.OrderTag, x.Ref) : null, null, () => { }).Take(most).ToList();
+
+        /// <summary>Tests only: how many rows were read in the shares' order (<see cref="SharesInTurn"/>).</summary>
+        internal static long SharesReadForTests => Interlocked.Read(ref _sharesRead);
+        private static long _sharesRead;
 
         /// <summary>Whether the vault (as stored on its rows) has a row in the turns.</summary>
         internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null) =>
@@ -1942,26 +2048,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         internal static void SavePayment(VaultPaymentRow row, LiteDatabase? db, PaymentWas? was)
         {
-            if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
-            KeptPaymentsCache.NoteWriting(row, db);
-            var beganPayout = Interlocked.Increment(ref _payoutWrites);
-            row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
-            row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
-            NoteWrittenNotOfCoins();
-            var payments = (db ?? Db).GetCollection<VaultPaymentRow>(Payments);
-            var built = PaymentSizesBuilt(db ?? Db);
+            var beganPayout = BeforePaymentWritten(row, db);
+            var store = db ?? Db;
+            var built = PaymentSizesBuilt(store);
             (string Vault, long SeenAt, long Items)? stored = !built ? null
                 : was is { } known ? (known.New ? null : (row.SmartContractUID, known.SeenAtVfxHeight, PaymentItems(row)))
-                : payments.FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
-            var store = db ?? Db;
+                : store.GetCollection<VaultPaymentRow>(Payments).FindById(row.Id) is { } before ? (before.SmartContractUID, before.SeenAtVfxHeight, PaymentItems(before)) : null;
             bool added;
             var began = stored == null && store.BeginTrans();
             try
             {
-                added = payments.Upsert(row);
-                if (added) KeepPaymentKeys(row.Txid, row.Outputs, store);
-                if (built) NotePaymentSize(store, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row)));
+                added = WritePayment(row, stored, built, store);
                 if (began) store.Commit();
             }
             catch
@@ -1969,11 +2066,40 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (began) store.Rollback();
                 throw;
             }
-            BtcWithdrawals.NoteReportPaymentWritten(row, db);
-            var endedPayout = Interlocked.Increment(ref _payoutWrites);
-            BtcWithdrawals.PayoutRows.NoteSaved((beganPayout, endedPayout), store, row,
+            AfterPaymentWritten(row, db, added, beganPayout,
                 sameWindow: stored is { } earlier && earlier.Vault == row.SmartContractUID && earlier.SeenAt == row.SeenAtVfxHeight && earlier.Items == PaymentItems(row));
+        }
+
+        /// <summary>What <see cref="PayoutWrites"/> is as the write begins, for <see cref="AfterPaymentWritten"/>.</summary>
+        private static long BeforePaymentWritten(VaultPaymentRow row, LiteDatabase? db)
+        {
+            if (row.IsMatchingView) throw new InvalidOperationException($"Kept payment {row.Id}: a matching view is never written (read it whole).");
+            KeptPaymentsCache.NoteWriting(row, db);
+            var began = Interlocked.Increment(ref _payoutWrites);
+            row.Id = VaultPaymentRow.IdOf(row.Txid, row.SmartContractUID);
+            row.LastModifiedHeight = StateWriteContext.WriteHeight;
+            if (row.LastModifiedHeight >= Globals.WithdrawalMatchBudgetHeight) row.OrderTag = OrderTagOf(row.Id); // the same at every write
+            NoteWrittenNotOfCoins();
+            return began;
+        }
+
+        /// <summary>The payment's row and what is counted of it; whether it is a new one.</summary>
+        private static bool WritePayment(VaultPaymentRow row, (string Vault, long SeenAt, long Items)? stored, bool built, LiteDatabase store)
+        {
+            var added = store.GetCollection<VaultPaymentRow>(Payments).Upsert(row);
+            if (added) KeepPaymentKeys(row.Txid, row.Outputs, store);
+            if (built) NotePaymentSize(store, stored, (row.SmartContractUID, row.SeenAtVfxHeight, PaymentItems(row)));
+            return added;
+        }
+
+        /// <remarks>Of payments written together none begins and ends without another in between: what an operation keeps is then read again (BtcWithdrawals.PayoutRows).</remarks>
+        private static void AfterPaymentWritten(VaultPaymentRow row, LiteDatabase? db, bool added, long began, bool sameWindow)
+        {
+            BtcWithdrawals.NoteReportPaymentWritten(row, db);
+            var ended = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, row, sameWindow);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
+            Interlocked.Increment(ref _paymentSizesVersion); // the sums too were committed only now
             NoteWrittenNotOfCoins(); // and after, as for a coin
         }
 

@@ -405,19 +405,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _reportOpenRowsByVault = new Dictionary<string, List<ReportOpenRows>>(StringComparer.Ordinal);
                 _reportMatches = new Dictionary<string, ReportMatch>(StringComparer.Ordinal);
                 _reportSpends = new Dictionary<string, (List<string>, long)>(StringComparer.Ordinal);
+                var (outerNewPayments, outerCloses) = (_reportNewPayments, _reportCloses);
+                _reportNewPayments = new BtcAttestStore.NewPayments(db);
+                // From Globals.WithdrawalWorkInTurnsHeight what the spends close is closed after them, in turns (CloseTurns).
+                var closes = _reportCloses = vfxHeight >= Globals.WithdrawalWorkInTurnsHeight ? new ReportCloses(db) : null;
                 try
                 {
                     foreach (var spend in effects.Where(e => e.IsSpend))
                     {
+                        _reportNewPayments.Reading();
                         var coin = BtcAttestStore.Coin(spend.Outpoint, db);
                         if (coin == null) continue;
+                        // What follows may read or write what the payments still to be written are part of.
+                        if (coin.PinnedToRef != null || IsOfANewPayment(coin.SmartContractUID, spend.Txid)) WriteNewPayments();
                         // A further coin of a transaction that settled the row holding it, alone: nothing to write (SettledAloneEarlier).
                         if (SettledAloneEarlier(coin, spend)) continue;
+                        // In turns, a transaction that settled a withdrawal settles no other by a further coin.
+                        var paidOne = closes != null && PaidAlready(coin.SmartContractUID, spend.Txid, db);
                         if (coin.PinnedToRef == null)
                         {
                             // Not pinned: the Bitcoin left, nothing was owed for it (plan 5.7). Unless it is a transaction of a
                             // withdrawal that had stopped holding the coin (#262), or it pays an open one (payment attribution).
-                            ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
+                            if (!paidOne) ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                             continue;
                         }
 
@@ -428,18 +437,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // is not read again for the coin (it holds nothing now, and the transaction paid it), nor the transaction
                         // asked again whether it paid a row; the other holders are voided as before.
                         var settledAlone = SettledAloneOn(coin, spend);
-                        foreach (var row in HoldersOf(coin, db, except: settledAlone))
+                        // Or paid one by an earlier coin: the holders are then only asked whether they are held for a booking.
+                        var paidBefore = closes != null && (paidOne || closes.HasAnswered(coin.SmartContractUID, spend.Txid));
+                        var holders = closes == null ? HoldersOf(coin, db, except: settledAlone)
+                            : closes.HoldersToAsk(coin, spend.Txid, paidBefore, except: settledAlone, vfxHeight);
+                        foreach (var holder in holders)
                         {
+                            var row = holder;
+                            // One whose every transaction needs a coin spent before is as closed, whatever its turn: this one is only left for it.
+                            var canConfirm = closes?.CanConfirm(row, closes.Spends(coin.SmartContractUID, spend.Txid, effects));
+                            if (canConfirm is { Count: 0 })
+                            {
+                                closes!.Leave(coin);
+                                continue;
+                            }
                             // Two withdrawals to the same address for the same amount, on the same coins at the same fee,
                             // are the same Bitcoin transaction. It paid once: it answers the first, and is a foreign spend
                             // to the other.
                             // A transaction of its own that was voided pays it as well: a Bitcoin reorganisation dropped the spend
                             // that voided it (#262).
-                            var shown = answered ? null : row.Pins.FirstOrDefault(p => !p.Dead && p.Txid == spend.Txid)
+                            var shown = answered || paidBefore ? null : row.Pins.FirstOrDefault(p => !p.Dead && p.Txid == spend.Txid)
                                 ?? row.Pins.FirstOrDefault(p => p.Dead && !p.IsRelease && p.Txid == spend.Txid);
                             if (shown != null)
                             {
                                 answered = true;
+                                closes?.Answered(coin.SmartContractUID, spend.Txid);
+                                row = closes?.ToChange(row) ?? row;
                                 if (shown.IsRelease) CloseReleased(row, shown, report, vfxHeight, db);
                                 else
                                 {
@@ -451,7 +474,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             // Not one of its transactions, but it pays this holder what it is owed: the transaction its signers
                             // signed on a chain this node has left, confirming in place of the one fixed here (payment attribution).
                             // One transaction pays one: not a second holder, of another coin it spends, owed the same.
-                            if (!answered && settledAlone == null && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db))
+                            if (!answered && !paidBefore && settledAlone == null && BtcAttestRules.PaysByDestination(vfxHeight) && spend.Outputs != null && !PaidAlready(coin.SmartContractUID, spend.Txid, db)
+                                && closes?.IsOfSeveralVaults(spend.Txid, effects) != true)
                             {
                                 var (inputs, inputSats) = ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects);
                                 // Counted for the report's budget, and matched even once it is spent: the holder is voided otherwise.
@@ -463,16 +487,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                 if (paid != null)
                                 {
                                     answered = true;
+                                    closes?.Answered(coin.SmartContractUID, spend.Txid);
+                                    row = closes?.ToChange(row) ?? row;
                                     SettleByPayment(row, spend.Txid, spend.TxHex ?? "", inputs.ToList(), inputSats, spend.Outputs, paid, report, vfxHeight, db);
                                     NoteSettledInReport(row, coin.SmartContractUID, spend.Txid, db);
                                     continue;
                                 }
                             }
-                            if (TakenByAPaymentNeverFixed(row, spend.Txid, effects, vfxHeight, db))
+                            var live = canConfirm ?? row.Pins.Where(p => !p.Dead).ToList();
+                            IReadOnlyCollection<string> spent = closes != null ? closes.Spends(coin.SmartContractUID, spend.Txid, effects) : ReportSpendsOf(spend.Txid, row.SmartContractUID, effects).Inputs;
+                            // The payment may be its own, at a fee the chain knows of no raise for.
+                            bool PaysIt() => !answered && !paidBefore && spend.Outputs != null && !closes!.IsOfSeveralVaults(spend.Txid, effects)
+                                && PaidOutput(row, spend.Outputs, ReportSpendsOf(spend.Txid, coin.SmartContractUID, effects).Sats, vfxHeight, db, ReportOwnScripts(coin.SmartContractUID, db), atLeastItsOwn: false) != null;
+                            var held = TakenByAPaymentNeverFixed(row, live, spent, spend.Txid, vfxHeight, db) && (closes == null || closes.HoldsAtOnce(coin.SmartContractUID, spend.Txid, PaysIt));
+                            if (held)
                             {
-                                HoldForBooking(row, spend.Txid, vfxHeight, db);
-                                continue;
+                                row = closes?.ToChange(row) ?? row;
+                                foreach (var pin in row.Pins) pin.Dead |= !live.Any(p => p.Txid == pin.Txid);
+                                HoldForBooking(row, spend.Txid, vfxHeight, db, freeInTurn: closes != null);
                             }
+                            closes?.Leave(coin);
+                            if (held || closes != null) continue;
                             foreach (var pin in row.Pins.Where(p => !p.Dead && p.Inputs.Contains(spend.Outpoint)))
                                 pin.Dead = true;
                             // From Globals.WithdrawalMatchBudgetHeight counted for the report's budget, as writing a fix is (it is written
@@ -484,15 +519,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             else
                                 BtcAttestStore.SaveWithdrawal(row, db);
                         }
-                        if (!answered && settledAlone == null)
+                        if (!answered && !paidOne && settledAlone == null)
                             ShownWithoutAHolder(coin, spend, effects, report, vfxHeight, db, unmatched);
                     }
+                    WriteNewPayments();
+                    if (closes != null) CloseHoldersAfterReport(closes.Coins, vfxHeight, db);
                 }
                 finally
                 {
                     (_reportOpenRows, _reportOpenRowsByVault, _reportMatches, _reportSpends) = (outerOpenRows, outerByVault, outerMatches, outerSpends);
                     (_reportKept, _reportSettledAlone, _reportSettledAloneByRef, _reportBudget) = (outerKept, outerSettledAlone, outerSettledAloneByRef, outerBudget);
                     _reportHeight = outerHeight;
+                    _reportCloses = outerCloses;
+                    // Some are left only when the matching failed: found before that, they stay kept.
+                    try { WriteNewPayments(); }
+                    finally { _reportNewPayments = outerNewPayments; }
                 }
 
                 RetryWaiting(vaults, vfxHeight, db);
@@ -552,6 +593,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (pin == null) continue;
                     ofARow = true;
                     if (row.SettledTxid == spend.Txid) continue;
+                    WriteNewPayments();
                     if (row.State is VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned or VaultWithdrawalState.Held)
                     {
                         ErrorLogUtility.LogError($"Withdrawal {row.Ref} on {row.SmartContractUID} is paid by its earlier transaction {spend.Txid}, voided before by a spend Bitcoin no longer contains; its other transactions are given up.",
@@ -811,6 +853,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 NoteHeldVaults(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight, before any try of this block
                 NoteCoins(vfxHeight, db); // from Globals.CoinsInValueOrderHeight, before any try of this block chooses from them
+                CloseHoldersInTurns(vfxHeight, db); // from Globals.WithdrawalWorkInTurnsHeight, before any try: it frees coins
                 var exits = new HashSet<string>(StringComparer.Ordinal);
                 // Worked out once for all the waiting rows of a vault: closing one below changes coins' holders and status, never
                 // a fixed row, the script a coin pays nor a vault's keys.
@@ -1316,6 +1359,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             if (CheckFixesAgainstKeptForTests && state is VaultWithdrawalState.Cancelled or VaultWithdrawalState.Expired) CheckNotPaidAlready(row, $"closed {state}", vfxHeight, db);
             OnClosingForTests?.Invoke(row, db);
+            CountClosing(row);
             row.State = state;
             row.ClosedAtVfxHeight = vfxHeight;
             row.WaitingReason = why;
@@ -1458,7 +1502,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
             AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
             CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget,
+            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
         };
     }
 }

@@ -72,11 +72,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (_extendable == null || string.IsNullOrEmpty(row.DestinationScriptHex)
                     || !(row.HeldUntilVfxHeight < _vfxHeight + BtcAttestRules.HeldForBookingBlocks)) return;
                 if (!_extendable.TryGetValue(row.DestinationScriptHex, out var amounts))
-                    _extendable[row.DestinationScriptHex] = amounts = new FixedByAmount(_vfxHeight, booking: true);
+                    _extendable[row.DestinationScriptHex] = amounts = new FixedByAmount(_vfxHeight, booking: true, byWait: true);
                 amounts.Add(row);
             }
 
-            internal List<VaultWithdrawalRow> WaitsPaidBy(VaultPaymentRow payment)
+            /// <summary>The held rows the payment pays whose wait it lengthens, at most <paramref name="most"/>: at each address and amount it pays in turn those whose wait ends first.</summary>
+            internal List<VaultWithdrawalRow> WaitsPaidBy(VaultPaymentRow payment, int most = int.MaxValue)
             {
                 EnsureRead();
                 if (_extendable == null)
@@ -91,7 +92,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     if (!_extendable.TryGetValue(script, out var amounts)) continue;
                     foreach (var (amount, index) in outputs.AmountsTo(script))
-                        while (amounts.OldestAccepting(amount, payment.Outputs[index].Sats) is { } reference)
+                        while (paid.Count < most && amounts.OldestAccepting(amount, payment.Outputs[index].Sats) is { } reference)
                         {
                             var row = _held[reference];
                             // The amount and least share fit. An output to the vault's own keys
