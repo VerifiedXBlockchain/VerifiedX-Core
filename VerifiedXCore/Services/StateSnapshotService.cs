@@ -177,6 +177,9 @@ namespace VerifiedXCore.Services
             new SnapColl { Tag = "privmerkle", SourceDb = () => DbContext.DB_Privacy, SourceColl = PrivacyDbContext.PRIV_MERKLE_NODES },
         };
 
+        /// <summary>The open stores that hold chain state, each once.</summary>
+        internal static IEnumerable<LiteDatabase> StateStores() => Specs.Select(x => x.SourceDb()).OfType<LiteDatabase>().Distinct();
+
         private static string SlotCollName(int slot, string tag) => $"s{slot}_{tag}";
 
         private const string ReserveRowsTag = "rsrvtx";
@@ -802,6 +805,7 @@ namespace VerifiedXCore.Services
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
             if (!EmptyInPages(dest, Stopped)) return false;
             if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+            EnsureDeletionIndex(spec, dest);
             return FillInPages(source, dest, Stopped);
         }
 
@@ -1300,6 +1304,7 @@ namespace VerifiedXCore.Services
             }
 
             dest.DeleteAll();
+            EnsureDeletionIndex(spec, dest);
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
             var batch = new List<BsonDocument>(2000);
             foreach (var doc in source.FindAll())
@@ -1322,6 +1327,33 @@ namespace VerifiedXCore.Services
                 DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag)).DeleteAll();
         }
 
+        // Upgrade existing slots at store open, before any blocks run. A new or retaken table
+        // gets the same index while it is empty, before the first batch of its whole copy.
+        internal static void EnsureDeletionIndexes(LiteDatabase store)
+        {
+            for (int slot = 1; slot <= SnapshotManifest.AnchorSlot1000; slot++)
+                foreach (var spec in Specs)
+                {
+                    if (spec.TombstoneTag == null) continue;
+                    var table = SlotCollName(slot, spec.Tag);
+                    try { EnsureDeletionIndex(spec, store.GetCollection(table)); }
+                    catch (Exception ex)
+                    {
+                        ErrorLogUtility.LogError($"The snapshot store holds copies only. Could not index {table} at startup. Deletions in this slot may be slower. {ex.Message}",
+                            "StateSnapshotService.EnsureDeletionIndexes()");
+                    }
+                }
+        }
+
+        private static void EnsureDeletionIndex(SnapColl spec, ILiteCollection<BsonDocument> dest)
+        {
+            // Accounts never record deletions, so indexing their keys only slows snapshot writes.
+            if (spec.Tag == "astate") return;
+            // Bridge exits already use the primary index.
+            if (spec.TombstoneTag != null && spec.KeyField != null && spec.KeyField != "_id")
+                dest.EnsureIndex(spec.KeyField, "$." + spec.KeyField);
+        }
+
         private static void DiffCopy(SnapColl spec, int slotId, long sinceHeight)
         {
             var sourceDb = spec.SourceDb();
@@ -1336,7 +1368,7 @@ namespace VerifiedXCore.Services
             if (tombstones != null && spec.KeyField != null && spec.TombstoneTag != null)
             {
                 foreach (var ts in tombstones.Find(x => x.SourceColl == spec.TombstoneTag && x.Height > sinceHeight))
-                    dest.DeleteMany($"$.{spec.KeyField} = @0", ts.Key);
+                    dest.DeleteMany(DbQuery.EQ("$." + spec.KeyField, ts.Key));
             }
 
             foreach (var doc in _rollHere is { CatchingUp: true } ? ChangedRowsInPages(source, sinceHeight) : source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
@@ -1425,8 +1457,17 @@ namespace VerifiedXCore.Services
             }
             finally
             {
-                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // the vault keys are among the rows copied
-                VBTCBridgeLockState.NoteChanged(); // and the bridge locks: what is read from them is read again
+                // The copied rows changed even if a local table could not be rebuilt.
+                try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(); }
+                finally
+                {
+                    try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(); }
+                    finally
+                    {
+                        try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); }
+                        finally { VBTCBridgeLockState.NoteChanged(); }
+                    }
+                }
             }
         }
 

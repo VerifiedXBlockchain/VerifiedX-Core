@@ -51,6 +51,11 @@ namespace VerifiedXCore.Data
         /// <summary>Whether the credit check can read a watched vault's ledger even without a code read.</summary>
         public bool MayReadVaultLedger => Dispatched.Function is "TransferVBTCV2()" or "TransferVBTCMultiV2()"
             or "Transfer()" or "Sale_Complete()" or "M_Sale_Complete()" or "Burn()";
+        /// <summary>
+        /// Whether the checks of a payment with this text read a contract: its code, or a watched vault's ledger. Such a payment takes its
+        /// room among the contract calls and not among the ordinary payments, in a block and in the pool.
+        /// </summary>
+        public bool PaymentReads => MayReadCode || MayReadVaultLedger;
         /// <summary>The ledger debits its apply writes, as the debit guard of a proposal at <see cref="ReadAt"/> reads them (SameBlockDebitGuard.ProposalDebits).</summary>
         public List<(SameBlockDebitGuard.DebitKey Key, decimal Amount)> Debits { get; }
         /// <summary>Why a mempool and a proposal refuse its Data for text written as a date that no date can hold (ConsensusData.DateTextRefusal).</summary>
@@ -398,6 +403,13 @@ namespace VerifiedXCore.Data
             var height = (Globals.LastBlock?.Height ?? 0) + 1;
             return SameRules(held.ReadAt, height) || Ahead.ContainsKey(tx.Hash) || held.ReadFrom(tx) ? Of(tx) : null;
         }
+
+        /// <summary>
+        /// The facts held of <paramref name="tx"/> as they were last read, also when a rule's height was passed since; null when none are held.
+        /// It reads no text, so it can be asked of a whole pool under a lock: for where a row waits, not for whether it is valid.
+        /// </summary>
+        internal static CandidateFacts? AsLastRead(Transaction tx) =>
+            !string.IsNullOrEmpty(tx?.Hash) && ByHash.TryGetValue(tx.Hash, out var held) && held.DataChars == tx.DataLength ? held : null;
 
         /// <summary>Whether <paramref name="tx"/> carries the text these facts were read from (its SHA-256).</summary>
         private bool ReadFrom(Transaction tx) => DataChars == tx.DataLength && _textDigest.AsSpan().SequenceEqual(DigestOf(tx.Data));

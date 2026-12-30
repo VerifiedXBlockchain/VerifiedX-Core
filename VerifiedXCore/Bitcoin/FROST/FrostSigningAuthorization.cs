@@ -261,12 +261,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 //      AND the vault's total cost (destination + miner fee) must fit the authorization.
                 // Back to the vault means to any of its keys on a watched vault: change of a payment fixed before a
                 // re-key goes to the key it was fixed under, a release after it to the current one.
-                var vaultScripts = watchedKey != null
-                    ? Attestation.BtcAttestStore.ScriptRowsForVault(vaultUid).Select(k => Script.FromHex(k.ScriptHex)).ToList()
-                    : new List<Script> { depositScript };
+                bool VaultChange(Script script) => watchedKey != null
+                    ? Attestation.BtcAttestStore.HasScript(vaultUid, script.ToHex(), ignoreCase: true)
+                    : script == depositScript;
                 var (destinationSats, changeSats, outputsReason) = pinnedDestinationScriptHex != null
-                    ? ReadPinnedOutputs(tx, destinationScript, vaultScripts, pinnedRelease)
-                    : ReadOutputsByScript(tx, destinationScript, vaultScripts);
+                    ? ReadPinnedOutputs(tx, destinationScript, VaultChange, pinnedRelease)
+                    : ReadOutputsByScript(tx, destinationScript, VaultChange);
                 if (outputsReason != null) return (false, outputsReason);
                 long inputSats = 0;
                 foreach (var so in spentOutputs) inputSats += so.Value.Satoshi;
@@ -295,7 +295,10 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// the vault's after the withdrawal was asked for) was counted with the change, or the change with the payment,
         /// and the transaction was refused: the coin it held stayed held, for good once its fee rate could not be raised.
         /// </summary>
-        internal static (long DestinationSats, long ChangeSats, string? Reason) ReadPinnedOutputs(NBitcoin.Transaction tx, Script destinationScript, IReadOnlyCollection<Script> vaultScripts, bool release)
+        internal static (long DestinationSats, long ChangeSats, string? Reason) ReadPinnedOutputs(NBitcoin.Transaction tx, Script destinationScript, IReadOnlyCollection<Script> vaultScripts, bool release) =>
+            ReadPinnedOutputs(tx, destinationScript, vaultScripts.Contains, release);
+
+        private static (long DestinationSats, long ChangeSats, string? Reason) ReadPinnedOutputs(NBitcoin.Transaction tx, Script destinationScript, Func<Script, bool> vaultChange, bool release)
         {
             long destinationSats = 0, changeSats = 0;
             for (var i = 0; i < tx.Outputs.Count; i++)
@@ -307,20 +310,20 @@ namespace VerifiedXCore.Bitcoin.FROST
                         return (0, 0, "The transaction's first output is not the authorized destination");
                     destinationSats += o.Value.Satoshi;
                 }
-                else if (vaultScripts.Contains(o.ScriptPubKey)) changeSats += o.Value.Satoshi;
+                else if (vaultChange(o.ScriptPubKey)) changeSats += o.Value.Satoshi;
                 else return (0, 0, "Transaction pays an output that is neither the authorized destination nor vault change");
             }
             return (destinationSats, changeSats, null);
         }
 
         /// <summary>A transaction nothing pinned (a vault the chain does not watch): each output is read by its script.</summary>
-        private static (long DestinationSats, long ChangeSats, string? Reason) ReadOutputsByScript(NBitcoin.Transaction tx, Script destinationScript, IReadOnlyCollection<Script> vaultScripts)
+        private static (long DestinationSats, long ChangeSats, string? Reason) ReadOutputsByScript(NBitcoin.Transaction tx, Script destinationScript, Func<Script, bool> vaultChange)
         {
             long destinationSats = 0, changeSats = 0;
             foreach (var o in tx.Outputs)
             {
                 if (o.ScriptPubKey == destinationScript) destinationSats += o.Value.Satoshi;
-                else if (vaultScripts.Contains(o.ScriptPubKey)) changeSats += o.Value.Satoshi;
+                else if (vaultChange(o.ScriptPubKey)) changeSats += o.Value.Satoshi;
                 else return (0, 0, "Transaction pays an output that is neither the authorized destination nor vault change");
             }
             return (destinationSats, changeSats, null);

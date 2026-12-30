@@ -106,8 +106,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The coin and key lookups one block start makes. The pins that pay more than the waiting requests are passed over on
-        /// their fee rate alone, with no lookup; the one low-fee pin's key is read once for the vault (one coin lookup and one
-        /// key lookup for its one input), and so is the vault's current key, not once per request.
+        /// their fee rate alone, with no lookup. Two index ranges give the vault's current key (one document).
+        /// The low-fee pin's one coin names that same script, so it needs one coin lookup and no further key lookup.
         /// Before, every input of every pin was looked up for every request: requests x pins of each.
         /// </summary>
         private static long ExpectedCoinLookups(int requests, int pins) => 1;
@@ -178,6 +178,7 @@ namespace VerifiedXCore.Tests
                 + $"{counts.Queries(BtcAttestStore.Withdrawals):N0} withdrawal-table queries ({counted.Elapsed.TotalMilliseconds:N0} ms with the counting)");
             Assert.Equal(ExpectedCoinLookups(requests, pins), coinLookups);
             Assert.Equal(ExpectedKeyLookups(requests, pins), keyLookups);
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
             _out.WriteLine($"machine: {Environment.ProcessorCount} cores, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}, temp {Path.GetTempPath()}");
 
             // Every waiting request is still kept (the low-fee pin is moving), so every block start does the same again.

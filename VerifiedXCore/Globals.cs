@@ -1893,6 +1893,15 @@ namespace VerifiedXCore
         public static long BlockWriteLimitHeight = long.MaxValue;
         public const long BlockWriteLimitTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the records of a block's membership run hold nothing beside what they need
+        /// (Services.MembershipRecordForm.RunRefusal): each signature entry is a valid one by somebody who may sign that record, once
+        /// each, no signed text is longer than MembershipRecordForm.MaxTextChars, and the record a chain starts from, whose hash is
+        /// pinned, has no signatures. The block's hash covers a run's signatures, so whatever a producer adds to them stays with every
+        /// node. Every node of a network has it before the height. Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long MembershipRunFormHeight = long.MaxValue;
+        public const long MembershipRunFormTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a stalled Bitcoin report that a later one shows leaving out a vault event still counts for its signers
         /// for BtcReportOutage.MarkedCountsOnBlocks from the block that shows it, so that they can file the corrected one before the
         /// next change point of the seats judges them. Unset (long.MaxValue) on mainnet and testnet.
@@ -2001,6 +2010,19 @@ namespace VerifiedXCore
         /// </summary>
         public static long CheckpointFoldHeight = long.MaxValue;
         public const long CheckpointFoldTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height (with CoinsInValueOrderHeight and VaultPinBudgetHeight) matching a waiting withdrawal or exit part to the
+        /// vault's kept payments counts for the block's budget (BtcWithdrawals.PinMatchCharge for the request, and one for each kept
+        /// payment to its address), and once the budget is spent no more are matched in the block: they wait as held back, and are
+        /// tried first at the next block's start. A cancel of a withdrawal held back so is taken at once and closes it at its vault's
+        /// turn among the held ones, matched to the vault's kept payments first: settled if one pays it, else refunded. Before it,
+        /// every waiting request was matched to every kept payment to its address at every retry and block start, whatever the
+        /// block had spent.
+        /// Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long WithdrawalMatchBudgetHeight = long.MaxValue;
+        public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,

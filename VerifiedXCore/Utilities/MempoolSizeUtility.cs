@@ -676,12 +676,7 @@ namespace VerifiedXCore.Utilities
                 // Keep the payments share for ordinary sends. The credit check can read a watched vault's
                 // ledger even when the payment reads no contract code (BtcVaultLedger). Multi-transfer
                 // inputs can name the vault without a top-level id.
-                bool PaymentThatReads(Transaction x)
-                {
-                    if (x.TransactionType != TransactionType.TX) return false;
-                    var facts = Data.CandidateFacts.Of(x);
-                    return facts.MayReadCode || facts.MayReadVaultLedger;
-                }
+                bool PaymentThatReads(Transaction x) => x.TransactionType == TransactionType.TX && Data.CandidateFacts.Of(x).PaymentReads;
                 // Split before assigning sender places. Each lane ranks its senders once.
                 var ordinary = new List<Transaction>();
                 var waiting = new List<Transaction>();

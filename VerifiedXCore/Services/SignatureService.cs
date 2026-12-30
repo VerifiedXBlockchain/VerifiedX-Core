@@ -272,7 +272,8 @@ namespace VerifiedXCore.Services
                 if (halves.Length != 2 || halves[0].Length == 0) return sigScript ?? "";
                 var sig = Signature.fromBase64(halves[0]);
                 var n = Curves.secp256k1.N;
-                var key = BoundedDecode.Base58(halves[1], 64);
+                // The verifier reads past any number of leading "1"s: they are put back below, one for each leading zero byte.
+                var key = BoundedDecode.Base58(halves[1].TrimStart('1'), 64);
                 if (key.Length > 64) return sigScript!;
                 var whole = new byte[64];
                 key.CopyTo(whole, 64 - key.Length);

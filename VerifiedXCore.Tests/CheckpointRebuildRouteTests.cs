@@ -26,7 +26,7 @@ namespace VerifiedXCore.Tests
     /// 5 blocks, the set hash and its folds from 105, with a budget so small that folds stop inside heights.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class CheckpointRebuildRouteTests : MembershipChainTestBase
+    public partial class CheckpointRebuildRouteTests : MembershipChainTestBase
     {
         private const long FirstGate = 102, Fold = 105, SentAt = 107, DueAt = 112;
         private const long Hour = 3_600, Day = 24 * Hour;
@@ -48,6 +48,8 @@ namespace VerifiedXCore.Tests
         {
             SnapshotRestoreUtility.ClearStateDestroyed();
             StateData.ApplyStepForTests = null;
+            StateData.SettleRowForTests = null;
+            BlockApplyRecord.BeforeStepForTests = null;
             BlockRollbackUtility.StateWipedForTests = null;
             StateWriteContext.UnstampedWriteForTests = null;
             (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
@@ -69,7 +71,8 @@ namespace VerifiedXCore.Tests
         // ── The chain ─────────────────────────────────────────────────────────────────────────────
 
         /// <summary>Ten seconds a block, and a day more from the block at which the reserve payment is due.</summary>
-        private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= DueAt ? Day + Hour : 0);
+        private long TimeOf(long height) => _began + 10 * (height - H1) + (height >= _dueAt ? Day + Hour : 0);
+        private long _dueAt = DueAt;
 
         private VfxTx Signed(V from, string to, decimal amount, long at, long? unlock = null, TransactionType type = TransactionType.TX, object? data = null)
         {
@@ -222,7 +225,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2M, VaultLedgerStore.Balance(SmartContractStateTrei.GetSmartContractState(HeldIn)!, _receiver.Address));
             if (rows == null) return;
             foreach (var row in new[] { $"astate \"{_receiver.Address}\"", $"scstate \"{Owned}\"", $"scstate \"{HeldIn}\"" })
-                Assert.Equal((row, DueAt + 1), (row, rows.Single(r => r.Row == row).Stamp));
+                Assert.Equal((row, _dueAt + 1), (row, rows.Single(r => r.Row == row).Stamp));
         }
 
         // ── Tests ────────────────────────────────────────────────────────────────────────────────

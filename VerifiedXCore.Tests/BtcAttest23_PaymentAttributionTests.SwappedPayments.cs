@@ -75,7 +75,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(VaultWithdrawalState.Held, Row(first.Request, vault).State);
             PaidBy(first.Payment, equal, vault);
 
+            var lookups = BtcWithdrawals.MatchKeyLookupsForTests;
             await MineAndReport(own);
+            Assert.Equal(lookups, BtcWithdrawals.MatchKeyLookupsForTests);
             PaidBy(own, first.Request, vault);
             PaidBy(first.Payment, equal, vault);
             Assert.Null(Row(equal, vault).UnowedPaymentTxids);

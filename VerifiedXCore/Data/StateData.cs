@@ -478,8 +478,9 @@ namespace VerifiedXCore.Data
         /// restore that did not finish says otherwise (that node judges no block until one completes). A state that is
         /// missing writes, or was outvoted on the slashing digest, is held below the tip: a block is stored before its state
         /// is applied, so the tip's own writes may be the missing ones, and its digest is not read until a rebuild or a
-        /// restore repairs it. Nothing changes when this process already applied or rebuilt state. While the record of the
-        /// state cannot be read it is left open, and asked again at the start's check and before a block is judged.
+        /// restore repairs it. So is the state of a tip that was stored and not applied, until the start applies it
+        /// (StartupService.FinishLastBlockAsync). Nothing changes when this process already applied or rebuilt state. While the record of the
+        /// state, or of its last block, cannot be read it is left open, and asked again at the start's check and before a block is judged.
         /// </summary>
         internal static void SeedStateAppliedThroughAtStart()
         {
@@ -487,7 +488,10 @@ namespace VerifiedXCore.Data
             Utilities.SnapshotRestoreUtility.RecallStateDestroyed(); // (not known either while the record could not be read)
             if (Utilities.SnapshotRestoreUtility.StateDestroyedByFailedRestore) return;
             var tip = Globals.LastBlock.Height;
-            Volatile.Write(ref _stateAppliedThrough, Services.StateTreiStatusService.HoldsStateAppliedThroughDown() ? tip - 1 : tip);
+            bool behind;
+            try { behind = Services.StateTreiStatusService.HoldsStateAppliedThroughDown() || Services.BlockApplyRecord.Of(Globals.LastBlock) == Services.BlockApplyRecord.Tip.NotApplied; }
+            catch (Exception) { return; } // what the start finishes the block by, which logs it
+            Volatile.Write(ref _stateAppliedThrough, behind ? tip - 1 : tip);
         }
 
         public static async Task<bool> UpdateTreis(Block block)
@@ -514,6 +518,8 @@ namespace VerifiedXCore.Data
                 bool applied;
                 // A vault's figures, read once per vault for the block's apply while the store is not written (VaultFigureReads).
                 using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open();
+                // And each vault's keys, read once per vault while none is written (VaultKeyCheckReads).
+                using var vaultKeys = Bitcoin.Attestation.VaultKeyCheckReads.Open();
                 try { applied = await UpdateTreisCore(block); }
                 finally
                 {
@@ -557,6 +563,9 @@ namespace VerifiedXCore.Data
                 // AddBlock waits while this is set, so a throw anywhere in the apply must still clear it.
                 StateWriteContext.Clear();
                 Globals.TreisUpdating = false;
+                // What the block's matching read of vaults' kept payments and withdrawals is let go with the block (node-local memory only).
+                Bitcoin.Attestation.KeptPaymentsCache.BlockEnded();
+                Bitcoin.Attestation.BtcWithdrawals.PayoutRows.BlockEnded();
             }
         }
 
@@ -1447,6 +1456,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
@@ -2366,6 +2376,7 @@ namespace VerifiedXCore.Data
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
                                 || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
                     
+                        using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
                             await TakeBackWaiting(rTX, stateRoot, height, blockTimestamp, keepTransfersPending);
                     }
@@ -5033,7 +5044,7 @@ namespace VerifiedXCore.Data
                 if (tx.FromAddress != tx.ToAddress)
                     return;
                 // An exit on watched vaults is completed by the Bitcoin report that shows its last transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
                 var jobj = ConsensusData.ParseObjectNoDates(tx.Data, StateWriteContext.StampHeight);
                 var baseBurnTxHash = jobj["BaseBurnTxHash"]?.ToObject<string>();
@@ -5083,7 +5094,7 @@ namespace VerifiedXCore.Data
                     return;
                 }
                 // An exit on watched vaults is failed by rule, never by a transaction.
-                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx) != null)
+                if (VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.ExitRefusal(tx, StateWriteContext.StampHeight > 0 ? StateWriteContext.StampHeight : null) != null) // judged at the block applied
                     return;
 
                 // For each failed allocation: restore the partial unlock and blacklist the lock. From

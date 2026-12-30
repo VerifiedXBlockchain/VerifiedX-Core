@@ -473,6 +473,58 @@ namespace VerifiedXCore.Tests
             finally { FrostKeyShareBinding.OnChainVaultKeys = prior; }
         }
 
+        [Fact]
+        public void RecordedHolders_FollowAKeyChangeEvenAtTheSameCount()
+        {
+            FrostHolderIdentity.ForgetForTests();
+            using var writing = StateWriteContext.WritingAt(40);
+            var key = new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+            {
+                ScriptHex = "5120" + new string('a', 64), SmartContractUID = "fixture:1", Holders = new() { HolderA }
+            };
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(key);
+            Assert.Contains(HolderA, FrostHolderIdentity.RecordedHolders());
+            key.Holders = new() { HolderB };
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(key);
+            var after = FrostHolderIdentity.RecordedHolders();
+            Assert.DoesNotContain(HolderA, after);
+            Assert.Contains(HolderB, after);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RecordedHolders_SeeAKeyCommittedAfterTheLookup(bool replaces)
+        {
+            FrostHolderIdentity.ForgetForTests();
+            using var writing = StateWriteContext.WritingAt(40);
+            var db = VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Db;
+            var key = new VerifiedXCore.Bitcoin.Attestation.VaultDepositScriptRow
+            {
+                ScriptHex = "5120" + new string('b', 64), SmartContractUID = "fixture:2", Holders = new() { HolderA }
+            };
+            if (replaces) VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(key);
+            Assert.True(db.BeginTrans());
+            try
+            {
+                key.Holders = new() { HolderB };
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.SaveScript(key);
+                // The other reader sees the write stamp, but the key is not visible to it yet.
+                var before = Task.Factory.StartNew(FrostHolderIdentity.RecordedHolders, CancellationToken.None,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+                Assert.Equal(replaces, before.Contains(HolderA));
+                Assert.DoesNotContain(HolderB, before);
+                Assert.True(db.Commit());
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted();
+                var after = FrostHolderIdentity.RecordedHolders();
+                Assert.DoesNotContain(HolderA, after);
+                Assert.Contains(HolderB, after);
+                VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted();
+                Assert.Same(after, FrostHolderIdentity.RecordedHolders());
+            }
+            finally { db.Rollback(); }
+        }
+
         /// <summary>
         /// A key holder that has stopped validating is found from its shares' filings without reading all of them on every
         /// use (they are read again once a share is added; BtcAttest21_VaultRekeyTests' exited-holder cases keep what it finds).
