@@ -2009,6 +2009,9 @@ namespace VerifiedXCore
         /// </summary>
         public static long RecoveryOverflowStaysHeight = long.MaxValue;
         public const long RecoveryOverflowStaysTestnetHeight = long.MaxValue;
+        /// <summary>From this height a recovery to the reserve's own account leaves its balances in place under any spelling.</summary>
+        public static long RecoverySameAccountHeight = long.MaxValue;
+        public const long RecoverySameAccountTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a

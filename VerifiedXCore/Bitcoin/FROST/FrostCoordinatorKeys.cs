@@ -77,6 +77,53 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
         }
 
+        // A move can be prepared more than once before its owner signs. Keep the same time until the
+        // preparation expires or is taken. The next key alone can be the same for a later move.
+        private static readonly Dictionary<(string Next, string Owner, long? Requested, bool Signed), (string? Id, DateTime At)> _moves = new();
+
+        internal static (string? Id, string? Coordinator, bool Wait) PrepareMove(string next, string owner, long? requested, bool signed, Func<string> newId, DateTime? nowForTests = null)
+        {
+            lock (Mut)
+            {
+                var move = (next, owner, requested, signed);
+                var now = nowForTests ?? DateTime.UtcNow;
+                if (_moves.TryGetValue(move, out var held) && now - held.At <= Kept)
+                {
+                    if (held.Id == null)
+                    {
+                        // The ID was used. Wait one second before assigning a new time to the same move.
+                        if (now - held.At < TimeSpan.FromSeconds(1)) return (null, null, true);
+                    }
+                    else if (!signed) return (held.Id, null, false);
+                    else if (Peek(held.Id) is { } waiting) return (held.Id, waiting.Address, false);
+                }
+
+                DropExpired();
+                foreach (var old in _moves.Where(m => m.Value.Id == null ? now - m.Value.At >= TimeSpan.FromSeconds(1)
+                    : now - m.Value.At > Kept || (m.Key.Signed && !_pending.ContainsKey(m.Value.Id))).ToList())
+                    _moves.Remove(old.Key);
+                // Before signed starts a move has no key. Its place must not count against the keys needed afterwards.
+                if (_pending.Count >= MaxPending || _moves.Keys.Count(m => m.Signed == signed) >= MaxPending) return default;
+
+                var coordinator = signed ? new FrostCoordinatorKey() : null;
+                var id = newId();
+                if (coordinator != null) _pending[id] = (coordinator, now);
+                _moves[move] = (id, now);
+                return (id, coordinator?.Address, false);
+            }
+        }
+
+        internal static bool TakeMove(string id, FrostCoordinatorKey? coordinator, DateTime at)
+        {
+            lock (Mut)
+            {
+                if (coordinator != null && !Claim(id, coordinator)) return false;
+                foreach (var move in _moves.Where(m => m.Key.Signed == (coordinator != null) && m.Value.Id == id).ToList())
+                    _moves[move.Key] = (null, at);
+                return true;
+            }
+        }
+
         /// <summary>The key made for the ceremony, left in place (for checking a request), or null when none is waiting.</summary>
         public static FrostCoordinatorKey? Peek(string ceremonyId) =>
             _pending.TryGetValue(ceremonyId, out var held) && DateTime.UtcNow - held.At <= Kept ? held.Key : null;
