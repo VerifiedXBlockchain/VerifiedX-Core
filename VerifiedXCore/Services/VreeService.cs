@@ -84,7 +84,9 @@ namespace VerifiedXCore.Services
         /// <summary>A survey is refreshed this often while the election is open, and counts as fresh for twice as long.</summary>
         private const long SurveySeconds = 15;
         private const int MaxProbeRecords = 8;
-        private const int MaxProbeAttestations = 16;
+        /// <summary>The most bytes of records a probe carries: with its certificate it stays under the 5 MB a validator's API reads.</summary>
+        internal const int MaxProbeRecordBytes = 4 * 1024 * 1024;
+        internal const int MaxProbeAttestations = 16;
         /// <summary>Claims of a block above or beside the tip that one survey checks.</summary>
         private const int MaxClaimsPerSurvey = 5;
         /// <summary>How many electors a signer asks for the record, besides the casters and seeds it knows.</summary>
@@ -1101,6 +1103,15 @@ namespace VerifiedXCore.Services
             return null;
         }
 
+        /// <summary>In their original order, the entries that count at this block's height.</summary>
+        internal static List<CasterAttestation> CountedEntries(Block block, List<CasterAttestation> entries, int limit,
+            Dictionary<(string, string, string), bool>? verified = null)
+        {
+            var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
+            ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, limit, counted, verified);
+            return entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList();
+        }
+
         /// <summary>
         /// The certificate a probe of <paramref name="block"/> carries, or null when it has none to carry. A certificate of at
         /// most <see cref="MaxProbeAttestations"/> entries goes as it is stored. A longer one (a copy a peer padded, kept as
@@ -1119,10 +1130,8 @@ namespace VerifiedXCore.Services
             var entries = certificate.Attestations;
             if (entries.Count > MaxProbeAttestations)
             {
-                var counted = new Dictionary<string, CasterAttestation>(StringComparer.Ordinal);
-                ConsensusCertificateVerifier.CountAttestationsAsAt(block, entries, MaxProbeAttestations, counted);
-                if (counted.Count == 0) return null;
-                entries = entries.Where(a => a?.CasterAddress != null && counted.TryGetValue(a.CasterAddress, out var kept) && ReferenceEquals(kept, a)).ToList(); // an entry that names nobody is none of the counted
+                entries = CountedEntries(block, entries, MaxProbeAttestations);
+                if (entries.Count == 0) return null;
             }
             if (ReferenceEquals(entries, certificate.Attestations) && Sendable(certificate)) return certificate;
 
@@ -1214,7 +1223,8 @@ namespace VerifiedXCore.Services
             var since = _peerSeq.TryGetValue(validator, out var seq) ? seq : head.RecordSeq - 2;
             if (since >= head.RecordSeq) return new List<CasterMembershipRecord>();
             since = Math.Max(since, head.RecordSeq - MaxProbeRecords);
-            return CasterMembershipStore.GetSince(since);
+            // Whatever the records hold, the probe is read: the validator pulls the ones left out.
+            return MembershipRecordForm.Fitting(CasterMembershipStore.GetSince(since), MaxProbeRecordBytes);
         }
 
         private static int AckCount(long now) => _acks.Values.Count(at => now - at <= VreeElection.ReachWindowSeconds);

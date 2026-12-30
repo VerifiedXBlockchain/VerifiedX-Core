@@ -15,7 +15,7 @@ namespace VerifiedXCore.Services
             {
                 await RunLock.WaitAsync();
                 // Keep the lock through settlement so the next block cannot take the same pending rows.
-                await SettleDue(Globals.LastBlock);
+                await SettleDue(Globals.LastBlock, BlockApplyRecord.Settling);
             }
             finally
             {
@@ -27,12 +27,15 @@ namespace VerifiedXCore.Services
         /// Settle after every block, live or replayed. Recover() can leave a vault handover pending
         /// without a delayed send. Only the due index tells us which rows to try for this block.
         /// </summary>
-        internal static async Task<bool> SettleDue(Block block)
+        /// <param name="beforeFirst">Runs before the first row is settled, when any is due.</param>
+        internal static async Task<bool> SettleDue(Block block, Action<Block>? beforeFirst = null)
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb();
             if (rows == null) return true;
             var due = ReserveTransactions.DueRows(rows, block.Timestamp);
-            return due.Count == 0 || await StateData.UpdateTreiFromReserve(due, block);
+            if (due.Count == 0) return true;
+            beforeFirst?.Invoke(block);
+            return await StateData.UpdateTreiFromReserve(due, block);
         }
 
         public static async Task RunUnlockWipe()

@@ -59,10 +59,11 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private sealed class Answering : HttpMessageHandler
+        private sealed class Answering : HttpMessageHandler, IHttpClientFactory
         {
             private readonly Func<CancellationToken, Task<HttpResponseMessage>> _answer;
             public int Requests;
+            public HttpClient CreateClient(string name) => new HttpClient(this, disposeHandler: false);
             public Answering(Func<CancellationToken, Task<HttpResponseMessage>> answer) => _answer = answer;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
             {
@@ -139,6 +140,103 @@ namespace VerifiedXCore.Tests
 
             Assert.Null(block);
             Assert.Equal(3, flood.Requests); // each attempt refused the answer unread, and the fetch gave up after its three
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task ForkRecovery_UsesTheBlockReplyLimit(int extraBytes)
+        {
+            var prior = (Globals.HttpClientFactory, Globals.Nodes, Globals.MaxBlockSizeBytes, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                Globals.Nodes = new();
+                Globals.MaxBlockSizeBytes = 1024;
+                var json = Newtonsoft.Json.JsonConvert.SerializeObject(new Block { Height = Height, Hash = new string('c', 64), Transactions = new System.Collections.Generic.List<Transaction>() });
+                var body = json.PadRight(NodeHttp.MaxBlockAnswerBytes + extraBytes);
+                Assert.Equal(NodeHttp.MaxBlockAnswerBytes + extraBytes, Encoding.UTF8.GetByteCount(body));
+                var reply = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+                Globals.HttpClientFactory = reply;
+                NodeHttp.PeerHandlerForTests = null;
+
+                var block = await ForkRecoveryUtility.FetchCommittedBlockAsync(Caster.PeerIP, Height);
+
+                Assert.Equal(1, reply.Requests);
+                if (extraBytes == 0) Assert.Equal(Height, block?.Height);
+                else Assert.Null(block);
+            }
+            finally { (Globals.HttpClientFactory, Globals.Nodes, Globals.MaxBlockSizeBytes, NodeHttp.PeerHandlerForTests) = prior; }
+        }
+
+        /// <summary>A block for a repair within the length limit that lists more transactions than any block holds: dropped as text, before a block is built from it.</summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, false)]
+        public async Task ForkRecovery_BuildsNoBlockFromAListLongerThanAnyBlocks(int over, bool taken)
+        {
+            var prior = (Globals.HttpClientFactory, Globals.Nodes, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                Globals.Nodes = new();
+                var body = $"{{\"Height\":{Height},\"Hash\":\"{new string('c', 64)}\",\"Transactions\":[{string.Join(",", System.Linq.Enumerable.Repeat("{}", BoundedJson.BlockTransactionItems + over))}]}}";
+                Assert.True(body.Length < NodeHttp.MaxBlockAnswerBytes);
+                var reply = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") }));
+                (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = (reply, null);
+
+                var block = await ForkRecoveryUtility.FetchCommittedBlockAsync(Caster.PeerIP, Height);
+
+                Assert.Equal(1, reply.Requests);
+                Assert.Equal(taken, block != null);
+            }
+            finally { (Globals.HttpClientFactory, Globals.Nodes, NodeHttp.PeerHandlerForTests) = prior; }
+        }
+
+        /// <summary>A node's height and its health are short answers: a peer that keeps sending is read no further than one.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task APeersHeightAndHealth_AreReadNoFurtherThanAShortAnswer(bool health)
+        {
+            var prior = (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests);
+            try
+            {
+                async Task<long?> Ask()
+                {
+                    if (health) return (await NetworkStallSurvey.CollectAsync(new[] { new NetworkStallSurvey.Node { Ip = Caster.PeerIP } })).Single().Height;
+                    var asked = typeof(ForkDetectionService).GetMethod("GetPeerTipHeightAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                    return await (Task<long?>)asked.Invoke(null, new object[] { Caster.PeerIP })!;
+                }
+                var honest = health ? "{\"Height\":41,\"TipHash\":\"aa\"}" : "\"41\"";
+                Answers(() => new System.IO.MemoryStream(Encoding.UTF8.GetBytes(honest)));
+                Assert.Equal(41, await Ask());
+
+                Counting? sent = null;
+                Answers(() => sent = new Counting(Encoding.UTF8.GetBytes(honest.PadRight(8 * 1024 * 1024))));
+                Assert.NotEqual(41, await Ask());
+                Assert.InRange(sent!.Read, 1, 512 * 1024);
+            }
+            finally { (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = prior; }
+
+            void Answers(System.Func<System.IO.Stream> body)
+            {
+                var peer = new Answering(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body()) }));
+                (Globals.HttpClientFactory, NodeHttp.PeerHandlerForTests) = (peer, null);
+            }
+        }
+
+        private sealed class Counting : System.IO.MemoryStream
+        {
+            public new long Read;
+            public Counting(byte[] bytes) : base(bytes) { }
+            public override bool CanSeek => false; // so the answer names no length
+            public override async Task CopyToAsync(System.IO.Stream to, int size, CancellationToken cancel) { Read = Length; await base.CopyToAsync(to, size, cancel); }
+            public override async ValueTask<int> ReadAsync(System.Memory<byte> buffer, CancellationToken cancel = default)
+            {
+                var n = await base.ReadAsync(buffer, cancel);
+                Read += n;
+                return n;
+            }
         }
 
         [Fact]

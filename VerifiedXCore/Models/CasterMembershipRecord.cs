@@ -62,6 +62,22 @@ namespace VerifiedXCore.Models
         [VerifiedXCore.Utilities.JsonBound(VerifiedXCore.Utilities.ListSize.Validators)]
         [System.Text.Json.Serialization.JsonConverter(typeof(VerifiedXCore.Utilities.PeerReplyLimits.RecordReplacedList))]
         public List<string> Replaced { get; set; } = new();
+
+        /// <summary>After the separator and record checks, keep only the election fields
+        /// signed by this record. A hold also signs its epoch. The first scheme has
+        /// no replacement list unless the record uses the V2 election text.</summary>
+        internal void KeepSignedElectionFields()
+        {
+            if (!SignsEpochHash()) EpochHash = "";
+            if (!SignsReplaced() && Replaced is not { Count: 0 }) Replaced = new();
+        }
+
+        /// <summary>Whether this record's hash covers its <see cref="EpochHash"/>.</summary>
+        internal bool SignsEpochHash() => Services.VreeElection.IsVreeRecord(this);
+
+        /// <summary>Whether this record's hash covers its <see cref="Replaced"/>.</summary>
+        internal bool SignsReplaced() => Services.VreeElection.IsVreeRecord(this)
+            && (SchemeVersion >= Services.VreeElection.SchemeVersionV2 || Services.ElectionTextV2.AppliesTo(this));
     }
 
     /// <summary>One rotation signature: signer must be a member of the previous record's caster set.</summary>

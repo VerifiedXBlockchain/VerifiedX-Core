@@ -332,6 +332,23 @@ namespace VerifiedXCore.Tests
             Assert.NotNull(await Sign(leading));
         }
 
+        /// <summary>A hold's texts are the proposer's: this node signs one as every proposer writes it, and none with a text longer than any of them.</summary>
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(MembershipRecordForm.MaxTextChars, true)]
+        [InlineData(MembershipRecordForm.MaxTextChars + 1, false)]
+        public async Task AHold_IsSigned_AndNotWithATextNoProposerWrites(int chars, bool signed)
+        {
+            var hold = Record(_head.RecordSeq + 1, _head.EffectiveFromHeight + 100, _head.RecordHash, VreeElection.MaintenanceHoldChangeType, "",
+                Member(_a, "10.0.0.1"), Member(_b, "10.0.0.2"), Member(_c, "10.0.0.3"));
+            (hold.HoldSeconds, hold.SchemeVersion, hold.EpochHash) = (600, VreeElection.SchemeVersionV1, new string('e', chars));
+            hold.RecordHash = CasterMembershipStore.ComputeRecordHash(hold);
+            var prior = Globals.VreeActivationHeight;
+            Globals.VreeActivationHeight = 1;
+            try { Assert.Equal(signed, await Sign(hold) != null); }
+            finally { Globals.VreeActivationHeight = prior; }
+        }
+
         [Fact]
         public void AnHonestDemotion_PassesTheSignersRecordChecks()
         {
