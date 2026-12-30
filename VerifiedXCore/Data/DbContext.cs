@@ -275,6 +275,15 @@ namespace VerifiedXCore.Data
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
             new(new StoreRoom(OpenEngine(file)), mapper);
 
+        internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, StoreRoom.CollectionRevision> ReserveWrites = new();
+        private static LiteDatabase OpenReserve(string file)
+        {
+            var writes = new StoreRoom.CollectionRevision(RSRV_RESERVE_TRANSACTIONS);
+            var db = new LiteDatabase(new StoreRoom(OpenEngine(file), writes));
+            ReserveWrites.Add(db, writes);
+            return db;
+        }
+
         private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
             OpenAttestation(OpenEngine(file), mapper);
 
@@ -317,7 +326,7 @@ namespace VerifiedXCore.Data
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
-            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
             DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
             DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);
@@ -735,7 +744,7 @@ namespace VerifiedXCore.Data
             DB_TopicTrei = Open(path + RSRV_DB_TOPIC_TREI);
             DB_Vote = Open(path + RSRV_DB_VOTE);
             DB_Settings = Open(path + RSRV_DB_SETTINGS);
-            DB_Reserve = Open(path + RSRV_DB_RESERVE);
+            DB_Reserve = OpenReserve(path + RSRV_DB_RESERVE);
             DB_Blockchain = Open(path + RSRV_DB_BLOCKCHAIN);
             DB_Bitcoin = Open(path + RSRV_DB_BITCOIN);
             DB_TokenizedWithdrawals = Open(path + RSRV_DB_TOKENIZED_WITHDRAWALS);

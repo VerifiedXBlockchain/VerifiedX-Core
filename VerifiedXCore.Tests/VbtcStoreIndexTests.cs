@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -87,6 +89,71 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, ReserveTransactions.DueRows(col, 1_200).Count);       // 1,000..1,190: the 20 rows, half pending
             var plan = string.Join(" ", DbContext.DB_Reserve.Execute($"EXPLAIN SELECT $ FROM {DbContext.RSRV_RESERVE_TRANSACTIONS} WHERE {ReserveTransactions.DueIndexExpression} < 1200").ToEnumerable().Select(d => d.ToString()));
             Assert.Contains(ReserveTransactions.DueIndexName, plan);
+        }
+
+        [Fact]
+        public async Task PendingVaultTransfers_AreReadOncePerReserveInABlockUntilTheStoreChanges()
+        {
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            ReserveTransactions Add(string sender, string hash)
+            {
+                var row = new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = hash, FromAddress = sender, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    ReserveTransactionStatus = ReserveTransactionStatus.Pending, Data = "{\"Amount\":1.25,\"ContractUID\":\"vault\"}"
+                };
+                rows.Insert(row);
+                return row;
+            }
+            decimal Total(string who = "a", string? except = null) =>
+                ReserveTransactions.GetPendingVBTCTransferTotal(who, "vault", except);
+            Add("a", "one");
+            var second = Add("a", "two");
+            Add("b", "three");
+            using (new ReserveTransactions.BlockReads())
+            {
+                var start = TextReads.AskedForTests;
+                Assert.Equal(2.5m, Total());
+                await Task.Yield();
+                Assert.Equal(1.25m, Total(except: "one"));
+                Assert.Equal(1.25m, Total("b"));
+                Assert.Equal(0m, Total("b", "three"));
+                Assert.Equal(3, TextReads.AskedForTests - start);
+
+                second.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+                Assert.True(rows.Update(second));
+                Assert.Equal(1.25m, Total());
+                Assert.True(DbContext.DB_Reserve.BeginTrans());
+                try
+                {
+                    Add("a", "four");
+                    Assert.Equal(2.5m, Total());
+                }
+                finally { Assert.True(DbContext.DB_Reserve.Rollback()); }
+                Assert.Equal(1.25m, Total());
+                Assert.True(rows.Delete(second.Id));
+                var afterDelete = TextReads.AskedForTests;
+                Assert.Equal(1.25m, Total());
+                Assert.Equal(1, TextReads.AskedForTests - afterDelete);
+
+                Assert.Equal(0m, Total("c"));
+                Assert.True(DbContext.DB_Reserve.BeginTrans());
+                try
+                {
+                    Add("c", "five");
+                    Assert.True(DbContext.DB_Reserve.Commit());
+                }
+                catch
+                {
+                    DbContext.DB_Reserve.Rollback();
+                    throw;
+                }
+                Assert.Equal(1.25m, Total("c"));
+            }
+            var outside = TextReads.AskedForTests;
+            Assert.Equal(1.25m, Total());
+            using (new ReserveTransactions.BlockReads()) Assert.Equal(1.25m, Total());
+            Assert.Equal(2, TextReads.AskedForTests - outside);
         }
 
         [Fact]
