@@ -3988,12 +3988,13 @@ namespace VerifiedXCore.Bitcoin.Controllers
                 if (!string.Equals(key.MoveRequestedBy, payload.OwnerAddress, StringComparison.Ordinal))
                     return JsonConvert.SerializeObject(new { Success = false, Message = "This move was opened by an earlier owner of the vault: send a move request of your own first." });
                 var next = Services.VBTCService.NextBlockHeight;
-                var keyUid = VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress);
-                var startTimestamp = TimeUtil.GetTime();
                 var signedStarts = VerifiedXCore.Bitcoin.FROST.Models.FrostDkgLeaderAuth.StartSignedActive(next);
-                var coordinator = signedStarts ? VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.NewFor(keyUid)?.Address : null;
-                if (signedStarts && coordinator == null)
+                var (keyUid, coordinator) = VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.PrepareMove(
+                    VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NextKeyHex(key), payload.OwnerAddress, key.MoveRequestedAtVfxHeight, signedStarts,
+                    () => VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.NewKeyUid(key, payload.OwnerAddress));
+                if (keyUid == null)
                     return JsonConvert.SerializeObject(new { Success = false, Message = CoordinatorKeysFull });
+                var startTimestamp = TimeUtil.GetTime();
                 var sessionId = RawCeremonySessionId(payload.OwnerAddress, next, coordinator);
                 return JsonConvert.SerializeObject(new
                 {
@@ -4039,6 +4040,7 @@ namespace VerifiedXCore.Bitcoin.Controllers
                     if (!VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.Claim(payload.CeremonyId, coordinator))
                         return JsonConvert.SerializeObject(new { Success = false, Message = "This ceremony's coordinator key was taken by another request." });
                 }
+                else VerifiedXCore.Bitcoin.FROST.FrostCoordinatorKeys.TakeUnsignedMove(payload.CeremonyId);
                 var (ok, result) = await Services.VBTCService.LeadS3CVaultMove(payload.SmartContractUID, payload.OwnerAddress, new VerifiedXCore.Bitcoin.FROST.Models.PreSignedLeaderAuth
                 {
                     SessionId = payload.SessionId, StartSignature = payload.StartSignature, StartTimestamp = payload.StartTimestamp,

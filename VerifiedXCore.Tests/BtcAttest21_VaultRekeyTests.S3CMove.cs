@@ -176,6 +176,59 @@ namespace VerifiedXCore.Tests
             finally { Globals.S3CVaultMoveHeight = prior; }
         }
 
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task PreparingAnOpenMove_TakesOneTimeOnlyWhenThereIsRoom(bool full, bool signed)
+        {
+            var prior = (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight, FrostCoordinatorKeys.MaxPending);
+            string? held = null;
+            try
+            {
+                var vault = await S3CVaultAndANewPool();
+                Globals.S3CVaultMoveHeight = Tip + 1;
+                Globals.CeremonyStartSignedHeight = signed ? Tip + 1 : long.MaxValue;
+                await Apply(Tip + 1, MoveBy(Minter, vault));
+                var key = BtcAttestStore.ScriptRowForVault(vault)!;
+                var api = new VerifiedXCore.Bitcoin.Controllers.VBTCController();
+                var payload = new VerifiedXCore.Bitcoin.Controllers.VBTCS3CVaultMovePayload { SmartContractUID = vault, OwnerAddress = Minter.Address };
+                Newtonsoft.Json.Linq.JObject Prepare() => Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(payload));
+                long NextTime() => long.Parse(BtcVaultKeys.KeyUidTime(BtcVaultKeys.NewKeyUid(key, Minter.Address)));
+                var before = NextTime();
+                if (full) FrostCoordinatorKeys.MaxPending = 0;
+                var first = Prepare();
+                Assert.Equal(!full, (bool)first["Success"]!);
+                held = (string?)first["CeremonyId"];
+                if (!full) FrostCoordinatorKeys.MaxPending = signed ? FrostCoordinatorKeys.PendingCount : 1;
+                for (int i = 0; i < 200; i++)
+                {
+                    var again = Prepare();
+                    Assert.Equal(!full, (bool)again["Success"]!);
+                    Assert.Equal(held, (string?)again["CeremonyId"]);
+                    Assert.Equal((string?)first["CoordinatorAddress"], (string?)again["CoordinatorAddress"]);
+                }
+                var next = NextTime();
+                Assert.InRange(next, before + 1, Math.Max(TimeUtil.GetTime(), before) + (full ? 1 : 2));
+                if (held != null)
+                {
+                    if (signed) Assert.True(FrostCoordinatorKeys.Claim(held, FrostCoordinatorKeys.Peek(held)!));
+                    else Globals.CeremonyStartSignedHeight = Tip + 1;
+                    var fresh = Prepare();
+                    Assert.True((bool)fresh["Success"]!);
+                    Assert.NotEqual(held, (string)fresh["CeremonyId"]!);
+                    if (!signed) FrostCoordinatorKeys.TakeUnsignedMove(held);
+                    held = (string)fresh["CeremonyId"]!;
+                }
+            }
+            finally
+            {
+                if (held != null && FrostCoordinatorKeys.Peek(held) is { } coordinator) FrostCoordinatorKeys.Claim(held, coordinator);
+                if (held != null && !signed) FrostCoordinatorKeys.TakeUnsignedMove(held);
+                (Globals.S3CVaultMoveHeight, Globals.CeremonyStartSignedHeight, FrostCoordinatorKeys.MaxPending) = prior;
+            }
+        }
+
         /// <summary>
         /// A web wallet's owner: Prepare refuses until a move is open, then gives the UID the chain reserved for the next key
         /// and a delegation naming it; Execute takes only the owner's signatures and delegation, and runs the move with them.
@@ -219,7 +272,10 @@ namespace VerifiedXCore.Tests
 
                 // With the owner's delegation the move is led: here none of the named validators answers, so it stops there.
                 execute.DelegationSignature = Sign("DelegationMessage");
+                var again = Newtonsoft.Json.Linq.JObject.Parse(api.PrepareS3CVaultMoveRaw(payload));
+                Assert.Equal(keyUid, (string)again["CeremonyId"]!);
                 var run = Newtonsoft.Json.Linq.JObject.Parse(await api.ExecuteS3CVaultMoveRaw(execute));
+                Assert.Null(FrostCoordinatorKeys.Peek(keyUid));
                 Assert.False((bool)run["Success"]!);
                 Assert.Contains("cannot be reached", (string)run["Message"]!);
             }
