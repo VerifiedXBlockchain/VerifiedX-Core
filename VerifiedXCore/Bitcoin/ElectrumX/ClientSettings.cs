@@ -18,7 +18,7 @@ namespace VerifiedXCore.Bitcoin.ElectrumX
         /// <summary>Consecutive failed attempts; reset by the next success. Drives the cooldown (see ElectrumServerPool).</summary>
         public ulong FailCount { get; set; }
 
-        /// <summary>Not offered to callers before this time (UTC) after a failure. The health probe may still try it.</summary>
+        /// <summary>Not offered to callers before this time after a failure (the process's own, <see cref="VerifiedXCore.Utilities.RunningTime"/>). The health probe may still try it.</summary>
         public DateTime CooldownUntilUtc { get; set; }
 
         public DateTime? LastSuccessUtc { get; set; }

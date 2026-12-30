@@ -264,6 +264,75 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// An exit waits on two vaults. At the second its part comes between two withdrawals no coin can pay, and the exit, tried in vain
+        /// at the first, is not tried again there: the block still counts that vault's coins for the withdrawal before the part and once
+        /// more for the one behind it, as it did when the exit was tried there.
+        /// </summary>
+        [Fact]
+        public async Task AnExitNotTriedAgain_HasTheCoinsOfItsVaultCountedAgain_ForTheWithdrawalBehindIt()
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules), "coins");
+            await Start();
+            var vaults = new[] { WatchedVaultWithALock(), WatchedVaultWithALock() }.OrderBy(v => v.Vault, StringComparer.Ordinal).ToList(); // the order a report has them in
+            var burn = await AnExitOn(vaults);
+            var (second, rate) = (vaults[1].Vault, Part(burn, vaults[1].Vault).FeeRate);
+            var script = BtcAttestStore.ScriptRowForVault(second)!.ScriptHex;
+            BtcAttest19_EscapeTests.SeedCoins(second, script, 7, _ => 1_000);
+            foreach (var feeRate in new[] { rate + 1, rate - 1 }) // before the part, and behind it
+                BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                {
+                    Ref = BtcWithdrawals.RefOf(Hash64(), second), SmartContractUID = second, RequestHash = Hash64(), Requester = _holder.Address, AmountSats = 40_000, FeeRate = feeRate,
+                    RequestVfxHeight = Tip, State = VaultWithdrawalState.Waiting, DestinationScriptHex = Elsewhere().ToHex(),
+                });
+            var report = ReportOf(_btc.Mine(Pay(null, vaults.Select(v => (NBitcoin.Script.FromHex(BtcAttestStore.ScriptRowForVault(v.Vault)!.ScriptHex), 1_000L)).ToArray())));
+            Assert.NotEqual(0, (Tip + 1) % BtcAttestRules.TakeRetryBlocks);
+
+            async Task<List<string>> TheBlock(bool forEachPart)
+            {
+                BtcWithdrawals.ReadExitForEachPartForTests = forEachPart;
+                try { await ApplyUnrecorded(Tip + 1, report); }
+                finally { BtcWithdrawals.ReadExitForEachPartForTests = false; }
+                return AllRowsOfState().Prepend($"counted {BtcWithdrawals.PinBudgetUsedForTests}").ToList();
+            }
+            Assert.Equal(await OnACopy(() => TheBlock(true)), await OnACopy(() => TheBlock(false)));
+        }
+
+        /// <summary>Two exits drew on the same vaults, each on locks of its own, and their shares are paid back at one look: each on its own locks.</summary>
+        [Fact]
+        public async Task SharesOfTwoExitsPaidBackAtOneLook_GoToTheLocksEachOfThemDrew()
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules).At(1, nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.ExitShareGivenBackHeight)), "coins");
+            await Start();
+            var contracts = new[] { await CreateVault(Tip + 1), await CreateVault(Tip + 1) };
+            await Report(_btc.Mine(Pay(null, contracts.Select(c => (c.Script, 1_000_000L)).ToArray())));
+
+            var exits = new List<(string Burn, List<(string Vault, string LockId)> Vaults, long Share)>();
+            foreach (var share in new[] { 10_000L, 4_000L })
+            {
+                var vaults = contracts.Select(c => (Vault: c.Uid, LockId: Guid.NewGuid().ToString("N"))).ToList();
+                foreach (var (vault, id) in vaults) Assert.True(VBTCBridgeLockState.TryInsertFromLockTx(new VfxTx { FromAddress = "xHolder", Hash = Hash64() }, vault, id, 0.0006M, 60_000, "0xa"));
+                var burn = await AnExitOn(vaults);
+                foreach (var (vault, _) in vaults)
+                {
+                    var part = Part(burn, vault);
+                    (part.State, part.SettledTxid) = (VaultWithdrawalState.Settled, Hash64());
+                    (part.ShareReturnSats, part.ShareReturnDueBitcoinHeight) = (share, 1);
+                    BtcAttestStore.SaveWithdrawal(part);
+                    BtcAttestStore.AddShareOwed(vault, share);
+                }
+                exits.Add((burn, vaults, share));
+            }
+            await AdvanceTo(Looks(Tip + 1));
+
+            Assert.All(exits.SelectMany(e => e.Vaults.Select(v => (e.Burn, v.Vault, v.LockId, e.Share))), x =>
+            {
+                Assert.Equal(Tip, Part(x.Burn, x.Vault).ShareReturnedAtVfxHeight);
+                Assert.Equal(x.LockId, Assert.Single(Part(x.Burn, x.Vault).ShareGivenBackOnLocks!).LockId);
+                Assert.Equal(30_000 - x.Share, VBTCBridgeLockState.GetByLockId(x.LockId)!.UnlockedAmountSats);
+            });
+        }
+
+        /// <summary>
         /// Every vault of a paid exit holds more than it owes and pays the exit's share back in the same block: each lock the exit
         /// drew is looked up a fixed number of times, not again for each part, and what is paid back is the same as when it was.
         /// </summary>

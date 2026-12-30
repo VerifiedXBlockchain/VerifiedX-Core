@@ -61,7 +61,7 @@ namespace VerifiedXCore.Services
         private static bool Open(VreeElection.ElectionView view) =>
             view.TipAgeSeconds >= VreeElection.ElectSeconds && !view.Epoch.Dark && VreeElection.Active(view.TipHeight + 1);
 
-        private static (string Ip, long Height, string Hash)? TipOf(Bitcoin.Models.VBTCValidator elector, IReadOnlyDictionary<string, (long Height, string Hash)> tips) =>
+        internal static (string Ip, long Height, string Hash)? TipOf(Bitcoin.Models.VBTCValidator elector, IReadOnlyDictionary<string, (long Height, string Hash)> tips) =>
             VreeService.ContactIp(elector) is { } ip && tips.TryGetValue(ip, out var tip) ? (ip, tip.Height, tip.Hash) : null;
 
         /// <summary>
@@ -132,8 +132,8 @@ namespace VerifiedXCore.Services
             CasterLogUtility.Log($"VREE: {(taken ? "went over" : "did not get over")} from block {height} of this node to {hash[..Math.Min(16, hash.Length)]} of the elector at {ip}, whose turn it is.", "VREE");
             if (StateData.TimesTakenBack == times) return taken || Failed(turn, tipHash);
             if (taken) return true;
-            await PutBackAsync(own);
-            Failed(turn); // not before its own blocks are back: from then on others may take back blocks here
+            try { await PutBackAsync(own); }
+            finally { Failed(turn); } // not before its own blocks are back: from then on others may take back blocks here
             return true;
         }
 
@@ -151,24 +151,26 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// Takes this node's own blocks again, the lowest first. Not over a block with a ratified election that was valid on the elector's
-        /// branch: this node's own blocks carry none that outranks it, or it would not have gone there, so that block is where every
-        /// fork choice leads (VreeElection.CrossingRefusal). It stays there then, and the elected committee's blocks follow.
+        /// branch, when the lowest of this node's own blocks carries none that matches or outranks it: nodes on that block never leave it for
+        /// this branch (VreeElection.CrossingRefusal), so this one stays there, and the elected committee's blocks follow.
         /// </summary>
         private static async Task PutBackAsync(List<Block> own)
         {
             foreach (var block in own)
             {
-                if (Globals.LastBlock.Height >= block.Height)
+                bool Back() => Globals.LastBlock.Height >= block.Height && BlockchainData.GetBlockHashByHeight(block.Height) == block.Hash;
+                // Twice, as another block may take its place while it is judged: that one makes room then.
+                for (var tries = 0; tries < 2 && !Back(); tries++)
                 {
-                    if (BlockchainData.GetBlockHashByHeight(block.Height) == block.Hash) continue;
-                    await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, "", "ElectorTurns", block, download: false);
-                }
-                else
-                {
+                    if (Globals.LastBlock.Height >= block.Height)
+                    {
+                        await ForkRecoveryUtility.DeepReorgAsync(block.Height, block.Hash, "", "ElectorTurns", block, download: false);
+                        continue;
+                    }
                     ForkRecoveryUtility.ApproveIfCertified(block);
                     await BlockValidatorService.ValidateBlock(block, false);
                 }
-                if (Globals.LastBlock.Height < block.Height || BlockchainData.GetBlockHashByHeight(block.Height) != block.Hash) return;
+                if (!Back()) return;
             }
         }
     }

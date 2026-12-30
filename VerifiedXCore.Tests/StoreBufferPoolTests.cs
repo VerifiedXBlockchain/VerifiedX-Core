@@ -25,7 +25,7 @@ namespace VerifiedXCore.Tests
     /// class: made of just the length asked for, and kept, it was too short for the next longer text, which was neither written nor read.
     /// And whatever its engine throws at a read or a write is a fault of this node, of any type, unless it refuses what is to be written.
     /// </summary>
-    public class StoreBufferPoolTests : MembershipChainTestBase
+    public partial class StoreBufferPoolTests : MembershipChainTestBase
     {
         private readonly bool _api = Startup.APIEnabled;
         private readonly long _startFailed = StateData.BlockStartFailedAtHeight;
@@ -323,6 +323,7 @@ namespace VerifiedXCore.Tests
                 DbContext.RSRV_DB_WSTATE_TREI => nameof(DbContext.DB_WorldStateTrei),
                 DbContext.RSRV_DB_PRIVACY => nameof(DbContext.DB_Privacy),
                 DbContext.RSRV_DB_BTC_ATTEST => nameof(DbContext.DB_BtcAttest),
+                DbContext.RSRV_DB_SNAPSHOT => nameof(DbContext.DB_Snapshot),
                 _ => nameof(DbContext.DB_Config),
             })!;
             var db = (LiteDatabase)store.GetValue(null)!;

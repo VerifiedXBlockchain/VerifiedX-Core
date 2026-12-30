@@ -257,11 +257,11 @@ namespace VerifiedXCore.Utilities
         public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape) => Parse(text, shape, null);
 
         /// <summary>As <see cref="Parse(string, JsonShape)"/>, each list held to the bound <paramref name="model"/> names for it.</summary>
-        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape, Type? model)
+        public static Newtonsoft.Json.Linq.JToken Parse(string text, JsonShape shape, Type? model) => TextReads.Parsed(text, written =>
         {
-            if (Refusal(text, shape, model) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
-            return Newtonsoft.Json.Linq.JToken.Parse(text);
-        }
+            if (Refusal(written, shape, model) is { } refusal) throw new Newtonsoft.Json.JsonReaderException("Refused: " + refusal);
+            return Newtonsoft.Json.Linq.JToken.Parse(written);
+        });
 
         /// <summary>
         /// The text of a field another party sent where a text belongs. A value gives its own text, whole, as

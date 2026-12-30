@@ -430,6 +430,7 @@ namespace VerifiedXCore.Tests
             string IndexOf(string collection, string expression) => (string)DbContext.DB_SmartContractStateTrei.GetCollection(collection).Query()
                 .Where(BsonExpression.Create(expression + " BETWEEN @0 AND @1", "a", "b")).OrderBy(BsonExpression.Create(expression)).GetPlan()["index"]["name"];
             Assert.Equal(SmartContractStateTrei.OwnerIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIndexExpression));
+            Assert.Equal(SmartContractStateTrei.OwnerIdIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.OwnerIdIndexExpression));
             Assert.Equal(SmartContractStateTrei.LedgerIndexName, IndexOf(DbContext.RSRV_SCSTATE_TREI, SmartContractStateTrei.LedgerIndexExpression));
             Assert.Equal(VaultLedgerStore.HolderIndexName, IndexOf(VaultLedgerStore.CollectionName, VaultLedgerStore.HolderIndexExpression));
         }
@@ -861,7 +862,7 @@ namespace VerifiedXCore.Tests
                 if (taken) return await answer(s, address);
                 Interlocked.Increment(ref refused);
                 ElectrumServerPool.ReportFailure(s, "one too many");
-                return (false, 0M);
+                return (false, default);
             };
             Assert.True((await VBTCService.BuildWithdrawalAllocationPlan(owner, 69.5M)).Ok);
             Assert.InRange(refused, 1, DepositBalanceLookup.AtOnce); // it was tried once
@@ -902,7 +903,7 @@ namespace VerifiedXCore.Tests
             for (var (complete, asks) = (false, 0); !complete; Assert.True(++asks < 20)) VBTCChainView.VaultsFor(owner, out complete);
             DbContext.DB_vBTC = WatchedStore.InPlaceOf(DbContext.DB_vBTC, DbContext.RSRV_DB_VBTC, (call, collection) =>
             {
-                if ((call, collection) == ("Update", DbContext.RSRV_VBTC_V2_CONTRACTS)) Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10);
+                if (call is "Update" or "UpdateMany" && collection == DbContext.RSRV_VBTC_V2_CONTRACTS) Interlocked.Add(ref _now, VBTCChainView.PassShare.MostMsItsVaults / 10);
             });
             using var server = new FakeElectrum(("a", true, 1M));
             var answer = DepositBalanceLookup.QueryServer;

@@ -42,6 +42,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int PartTextBudget = 300_000;
         /// <summary>
+        /// The vault coins (made, spent or frozen) a builder keeps one part of a report under when it has more than one event to place:
+        /// a transaction can pay a vault in each of its outputs, so the text does not tell how much a part writes. A coin is two
+        /// rows, its own and its vault's total, so this is the half of a block's writes the chain's own transactions may take
+        /// (<see cref="VerifiedXCore.Services.BlockWriteLimit"/>). Where a part ends is the builder's choice, no rule of a block's.
+        /// </summary>
+        public const int PartCoinBudget = 1_500;
+        /// <summary>
         /// The largest coinbase transaction a report carries whole as the anchor of a block's proofs. Coinbase
         /// transactions are a few hundred bytes. Above this the anchor is the constant-size form
         /// (<see cref="BtcTxInclusion.VerifyCoinbaseTail"/>), so a miner cannot make a block unreportable by paying
@@ -287,6 +294,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What the validators sign: the SHA-256 of the canonical text without the signatures, lowercase hex. Throws
         /// when the text holds a lone surrogate; <see cref="TryParse"/> refuses such a text, so a parsed report never does.
         /// </summary>
+        /// <summary>A copy sharing every field's value: <see cref="Hash"/> of it leaves the original as it is (a report held for many readers).</summary>
+        internal BtcReport Copy() => (BtcReport)MemberwiseClone();
+
         public string Hash()
         {
             var held = Signatures;
@@ -305,7 +315,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             reason = null;
             if (string.IsNullOrWhiteSpace(data)) { reason = "a Bitcoin report carries no data"; return false; }
             try { report = JsonConvert.DeserializeObject<BtcReport>(data, Canonical); }
-            catch (Exception ex) { reason = $"the Bitcoin report does not parse: {ex.Message}"; return false; }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { reason = $"the Bitcoin report does not parse: {ex.Message}"; return false; } // that one is this node's own, and the answer is kept
             if (report == null) { reason = "the Bitcoin report does not parse"; return false; }
             report.Headers ??= new List<string>();
             report.Events ??= new List<BtcReportEvent>();

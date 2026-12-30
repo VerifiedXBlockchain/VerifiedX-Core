@@ -166,10 +166,30 @@ namespace VerifiedXCore.Tests
             Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Register(""), TransactionData.GetPool(), out var honestWhy), honestWhy);
         }
 
+        /// <summary>A validator's heartbeat gets into a pool that contract calls have filled, and stays while more of them come in.</summary>
+        [Fact]
+        public async Task AHeartbeat_GetsIntoAPoolFullOfContractCalls_AndStays()
+        {
+            await Start();
+            static Transaction Call(int i) => new()
+            {
+                Hash = $"call-{i}", FromAddress = $"xCaller{i}", ToAddress = "xContract", Amount = 0M, Fee = 1M, Timestamp = TimeUtil.GetTime(),
+                TransactionType = TransactionType.SC_TX, TransactionRating = TransactionRating.A, Signature = "x", Data = "{}",
+            };
+            TransactionData.GetPool().InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries).Select(Call));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            var heartbeat = Heartbeat(Signers[0]);
+            await Relay(heartbeat);
+            Assert.True(IsPooled(heartbeat), "a pool full of contract calls refused a heartbeat");
+
+            for (var i = 0; i < 1_200; i++)
+                MempoolEvictionUtility.TryAdmitAndInsert(Call(Globals.MaxMempoolEntries + i), TransactionData.GetPool());
+            Assert.True(IsPooled(heartbeat));
+        }
+
         /// <summary>
-        /// Fills the pool to within 300 bytes of its size cap with three relayed heartbeats and free heartbeats from other
-        /// validators (pooled before the per-validator rule, or each at the cap from its own funded validator: either way
-        /// they are rated A and pay nothing).
+        /// Fills every place of the pool with three relayed heartbeats and free heartbeats from other validators, one of each
+        /// (none may have more, nor a larger one than would take that many places): they are rated A and pay nothing.
         /// </summary>
         private async Task FillWithFreeHeartbeats()
         {
@@ -177,30 +197,13 @@ namespace VerifiedXCore.Tests
                 await Relay(Heartbeat(v));
             Assert.Equal(3, TransactionData.GetPool().Count());
 
-            var pool = TransactionData.GetPool();
-            // Each row's text is over a megabyte, so LiteDB writes and reads it through a buffer of its own size. Its shared
-            // buffer pool serves texts up to 1 MB, and once more of one size class are out at a time than the pool keeps, it
-            // keeps buffers of the size first asked for and later lends one to a longer text, whose write then throws: a row
-            // of that size class could be left unwritten, depending on what earlier tests in the process wrote.
-            const int Rows = 40;
-            var remaining = Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes - 300;
-            for (var i = 0; i < Rows; i++)
+            TransactionData.GetPool().InsertBulk(Enumerable.Range(3, Globals.MaxMempoolEntries - 3).Select(i => new Transaction
             {
-                var row = new Transaction
-                {
-                    Hash = $"free-{i}-{Guid.NewGuid():N}", FromAddress = $"xFree{i}", ToAddress = $"xFree{i}", Amount = 0M, Fee = 0M,
-                    Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT,
-                    TransactionRating = TransactionRating.A, Signature = "x", Data = "",
-                };
-                pool.InsertSafe(row); // measured with the row id the insert gives it, as the pool measures it
-                var share = remaining / (Rows - i);
-                row.Data = new string('d', (int)(share - MempoolEvictionUtility.CalculateTransactionSize(row)));
-                remaining -= MempoolEvictionUtility.CalculateTransactionSize(row);
-                Assert.True(pool.UpdateSafe(row), $"free row {i} was not written");
-            }
+                Hash = $"free-{i}", FromAddress = $"xFree{i}", ToAddress = $"xFree{i}", Amount = 0M, Fee = 0M, Timestamp = TimeUtil.GetTime(),
+                TransactionType = TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, TransactionRating = TransactionRating.A, Signature = "x", Data = "{}",
+            }));
             MempoolEvictionUtility.InvalidateAdmissionStats();
-            long Remaining() => Globals.MaxMempoolSizeBytes - MempoolEvictionUtility.GetMempoolStats().sizeBytes;
-            Assert.InRange(Remaining(), 0, 300);
+            Assert.Equal(Globals.MaxMempoolEntries, TransactionData.GetPool().Count());
 
             // A free heartbeat does not displace another.
             var late = Heartbeat(Signers[3]);
@@ -214,7 +217,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(rating, await TransactionRatingService.GetTransactionRating(transfer));
             await Relay(transfer);
             Assert.True(IsPooled(transfer), $"the fee-paying transfer rated {rating} was refused by a pool full of free heartbeats");
-            Assert.True(MempoolEvictionUtility.GetMempoolStats().sizeBytes <= Globals.MaxMempoolSizeBytes);
+            Assert.True(TransactionData.GetPool().Count() <= Globals.MaxMempoolEntries);
         }
 
         [Fact]

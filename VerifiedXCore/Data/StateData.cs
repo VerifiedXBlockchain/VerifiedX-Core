@@ -226,6 +226,23 @@ namespace VerifiedXCore.Data
         }
 
         /// <summary>
+        /// Whether this node was out of memory: the one fault of its own (<see cref="IsNodeLocalFault"/>) there is in reading a text it
+        /// already has. For a reader of Data, which answers for what the Data says and lets this through: it is noted
+        /// (<see cref="NodeStateFaultException.Watch"/>), so what a catch on the way makes of it is known to be no verdict. Looks at no
+        /// stack, as such a reader is asked for every transaction.
+        /// </summary>
+        internal static bool IsOutOfMemory(Exception? ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                if (e is not OutOfMemoryException) continue;
+                _ = new NodeStateFaultException($"this node was out of memory: {e.Message}", e);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Whether an exception comes from what a transaction says: neither a fault of this node's storage or process
         /// (<see cref="IsNodeLocalFault"/>) nor of its environment (a cancellation or a network call, whose answer depends on
         /// the node). Such a throw happens on every node alike, so it is the transaction's fault and no node's.
@@ -360,6 +377,13 @@ namespace VerifiedXCore.Data
         /// </summary>
         internal static bool IsLiteDbIntegrityFailure(Exception e) =>
             e.GetType() == typeof(Exception) && e.Message.StartsWith(LiteDbEnsurePrefix, StringComparison.Ordinal);
+
+        /// <summary>
+        /// Whether a stored row cannot be read, now or later, by the store's engine or by its mapper: it is damaged, or holds what does not
+        /// fit its class. Not a store that is full, closed or locked, nor a disk that fails or a lack of memory: it may answer the next time.
+        /// </summary>
+        internal static bool IsRowUnreadable(Exception e) =>
+            e is not (LiteDB.LiteException or System.IO.IOException or ObjectDisposedException or OutOfMemoryException) && (IsStoreEngineFailure(e) || IsStoreDecodeFailure(e));
 
         /// <summary>
         /// The collections the chain's state lives in, apart from the withdrawal store's (its own scope reports those): what
@@ -521,10 +545,10 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"Block {block.Height}: {lostWrites} write(s) to the state failed on this node's storage; the block's apply is incomplete.", "StateData.UpdateTreis()");
                     return false;
                 }
-                if (refusals.StoreWasFull || refusals.StoreFailed)
+                if (refusals.StoreWasFull || refusals.StoreFailed || refusals.LackedMemory)
                 {
                     NoteApplyStepFailed(block.Height, refusals.Seen!);
-                    ErrorLogUtility.LogError($"Block {block.Height}: a store of this node {(refusals.StoreWasFull ? "stayed full" : "could not be read")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
+                    ErrorLogUtility.LogError($"Block {block.Height}: {(refusals.StoreWasFull ? "a store of this node stayed full" : refusals.StoreFailed ? "a store of this node could not be read" : "this node was out of memory")}; the block's apply is incomplete. {refusals.Seen!.Message}", "StateData.UpdateTreis()");
                     return false;
                 }
                 if (applied) NoteStateAppliedThrough(block.Height); // only a block applied in full, and not on a state held for repair
@@ -757,6 +781,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiFrom = new AccountStateTrei
                                 {
+                                    FirstBlockWrite = new AccountStateTrei.AccountWrite { Height = block.Height, Created = true },
                                     Key = tx.FromAddress,
                                     Nonce = tx.Nonce + 1, //increase Nonce for next use
                                     Balance = 0, //subtract from the address
@@ -771,6 +796,7 @@ namespace VerifiedXCore.Data
                                     continue;
                             }
 
+                            from.FirstBlockWrite ??= new AccountStateTrei.AccountWrite { Height = block.Height };
                             if (!tx.FromAddress.StartsWith("xRBX"))
                             {
                                 from.Nonce += 1;
@@ -833,6 +859,7 @@ namespace VerifiedXCore.Data
                             {
                                 var acctStateTreiTo = new AccountStateTrei
                                 {
+                                    FirstBlockWrite = new AccountStateTrei.AccountWrite { Height = block.Height, Created = true },
                                     Key = tx.ToAddress,
                                     Nonce = 0,
                                     Balance = 0.0M,
@@ -852,6 +879,7 @@ namespace VerifiedXCore.Data
                             }
                             else
                             {
+                                to.FirstBlockWrite ??= new AccountStateTrei.AccountWrite { Height = block.Height };
                                 to.StateRoot = block.StateRoot;
                                 if (!tx.FromAddress.StartsWith("xRBX"))
                                 {
@@ -907,7 +935,7 @@ namespace VerifiedXCore.Data
                                     skip = true;
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             try
                             {
@@ -918,7 +946,7 @@ namespace VerifiedXCore.Data
                                     function = jobj["Function"]?.ToObject<string?>();
                                 }
                             }
-                            catch { }
+                            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             if (!string.IsNullOrWhiteSpace(function))
                             {
@@ -1176,7 +1204,7 @@ namespace VerifiedXCore.Data
                                 // and new nodes during a mixed-fleet window). xRBX never reaches
                                 // here for multi — the validator rejects reserve multi senders.
                                 string? vbtcV2Fn = null;
-                                try { vbtcV2Fn = ConsensusData.ParseObject(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch { }
+                                try { vbtcV2Fn = ConsensusData.ParseObject(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                                 if (vbtcV2Fn == Bitcoin.Services.VBTCService.MultiTransferFunction && block.Height >= Globals.V2TransferMultiHeight)
                                     TransferVBTCV2Multi(tx, block.Height);
@@ -1206,7 +1234,7 @@ namespace VerifiedXCore.Data
                             // run a binary that knows this Function before the first multi request
                             // is mined; an older binary rejects the shape and forks.
                             string? vbtcWdFn = null;
-                            try { vbtcWdFn = ConsensusData.ParseObjectNoDates(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch { }
+                            try { vbtcWdFn = ConsensusData.ParseObjectNoDates(tx.Data, block.Height)["Function"]?.ToObject<string?>(); } catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                             if (vbtcWdFn == Bitcoin.Services.VBTCService.MultiWithdrawalFunction)
                                 RequestVBTCV2WithdrawalMulti(tx);
@@ -1423,6 +1451,7 @@ namespace VerifiedXCore.Data
         public static async Task<bool> UpdateTreiFromReserve(List<ReserveTransactions> txList, Block? asOf = null)
         {
             using var noReadBudget = Trillium.ContractReadScope.Suspend(); // every node settles alike, as UpdateTreis applies
+            using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
             using var room = StoreRoom.ForABlock();
             using var contractClock = asOf != null ? ContractClock.ForBlock(asOf.Timestamp, asOf.Height + 1) : null;
             using var settling = asOf != null ? StateWriteContext.SettlingAfter(asOf.Height) : null; // the rows' new statuses are this block's
@@ -1591,12 +1620,7 @@ namespace VerifiedXCore.Data
                                     // Sync VBTCContractV2.OwnerAddress on reserve transfer completion
                                     try
                                     {
-                                        var vbtcContract = VBTCContractV2.GetContract(scUID);
-                                        if (vbtcContract != null && vbtcContract.OwnerAddress != rtx.ToAddress)
-                                        {
-                                            vbtcContract.OwnerAddress = rtx.ToAddress;
-                                            VBTCContractV2.UpdateContract(vbtcContract);
-                                        }
+                                        VBTCContractV2.SetOwner(scUID, rtx.ToAddress);
                                     }
                                     catch (Exception ex) { if (IsNodeLocalFault(ex)) settlementFaults++; }
                                 }
@@ -1636,7 +1660,8 @@ namespace VerifiedXCore.Data
                             vbtcScUID = vbtcData["ContractUID"]?.ToObject<string?>();
                             vbtcAmount = vbtcData["Amount"]?.ToObject<decimal?>();
                         }
-                        catch { }
+                        // Not for want of memory: that says nothing of the row, which every other node settles. It stays pending, and the state is marked.
+                        catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
                         // A watched vault's ledger names at most so many addresses: judged now that it falls due, as other
                         // transfers sent meanwhile may have filled it (fourth review, round 6). The sender keeps its vBTC.
@@ -1721,13 +1746,13 @@ namespace VerifiedXCore.Data
                     }
                 }
             }
-            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull || refusals.StoreFailed ? 1 : 0);
+            var lostWrites = stateWrites.Count + walletRecordWrites.Count + settlementFaults + (refusals.StoreWasFull || refusals.StoreFailed || refusals.LackedMemory ? 1 : 0);
             if (lostWrites > 0)
             {
                 // Writes the settlement omitted are missing until a rebuild or a restore (a rebuild counts the false as a
                 // fault of this node's storage).
                 appliedCleanly = false;
-                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {lostWrites} write(s) to the state failed on this node's storage.");
+                StateTreiStatusService.SetIncompleteApply($"Reserve settlement at block {asOf?.Height ?? Globals.LastBlock?.Height}: {lostWrites} write(s) to the state failed on this node's storage, or were left out for a fault of it.");
             }
             return appliedCleanly;
         }
@@ -1968,16 +1993,7 @@ namespace VerifiedXCore.Data
                                     // Re-sync any local vBTC V2 record to the (unchanged) state-trei
                                     // owner — reverts a recipient's prematurely stamped ownership on
                                     // every node applying the callback.
-                                    try
-                                    {
-                                        var vbtcContract = VBTCContractV2.GetContract(scUID);
-                                        if (vbtcContract != null && vbtcContract.OwnerAddress != scStateTrei.OwnerAddress)
-                                        {
-                                            vbtcContract.OwnerAddress = scStateTrei.OwnerAddress;
-                                            VBTCContractV2.UpdateContract(vbtcContract);
-                                        }
-                                    }
-                                    catch (Exception ex) { NoteApplyStepFailed(height, ex); }
+                                    RecordFollowsOwner(scUID, scStateTrei.OwnerAddress, height);
                                 }
                             }
                           }
@@ -2282,6 +2298,7 @@ namespace VerifiedXCore.Data
                                 scStateTrei.NextOwner = null;
                                 scStateTrei.IsLocked = false;
                                 await WriteContractStateAsync(scDb, scStateTrei);
+                                RecordFollowsOwner(scUID, recoveryAddress, height);
                             }
 
                         }
@@ -2354,6 +2371,7 @@ namespace VerifiedXCore.Data
                             pendingTXList = pendingTXList.Where(x => x.ConfirmTimestamp > LedgerIntegrityRules.NowForAgeRules(blockTimestamp)
                                 || !PathAuditRulesAtTime(x.ConfirmTimestamp)).ToList();
                     
+                        using var vaultFigures = Bitcoin.Attestation.VaultFigureReads.Open(settling: true);
                         foreach (var rTX in pendingTXList)
                             await TakeBackWaiting(rTX, stateRoot, height, blockTimestamp, keepTransfersPending);
                     }
@@ -2434,6 +2452,7 @@ namespace VerifiedXCore.Data
                                 sc.NextOwner = null;
                                 sc.IsLocked = false;
                                 await WriteContractStateAsync(_scDb, sc);
+                                RecordFollowsOwner(sc.SmartContractUID, _recoveryAddress, height);
                             }
                         }
                     }
@@ -2791,7 +2810,7 @@ namespace VerifiedXCore.Data
                     skip = true;
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
             
             try
             {
@@ -2804,7 +2823,7 @@ namespace VerifiedXCore.Data
                     md5List = jobj["MD5List"]?.ToObject<string?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
             
             if (!string.IsNullOrWhiteSpace(scUID))
             {
@@ -2914,29 +2933,29 @@ namespace VerifiedXCore.Data
                     scStateTreiRec.Nonce += 1;
                     scStateTreiRec.ContractData = data;
                     scStateTreiRec.Locators = !string.IsNullOrWhiteSpace(locator) ? locator : scStateTreiRec.Locators;
-
-                    // Sync VBTCContractV2.OwnerAddress when ownership transfers at state level
-                    // This ensures the local vBTC V2 contract DB stays in sync with state trei
-                    try
-                    {
-                        var vbtcContract = VBTCContractV2.GetContract(scUID);
-                        if (vbtcContract != null && vbtcContract.OwnerAddress != tx.ToAddress)
-                        {
-                            vbtcContract.OwnerAddress = tx.ToAddress;
-                            VBTCContractV2.UpdateContract(vbtcContract);
-                            SCLogUtility.Log($"Synced VBTCContractV2.OwnerAddress to {tx.ToAddress} for contract {scUID}", 
-                                "StateData.TransferSmartContract()");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        NoteApplyStepFailed(tx.Height, ex); // a fault of this node's storage is flagged, as the other applies do
-                        ErrorLogUtility.LogError($"Failed to sync VBTCContractV2 owner: {ex.Message}", "StateData.TransferSmartContract()");
-                    }
                 }
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
+                if (!tx.FromAddress.StartsWith("xRBX")) RecordFollowsOwner(scUID, tx.ToAddress, tx.Height);
             }
 
+        }
+
+        /// <summary>
+        /// This wallet's record of a vault, where it has one, names the owner a block gave the contract. Called after the state's write: a
+        /// record being made meanwhile takes the owner from there (VBTCContractV2.FollowChainOwner).
+        /// </summary>
+        private static void RecordFollowsOwner(string scUID, string? owner, long height)
+        {
+            try
+            {
+                if (VBTCContractV2.SetOwner(scUID, owner))
+                    SCLogUtility.Log($"Synced VBTCContractV2.OwnerAddress to {owner} for contract {scUID}", "StateData.RecordFollowsOwner()");
+            }
+            catch (Exception ex)
+            {
+                NoteApplyStepFailed(height, ex); // a fault of this node's storage is flagged, as the other applies do
+                ErrorLogUtility.LogError($"Failed to sync VBTCContractV2 owner: {ex.Message}", "StateData.RecordFollowsOwner()");
+            }
         }
         private static void BurnSmartContract(Transaction tx, long height)
         {
@@ -3747,6 +3766,7 @@ namespace VerifiedXCore.Data
                 }
 
                 SmartContractStateTrei.UpdateSmartContract(scStateTreiRec);
+                RecordFollowsOwner(scUID, tx.FromAddress, block.Height);
             }
 
             var from = GetSpecificAccountStateTrei(tx.FromAddress);
@@ -3970,7 +3990,7 @@ namespace VerifiedXCore.Data
                 amountVal = (decimal?)scData["Amount"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             try
             {
@@ -3982,7 +4002,7 @@ namespace VerifiedXCore.Data
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             if (amountVal.HasValue)
             {
@@ -4074,7 +4094,7 @@ namespace VerifiedXCore.Data
                 amountVal = (decimal?)scData["Amount"];
                 skip = true;
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             try
             {
@@ -4086,7 +4106,7 @@ namespace VerifiedXCore.Data
                     amountVal = jobj["Amount"]?.ToObject<decimal?>();
                 }
             }
-            catch { }
+            catch (Exception ex) when (!IsOutOfMemory(ex)) { }
 
             if (amountVal.HasValue)
             {
@@ -5255,7 +5275,7 @@ namespace VerifiedXCore.Data
 
                 // Also update contract-level tracking for backward compatibility (local DB only — informational)
                 // Remote nodes won't have VBTCContractV2 locally, so this is conditional.
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.Requested;
@@ -5363,7 +5383,7 @@ namespace VerifiedXCore.Data
                     VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.OnRequestApplied(input.SCUID, tx.Hash, tx.Height);
 
                     // Local-only informational contract tracking (remote nodes have no local record).
-                    var contract = VBTCContractV2.GetContract(input.SCUID);
+                    var contract = VBTCContractV2.GetContractToNote(input.SCUID);
                     if (contract != null)
                     {
                         contract.WithdrawalStatus = VBTCWithdrawalStatus.Requested;
@@ -5461,7 +5481,7 @@ namespace VerifiedXCore.Data
 
                 // Update local contract tracking if available (informational — only on nodes with local contract)
                 // Remote nodes won't have VBTCContractV2 locally, so this is conditional.
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     var historyEntry = new VBTCWithdrawalHistory
@@ -5597,7 +5617,7 @@ namespace VerifiedXCore.Data
                 VBTCWithdrawalCancellation.SaveCancellation(cancellation);
 
                 // Update contract status to Cancellation_Requested
-                var contract = VBTCContractV2.GetContract(scUID);
+                var contract = VBTCContractV2.GetContractToNote(scUID);
                 if (contract != null)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.Cancellation_Requested;
@@ -5618,7 +5638,7 @@ namespace VerifiedXCore.Data
         /// <summary>Local display only (the owner's node): the contract shows a cancellation in progress.</summary>
         private static void MarkLocalContractCancellationRequested(string scUID)
         {
-            var contract = VBTCContractV2.GetContract(scUID);
+            var contract = VBTCContractV2.GetContractToNote(scUID);
             if (contract != null)
             {
                 contract.WithdrawalStatus = VBTCWithdrawalStatus.Cancellation_Requested;
@@ -5641,7 +5661,7 @@ namespace VerifiedXCore.Data
                     ErrorLogUtility.LogError($"VoteOnVBTCV2Cancellation: refund of {refund.Amount} to {refund.RequestorAddress} on {refund.SmartContractUID} could not be written (contract state missing). Vote: {tx.Hash}", "StateData.VoteOnVBTCV2Cancellation()");
 
                 // Local display only: the contract no longer shows this withdrawal as active.
-                var contract = VBTCContractV2.GetContract(refund.SmartContractUID);
+                var contract = VBTCContractV2.GetContractToNote(refund.SmartContractUID);
                 if (contract != null && contract.ActiveWithdrawalRequestHash == refund.TransactionHash)
                 {
                     contract.WithdrawalStatus = VBTCWithdrawalStatus.None;
@@ -5773,7 +5793,7 @@ namespace VerifiedXCore.Data
                             }
 
                             // Reset contract withdrawal status back to None (funds unlocked)
-                            var contract = VBTCContractV2.GetContract(cancellation.SmartContractUID);
+                            var contract = VBTCContractV2.GetContractToNote(cancellation.SmartContractUID);
                             if (contract != null)
                             {
                                 contract.WithdrawalStatus = VBTCWithdrawalStatus.None;

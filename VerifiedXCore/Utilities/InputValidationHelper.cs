@@ -199,8 +199,18 @@ namespace VerifiedXCore.Utilities
                     return result;
                 }
 
-                // 3. Parent hash existence validation
-                if (!ValidateParentHashExists(block))
+                // 3. A height this node has: late, not the next block. Nothing is looked up for it.
+                var tip = Globals.LastBlock;
+                if (block.Height != 0 && block.Height <= tip.Height)
+                {
+                    result.IsValid = false;
+                    result.IsDuplicate = true;
+                    result.ErrorMessage = $"Block {block.Height} is not above this node's tip {tip.Height}";
+                    return result;
+                }
+
+                // 4. Parent hash existence validation
+                if (!ValidateParentHashExists(block, tip))
                 {
                     result.IsValid = false;
                     result.IsParentHashMismatch = true;
@@ -209,7 +219,7 @@ namespace VerifiedXCore.Utilities
                     return result;
                 }
 
-                // 4. Duplicate block detection
+                // 5. Duplicate block detection
                 if (IsRecentlySeenBlock(block.Hash))
                 {
                     result.IsValid = false;
@@ -238,9 +248,9 @@ namespace VerifiedXCore.Utilities
         }
 
         /// <summary>
-        /// Validates that the parent hash exists in the blockchain or block queue
+        /// Validates that the parent of a block above the tip is the tip, or is in the block queue
         /// </summary>
-        private static bool ValidateParentHashExists(Block block)
+        private static bool ValidateParentHashExists(Block block, Block tip)
         {
             try
             {
@@ -252,13 +262,10 @@ namespace VerifiedXCore.Utilities
 
                 var expectedPrevHeight = block.Height - 1;
 
-                // Check if parent exists in the main chain
-                if (Globals.LastBlock.Height >= expectedPrevHeight)
+                // Check if the parent is the tip
+                if (tip.Height == expectedPrevHeight && tip.Hash == block.PrevHash)
                 {
-                    if (BlockchainData.StoredBlockHashAt(expectedPrevHeight) is { } parentHash && parentHash == block.PrevHash)
-                    {
-                        return true;
-                    }
+                    return true;
                 }
 
                 // Check if parent exists in the network block queue

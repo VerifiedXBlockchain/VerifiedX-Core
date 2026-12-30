@@ -411,6 +411,11 @@ code,.mono{font-family:'SF Mono','Fira Code',Consolas,monospace;font-size:12px}
       <label>Amount</label>
       <input class='form-inp' id='tok-amount' type='text' placeholder='0.00'>
     </div>
+    <div class='form-grp'>
+      <label>Fee in VFX (optional, at most 0.1)</label>
+      <input class='form-inp' id='tok-fee' type='text' placeholder='Smallest fee'>
+      <div style='font-size:12px;color:var(--muted);margin-top:6px;line-height:1.5'>A higher fee gets into a full block sooner. It does not bring a transfer in ahead of an earlier token call of this address that still waits, and sending a waiting transfer again sends the tokens twice.</div>
+    </div>
     <div class='msg' id='tok-msg'></div>
     <div class='modal-foot'>
       <button class='btn-sec' onclick='closeTok()'>Cancel</button>
@@ -960,8 +965,9 @@ function renderTokens(tokens){
 function loadNFTs(){
   if(!selAddr)return;
   el('nft-content').innerHTML='<div class=""ld""><span class=""spin""></span>Loading NFTs...</div>';
-  fetch('/wallet/api/nfts/'+encodeURIComponent(selAddr)).then(function(r){return r.json();}).then(renderNFTs)
-    .catch(function(){el('nft-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load NFTs</div></div>';});
+  var addr=selAddr;
+  fetchWalletList('nfts',addr,'0').then(function(nfts){if(addr===selAddr)renderNFTs(nfts);})
+    .catch(function(){if(addr===selAddr)el('nft-content').innerHTML='<div class=""empty""><div class=""empty-icon"">&#9888;</div><div>Failed to load NFTs</div></div>';});
 }
 
 function renderNFTs(nfts){
@@ -989,17 +995,19 @@ function renderNFTs(nfts){
 }
 
 /* ---- vBTC ---- */
-/* All vBTC contracts of an address: an answer that has not all of them says where the next one goes on. */
-function fetchVBTC(addr,after,got){
-  return fetch('/wallet/api/vbtc/'+encodeURIComponent(addr)+(after?'?after='+after:'')).then(function(r){
+/* Follow the continuation header for both wallet lists. Keep the id as text. */
+function fetchWalletList(kind,addr,after,got){
+  return fetch('/wallet/api/'+kind+'/'+encodeURIComponent(addr)+(after?'?after='+encodeURIComponent(after):'')).then(function(r){
     var next=r.headers.get('X-Next');
     return r.json().then(function(part){
       if(!Array.isArray(part))throw new Error(part&&part.error||'no list');
-      got=(got||[]).concat(part);
-      return next?fetchVBTC(addr,next,got):got;
+      got=got||[];
+      part.forEach(function(row){got.push(row);});
+      return next?fetchWalletList(kind,addr,next,got):got;
     });
   });
 }
+function fetchVBTC(addr){return fetchWalletList('vbtc',addr);}
 function loadVBTC(){
   if(!selAddr)return;
   var addr=selAddr;
@@ -1427,6 +1435,7 @@ window.openSendToken=function(scUID,name,ticker){
   el('tok-name-disp').value=name+' ('+ticker+')';
   el('tok-to').value='';
   el('tok-amount').value='';
+  el('tok-fee').value='';
   hideMsg('tok-msg');
   el('tok-overlay').classList.add('on');
 };
@@ -1437,10 +1446,14 @@ window.doTransferToken=function(){
   var from=el('tok-from-addr').value;
   var to=el('tok-to').value.trim();
   var amt=el('tok-amount').value.trim();
+  var fee=el('tok-fee').value.trim();
   if(!to||!amt){showMsg('tok-msg','Please fill all fields.','err');return;}
+  /* The route reads a comma as a thousands separator: 1,5 would be 15. */
+  var plain=/^(\d+(\.\d+)?|\.\d+)$/;
+  if(!plain.test(amt)||(fee&&!plain.test(fee))){showMsg('tok-msg','Write the amount and the fee as plain numbers, with a point for the decimals.','err');return;}
   var btn=el('tok-btn');
   btn.disabled=true;btn.textContent='Sending...';
-  fetch('/tkapi/tk/TransferToken/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt))
+  fetch('/tkapi/TKV2/TransferToken/'+encodeURIComponent(scUID)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to)+'/'+encodeURIComponent(amt)+(fee?'?fee='+encodeURIComponent(fee):''))
     .then(function(r){
       if(r.status===403)throw new Error('API must be enabled and unlocked. Use /api/v1/UnlockWallet/{password} first.');
       return r.text();

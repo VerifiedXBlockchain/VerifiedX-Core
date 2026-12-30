@@ -1943,7 +1943,7 @@ namespace VerifiedXCore
         public const long FinalityVotersRenewedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height the electors can end the term of a committee that keeps finality votes out of blocks and goes on though
-        /// the validators no longer acknowledge it (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
+        /// the validators no longer acknowledge it, or that makes blocks far too slowly (TermEnd). Two thirds of the seats outside the committee sign, for a checkpoint
         /// of the chain, that its term ends two checkpoints on; from there a node takes only a block that carries an election, goes
         /// back to there when it is past it, and the ordinary emergency election follows, or before where the chain stalls before.
         /// What a block means does not change: a node without the rule follows the elected branch as it follows any election,
@@ -2915,7 +2915,13 @@ namespace VerifiedXCore
         public static bool IsCrafting = false;
         public static bool IsResyncing = false;
         public static bool TestURL = false;
-        public static bool StopAllTimers = false;
+        /// <summary>Set for the length of a rollback, restore or resync, and for good once the node is on its way out.</summary>
+        public static bool StopAllTimers
+        {
+            get => _stopAllTimers || Services.NodeShutdown.Begun;
+            set => _stopAllTimers = value;
+        }
+        private static volatile bool _stopAllTimers;
         public static bool DatabaseCorruptionDetected = false;
         public static bool RemoteCraftLock = false;
         public static bool IsChainSynced = false;

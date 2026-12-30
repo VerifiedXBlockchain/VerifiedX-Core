@@ -562,7 +562,9 @@ namespace VerifiedXCore.Services
 
         internal static async Task RunSettingChecks(bool skipStateSync = false)
         {
-            var settings = Settings.GetSettings();
+            Settings? settings = null;
+            try { settings = Settings.GetSettings(); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"The settings could not be read: {ex.Message}", "StartupService.RunSettingChecks"); }
             if (settings != null)
             {
                 if (!settings.CorrectShutdown)
@@ -608,7 +610,17 @@ namespace VerifiedXCore.Services
                 }
                 
 
-                _ = Settings.InitiateStartupUpdate();
+            }
+
+            // While the file may still say that the last run ended cleanly, a crash of this one would go unseen at the next start.
+            if (settings == null || !await Settings.RecordStartAsync())
+            {
+                // Stopped while it starts: that exit is under way, and nothing is wrong with the disk.
+                if (DbBackgroundWork.CloseRequested) { await NodeShutdown.ExitAsync(0, "stopped while starting"); return; }
+                const string message = "The start of this run could not be written to the settings database, so the node does not start. Check that the disk is not full and that the database folder can be written to, then start it again.";
+                ErrorLogUtility.LogError(message, "StartupService.RunSettingChecks");
+                Console.WriteLine(message);
+                await NodeShutdown.ExitAsync(NodeShutdown.StayDownCode, "the start could not be recorded");
             }
         }
 
@@ -928,6 +940,8 @@ namespace VerifiedXCore.Services
             if(pool.Count() > 0)
             {
                 var poolList = pool.FindAll().ToList();
+                var leftThePool = new List<string?>();
+                poolList.ForEach(SenderWaitingLimit.Remember);
                 poolList.ForEach(MempoolSizeUtility.ReadAhead);
                 foreach(var tx in poolList)
                 {
@@ -936,20 +950,39 @@ namespace VerifiedXCore.Services
                     var timeDiff = currentTime - time;
                     var minuteDiff = timeDiff / 60M;
 
+                    var removed = false;
                     if(minuteDiff > 60.0M)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
+                    }
+
+                    // A reserve's Recover() whose recovery signature is past its ten minutes, or a CallBack() of a payment that
+                    // has settled: this node takes neither into a pool or a proposal. (A block may still carry such a Recover()
+                    // for a while: from Globals.PathAuditRulesHeight a block judges its age with a 300-second margin.)
+                    if (MempoolEvictionUtility.PastItsDeadline(tx, currentTime))
+                    {
+                        // A reserve's transaction: the reserve's wallet balance, which counted its fee if this node sent it, is
+                        // worked out again below (TransactionData.ReconcileReserveWallets), as an ordinary account's is.
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                     }
 
                     if(tx.TransactionRating == TransactionRating.F)
                     {
-                        pool.DeleteManySafe(x => x.Hash == tx.Hash);
+                        removed |= pool.DeleteManySafe(x => x.Hash == tx.Hash) > 0;
                         memTxDeleted = true;
+                    }
+
+                    if (removed)
+                    {
+                        MempoolEvictionUtility.NoteRemoved(tx); // off admission's byte total, only for a row this pass deleted
+                        leftThePool.Add(tx.FromAddress);
                     }
                 }
 
                 DbContext.DB.Checkpoint();
+                // A reserve of this wallet among the senders of what left: its balances worked out again, once each.
+                await TransactionData.ReconcileReserveWallets(leftThePool);
             }
 
             if(memTxDeleted == true)
@@ -1335,6 +1368,7 @@ namespace VerifiedXCore.Services
                     {
                         ConsoleWriterService.Output("No peers reporting a height after bounded wait — treating local tip as synced (cold start).");
                         LogUtility.Log($"DownloadBlocksOnStart: no peers after {noPeerIterations} checks — exiting sync loop at local height {Globals.LastBlock.Height}.", "DownloadBlocksOnStart()-noPeers");
+                        VreeElection.StartedUnsure();
                         download = false;
                         continue;
                     }
@@ -1390,6 +1424,7 @@ namespace VerifiedXCore.Services
                     DateTime endTime = DateTime.UtcNow;
                     ConsoleWriterService.Output($"Block downloads finished on: {endTime.ToLocalTime()}");
                     LogUtility.Log("Block downloads finished.", "DownloadBlocksOnStart()-else");
+                    if (!tipIsFresh) VreeElection.StartedUnsure();
                     download = false; //exit the while.                
                     var accounts = AccountData.GetAccounts();
                     var accountList = accounts.FindAll().ToList();
@@ -1411,6 +1446,54 @@ namespace VerifiedXCore.Services
                 else if (!result.Item1)
                     await Task.Delay(SyncRecheckMs); // nothing to download: wait before asking the peers again
             }
+        }
+
+        // Trust a missing status only when a populated account table was actually read.
+        private static long AccountsAtStart()
+        {
+            try { return StateData.GetAccountStateTrei().Count(); }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[STARTUP] Account count unavailable, trying a snapshot instead: {ex.Message}", "StartupService.DownloadBlocksOnStart");
+                return 0;
+            }
+        }
+
+        // Startup gets one chance to restore. A long validation can still be applying a
+        // stored block, so keep the interlock across every wait and the restore itself.
+        private static async Task<(long Target, bool Restored)?> RestoreAtStartAsync()
+        {
+            const string caller = "StartupService.DownloadBlocksOnStart";
+            var lastLog = Environment.TickCount64;
+            while (!ForkRecoveryUtility.TryEnterRecovery())
+            {
+                await Task.Delay(100);
+                if (Environment.TickCount64 - lastLog < 30_000) continue;
+                LogUtility.Log("[STARTUP] Waiting for recovery to finish before checking the state again.", caller);
+                lastLog = Environment.TickCount64;
+            }
+            try
+            {
+                while (!await ForkRecoveryUtility.DrainValidationAsync())
+                    LogUtility.Log("[STARTUP] Waiting for block validation to finish before restoring state.", caller);
+
+                // A competing recovery or the last block may have fixed the state or moved
+                // the tip. Respect a stop that now requires the operator, too.
+                if (StateTreiStatusService.CannotBeRead()) return null;
+                var status = StateTreiStatusService.GetStatus();
+                var target = BlockchainData.GetLastBlock()?.Height;
+                if (target == null || status?.IsSynced == true || status?.SlashDigestOutvoted != null) return null;
+                if (status == null && AccountsAtStart() > 0) return null;
+
+                var reason = status == null
+                    ? "no StateTreiStatus record found and state trie is EMPTY (wiped or never built)"
+                    : $"IsSynced=false (last failure: {status.LastFailureReason ?? "unknown"})";
+                ConsoleWriterService.Output($"[STARTUP] State trie integrity check FAILED: {reason}");
+                LogUtility.Log($"[STARTUP] State trie not synced: {reason}. Attempting snapshot restore at height {target}.", caller);
+                SnapshotRestoreUtility.RecallStateDestroyed();
+                return (target.Value, await SnapshotRestoreUtility.TryRestoreAsync(target.Value));
+            }
+            finally { ForkRecoveryUtility.ExitRecovery(); }
         }
 
         internal static async Task DownloadBlocksOnStart()
@@ -1517,8 +1600,7 @@ namespace VerifiedXCore.Services
                             bool trustedExistingState = false;
                             if (treiStatus == null)
                             {
-                                long stateRecordCount = 0;
-                                try { stateRecordCount = StateData.GetAccountStateTrei().Count(); } catch { }
+                                var stateRecordCount = AccountsAtStart();
 
                                 if (stateRecordCount > 0)
                                 {
@@ -1536,23 +1618,9 @@ namespace VerifiedXCore.Services
                                 }
                             }
 
-                            if (!trustedExistingState)
+                            if (!trustedExistingState && await RestoreAtStartAsync() is { } attempt)
                             {
-                                var reason = treiStatus == null
-                                    ? "no StateTreiStatus record found and state trie is EMPTY (wiped or never built)"
-                                    : $"IsSynced=false (last failure: {treiStatus.LastFailureReason ?? "unknown"})";
-
-                                ConsoleWriterService.Output($"[STARTUP] State trie integrity check FAILED: {reason}");
-                                LogUtility.Log(
-                                    $"[STARTUP] State trie not synced: {reason}. Attempting snapshot restore before falling back to ResetTreis.",
-                                    "StartupService.DownloadBlocksOnStart");
-
-                                // FAST PATH: restore from a snapshot slot + replay the tail (seconds)
-                                // instead of a full genesis replay (~45 min). Crash-recovery case, so
-                                // the target is the current local tip.
-                                var restoreTarget = BlockchainData.GetLastBlock()?.Height ?? Globals.LastBlock.Height;
-                                SnapshotRestoreUtility.RecallStateDestroyed(); // a stop from before the restart holds unless this restore succeeds
-                                var restored = await SnapshotRestoreUtility.TryRestoreAsync(restoreTarget);
+                                var (restoreTarget, restored) = attempt;
                                 if (restored)
                                 {
                                     ConsoleWriterService.Output($"[STARTUP] Snapshot restore complete at height {restoreTarget}. Proceeding with block downloads.");
@@ -1776,23 +1844,27 @@ namespace VerifiedXCore.Services
                 return false;
             });
             foreach (var (id, source) in tooLong) SmartContractMain.SmartContractData.DeleteCopyById(id, source);
-            var tooLongV1 = new List<long>();
-            var unboundedV1 = new List<long>();
+            var tooLongV1 = 0;
             List<TokenizedBitcoin>? vBTCList = null;
             if (TokenizedBitcoin.GetDb() is { } v1Records)
             {
                 vBTCList = new List<TokenizedBitcoin>();
-                foreach (var r in v1Records.FindAll())
+                // Each in a read of its own, and brought to its size before the next: a pass that ends early leaves less for the one after it.
+                foreach (var id in WalletRecordPage.ScanIds(v1Records))
                 {
-                    if (SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID)) vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
-                    else tooLongV1.Add(r.Id);
-                    if (!TokenizedBitcoin.IsBounded(r)) unboundedV1.Add(r.Id);
+                    if (v1Records.FindById(id) is not { } r) continue;
+                    if (!SmartContractMain.SmartContractData.IdTheChainCanHold(r.SmartContractUID))
+                    {
+                        TokenizedBitcoin.DeleteRecordsById(new[] { id });
+                        tooLongV1++;
+                        continue;
+                    }
+                    vBTCList.Add(new TokenizedBitcoin { SmartContractUID = r.SmartContractUID });
+                    TokenizedBitcoin.KeepBounded(r); // an earlier build's texts, cut once
                 }
             }
-            TokenizedBitcoin.DeleteRecordsById(tooLongV1);
-            foreach (var id in unboundedV1.Except(tooLongV1)) TokenizedBitcoin.KeepBounded(id); // an earlier build's texts, cut once
-            if (tooLong.Count + tooLongV1.Count > 0)
-                SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1.Count} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
+            if (tooLong.Count + tooLongV1 > 0)
+                SCLogUtility.Log($"Removed {tooLong.Count} copies and {tooLongV1} V1 records kept under ids no contract on the chain can have.", "StartupService.UpdateSCOwnership()");
             if(scList != null)
             {
                 foreach(var sc in scList)
@@ -1890,9 +1962,13 @@ namespace VerifiedXCore.Services
             // BTC deposit balance) for an address the chain says is no longer owner.
             try
             {
-                var v2Contracts = VBTCContractV2.GetAllContracts();
-                if (v2Contracts != null && v2Contracts.Any())
+                if (VBTCContractV2.GetDb()?.Count() > 0)
                 {
+                    // Taken before the accounts and the pending sends below, each with its contract's id: a record made after they are read is not
+                    // judged by them, nor is one a restore puts under the store id of another that was there.
+                    var vaultRecords = VBTCContractV2.RecordIds().ToList();
+                    // Pending recipients can keep a record which the owner and ledger backfill will never visit.
+                    VBTCContractV2.KeepAllBounded();
                     var localAddrs = new HashSet<string>(AccountData.GetAccounts().FindAll().Select(x => x.Address));
                     var rAccounts = ReserveAccount.GetReserveAccounts();
                     if (rAccounts != null)
@@ -1931,10 +2007,10 @@ namespace VerifiedXCore.Services
                     }
                     catch { }
 
-                    foreach (var v2c in v2Contracts)
+                    foreach (var (recordId, vaultUid, _) in vaultRecords)
                     {
-                        var scStateTreiRec = SmartContractStateTrei.GetSmartContractState(v2c.SmartContractUID);
-                        if (scStateTreiRec == null) continue;
+                        var scStateTreiRec = vaultUid == null ? null : SmartContractStateTrei.GetSmartContractState(vaultUid);
+                        if (scStateTreiRec == null) continue; // it can be a vault made here whose creation is not mined yet
 
                         var ownerLocal = scStateTreiRec.OwnerAddress != null && localAddrs.Contains(scStateTreiRec.OwnerAddress);
                         var nextOwnerLocal = scStateTreiRec.NextOwner != null && localAddrs.Contains(scStateTreiRec.NextOwner);
@@ -1946,15 +2022,16 @@ namespace VerifiedXCore.Services
                             holdsBalance = localAddrs.Any(a => VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.Balance(scStateTreiRec, a) > 0);
                         }
 
-                        if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(v2c.SmartContractUID))
+                        if (!ownerLocal && !nextOwnerLocal && !holdsBalance && !inboundPending.Contains(vaultUid))
                         {
-                            SmartContractMain.SmartContractData.DeleteSmartContract(v2c.SmartContractUID);
-                            VBTCContractV2.DeleteContract(v2c.SmartContractUID);
+                            SmartContractMain.SmartContractData.DeleteSmartContract(vaultUid);
+                            VBTCContractV2.DeleteRecord(recordId, vaultUid);
+                            continue;
                         }
-                        // Balance holders / in-flight recipients keep their rows untouched.
-                        // (No owner re-sync here: consumers OR the state trei for ownership,
-                        // and rewriting OwnerAddress would break owner-keyed lookups for a
-                        // wallet that minted, transferred away, and kept a balance.)
+                        // One an address here owns: a record an earlier build left with the owner before a sale or a recovery.
+                        if (ownerLocal) VBTCContractV2.FollowChainOwner(vaultUid, recordId);
+                        // Balance holders and pending recipients keep their rows.
+                        // (No owner re-sync for a vault owned elsewhere: consumers OR the state trei for ownership.)
                     }
                 }
             }

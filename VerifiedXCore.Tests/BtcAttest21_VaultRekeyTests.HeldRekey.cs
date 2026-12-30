@@ -68,6 +68,35 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Whether a held re-key stands is kept for as long as the tip is the same, but not an answer this node's own store had no room for
+        /// or failed at: the next one of the vault that comes is measured against the one held, as if nothing had been.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AHeldReKeyThisNodeCouldNotJudge_IsJudgedAgain(bool storeFull)
+        {
+            var (vault, here, _) = await DueVaultWithAnInvalidRekeyHeld();
+            await Hold(RekeyTx(vault, Ceremony(vault, here, 2, here[0].Address).Proof));
+            var fails = false;
+            DbContext.DB_BtcAttest = WatchedStore.InPlaceOf(DbContext.DB_BtcAttest, DbContext.RSRV_DB_BTC_ATTEST, (call, _) =>
+            {
+                if (fails && call == "Query") throw storeFull ? new LiteDB.LiteException(0, StateData.StoreFullMessage) : new System.IO.IOException("The device is not ready.");
+            });
+            fails = true;
+            Assert.False(BtcAttestTxValidator.RekeyInMempool(vault, Tip + 1));
+            fails = false;
+
+            var another = RekeyTx(vault, Ceremony(vault, here, 2, here[1].Address).Proof);
+            var (admitted, why) = await TransactionValidatorService.VerifyTX(another);
+            Assert.False(admitted);
+            Assert.Contains("A re-key of this vault is already in the mempool", why);
+            // And what was judged is kept as before.
+            var (_, checks) = await CountingChecks(() => Task.FromResult(BtcAttestTxValidator.RekeyInMempool(vault, Tip + 1)));
+            Assert.Equal(0, checks);
+        }
+
+        /// <summary>
         /// A held re-key is judged at the height it would be mined at, the tip's next block, not at the tip. Here the tip
         /// block carries the exit of one of its ceremony's participants: judged at the tip the re-key still stands (the
         /// validators active before that block are counted), in the next block it does not.

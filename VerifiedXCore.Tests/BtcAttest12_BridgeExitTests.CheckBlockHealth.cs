@@ -187,6 +187,11 @@ namespace VerifiedXCore.Tests
                 Assert.Contains("needs to sign", BtcWithdrawals.Refusal(Request(weak.Uid, 0.001M)));
                 (ok, why) = await Verify(Request(sound.Uid, 0.001M), Tip + 1);
                 Assert.True(ok, why);
+                // Requests that waited in the pool meanwhile: the producer's quick check says the same.
+                Assert.Contains("needs to sign", new ProposalPrecheck(Tip + 1).DeadReason(Request(weak.Uid, 0.001M)));
+                Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(Request(sound.Uid, 0.001M)));
+                Globals.CheckBlockHealthHeight = long.MaxValue;
+                Assert.Null(new ProposalPrecheck(Tip + 1).DeadReason(Request(weak.Uid, 0.001M)));
             }
             finally { RestoreCheckBlockGates(binding, signable, checkBlock); }
         }

@@ -363,6 +363,7 @@ namespace VerifiedXCore.Data
                 scTrei.EnsureIndex(SmartContractStateTrei.NamedIndexName, SmartContractStateTrei.NamedIndexExpression);
                 vaultLedger.EnsureIndex(VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexName, VerifiedXCore.Bitcoin.Attestation.VaultLedgerStore.HolderIndexExpression);
                 scTrei.EnsureIndex(SmartContractStateTrei.MinterIndexName, SmartContractStateTrei.MinterIndexExpression); // for a wallet's restore
+                scTrei.EnsureIndex(SmartContractStateTrei.OwnerIdIndexName, SmartContractStateTrei.OwnerIdIndexExpression);
             }
             catch (Exception ex) { ErrorLogUtility.LogError($"Contract owner and ledger holder indexes: {ex.Message}", "DbContext.Initialize()"); }
             try { StateData.EnsureRecoveryIndexes(DB_Reserve, DB_SmartContractStateTrei); } // what a reserve holds, in the order a recovery moves it
@@ -748,6 +749,29 @@ namespace VerifiedXCore.Data
             {
                 ErrorLogUtility.LogError($"Could not back up {dbFileName} before migration: {ex.Message}", "DbContext.TryBackupSecretDbFile()");
             }
+        }
+
+        /// <summary>Every open store, by the name of its property here.</summary>
+        internal static List<(string Name, LiteDatabase Db)> Stores() =>
+            typeof(DbContext).GetProperties(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                .Where(p => p.PropertyType == typeof(LiteDatabase))
+                .Select(p => (p.Name, Db: (LiteDatabase?)p.GetValue(null)))
+                .Where(x => x.Db != null).Select(x => (x.Name, x.Db!)).ToList();
+
+        /// <summary>
+        /// Makes a write and puts it on disk before it returns. A commit only hands its pages to the store's log writer; a
+        /// checkpoint returns once they are in the data file. Null when it went through, or why not.
+        /// </summary>
+        internal static string? SaveOnDisk(LiteDatabase db, Action write)
+        {
+            try
+            {
+                write();
+                db.WaitForLog();
+                db.Checkpoint();
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
         }
 
         public static void CloseDB()

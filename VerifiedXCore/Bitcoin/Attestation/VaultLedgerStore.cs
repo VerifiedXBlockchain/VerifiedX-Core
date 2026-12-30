@@ -130,6 +130,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return rows;
         }
 
+        // A shield asks for ReceivedPlusSent. Transfers, locks and requests ask for Balance.
+        // Keep both sums in stored order, even for an old row that names a holder on both sides.
+        internal sealed class ProposalBalance
+        {
+            public decimal Balance, Received, Sent;
+            public bool Named;
+        }
+
+        internal sealed record ProposalLedger(Dictionary<string, ProposalBalance> Balances, int Holders);
+
+        internal static ProposalLedger? ProposalBalances(string uid, string owner, HashSet<string> holders, bool countHolders)
+        {
+            var row = SmartContractStateTrei.GetSCST().Query().Where(x => x.SmartContractUID == uid)
+                .OrderBy(x => x.Id).Select(x => new { x.LedgerMoved, x.OwnerAddress, x.SCStateTreiTokenizationTXes }).FirstOrDefault();
+            if (row == null || row.LedgerMoved == true || row.OwnerAddress != owner) return null;
+            var balances = holders.ToDictionary(h => h, _ => new ProposalBalance(), StringComparer.Ordinal);
+            if (row.SCStateTreiTokenizationTXes == null) return new(balances, 0);
+            var named = countHolders ? new HashSet<string>(StringComparer.Ordinal) : null;
+            foreach (var payment in row.SCStateTreiTokenizationTXes)
+            {
+                if (named != null && named.Count < BtcVaultLedger.HolderLimit)
+                {
+                    if (IsHolder(payment.FromAddress)) named.Add(payment.FromAddress!);
+                    if (IsHolder(payment.ToAddress)) named.Add(payment.ToAddress!);
+                }
+                if (payment.FromAddress != null && balances.TryGetValue(payment.FromAddress, out var from))
+                {
+                    from.Named = true;
+                    from.Balance += payment.Amount;
+                    from.Sent += payment.Amount;
+                }
+                if (payment.ToAddress != null && balances.TryGetValue(payment.ToAddress, out var to))
+                {
+                    to.Named = true;
+                    if (payment.FromAddress != payment.ToAddress) to.Balance += payment.Amount;
+                    to.Received += payment.Amount;
+                }
+            }
+            return new(balances, named?.Count ?? 0);
+        }
+
         /// <summary>
         /// <paramref name="address"/>'s balance on the contract's ledger: the sum, in order, of the rows that name it as
         /// sender or recipient (ordinal), zero when none does. Moved: its entry, plus the rows not yet saved.
@@ -384,7 +425,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 entry.LastModifiedHeight = StateWriteContext.WriteHeight;
                 holders += (entry.Balance != 0M ? 1 : 0) - (before != 0M ? 1 : 0);
                 negative += Math.Min(entry.Balance, 0M) - Math.Min(before, 0M);
-                BtcAttestStore.NoteWrittenNotOfCoins();
+                BtcAttestStore.NoteLedgerWritten();
                 if (!entries.Upsert(entry) && entries.FindById(id)?.Balance != entry.Balance)
                     throw new InvalidOperationException($"The ledger entry of {address} on {contract.SmartContractUID} was not written.");
                 VaultClaims.OnEntryWritten(contract.SmartContractUID, address, existing != null && before == 0M, entry.Balance == 0M);
@@ -500,7 +541,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (entry.Balance == 0M) continue;
                 entry.Balance = 0M;
                 entry.LastModifiedHeight = StateWriteContext.WriteHeight;
-                BtcAttestStore.NoteWrittenNotOfCoins();
+                BtcAttestStore.NoteLedgerWritten();
                 entries.Update(entry);
                 VaultClaims.OnEntryWritten(contractUid, entry.Address, false, true);
             }

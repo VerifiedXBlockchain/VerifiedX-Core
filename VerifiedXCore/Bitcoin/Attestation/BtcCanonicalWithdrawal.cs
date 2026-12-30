@@ -63,7 +63,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// whose witness is one 64-byte signature (the default sighash), so the size is known before anyone signs: the
         /// unsigned bytes, the segwit marker and flag, and 66 witness bytes an input. A transaction Bitcoin showed with its
         /// witness is measured as it is. Never above <see cref="VSize"/>, which assumes two of the largest outputs; a
-        /// transaction with one output, or a smaller one, is smaller. The estimate when the bytes cannot be read.
+        /// transaction with one output, or a smaller one, is smaller. The estimate when the bytes cannot be read; a lack of this
+        /// node's own memory is passed on, as what is worked out here is kept.
         /// </summary>
         public static long SignedVSize(string? txHex, int inputs)
         {
@@ -76,7 +77,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var weight = 4L * (txHex.Length / 2) + 2 + 66L * tx.Inputs.Count;
                 return (weight + 3) / 4;
             }
-            catch { return VSize(inputs); }
+            catch (Exception ex) when (!VerifiedXCore.Data.StateData.IsOutOfMemory(ex)) { return VSize(inputs); }
         }
 
         private static long _signedSizes;
@@ -157,7 +158,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 scriptHex = VerifiedXCore.Utilities.BoundedDecode.BitcoinAddress(trimmed, FrostDkgAttestation.ConsensusNetwork).ScriptPubKey.ToHex().ToLowerInvariant();
                 return scriptHex.Length > 0;
             }
-            catch { return false; }
+            catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return false; }
         }
 
         /// <summary>

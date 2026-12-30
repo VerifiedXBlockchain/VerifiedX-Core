@@ -209,8 +209,11 @@ namespace VerifiedXCore.Bitcoin.Models
             }
             foreach (var record in db.GetCollection(CollectionName).FindAll().Select(Read).OfType<FrostSignedWithdrawalEvidence>().ToList())
             {
-                if (isLeft(record)) Change(c, record.Id, now => (now.LeftBehind, now.VaultUID) = (true, now.VaultUID ?? record.VaultUID));
+                if (isLeft(record) && !Change(c, record.Id, now => (now.LeftBehind, now.VaultUID) = (true, now.VaultUID ?? record.VaultUID)))
+                    throw new System.IO.IOException($"Could not mark signing record {record.Id} before the rewind.");
             }
+            // Also covers marks already visible on a retry. No row lock is held while the log drains.
+            db.WaitForLog();
         }
 
         private static readonly object Rows = new();
@@ -225,7 +228,8 @@ namespace VerifiedXCore.Bitcoin.Models
             {
                 if (c.FindById(id) is not { } now) return false;
                 change(now);
-                return c.Update(now);
+                if (!c.Update(now)) throw new System.IO.IOException($"Could not update signing record {id}.");
+                return true;
             }
         }
 
@@ -257,14 +261,58 @@ namespace VerifiedXCore.Bitcoin.Models
         /// <summary>A store fault, for tests: <see cref="Record"/> writes nothing and says so.</summary>
         internal static bool WriteFailsForTests;
 
+        /// <summary>A wait for the disk begins (true) or ends, for tests.</summary>
+        internal static Action<bool>? WaitingForTests;
+
         /// <summary>What happens on the node between the reading of the records and the writing of one, for tests.</summary>
         internal static Action? BeforeRecordForTests;
+
+        /// <summary>
+        /// How long a signing waits for its record to be on disk. The node that leads the run hears in time that there is no share then, goes on
+        /// with the others and does not take it for one held back: less than the shortest time it gives a holder
+        /// (half of FrostMPCService.SigningRound2Grace).
+        /// </summary>
+        internal static TimeSpan DiskWait = TimeSpan.FromSeconds(4);
+
+        // The waits for the disk go one after another, each on a thread of its own: a disk that hangs holds one thread, however many signings
+        // come. The newest has not started while _waitsFor names its store, so it covers every record written until then, and all of them share it.
+        private static readonly object Waits = new();
+        private static Task<bool> _wait = Task.FromResult(true);
+        private static LiteDatabase? _waitsFor;
+
+        /// <summary>Where the waits run; tests set one that refuses, as the system does when it has no thread to give.</summary>
+        internal static TaskScheduler WaitsOn = TaskScheduler.Default;
+
+        private static bool OnDiskInTime(LiteDatabase db)
+        {
+            Task<bool> wait;
+            lock (Waits)
+            {
+                // One that ended without having started had no thread: the next record asks for another.
+                if (!ReferenceEquals(_waitsFor, db) || _wait.IsCompleted)
+                {
+                    _wait = _wait.ContinueWith(_ =>
+                    {
+                        lock (Waits) if (ReferenceEquals(_waitsFor, db)) _waitsFor = null;
+                        using var unit = DbBackgroundWork.Enter(); // it may outlast this call: the stores stay open for it
+                        WaitingForTests?.Invoke(true);
+                        try { if (unit.Entered) db.WaitForLog(); }
+                        finally { WaitingForTests?.Invoke(false); }
+                        return unit.Entered;
+                    }, CancellationToken.None, TaskContinuationOptions.LongRunning, WaitsOn);
+                    _waitsFor = db; // only once the wait is there: with none made, _wait is still the one before, which may have begun
+                }
+                wait = _wait;
+            }
+            return Task.WaitAny(new Task[] { wait }, DiskWait) == 0 && wait.GetAwaiter().GetResult(); // a writer that failed says so
+        }
 
         /// <summary>
         /// One record per transaction signed for the payment; signing the same transaction again refreshes its record. A
         /// second transaction used to be written over the first, so a validator that signed two forgot the first: a third
         /// that shared no coin with it then met no record of it, and both could pay. A record without a transaction id
-        /// is completed by the first one that names one.
+        /// is completed by the first one that names one. True once the record is on disk; false also when that takes longer than
+        /// <see cref="DiskWait"/>.
         /// </summary>
         public static bool Record(string scUID, string withdrawalRequestHash, string? btcTxId, IEnumerable<string>? outpoints)
         {
@@ -287,9 +335,12 @@ namespace VerifiedXCore.Bitcoin.Models
                     rec.OutpointsJson = JsonConvert.SerializeObject((outpoints ?? Enumerable.Empty<string>()).Select(o => o.Trim().ToLowerInvariant()).ToList());
                     rec.Timestamp = TimeUtil.GetTime();
                     if (rec.Id == 0) rec.FirstSignedAt = rec.Timestamp;
-                    if (rec.Id == 0) c.Insert(rec); else c.Update(rec);
+                    if (rec.Id == 0) c.Insert(rec);
+                    else if (!c.Update(rec)) return false;
                 }
-                return true;
+                if (OnDiskInTime(DbContext.DB_vBTC)) return true;
+                ErrorLogUtility.LogError($"The signing record for {scUID}/{withdrawalRequestHash} was not on disk within {DiskWait.TotalSeconds} seconds.", "FrostSignedWithdrawalEvidence");
+                return false;
             }
             catch (Exception ex)
             {
@@ -349,42 +400,30 @@ namespace VerifiedXCore.Bitcoin.Models
         public static int NotePinReleased(string scUID, string withdrawalRequestHash, string? btcTxId)
         {
             if (string.IsNullOrEmpty(scUID) || string.IsNullOrEmpty(withdrawalRequestHash)) return 0;
-            try
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var txid = (btcTxId ?? string.Empty).Trim();
+            var n = 0;
+            foreach (var r in c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
             {
-                var c = Coll();
-                if (c == null) return 0;
-                var txid = (btcTxId ?? string.Empty).Trim();
-                var n = 0;
-                foreach (var r in c.Find(x => x.WithdrawalRequestHash == withdrawalRequestHash && x.ScUID == scUID).ToList())
-                {
-                    if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (r.PinReleasedAt > 0) continue;
-                    if (Change(c, r.Id, now => now.PinReleasedAt = TimeUtil.GetTime())) n++;
-                }
-                return n;
+                if (txid.Length > 0 && !string.Equals((r.BtcTxId ?? string.Empty).Trim(), txid, StringComparison.OrdinalIgnoreCase)) continue;
+                if (r.PinReleasedAt > 0) continue;
+                if (Change(c, r.Id, now => now.PinReleasedAt = TimeUtil.GetTime())) n++;
             }
-            catch (Exception ex)
-            {
-                ErrorLogUtility.LogError($"FrostSignedWithdrawalEvidence.NotePinReleased failed for {scUID}/{withdrawalRequestHash}: {ex.Message}", "FrostSignedWithdrawalEvidence");
-                return 0;
-            }
+            DbContext.DB_vBTC.WaitForLog();
+            return n;
         }
 
-        /// <summary>Marks every record this validator holds for one payment as released by its operator; returns how many.</summary>
+        /// <summary>Marks every record this validator holds for one payment as released by its operator. A failed store cannot report a successful release.</summary>
         public static int ReleaseByOperator(string scUID, string reference)
         {
-            try
+            var c = Coll() ?? throw new System.IO.IOException("the signing evidence store is not open");
+            var n = 0;
+            foreach (var r in ForPayment(scUID, reference, throwIfUnreadable: true))
             {
-                var c = Coll();
-                if (c == null) return 0;
-                var n = 0;
-                foreach (var r in ForPayment(scUID, reference))
-                {
-                    if (Change(c, r.Id, now => now.OperatorReleased = true)) n++;
-                }
-                return n;
+                if (Change(c, r.Id, now => now.OperatorReleased = true)) n++;
             }
-            catch { return 0; }
+            DbContext.DB_vBTC.WaitForLog();
+            return n;
         }
 
         /// <summary>
