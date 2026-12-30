@@ -94,7 +94,7 @@ namespace VerifiedXCore.Tests
                 foreach (var (script, kept) in warm)
                 {
                     Assert.Same(kept, BtcAttestStore.FreeForSweep(vault, script, false, db));
-                    Assert.Equal(coins[script].Outpoint, Assert.Single(kept).Outpoint);
+                    Assert.Equal(coins[script].Outpoint, Assert.Single(kept.Coins).Outpoint);
                 }
                 Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(vault, db, height, useTotals: false),
                     BtcWithdrawals.ReadSweepFeesAhead(vault, db, height));

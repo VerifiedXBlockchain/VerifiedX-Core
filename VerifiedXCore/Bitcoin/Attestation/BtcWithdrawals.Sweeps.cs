@@ -379,7 +379,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         continue;
                     }
                     first ??= BtcAttestStore.FirstScriptRowForVault(scUID, db)?.ScriptHex;
-                    free.AddRange(BtcAttestStore.FreeForSweep(scUID, script, script == first, db));
+                    var set = BtcAttestStore.FreeForSweep(scUID, script, script == first, db);
+                    // Payments can add coins to a group and a fixed sweep can exclude a freed input.
+                    // Only reuse the groups when the free coins alone decide them.
+                    if (held == null && noted == null && sweeping.Count == 0 && KeyOfScript(script) is { } row &&
+                        row.ScriptHex == script && Moves(row) && (db ?? BtcAttestStore.Db).Collation.Compare(row.SmartContractUID, scUID) == 0)
+                    {
+                        foreach (var (inputs, sats) in set.Sweeps.Value) fees += SweepFee(script, inputs, sats);
+                    }
+                    else free.AddRange(set.Coins);
                 }
             }
             var freedOfSweeps = all?.SweptAmong(free.Select(c => c.Outpoint)) ?? new HashSet<string>();

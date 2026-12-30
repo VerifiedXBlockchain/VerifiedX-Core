@@ -113,11 +113,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // KeyCoins is rebuilt on open. The mark changes in the coin's transaction, including a
         // pin or release, so a reader beside a writer and a rollback both see their own set.
         private static long _nextFreeMark;
-        private sealed record FreeSet(long Named, long Early, List<VaultCoinRow> Coins);
+        internal sealed record FreeSet(long Named, long Early, IReadOnlyList<VaultCoinRow> Coins)
+        {
+            // Only the groups are fixed by these coins. A bridge lock can still change their fee ceiling.
+            internal readonly Lazy<(int Inputs, long Sats)[]> Sweeps = new(() =>
+                BtcCanonicalWithdrawal.MovableSweeps(Coins.Select(c => c.ValueSats), BtcWithdrawals.SweepFeeRate).ToArray());
+        }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
             VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, string Script, bool First), FreeSet>> _freeSets = new();
 
-        internal static IReadOnlyList<VaultCoinRow> FreeForSweep(string vault, string script, bool first, LiteDatabase? db)
+        internal static FreeSet FreeForSweep(string vault, string script, bool first, LiteDatabase? db)
         {
             var d = db ?? Db;
             var cache = _freeSets.GetValue(d, _ => new(4_096, 262_144, entry => Math.Min(entry.Coins.Count, 262_144)));
@@ -127,11 +132,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var early = first ? Mark(null) : 0;
             var id = (vault, script, first);
             if (!VaultFigureReads.OffForTests && cache.TryGet(id, out var kept) && kept.Named == named && kept.Early == early)
-                return kept.Coins;
-            var coins = FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d);
+                return kept;
+            var set = new FreeSet(named, early, FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
             if (!VaultFigureReads.OffForTests && named == Mark(script) && (!first || early == Mark(null)))
-                cache.Set(id, new(named, early, coins));
-            return coins;
+                cache.Set(id, set);
+            return set;
         }
 
         private static void RefreshKeyCoins(LiteDatabase db, VaultDepositScriptRow key)
