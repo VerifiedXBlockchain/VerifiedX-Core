@@ -472,6 +472,36 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// Payments that read a contract wait among the contract calls, where a block takes them from too: however many there are, an ordinary
+        /// payment finds the payments' part of the pool. Those the pool kept over a restart do once their text was read.
+        /// </summary>
+        [Fact]
+        public void PaymentsThatReadAContract_TakeNoRoomOfOrdinaryPayments()
+        {
+            Transaction Payment(string hash, string? data = null) => new() { Hash = hash, FromAddress = "x" + hash, ToAddress = "y", Amount = 1M, Fee = 1M, Timestamp = 1, TransactionType = TransactionType.TX, TransactionRating = TransactionRating.A, Data = data };
+            const string reads = "{\"Function\":\"Transfer()\",\"ContractUID\":\"abc:1\"}";
+            FillPool(TransactionRating.A, data: reads);
+            var pool = TransactionData.GetPool();
+            Assert.Null(MempoolEvictionUtility.ChosenForTests(Payment("early"))); // no text was read yet: the oldest of equals stay
+            Assert.Empty(CandidateFacts.ReadMissing(pool.FindAll().ToList(), long.MaxValue, () => 0));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+
+            var half = Globals.MaxMempoolEntries / 2;
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("plain"), pool, out var reason), reason);
+            Assert.Equal(1, pool.Count(x => x.Data == null));
+            Assert.Equal(Globals.MaxMempoolEntries, PoolCount());
+
+            // Beside as many ordinary ones as their part holds, one that reads takes the place of a contract call and not of one of those.
+            pool.DeleteAll();
+            pool.InsertBulk(Enumerable.Range(0, half).Select(i => Payment($"plain{i}")));
+            pool.InsertBulk(Enumerable.Range(0, Globals.MaxMempoolEntries - half).Select(i => new Transaction { Hash = $"call{i}", FromAddress = $"xc{i}", ToAddress = "y", Fee = 1M, Timestamp = 1, TransactionType = TransactionType.SC_TX, TransactionRating = TransactionRating.A, Data = "{}" }));
+            MempoolEvictionUtility.InvalidateAdmissionStats();
+            Assert.Equal(half, MempoolSizeUtility.PartOf(Globals.MaxMempoolEntries, MempoolSizeUtility.Lane.Payments));
+            Assert.True(MempoolEvictionUtility.TryAdmitAndInsert(Payment("reads", reads), pool, out reason), reason);
+            Assert.Equal((half, Globals.MaxMempoolEntries - half - 1), (pool.Count(x => x.Data == null), pool.Count(x => x.TransactionType == TransactionType.SC_TX)));
+        }
+
         /// <summary>A full pool makes room from its own rows: that the vBTC store can not be read keeps no payment out.</summary>
         [Fact]
         public void AFullPool_MakesRoomForAPayment_WhileTheVbtcStoreCanNotBeRead()

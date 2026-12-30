@@ -193,10 +193,14 @@ namespace VerifiedXCore.Utilities
         /// <summary>Below zero when <paramref name="a"/> came before <paramref name="b"/>; by their row ids, given as they were put in the pool, where the times say nothing.</summary>
         private static int Came(Row a, Row b) => a.ArrivedAt.CompareTo(b.ArrivedAt) is var order && order != 0 ? order : Comparer<LiteDB.ObjectId>.Default.Compare(a.Tx.Id, b.Tx.Id);
 
-        /// <summary>The part a transaction waits in. Payments are told by their type alone.</summary>
-        internal static Lane PartOf(Transaction tx) => tx.TransactionType switch
+        /// <summary>
+        /// The part a transaction waits in. A payment that reads a contract waits among the contract calls, where a block takes it from too
+        /// (<see cref="Data.CandidateFacts.PaymentReads"/>). One whose text this node has not read yet, as after a restart, counts as an ordinary one until it has.
+        /// </summary>
+        /// <param name="facts">What was read of its text, for one that does not wait yet; of one that waits the pool holds them.</param>
+        internal static Lane PartOf(Transaction tx, Data.CandidateFacts? facts = null) => tx.TransactionType switch
         {
-            TransactionType.TX => Lane.Payments,
+            TransactionType.TX => (facts ?? Data.CandidateFacts.AsLastRead(tx)) is { PaymentReads: true } ? Lane.Rest : Lane.Payments,
             // A withdrawal from its request on, and a validator's exit, beside what a block takes first and what a deadline ends.
             TransactionType.VBTC_V2_WITHDRAWAL_REQUEST or TransactionType.VBTC_V2_WITHDRAWAL_COMPLETE or TransactionType.VBTC_V2_COIN_PIN
                 or TransactionType.VBTC_V2_VALIDATOR_EXIT => Lane.Priority,
@@ -208,10 +212,11 @@ namespace VerifiedXCore.Utilities
         /// <param name="bytes">Its size as the pool measures it, with those that enter with it.</param>
         /// <param name="arrivedAt">When it came, if it waits.</param>
         /// <param name="places">How many enter: more than one for a sender's transfers that are taken together.</param>
-        internal static Row RowOf(Transaction tx, long bytes, DateTime arrivedAt = default, int places = 1) => new()
+        /// <param name="facts">What was read of its text, if it asks for room.</param>
+        internal static Row RowOf(Transaction tx, long bytes, DateTime arrivedAt = default, int places = 1, Data.CandidateFacts? facts = null) => new()
         {
             Tx = new Transaction { Id = tx.Id, Hash = tx.Hash, FromAddress = tx.FromAddress, TransactionType = tx.TransactionType },
-            Part = PartOf(tx),
+            Part = PartOf(tx, facts),
             Kind = (tx.TransactionType, tx.TransactionType != TransactionType.RESERVE ? "" : MempoolSizeUtility.IsRecover(tx) ? "Recover()" : MempoolEvictionUtility.IsDeadlineBound(tx) ? "CallBack()" : ""),
             Rating = tx.TransactionRating ?? TransactionRating.F,
             Sender = LedgerIntegrityRules.ProposalCutSender(tx),

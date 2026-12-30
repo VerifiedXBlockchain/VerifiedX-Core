@@ -74,7 +74,8 @@ namespace VerifiedXCore.Utilities
         /// <param name="replacing">Entries the transaction takes the place of once it is in (a reserve's Recover() it outranks,
         /// OutrankedWaitingRecovers): their room counts as free for it, and they are among the entries removed after the insert.</param>
         /// <param name="beside">Transactions that enter with it (<see cref="TryAdmitTransfersTogether"/>): there is room for all of them, or it is not admitted.</param>
-        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null, List<Transaction>? beside = null)
+        /// <param name="facts">What was read of its text before the lock was taken (<see cref="FactsToKeep"/>), if the pool holds nothing of it.</param>
+        private static (bool admit, string reason, List<Transaction> victims) PlanAdmission(Transaction tx, List<Transaction>? replacing = null, List<Transaction>? beside = null, Data.CandidateFacts? facts = null)
         {
             var none = new List<Transaction>();
             var feeValidation = ValidateMinimumFee(tx);
@@ -93,7 +94,7 @@ namespace VerifiedXCore.Utilities
                     return (true, withTheirRoom.reason, replacing);
             }
 
-            var asks = MempoolParts.RowOf(tx, CalculateTransactionSize(tx) + besideBytes, places: 1 + besideCount);
+            var asks = MempoolParts.RowOf(tx, CalculateTransactionSize(tx) + besideBytes, places: 1 + besideCount, facts: facts);
             var victims = PartsNow(stats).MakeRoom(asks, stats, (Globals.MaxMempoolEntries, Globals.MaxMempoolSizeBytes));
             return victims == null ? (false, canAdd.reason, none) : (true, string.Empty, victims);
         }
@@ -436,7 +437,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // A waiting Recover() this one outranks makes room for it: it stays until this one is in, then goes.
-                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool));
+                var plan = PlanAdmission(tx, OutrankedWaitingRecovers(tx, mempool), facts: facts);
                 reason = plan.reason;
                 if (!plan.admit)
                     return false;
@@ -522,7 +523,7 @@ namespace VerifiedXCore.Utilities
                     return false;
                 }
 
-                var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList());
+                var plan = PlanAdmission(entering[^1], beside: entering.SkipLast(1).ToList(), facts: factsOf.GetValueOrDefault(entering[^1]));
                 reason = plan.reason;
                 if (!plan.admit) return false;
                 foreach (var tx in entering) tx.Id = LiteDB.ObjectId.Empty;
