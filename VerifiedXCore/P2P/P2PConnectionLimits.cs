@@ -37,10 +37,15 @@ namespace VerifiedXCore.P2P
         /// </summary>
         public const int KnownTotal = 512;
         /// <summary>
-        /// Kestrel's own ceiling for the port: every budget plus room for connections being turned away, so that these
-        /// limits decide before Kestrel's does.
+        /// Connections that gave their place to a newcomer and have not ended yet, counted apart until they have: the server
+        /// still holds them. With this many, nobody gives a place up until one has ended.
         /// </summary>
-        public const int ServerTotal = Total + KnownTotal + 64;
+        public const int Closing = 64;
+        /// <summary>
+        /// Kestrel's own ceiling for the port: every budget, those of both kinds of source still closing, and room for
+        /// connections being turned away, so that these limits decide before Kestrel's does.
+        /// </summary>
+        public const int ServerTotal = Total + KnownTotal + 2 * Closing + 64;
         /// <summary>
         /// How long the P2P port keeps a connection open that is waiting for its next request (or its first). An open hub
         /// connection is an upgraded connection, which this does not apply to; it is closed by the hub's own client timeout.
@@ -71,19 +76,22 @@ namespace VerifiedXCore.P2P
         /// <see cref="ValidatorPortTotal"/>: the 100 the whole port held before.
         /// </summary>
         public const int ValidatorPortKnownTotal = 100;
+        /// <summary><see cref="Closing"/> on the validator port, where each may hold a message of up to 8 MiB.</summary>
+        public const int ValidatorPortClosing = 16;
 
         /// <summary>
         /// The limits the running validator port enforces. A banned address gets no connection there, whoever it is, as
         /// the port's request pipeline already refused it (UseQuietCutOffBodies).
         /// </summary>
         public static readonly P2PConnectionLimits ValidatorPort = new(PerSource, PerIPv6Site, ValidatorPortTotal, ValidatorPortKnownTotal,
-            IsKnownValidatorOrCaster);
+            IsKnownValidatorOrCaster, ValidatorPortClosing);
 
         private readonly int _perSource;
         private readonly int _perIPv6Site;
         private readonly Budget _others;
         private readonly Budget _known;
         private readonly Func<string, bool> _isKnown;
+        private readonly int _closing;
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Held>> _bySource = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _bySite = new(StringComparer.Ordinal);
@@ -97,6 +105,8 @@ namespace VerifiedXCore.P2P
         {
             public readonly int Total;
             public int Held;
+            /// <summary>Its connections that gave their place up and have not ended.</summary>
+            public int Closing;
             public Budget(int total) { Total = total; }
         }
 
@@ -108,6 +118,8 @@ namespace VerifiedXCore.P2P
             public string? Address;
             public ConnectionContext? Connection;
             public object? Budget;
+            /// <summary>Whether its place went to a newcomer: the connection is closed, and counted as closing until it has ended.</summary>
+            public volatile bool GivenUp;
             /// <summary>The network this place is shared by when the total is full; null for a known address's place.</summary>
             public string? Network;
             /// <summary>The provider <see cref="Network"/> is in; null with it.</summary>
@@ -127,8 +139,10 @@ namespace VerifiedXCore.P2P
         /// <param name="total">Connections every source that is not known may hold together.</param>
         /// <param name="knownTotal">Connections the addresses <paramref name="isKnown"/> names may hold together.</param>
         /// <param name="isKnown">Whether an address (<see cref="RemoteIp.Text"/> form) is a known validator's or caster's.</param>
-        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null)
+        /// <param name="closing">Connections that may be closing at once after giving their place up, of each kind of source.</param>
+        internal P2PConnectionLimits(int perSource, int perIPv6Site, int total, int knownTotal, Func<string, bool>? isKnown = null, int closing = Closing)
         {
+            _closing = closing;
             _perSource = perSource;
             _perIPv6Site = perIPv6Site;
             _others = new Budget(total);
@@ -145,7 +159,7 @@ namespace VerifiedXCore.P2P
         public static void ConfigureKestrel(KestrelServerOptions options, int port, P2PConnectionLimits limits)
         {
             options.Limits.MaxConcurrentConnections = ServerTotal;
-            options.Limits.MaxConcurrentUpgradedConnections = Total + KnownTotal;
+            options.Limits.MaxConcurrentUpgradedConnections = Total + KnownTotal + Closing;
             options.Limits.KeepAliveTimeout = WaitingConnectionTimeout;
             options.ListenAnyIP(port, listen => listen.Use(limits.Guard));
         }
@@ -157,8 +171,8 @@ namespace VerifiedXCore.P2P
         /// </summary>
         public static void ConfigureValidatorKestrel(KestrelServerOptions options, int port, P2PConnectionLimits limits)
         {
-            options.Limits.MaxConcurrentConnections = ValidatorPortTotal + ValidatorPortKnownTotal + 64;
-            options.Limits.MaxConcurrentUpgradedConnections = ValidatorPortTotal + ValidatorPortKnownTotal;
+            options.Limits.MaxConcurrentConnections = ValidatorPortTotal + ValidatorPortKnownTotal + 2 * ValidatorPortClosing + 64;
+            options.Limits.MaxConcurrentUpgradedConnections = ValidatorPortTotal + ValidatorPortKnownTotal + ValidatorPortClosing;
             options.ListenAnyIP(port, listen =>
             {
                 listen.Protocols = HttpProtocols.Http1AndHttp2;
@@ -187,13 +201,14 @@ namespace VerifiedXCore.P2P
         /// <summary>
         /// A place for a connection from <paramref name="remote"/>, or null when there is none for it. The source is the
         /// host for IPv4 and the /64 network for IPv6 (one IPv6 host is handed a /64 and can use every address in it).
-        /// When the total of sources that are not known is full, it is shared by provider (an IPv4 /16, an IPv6 /32) and then
-        /// by network (an IPv4 /24, an IPv6 /48): a newcomer whose provider holds fewer places than the provider holding the
-        /// most takes a place there, from the network holding the most in it. One whose own provider holds the most takes a
-        /// place only inside it, from the network holding the most, if that holds more than its own. The place taken is one
-        /// whose connection has had <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest, and its
-        /// connection is closed. A known validator's or caster's place is never taken, and a newcomer still needs room under
-        /// its own source's and IPv6 site's limits.
+        /// When the total of sources that are not known is full, it is shared by provider (an IPv4 /16, an IPv6 /32) and then by
+        /// network (an IPv4 /24, an IPv6 /48): a newcomer whose provider holds fewer places than the provider holding the most
+        /// takes a place there, from the network holding the most in it. One whose own provider holds the most takes a place only
+        /// inside it, from the network holding the most, if that holds more than its own. Where its own network holds the most,
+        /// or its IPv6 site has no room, it takes one from the source holding the most there, if that holds at least two more
+        /// than its own: so one host does not keep its neighbours out. The place taken is one whose connection has had
+        /// <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest, and its connection is closed. A known
+        /// validator's or caster's place is never taken, and a newcomer still needs room under its own source's limit.
         /// Where there is no room under any of these limits, a newcomer first takes the place of a connection of its own
         /// source that has had its negotiate answered. A client opens its socket on a second connection while the port may
         /// still be closing the first, so connecting takes one place, not two.
@@ -215,14 +230,21 @@ namespace VerifiedXCore.P2P
                 // before it is in the list CloseAll closes.
                 if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
                 _bySource.TryGetValue(source, out var places);
-                var roomOfItsOwn = !(places?.Count >= _perSource)
-                                   && !(site != null && _bySite.TryGetValue(site, out var atSite) && atSite >= _perIPv6Site);
-                if (!roomOfItsOwn || budget.Held >= budget.Total)
+                var sourceFull = places?.Count >= _perSource;
+                var siteFull = site != null && _bySite.TryGetValue(site, out var atSite) && atSite >= _perIPv6Site;
+                if (sourceFull || siteFull || budget.Held >= budget.Total)
                 {
+                    if (budget.Closing >= _closing) return null;
                     givenUp = places?.Find(p => p.Negotiated && p.Budget == budget);
-                    if (givenUp == null && roomOfItsOwn && network != null) givenUp = PlaceToGiveUp(provider!, network);
+                    if (givenUp == null && !sourceFull && network != null)
+                        givenUp = siteFull ? PlaceOfANeighbour(network, source) : PlaceToGiveUp(provider!, network, source);
                     if (givenUp == null) return null;
                     ReleaseLocked(givenUp);
+                    if (givenUp.Connection != null)
+                    {
+                        givenUp.GivenUp = true;
+                        budget.Closing++;
+                    }
                 }
                 if (!_bySource.TryGetValue(source, out places)) _bySource[source] = places = new List<Held>();
                 held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Provider = provider, Order = ++_admitted, Since = NowMs() };
@@ -242,12 +264,10 @@ namespace VerifiedXCore.P2P
 
         /// <summary>
         /// The place a newcomer from <paramref name="itsNetwork"/>, a network of <paramref name="itsProvider"/>, takes when the
-        /// total is full. Of the providers holding the most places, or of its own if that is one of them, it is a place of the
-        /// network holding the most: the one whose connection has had <see cref="WaitingConnectionTimeout"/> and opened no hub
-        /// first, then the oldest. A connection still within that time is not taken ahead of an open hub: it may be a client
-        /// that is just connecting. Null when its own provider holds the most and no network there more than its own.
+        /// total is full: of the providers holding the most places, or of its own if that is one of them, a place of the
+        /// network holding the most. If that is its own network, one of a neighbour (<see cref="PlaceOfANeighbour"/>).
         /// </summary>
-        private Held? PlaceToGiveUp(string itsProvider, string itsNetwork)
+        private Held? PlaceToGiveUp(string itsProvider, string itsNetwork, string itsSource)
         {
             var held = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var network in _othersByNetwork.Values)
@@ -258,16 +278,44 @@ namespace VerifiedXCore.P2P
             var networks = _othersByNetwork.Values
                 .Where(n => insideItsOwn ? n[0].Provider == itsProvider : held[n[0].Provider!] == mostOfAProvider).ToList();
             var most = networks.Max(n => n.Count);
-            if (insideItsOwn && _othersByNetwork.TryGetValue(itsNetwork, out var own) && own.Count >= most) return null;
-            var now = NowMs();
-            bool OpenedNone(Held place) => !place.HubOpened && now - place.Since >= WaitingConnectionTimeout.TotalMilliseconds;
-            return networks.Where(n => n.Count == most).SelectMany(n => n)
-                .OrderBy(p => OpenedNone(p) ? 0 : 1).ThenBy(p => p.Order).First();
+            if (insideItsOwn && _othersByNetwork.TryGetValue(itsNetwork, out var own) && own.Count >= most)
+                return PlaceOfANeighbour(itsNetwork, itsSource);
+            return FirstToGo(networks.Where(n => n.Count == most).SelectMany(n => n));
         }
 
+        /// <summary>
+        /// A place of the source holding the most in <paramref name="network"/>, if it holds at least two more than
+        /// <paramref name="itsSource"/>: that evens the two out. With one more they would only take turns.
+        /// </summary>
+        private Held? PlaceOfANeighbour(string network, string itsSource)
+        {
+            if (!_othersByNetwork.TryGetValue(network, out var places)) return null;
+            var most = places.GroupBy(p => p.Source).Max(p => p.Count());
+            return most < places.Count(p => p.Source == itsSource) + 2 ? null
+                : FirstToGo(places.GroupBy(p => p.Source).Where(p => p.Count() == most).SelectMany(p => p));
+        }
+
+        /// <summary>
+        /// Of these places the one whose connection has had <see cref="WaitingConnectionTimeout"/> and opened no hub first,
+        /// then the oldest. A connection still within that time is not taken ahead of an open hub: it may be a client that is
+        /// just connecting. One whose address has become a known validator's or caster's since it came is passed over.
+        /// </summary>
+        private Held? FirstToGo(IEnumerable<Held> places)
+        {
+            var now = NowMs();
+            bool OpenedNone(Held place) => !place.HubOpened && now - place.Since >= WaitingConnectionTimeout.TotalMilliseconds;
+            return places.OrderBy(p => OpenedNone(p) ? 0 : 1).ThenBy(p => p.Order).FirstOrDefault(p => !_isKnown(p.Address!));
+        }
+
+        /// <summary>A place's connection has ended: the place is free, or, given up before, no longer closing.</summary>
         internal void Release(Held place)
         {
-            lock (_gate) ReleaseLocked(place);
+            lock (_gate)
+            {
+                if (!place.GivenUp) { ReleaseLocked(place); return; }
+                place.GivenUp = false;
+                ((Budget)place.Budget!).Closing--;
+            }
         }
 
         private void ReleaseLocked(Held place)
@@ -303,10 +351,28 @@ namespace VerifiedXCore.P2P
             lock (_gate) return _othersByNetwork.ToDictionary(e => e.Key, e => e.Value.Count, StringComparer.Ordinal);
         }
 
+        /// <summary>Tests only: the places held by sources that are not known, by source.</summary>
+        internal Dictionary<string, int> OthersBySource()
+        {
+            lock (_gate) return _othersByNetwork.Values.SelectMany(p => p).GroupBy(p => p.Source).ToDictionary(p => p.Key, p => p.Count(), StringComparer.Ordinal);
+        }
+
+        /// <summary>Tests only: the network of a source as <see cref="OthersBySource"/> names it, while it holds a place.</summary>
+        internal string? NetworkOfSource(string source)
+        {
+            lock (_gate) return _bySource.TryGetValue(source, out var places) ? places[0].Network : null;
+        }
+
         /// <summary>Tests only: whether <paramref name="place"/> is still held (not given back, nor given up to a newcomer).</summary>
         internal bool IsHeld(Held place)
         {
             lock (_gate) return _bySource.TryGetValue(place.Source, out var places) && places.Contains(place);
+        }
+
+        /// <summary>Tests only: connections that gave their place up and have not ended.</summary>
+        internal int ClosingCount()
+        {
+            lock (_gate) return _others.Closing + _known.Closing;
         }
 
         /// <summary>Tests only: the places <paramref name="remote"/>'s source holds, the oldest first.</summary>

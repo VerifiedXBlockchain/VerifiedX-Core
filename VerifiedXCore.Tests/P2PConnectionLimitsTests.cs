@@ -103,8 +103,9 @@ namespace VerifiedXCore.Tests
             var options = new KestrelServerOptions();
             P2PConnectionLimits.ConfigureKestrel(options, 0, P2PConnectionLimits.Server);
             Assert.Equal(P2PConnectionLimits.ServerTotal, options.Limits.MaxConcurrentConnections);
-            Assert.Equal(P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
-            Assert.True(P2PConnectionLimits.ServerTotal > P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal);
+            // Hubs that gave their place up and are still closing leave the known validators' places alone.
+            Assert.Equal(P2PConnectionLimits.Total + P2PConnectionLimits.Closing + P2PConnectionLimits.KnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
+            Assert.True(P2PConnectionLimits.ServerTotal > P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal + 2 * P2PConnectionLimits.Closing);
         }
 
         [Fact]
@@ -654,8 +655,10 @@ namespace VerifiedXCore.Tests
         {
             var options = new KestrelServerOptions();
             ValidatorService.ConfigureValidatorPort(options, 0, P2PConnectionLimits.ValidatorPort);
-            Assert.Equal(P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
-            Assert.True(options.Limits.MaxConcurrentConnections > P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal);
+            Assert.Equal(P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortClosing + P2PConnectionLimits.ValidatorPortKnownTotal,
+                options.Limits.MaxConcurrentUpgradedConnections);
+            Assert.True(options.Limits.MaxConcurrentConnections
+                        > P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal + 2 * P2PConnectionLimits.ValidatorPortClosing);
         }
 
         /// <summary>Opens a socket on <paramref name="hub"/> without negotiating, as a client that skips negotiation does.</summary>

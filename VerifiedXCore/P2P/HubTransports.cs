@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.Http.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.WebUtilities;
@@ -104,6 +105,14 @@ namespace VerifiedXCore.P2P
             if (understood && PlaceOf(context) is { } held) held.Limits.NegotiatedOn(held.Place);
             await context.Response.Body.WriteAsync(answer.WrittenMemory, context.RequestAborted);
         }
+
+        /// <summary>
+        /// Whether a hub connection's place went to a newcomer (<see cref="P2PConnectionLimits.TryAdmit"/>). It is closed, but
+        /// the hub still goes through the calls that had arrived; none of them is run any more, so that it ends at once.
+        /// </summary>
+        internal static bool GaveItsPlaceUp(HubCallerContext caller) =>
+            caller.ConnectionAborted.IsCancellationRequested
+            && caller.Features?.Get<IHttpContextFeature>()?.HttpContext is { } context && PlaceOf(context) is { Place.GivenUp: true };
 
         /// <summary>The place the request's connection holds, with the limits that admitted it; null on a port without them.</summary>
         private static (P2PConnectionLimits Limits, P2PConnectionLimits.Held Place)? PlaceOf(HttpContext context)
