@@ -639,7 +639,23 @@ namespace VerifiedXCore.Nodes
 
             if (nextBlock == null) return;
             BlockStaging.TrimCertificate(nextBlock);   // only entries that could count, as a staged or fetched block keeps
+            if (nextBlock.Height <= Globals.LastBlock.Height) return;
 
+            // The sender is the address this node dialled, so it cannot name itself otherwise.
+            var push = (RemoteIp.Source(senderIp ?? ""), nextBlock.Height);
+            if (!PushedBlocks.TryAdd(push, 0)) return;
+            try { await TakeConfirmedBlock(nextBlock, senderIp); }
+            finally { PushedBlocks.TryRemove(push, out _); }
+        }
+
+        /// <summary>
+        /// Blocks a sender pushed that are checked or wait for the lock: one for each height, as every copy costs a whole judging and
+        /// the lock takes them in turn. One left out is not lost: the height check (Program.BlockHeightCheckLoop) downloads what is missing.
+        /// </summary>
+        private static readonly ConcurrentDictionary<(string Sender, long Height), byte> PushedBlocks = new();
+
+        private static async Task TakeConfirmedBlock(Block nextBlock, string? senderIp)
+        {
             var lastBlockHeight = Globals.LastBlock.Height;
             if (lastBlockHeight < nextBlock.Height)
             {
