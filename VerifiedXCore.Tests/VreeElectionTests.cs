@@ -2951,19 +2951,25 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Every peer answers with the record and with a copy of it that has two of its signatures written as one entry. The record is kept,
-        /// whichever of the two comes first, and completes the copy of the block without it.
+        /// Every peer answers with the record and with a copy of it that has two of its signatures written as one entry, or lists an empty name among
+        /// the replaced members. The record is kept, whichever of the two comes first, and completes the copy of the block without it.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ACopyOfTheRecordWithTwoSignaturesWrittenAsOne_DoesNotStandInForIt(bool copyFirst)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task AnotherCopyOfTheRecord_DoesNotStandInForIt(bool copyFirst, bool emptyName)
         {
             var record = Ratified(0);
             var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(record))!;
-            var (one, two) = (copy.Signatures![0], copy.Signatures[1]);
-            one.Signature = $"{one.Signature},{two.SignerAddress}:{two.Signature}";
-            copy.Signatures.RemoveAt(1);
+            if (emptyName) copy.Replaced = new List<string> { "" };
+            else
+            {
+                var (one, two) = (copy.Signatures![0], copy.Signatures[1]);
+                one.Signature = $"{one.Signature},{two.SignerAddress}:{two.Signature}";
+                copy.Signatures.RemoveAt(1);
+            }
             Assert.Equal(record.RecordHash, CasterMembershipStore.ComputeRecordHash(copy));
             await PeersAnswerWhileBehind(_ => copyFirst ? new List<CasterMembershipRecord> { copy, record } : new List<CasterMembershipRecord> { record, copy });
             var block = Served(Members(record).Take(3), record);

@@ -1731,12 +1731,12 @@ namespace VerifiedXCore.Services
 
         private static string CarriedKey(Block block, CasterMembershipRecord r, CasterMembershipRecord prev)
         {
-            // The signatures are outside the record's hash, so they are part of the key: a copy with junk ones is its own question.
-            // So are the casters' IPs and keys, from the V2 height: a copy carrying others is its own question too.
+            // The copy whole: the record's hash leaves out its signatures, and from the V2 height the casters' IPs and keys, so a copy that
+            // differs in any field is its own question.
             // So is the record this node holds below it: a verdict against one predecessor says nothing about the sibling the
             // store may hold there next (a canonical sibling, a rung over a seed reset, a put-back), and the chain of hashes
             // below that one is bound through it.
-            return $"{block.Hash}|{r.RecordHash}|{prev.RecordHash}|{CasterMembershipStore.ComputeSignaturesHash(r)}|{CasterMembershipStore.ComputeCasterEntriesHash(r)}";
+            return $"{block.Hash}|{prev.RecordHash}|{CasterMembershipStore.ComputeCopyHash(r)}";
         }
 
         /// <summary>

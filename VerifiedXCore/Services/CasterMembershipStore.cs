@@ -199,23 +199,13 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Identity of a record's SIGNATURES, which its hash leaves out: how many entries there are, then each signer and signature, every one
-        /// written with its length, so two entries and one that holds the text of both are not the same. A missing entry is not an empty one:
-        /// a seed reset with the first is refused, and the second is passed over.
+        /// Identity of one COPY of a record: every field as the copy carries it, each value written apart from the next, and none, empty and
+        /// missing apart. A record's hash leaves its signatures out, and joins or skips others, so copies under one record hash can be
+        /// judged differently.
         /// </summary>
-        public static string ComputeSignaturesHash(CasterMembershipRecord r)
-        {
-            var signatures = r.Signatures ?? new List<RecordSignature>();
-            var text = new StringBuilder("RECORD-SIGNATURES-V1;");
-            Block.Field(text, signatures.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            foreach (var s in signatures)
-            {
-                if (s == null) { text.Append("none;"); continue; }
-                Block.Field(text, s.SignerAddress);
-                Block.Field(text, s.Signature);
-            }
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant();
-        }
+        public static string ComputeCopyHash(CasterMembershipRecord r) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(JsonConvert.SerializeObject(r, WholeCopy)))).ToLowerInvariant();
+        private static readonly JsonSerializerSettings WholeCopy = new() { StringEscapeHandling = StringEscapeHandling.EscapeNonAscii };
 
         /// <summary>What this node signed for one rung of one election (Id = epoch hash | rung).</summary>
         public class ElectionSignMark

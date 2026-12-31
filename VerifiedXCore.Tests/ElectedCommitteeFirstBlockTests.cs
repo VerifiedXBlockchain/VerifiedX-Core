@@ -646,21 +646,95 @@ namespace VerifiedXCore.Tests
             finally { Globals.IsBlockCaster = caster; }
         }
 
-        /// <summary>The signatures of a record are told apart by entry: by where one ends, by how many there are, and a missing one from an empty one.</summary>
-        [Fact]
-        public void ARecordsSignatures_AreToldApartByEntry()
+        /// <summary>
+        /// The same for the members an election replaces: a copy that lists one, or an empty name, where the block's own election lists none is
+        /// refused, and the block is committed after it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task TheVerdictOnACopyThatListsReplacedMembers_IsNotTheOneOnItsBlock(bool replacesUnreachable, bool emptyName)
         {
-            static RecordSignature Entry(string signer, string signature) => new() { SignerAddress = signer, Signature = signature };
-            static string Of(params RecordSignature?[] entries) =>
-                CasterMembershipStore.ComputeSignaturesHash(new CasterMembershipRecord { RecordHash = "r", Signatures = entries.ToList()! });
-            var lists = new[]
+            var priorReplace = Globals.VreeRungReplaceHeight;
+            Globals.VreeRungReplaceHeight = replacesUnreachable ? 1 : long.MaxValue;
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
             {
-                Of(), Of(Entry("a", "1"), Entry("b", "2")), Of(Entry("b", "2"), Entry("a", "1")), Of(Entry("a", "1,b:2")), Of(Entry("a:1,b", "2")), Of(Entry("a", "1")),
-                Of(Entry("a", "1"), Entry("", "")), Of(Entry("a", "1"), null),
+                await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+                var block = FirstBlockOfTheElection();
+                Assert.Equal(replacesUnreachable ? VreeElection.SchemeVersionV2 : VreeElection.SchemeVersionV1, block.MembershipRecord!.SchemeVersion);
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                copy.MembershipRecord!.Replaced = new List<string> { emptyName ? "" : _elected.Casters[0].Address };
+                VreeElection.ClearCachesForTests();
+
+                BlockStaging.TryStageGossip(copy, "10.9.0.2");
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal(block.Height - 1, Globals.LastBlock.Height);
+
+                Assert.True(BlockStaging.TryStageGossip(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            }
+            finally { Globals.IsBlockCaster = caster; Globals.VreeRungReplaceHeight = priorReplace; }
+        }
+
+        /// <summary>
+        /// Two copies of a record are told apart by every field a record has, found by reflection: by a number, a text (none and empty apart), the
+        /// entries of a list (their order, how many, a missing one and an empty one apart) and each field of an entry.
+        /// </summary>
+        [Fact]
+        public void CopiesOfARecord_AreToldApartByEveryField()
+        {
+            static CasterMembershipRecord Copy() => new()
+            {
+                RecordSeq = 1, EffectiveFromHeight = 2, PrevRecordHash = "p", RecordHash = "r", ChangeType = "t", ChangedAddress = "c", EpochHash = "e", Rung = 3, SchemeVersion = 4,
+                LapseHeight = 5, HoldSeconds = 6, Replaced = new() { "x", "y" },
+                Signatures = new() { new() { SignerAddress = "a", Signature = "1" }, new() { SignerAddress = "b", Signature = "2" } },
+                Casters = new() { new() { Address = "m", PeerIP = "i", PublicKey = "k" }, new() { Address = "n", PeerIP = "j", PublicKey = "l" } },
             };
-            Assert.Equal(lists.Length, lists.Distinct().Count());
-            Assert.Equal(Of(Entry("a", "1"), Entry("b", "2")), Of(Entry("a", "1"), Entry("b", "2")));
-            Assert.Equal(Of(), CasterMembershipStore.ComputeSignaturesHash(new CasterMembershipRecord { RecordHash = "r", Signatures = null! }));
+            var seen = new Dictionary<string, string> { [CasterMembershipStore.ComputeCopyHash(Copy())] = "unchanged" };
+            void Differs(string what, Action<CasterMembershipRecord> change)
+            {
+                var copy = Copy();
+                change(copy);
+                var hash = CasterMembershipStore.ComputeCopyHash(copy);
+                Assert.False(seen.TryGetValue(hash, out var other), $"{what} reads as {other}");
+                seen[hash] = what;
+            }
+            static object?[] Others(object? value) => value switch
+            {
+                long n => new object?[] { n + 1 },
+                int n => new object?[] { n + 1 },
+                string s => new object?[] { null, "", s + "|", s + ",", s + "\"", "\uD800", "\uFFFD" },
+                _ => throw new InvalidOperationException($"a {value?.GetType()} is not changed here"),
+            };
+            foreach (var p in typeof(CasterMembershipRecord).GetProperties())
+            {
+                if (p.GetValue(Copy()) is not System.Collections.IList list)
+                {
+                    foreach (var other in Others(p.GetValue(Copy()))) Differs($"{p.Name} = {other ?? "none"}", r => p.SetValue(r, other));
+                    continue;
+                }
+                System.Collections.IList Of(CasterMembershipRecord r) => (System.Collections.IList)p.GetValue(r)!;
+                Differs($"no {p.Name}", r => p.SetValue(r, null));
+                Differs($"empty {p.Name}", r => Of(r).Clear());
+                Differs($"one of {p.Name} fewer", r => Of(r).RemoveAt(1));
+                Differs($"one of {p.Name} missing", r => Of(r)[1] = null);
+                Differs($"{p.Name} in another order", r => { var first = Of(r)[0]; Of(r).RemoveAt(0); Of(r).Add(first); });
+                if (list[0] is string)
+                {
+                    foreach (var other in new[] { "", "y,", "y\",\"" }) Differs($"{p.Name} with {other}", r => Of(r)[1] = other);
+                    Differs($"{p.Name} in one text", r => { Of(r)[0] = "x,y"; Of(r).RemoveAt(1); });
+                    continue;
+                }
+                Differs($"one of {p.Name} empty", r => Of(r)[1] = Activator.CreateInstance(list[1]!.GetType()));
+                foreach (var field in list[1]!.GetType().GetProperties())
+                    foreach (var other in Others(field.GetValue(list[1]))) Differs($"{p.Name}.{field.Name} = {other ?? "none"}", r => field.SetValue(Of(r)[1], other));
+            }
+            Assert.Equal(CasterMembershipStore.ComputeCopyHash(Copy()), CasterMembershipStore.ComputeCopyHash(JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(Copy()))!));
         }
 
         /// <summary>The next block, carrying the election and certified by the committee it seats.</summary>
