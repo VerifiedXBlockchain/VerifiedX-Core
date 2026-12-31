@@ -1312,8 +1312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (outputs == null || outputs.Count == 0) return Math.Max(0, inputSats);
             if (outputs.Count == 1 && ownScripts == null)
                 return Math.Max(0, inputSats - (OwnOutput(vault, outputs[0].ScriptHex, db ?? BtcAttestStore.Db) ? outputs[0].Sats : 0));
-            var scripts = ownScripts ?? OutputScripts(vault, outputs, db);
-            return Math.Max(0, inputSats - outputs.Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
+            return Math.Max(0, inputSats - (ownScripts != null ? SatsTo(ownScripts, outputs) : SatsToOwn(vault, outputs, db)));
         }
 
         /// <summary>

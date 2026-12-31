@@ -1189,6 +1189,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private long _saves; // saves noted, ever
                 private bool _full;  // so many are noted that it is time to bring the index up to date
 
+                // The scripts whose key the rows did not have before it was saved, or had as another vault's, and the revision that made. A new index
+                // leaves these as they are: what is kept elsewhere of a key's vault goes by them (NewKeysSince).
+                private readonly Dictionary<string, long> _newKeys = new(StringComparer.Ordinal);
+                private const int MostNewKeys = 10_000;
+                private long _newFrom;
+
                 /// <summary>What the keys saved since an index was made are known to leave as it was (<see cref="SameThrough(LiteDatabase, long)"/>).</summary>
                 public Compared? Same;
 
@@ -1212,12 +1218,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 /// A key was saved, which alone moved the rows on from <paramref name="before"/> to <paramref name="after"/>, unless they are not at
                 /// that. <paramref name="key"/> is null when the index has the same of it as before.
                 /// </summary>
-                public void Save(string script, long before, long after, Kept? key)
+                /// <remarks><paramref name="newKey"/>: the rows did not have it, or had it as another vault's.</remarks>
+                public void Save(string script, long before, long after, Kept? key, bool newKey)
                 {
                     lock (_saved)
                     {
                         // Looked at in here: one who waits for this save (Since) has the rows as they were at a moment while it waited.
                         if (Writes?.Version != after) return;
+                        if (_to != before || newKey && _newKeys.Count >= MostNewKeys)
+                        {
+                            _newKeys.Clear();
+                            _newFrom = before;
+                        }
+                        if (newKey) _newKeys[script] = after;
                         if (_to != before) Restart(before);
                         _to = after;
                         _saves++;
@@ -1253,18 +1266,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public (Kept[] Keys, long Revision)? Since(long from, VerifiedXCore.Data.StoreRoom.CollectionRevision writes)
                 {
                     lock (_saved)
+                        return StoodAt(from, writes) is not { } at ? null : at == from ? (Array.Empty<Kept>(), from) : _from > from ? null : (After(from), at);
+                }
+
+                /// <summary>The same, of only the scripts whose key is new since then or another vault's, whatever index was made meanwhile.</summary>
+                public (string[] Scripts, long Revision)? NewKeysSince(long from, VerifiedXCore.Data.StoreRoom.CollectionRevision writes)
+                {
+                    lock (_saved)
+                        return StoodAt(from, writes) is not { } at ? null : at == from ? (Array.Empty<string>(), from)
+                            : _newFrom > from ? null : (_newKeys.Where(k => k.Value > from).Select(k => k.Key).ToArray(), at);
+                }
+
+                private long? StoodAt(long from, VerifiedXCore.Data.StoreRoom.CollectionRevision writes)
+                {
+                    var (saves, deadline) = (_saves, Environment.TickCount64 + 5_000);
+                    while (true)
                     {
-                        var (saves, deadline) = (_saves, Environment.TickCount64 + 5_000);
-                        while (true)
-                        {
-                            var now = writes.Version;
-                            if (!writes.Pending && now == from) return (Array.Empty<Kept>(), from);
-                            if (_saves != saves || (!writes.Pending && now == _to)) break;
-                            var remaining = deadline - Environment.TickCount64;
-                            if (_saving == 0 || remaining <= 0) return null;
-                            Monitor.Wait(_saved, (int)remaining);
-                        }
-                        return _from > from ? null : (After(from), _to);
+                        var now = writes.Version;
+                        if (!writes.Pending && now == from) return from;
+                        if (_saves != saves || (!writes.Pending && now == _to)) return _to;
+                        var remaining = deadline - Environment.TickCount64;
+                        if (_saving == 0 || remaining <= 0) return null;
+                        Monitor.Wait(_saved, (int)remaining);
                     }
                 }
 
@@ -1381,7 +1404,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // As the store gives the row back.
                 var key = SameInIndex(prior, row) ? null
                     : Keep(db.Mapper.ToObject<VaultDepositScriptRow>(db.Mapper.ToDocument(row)), new HashSet<string>(StringComparer.Ordinal));
-                slot.Save(row.ScriptHex, from, from + (ownTransaction ? 2 : 1), key);
+                slot.Save(row.ScriptHex, from, from + (ownTransaction ? 2 : 1), key,
+                    newKey: prior == null || prior.ScriptHex != row.ScriptHex || prior.SmartContractUID != row.SmartContractUID);
             }
 
             /// <summary>Whether all that <see cref="Keep"/> takes of a key's row is the same in both, as after a new count of its holders.</summary>
@@ -1395,6 +1419,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision writes) =>
                 Slots.GetValue(db, _ => new Slot()).Writes = writes;
+
+            /// <summary>
+            /// The revision the key rows stood at during this call, and the scripts whose key is new since revision <paramref name="from"/> (now, when none is
+            /// given) or was another vault's then. Null when something else than a save may have written the rows since, and on a thread with a
+            /// transaction open, which can see rows no other does.
+            /// </summary>
+            internal static (string[] Scripts, long Revision)? NewKeysSince(LiteDatabase db, long? from = null) =>
+                Slots.TryGetValue(db, out var slot) && slot.Writes is { } writes && !writes.TransactionWrite.Value.HasValue
+                    ? slot.NewKeysSince(from ?? writes.Version, writes) : null;
 
             /// <summary>The index of this database's key rows as they stand, brought up to date when they have changed since the last.</summary>
             internal static KeyHolderIndex Of(LiteDatabase db) =>

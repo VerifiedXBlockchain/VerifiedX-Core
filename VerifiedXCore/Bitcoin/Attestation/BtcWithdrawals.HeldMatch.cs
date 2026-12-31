@@ -298,7 +298,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public HeldMatch(string vault, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, long height, LiteDB.LiteDatabase? db, KeptPaymentsCache.PaidToOwn? own = null)
             {
                 (Set, _held) = (set, held.Count);
-                _own = own ?? new KeptPaymentsCache.PaidToOwn(scripts => OutputScripts(vault, scripts, db));
+                _own = own ?? new KeptPaymentsCache.PaidToOwn(outputs => SatsToOwn(vault, outputs, db));
                 _ownDestinations = OutputScripts(vault, held.Select(r => r.DestinationScriptHex), db);
                 _byScript = held.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex))
                     .OrderBy(r => r.Ref, StringComparer.Ordinal).GroupBy(r => r.DestinationScriptHex!, StringComparer.OrdinalIgnoreCase)

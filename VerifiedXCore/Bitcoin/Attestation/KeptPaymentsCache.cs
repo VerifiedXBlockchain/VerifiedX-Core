@@ -682,34 +682,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What payments paid the vault's own scripts, each worked out once: a payment stays the same one when its set is made anew.</summary>
         internal sealed class PaidToOwn
         {
-            private readonly Func<IEnumerable<string?>, HashSet<string>> _own;
-            private HashSet<string>? _scripts;
-            private OwnKeys? _keys;
+            private readonly Func<IReadOnlyList<BtcTxOutput>, long> _own;
             private readonly Dictionary<PackedPayment, long> _sats = new(ReferenceEqualityComparer.Instance);
 
-            public PaidToOwn(Func<IEnumerable<string?>, HashSet<string>> own) => _own = own;
-
-            // Only the winning payments need their change counted. Leave other payments packed.
-            private static IEnumerable<string?> Destinations(PackedOutputs packed)
-            {
-                for (var i = 0; i < packed.Sats.Length; i++)
-                {
-                    var from = i == 0 ? 0 : packed.Ends[i - 1];
-                    yield return packed.Odd != null && packed.Odd.TryGetValue(i, out var odd) ? odd
-                        : Hex(packed.Scripts.AsSpan(from, packed.Ends[i] - from));
-                }
-            }
+            public PaidToOwn(Func<IReadOnlyList<BtcTxOutput>, long> own) => _own = own;
 
             /// <summary>What left the vault with the payment: its coins less what it paid the vault back.</summary>
             public long LeftTheVault(KeptSet set, int at)
             {
+                // Only the winning payments need their change counted. Leave other payments packed.
                 var payment = set.Payments[at];
-                if (!_sats.TryGetValue(payment, out var own))
-                {
-                    var scripts = _own(Destinations(payment.Outputs));
-                    if (!ReferenceEquals(scripts, _scripts)) (_scripts, _keys) = (scripts, new OwnKeys(scripts));
-                    _sats[payment] = own = ToOwn(payment.Outputs, scripts, _keys!);
-                }
+                if (!_sats.TryGetValue(payment, out var own)) _sats[payment] = own = _own(ForBooking(set, at).Outputs);
                 return Math.Max(0, payment.InputSats - own);
             }
         }
