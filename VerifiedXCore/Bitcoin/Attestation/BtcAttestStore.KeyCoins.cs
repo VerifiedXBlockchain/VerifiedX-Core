@@ -163,13 +163,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        private static void WithKeyCoins(LiteDatabase db, Action write)
+        /// <summary>Makes these writes in one transaction. True when it is one of their own, committed here; false within the caller's.</summary>
+        private static bool WithKeyCoins(LiteDatabase db, Action write)
         {
             var began = db.BeginTrans();
             try
             {
                 write();
                 if (began) db.Commit();
+                return began;
             }
             catch
             {

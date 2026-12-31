@@ -1031,7 +1031,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var changedStranding = false;
             try
             {
-                WithKeyCoins(store, () =>
+                var ownTransaction = WithKeyCoins(store, () =>
                 {
                     var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
                     var prior = scripts.FindById(row.ScriptHex);
@@ -1046,7 +1046,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
-                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before);
+                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before, ownTransaction);
             }
             finally
             {

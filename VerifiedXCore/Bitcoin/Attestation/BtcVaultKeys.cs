@@ -1153,8 +1153,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private readonly Dictionary<string, long> _saved = new(StringComparer.Ordinal);
                 private long _from, _to;
 
-                /// <summary>A key was saved, which moved the rows on from <paramref name="before"/> by one.</summary>
-                public void Save(string script, long before)
+                /// <summary>A key was saved, which alone moved the rows on from <paramref name="before"/> to <paramref name="after"/>.</summary>
+                public void Save(string script, long before, long after)
                 {
                     lock (_saved)
                     {
@@ -1163,7 +1163,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                             _saved.Clear();
                             _from = before;
                         }
-                        _saved[script] = _to = before + 1;
+                        _saved[script] = _to = after;
                     }
                 }
 
@@ -1189,10 +1189,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 db != null && Slots.TryGetValue(db, out var slot) && slot.Writes is { } writes && !writes.TransactionWrite.Value.HasValue
                     ? writes.Version : null;
 
-            /// <summary>Notes a key saved, unless any other write moved the rows on meanwhile.</summary>
-            internal static void Saved(LiteDatabase db, string script, long? before)
+            /// <summary>
+            /// Notes a key saved, unless any other write moved the rows on meanwhile. The save itself moves them on by one, and once
+            /// more at the end of a transaction of its own (StoreRoom.CollectionRevision): which of the two it was has to be known, or
+            /// another write beside a save without a transaction would pass for that end.
+            /// </summary>
+            internal static void Saved(LiteDatabase db, string script, long? before, bool ownTransaction)
             {
-                if (before is { } from && Slots.TryGetValue(db, out var slot) && slot.Writes?.Version == from + 1) slot.Save(script, from);
+                if (before is not { } from) return;
+                var after = from + (ownTransaction ? 2 : 1);
+                if (Slots.TryGetValue(db, out var slot) && slot.Writes?.Version == after) slot.Save(script, from, after);
             }
 
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
