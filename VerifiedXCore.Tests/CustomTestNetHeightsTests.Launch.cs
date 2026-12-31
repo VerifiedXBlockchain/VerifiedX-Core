@@ -64,6 +64,42 @@ namespace VerifiedXCore.Tests
             return heights;
         }
 
+        /// <summary>
+        /// Launch values a new chain can start with, for the rules that cannot start with its first block. ValidatorSeatsTests.LaunchValues
+        /// runs the node's own functions at these.
+        /// </summary>
+        internal static readonly IReadOnlyDictionary<string, long> LaunchExample = new Dictionary<string, long>
+        {
+            [nameof(Globals.V4Height)] = 1,
+            [nameof(Globals.ValidatorBondGrandfatherHeight)] = 400, // the founders have registered
+            [nameof(Globals.SeatAnchorHeight)] = 400,
+            [nameof(Globals.ValidatorBondHeight)] = 500,
+            [nameof(Globals.SlashableMessageV2Height)] = 500,
+            [nameof(Globals.EvidenceRecordHeight)] = 500,
+            [nameof(Globals.ReleaseProofHeight)] = 500,
+            [nameof(Globals.VrfSeedHeight)] = 501,
+            [nameof(Globals.VrfMixHeight)] = 501,
+            [nameof(Globals.SeatPopulationHeight)] = 600,
+        };
+
+        /// <summary>Mainnet's heights as the node applies them, with every rule at <paramref name="start"/> but those of <see cref="LaunchExample"/>.</summary>
+        private static Dictionary<string, long> LaunchHeights(long start = 1)
+        {
+            Globals.IsCustomTestNet = Globals.IsTestNet = false;
+            foreach (var field in RuleHeights()) field.SetValue(null, start);
+            Globals.V3Height = Globals.VbtcPrivacyDisableHeight = start;
+            Globals.SpecialBlockHeight = 0;
+            foreach (var (name, height) in LaunchExample) typeof(Globals).GetField(name)!.SetValue(null, height);
+            Globals.ApplyNetworkHeights();
+
+            var heights = MainnetHeights();
+            // ApplyNetworkHeights reloads these eleven from compile-time constants. Model the release
+            // values only for those inputs. Keep every height adjusted by the node, including the burns.
+            foreach (var name in ConfiguredMainnetHeights().Keys)
+                heights[name] = name == nameof(Globals.SpecialBlockHeight) ? 0 : LaunchExample.TryGetValue(name, out var chosen) ? chosen : start;
+            return heights;
+        }
+
         private static IEnumerable<string> InvalidStarts(string genesis, IReadOnlyDictionary<string, long> heights)
         {
             if (string.IsNullOrEmpty(genesis)) yield break;
@@ -75,11 +111,25 @@ namespace VerifiedXCore.Tests
             // When the initial validators register after genesis, the first funding check is the block after bonding.
             var staged = grandfather > 0 && grandfather < bond && bond < seats && seats < long.MaxValue;
             var burn = staged || bond is 0 or 1 ? bond + 2 : 1;
+            // Rules that read blocks before their own start. A node signs no text of the second form at or below its tip at start + the
+            // restart floor, so on a chain that starts with it nobody signs the first blocks: it starts after the floor of block 0.
+            var signed = heights[nameof(Globals.SlashableMessageV2Height)];
+            // Who may produce is read at the seed's anchor, from those registered before it: the anchor lies above the founders' block.
+            var seed = heights[nameof(Globals.VrfSeedHeight)];
+            var firstSeed = staged && grandfather < long.MaxValue - Globals.VrfAnchorLagBlocks ? grandfather + Globals.VrfAnchorLagBlocks + 1 : long.MaxValue;
+            static bool Outside(long height, long from, long to) => height < from || height > to || height == long.MaxValue;
             foreach (var (name, height) in heights)
             {
                 var invalid = name switch
                 {
                     nameof(Globals.SpecialBlockHeight) => height != 0, // off
+                    // The first validator starts without peers only on the block before it (ValidatorService.StartValidating).
+                    nameof(Globals.V4Height) => height != 1,
+                    nameof(Globals.SlashableMessageV2Height) => Outside(height, Services.SigningRecord.RestartFloorBlocks + 1, bond),
+                    nameof(Globals.EvidenceRecordHeight) or nameof(Globals.ReleaseProofHeight) => height > signed || height == long.MaxValue,
+                    nameof(Globals.VrfSeedHeight) => Outside(height, firstSeed, seats),
+                    // Each block's proof is over its seed, so no block carries one before there are seeds.
+                    nameof(Globals.VrfMixHeight) => Outside(height, Math.Max(firstSeed, seed), seats),
                     // The first ordinary bond can be funded at bond + 1. The launch anchor stays at or before grandfathering.
                     nameof(Globals.SeatAnchorHeight) => height is 7_841_361 or long.MaxValue or < 0 || height > bond || height > grandfather,
                     nameof(Globals.ValidatorBondGrandfatherHeight) or nameof(Globals.ValidatorBondHeight)
@@ -111,7 +161,51 @@ namespace VerifiedXCore.Tests
             Assert.True(late.Count == 0, "Mainnet settings to choose before launch" + Environment.NewLine + string.Join(Environment.NewLine, late));
             Assert.Empty(LateRules(Globals.MainnetGenesisHash, heights));
             Assert.Null(NoFirstSeats(Globals.MainnetGenesisHash, heights));
+            Assert.Null(NoFirstCommittee(Globals.MainnetGenesisHash));
         }
+
+        /// <summary>
+        /// Why a new chain of this release has no committee from its start, or null. The committee is read from the chain, which begins with
+        /// the anchor record: the release pins its hash and ships the record, so that every producer can carry it (Services.MembershipChain).
+        /// </summary>
+        private static string? NoFirstCommittee(string genesis) =>
+            string.IsNullOrEmpty(genesis) ? null
+            : !Services.MembershipChain.Configured ? "no membership anchor is pinned"
+            : Services.MembershipChain.ShippedAnchor() == null ? "the pinned membership anchor is not shipped with the release"
+            : null;
+
+        [Fact]
+        public void ANewChainPinsItsMembershipAnchorAndShipsIt()
+        {
+            var genesis = new string('a', 64);
+            LaunchHeights();
+            Models.CasterMembershipRecord Record(string joined)
+            {
+                var record = new Models.CasterMembershipRecord { RecordSeq = 0, EffectiveFromHeight = 1, PrevRecordHash = "", ChangeType = "Genesis", ChangedAddress = joined,
+                    Casters = new List<Models.CasterInfo> { new() { Address = joined } } };
+                record.RecordHash = Services.CasterMembershipStore.ComputeRecordHash(record);
+                return record;
+            }
+            var (anchor, other) = (Record("first"), Record("second"));
+            string? With(string hash, Models.CasterMembershipRecord? shipped)
+            {
+                Globals.MembershipAnchorRecordHash = hash;
+                Globals.MembershipAnchorRecordJson = shipped == null ? "" : Newtonsoft.Json.JsonConvert.SerializeObject(shipped);
+                Assert.Null(NoFirstCommittee(""));
+                return NoFirstCommittee(genesis);
+            }
+            Assert.Equal("no membership anchor is pinned", With("", null));
+            Assert.Equal("no membership anchor is pinned", With("", anchor));
+            Assert.Equal("the pinned membership anchor is not shipped with the release", With(anchor.RecordHash, null));
+            Assert.Equal("the pinned membership anchor is not shipped with the release", With(anchor.RecordHash, other));
+            Assert.Null(With(anchor.RecordHash, anchor));
+        }
+
+        /// <summary>
+        /// The earliest founders' block. A node registers by itself only after it has waited up to 90 seconds for its address, up to five
+        /// minutes for peers and ten new blocks (ValidatorService.SendVBTCV2RegistrationTx), about 50 blocks in all: twice that.
+        /// </summary>
+        private const long EarliestFoundersBlock = 100;
 
         /// <summary>
         /// Why a new chain with these heights has no seats until a bond is as old as Globals.SeatAgeBlocks, or null. Its first validators register in
@@ -123,7 +217,8 @@ namespace VerifiedXCore.Tests
             if (string.IsNullOrEmpty(genesis)) return null;
             var (first, bond, seats) = (heights[nameof(Globals.ValidatorBondGrandfatherHeight)], heights[nameof(Globals.ValidatorBondHeight)], heights[nameof(Globals.SeatPopulationHeight)]);
             var (anchor, funded) = (heights[nameof(Globals.SeatAnchorHeight)], bond + 1 - Services.ValidatorBond.CeremonyAgeBlocks);
-            if (first <= 1 || bond <= first || seats <= bond || seats == long.MaxValue) return "the first validators, their bonds and the seats do not follow one another";
+            if (first < EarliestFoundersBlock) return "the first validators have not registered yet";
+            if (bond <= first || seats <= bond || seats == long.MaxValue) return "the first validators, their bonds and the seats do not follow one another";
             if (heights[nameof(Globals.SeatAnchorAgeHeight)] > seats) return "the seats start before the anchor counts as age";
             if (anchor >= seats || funded > anchor) return "the anchor is not between the funding of the first bonds and the seats";
             // Until the seats start the chain has no finality votes and no electors: no longer than a sign of life lasts.
@@ -136,6 +231,9 @@ namespace VerifiedXCore.Tests
         [InlineData(400, 500, 400, 501, 0, true)]
         [InlineData(0, 0, 0, 0, 0, false)]               // every setting at the start: nobody has registered yet
         [InlineData(1, 1, 1, 1, 0, false)]
+        [InlineData(2, 14, 2, 103, 0, false)]            // before a node can have registered by itself
+        [InlineData(99, 500, 99, 600, 0, false)]
+        [InlineData(100, 500, 100, 600, 0, true)]
         [InlineData(400, 400, 400, 600, 0, false)]
         [InlineData(400, 500, 400, 500, 0, false)]
         [InlineData(400, 500, 600, 600, 0, false)]       // as an anchor left from another chain
@@ -190,37 +288,69 @@ namespace VerifiedXCore.Tests
         [InlineData(1)]
         public void TheMainnetHeightsAfterApplyingTheLaunchSettingsAreAccepted(long start)
         {
-            Globals.IsCustomTestNet = Globals.IsTestNet = false;
-            foreach (var field in RuleHeights()) field.SetValue(null, start);
-            Globals.V3Height = Globals.VbtcPrivacyDisableHeight = Globals.SeatAnchorHeight = start;
-            Globals.SpecialBlockHeight = 0;
-            Globals.ApplyNetworkHeights();
-
-            var heights = MainnetHeights();
-            // ApplyNetworkHeights reloads these eleven from compile-time constants. Model the release
-            // values only for those inputs. Keep every height adjusted by the node, including the burns.
-            foreach (var name in ConfiguredMainnetHeights().Keys)
-                heights[name] = name == nameof(Globals.SpecialBlockHeight) ? 0 : start;
+            var heights = LaunchHeights(start);
             var genesis = new string('a', 64);
-            Assert.Equal(start + 2, heights[nameof(Globals.SlashBurnHeight)]);
+            foreach (var (name, height) in LaunchExample) Assert.Equal(height, heights[name]);
+            Assert.Equal(502, heights[nameof(Globals.SlashBurnHeight)]);
             Assert.Empty(InvalidStarts(genesis, heights));
             Assert.Empty(LateRules(genesis, heights));
+            Assert.Null(NoFirstSeats(genesis, heights));
+        }
+
+        /// <summary>
+        /// Four rules read blocks before their own start, so a new chain starts none of them at block 0 or 1 but the first, which has to
+        /// be exactly 1. ValidatorSeatsTests.LaunchValues shows what the node does at the values refused and accepted here.
+        /// </summary>
+        [Theory]
+        [InlineData(nameof(Globals.V4Height), 1, 1)]
+        [InlineData(nameof(Globals.SlashableMessageV2Height), 14, 500)]
+        [InlineData(nameof(Globals.VrfSeedHeight), 501, 600)]
+        [InlineData(nameof(Globals.VrfMixHeight), 501, 600)]
+        public void ARuleThatReadsEarlierBlocksStartsOnlyWhereTheyExist(string name, long first, long last)
+        {
+            var genesis = new string('a', 64);
+            foreach (var height in new[] { 0, 1, first - 1, first, last, last + 1, long.MaxValue })
+            {
+                var heights = LaunchHeights();
+                heights[name] = height;
+                // These two follow it, so that only the height under test is off.
+                if (name == nameof(Globals.SlashableMessageV2Height)) heights[nameof(Globals.EvidenceRecordHeight)] = heights[nameof(Globals.ReleaseProofHeight)] = Math.Min(height, last);
+                if (name == nameof(Globals.VrfSeedHeight)) heights[nameof(Globals.VrfMixHeight)] = last;
+                var refused = InvalidStarts(genesis, heights).ToList();
+                if (height >= first && height <= last) Assert.True(refused.Count == 0, $"{name} = {height}: {string.Join(", ", refused)}");
+                else Assert.Contains(name, refused);
+                Assert.Empty(InvalidStarts("", heights));
+            }
+        }
+
+        [Fact]
+        public void NoBlockCarriesAProofBeforeThereAreSeeds()
+        {
+            var heights = LaunchHeights();
+            heights[nameof(Globals.VrfSeedHeight)] = 550;
+            heights[nameof(Globals.VrfMixHeight)] = 549;
+            Assert.Equal(nameof(Globals.VrfMixHeight), Assert.Single(InvalidStarts(new string('a', 64), heights)));
+            heights[nameof(Globals.VrfMixHeight)] = 550;
+            Assert.Empty(InvalidStarts(new string('a', 64), heights));
+        }
+
+        /// <summary>With every setting at the start the rules that read earlier blocks are named too, not only the stages.</summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public void EveryRuleAtTheStartIsRefused(long start)
+        {
+            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => start);
+            heights[nameof(Globals.SpecialBlockHeight)] = 0;
+            var expected = new List<string> { nameof(Globals.SlashableMessageV2Height), nameof(Globals.VrfSeedHeight), nameof(Globals.VrfMixHeight) };
+            if (start == 0) expected.Add(nameof(Globals.V4Height));
+            Assert.Equal(expected.OrderBy(name => name), InvalidStarts(new string('a', 64), heights).OrderBy(name => name));
         }
 
         [Fact]
         public void TheFirstSeatsMayFollowTheInitialBondsWithoutDelayingUnrelatedRules()
         {
-            Globals.IsCustomTestNet = Globals.IsTestNet = false;
-            foreach (var field in RuleHeights()) field.SetValue(null, 1L);
-            Globals.V3Height = Globals.VbtcPrivacyDisableHeight = 1;
-            Globals.ValidatorBondGrandfatherHeight = 400;
-            Globals.ValidatorBondHeight = 500;
-            Globals.SeatAnchorHeight = 400;
-            Globals.SeatPopulationHeight = 600;
-            Globals.ApplyNetworkHeights();
-            var heights = MainnetHeights();
-            foreach (var name in ConfiguredMainnetHeights().Keys)
-                heights[name] = name == nameof(Globals.SpecialBlockHeight) ? 0 : 1;
+            var heights = LaunchHeights();
             var genesis = new string('a', 64);
             Assert.Empty(InvalidStarts(genesis, heights));
             Assert.Empty(LateRules(genesis, heights));
@@ -237,7 +367,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public void TheSupplyBlockIsOffAndTheSeatAnchorMustBeChosenForThisChain()
         {
-            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 0L);
+            var heights = LaunchHeights(0);
             var genesis = new string('a', 64);
             Assert.Contains(nameof(Globals.SeatAnchorHeight), heights.Keys);
             heights[nameof(Globals.SpecialBlockHeight)] = 1;
@@ -252,23 +382,37 @@ namespace VerifiedXCore.Tests
         public void ANewGenesisRejectsLateAndUnsetRules()
         {
             var genesis = new string('a', 64);
-            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 1L);
-            heights[nameof(Globals.SpecialBlockHeight)] = 0;
+            var heights = LaunchHeights();
             Assert.Contains(nameof(Globals.VaultLedgerHeight), heights.Keys);
             Assert.Contains(nameof(Globals.V3Height), heights.Keys);
             Assert.Empty(InvalidStarts(genesis, heights));
+            // The first block at which each of these is too late. Every other rule is late at block 2.
+            var tooLate = new Dictionary<string, long>
+            {
+                [nameof(Globals.ValidatorBondGrandfatherHeight)] = 500, [nameof(Globals.ValidatorBondHeight)] = 600,
+                [nameof(Globals.SlashableMessageV2Height)] = 501, [nameof(Globals.EvidenceRecordHeight)] = 501, [nameof(Globals.ReleaseProofHeight)] = 501,
+                [nameof(Globals.SlashBurnHeight)] = 503, [nameof(Globals.ElectionSlashBurnHeight)] = 503, [nameof(Globals.KeyShareHoldHeight)] = 503,
+                [nameof(Globals.FinalitySlashBurnHeight)] = 601, [nameof(Globals.VrfSeedHeight)] = 601, [nameof(Globals.VrfMixHeight)] = 601,
+            };
+            // Others are measured by these four, so more than the one that is off is named.
+            var measuredBy = new[] { nameof(Globals.ValidatorBondGrandfatherHeight), nameof(Globals.ValidatorBondHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.VrfSeedHeight) };
+            void Refused(string name)
+            {
+                var refused = InvalidStarts(genesis, heights).ToList();
+                if (measuredBy.Contains(name)) Assert.Contains(name, refused);
+                else Assert.Equal(name, Assert.Single(refused));
+                Assert.Empty(InvalidStarts("", heights));
+            }
             foreach (var name in heights.Keys.ToArray())
             {
                 var original = heights[name];
-                if (name != nameof(Globals.SeatAnchorHeight))
+                if (name is not nameof(Globals.SeatAnchorHeight) and not nameof(Globals.SeatPopulationHeight))
                 {
-                    heights[name] = name is nameof(Globals.SlashBurnHeight) or nameof(Globals.ElectionSlashBurnHeight)
-                        or nameof(Globals.FinalitySlashBurnHeight) or nameof(Globals.KeyShareHoldHeight) ? 4 : 2;
-                    Assert.Equal(name, Assert.Single(InvalidStarts(genesis, heights)));
+                    heights[name] = tooLate.TryGetValue(name, out var late) ? late : 2;
+                    Refused(name);
                 }
                 heights[name] = long.MaxValue;
-                Assert.Equal(name, Assert.Single(InvalidStarts(genesis, heights)));
-                Assert.Empty(InvalidStarts("", heights));
+                Refused(name);
                 heights[name] = original;
             }
             Assert.Empty(InvalidStarts(genesis, heights));
