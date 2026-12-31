@@ -138,16 +138,22 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task APushRefreshesTheSourceWithoutChangingTheDelayOfHubCalls()
+        public async Task PushesLeaveTheQuietTimeBetweenHubCallsAlone()
         {
             const string ip = "172.31.3.4";
-            var held = Globals.MessageLocks[ip] = new MessageLock { DelayLevel = 2 };
-            var before = TimeUtil.GetMillisecondTime();
-            await P2PServer.TakePushed(ip, "payment", () => Task.FromResult("ATMP"));
-            Assert.InRange(held.LastRequestTime, before, TimeUtil.GetMillisecondTime());
+            var last = TimeUtil.GetMillisecondTime() - 2_000;
+            var quiet = new MessageLock { LastRequestTime = last, DelayLevel = 4 };
+            var held = Globals.MessageLocks[ip] = new MessageLock { LastRequestTime = last, DelayLevel = 4 };
+            for (var i = 0; i < 3; i++)
+            {
+                await P2PServer.TakePushed(ip, "payment", () => Task.FromResult("ATMP"));
+                Assert.Equal((last, 4), (held.LastRequestTime, held.DelayLevel));
+            }
+
+            quiet.RecordRequest(last + 2_000);
+            held.RecordRequest(last + 2_000);
             Assert.Equal(2, held.DelayLevel);
-            MessageLocksCleanupService.RunCleanup();
-            Assert.Same(held, Globals.MessageLocks[ip]);
+            Assert.Equal(quiet.DelayMs, held.DelayMs);
         }
 
         [Fact]

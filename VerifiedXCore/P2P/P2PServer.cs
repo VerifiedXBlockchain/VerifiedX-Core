@@ -188,7 +188,6 @@ namespace VerifiedXCore.P2P
         internal static async Task TakePushed(string? address, string data, Func<Task<string>> judge)
         {
             var held = Globals.MessageLocks.GetOrAdd(RemoteIp.Source(address ?? ""), _ => new MessageLock()); // a push does not raise the pace of its hub calls
-            Interlocked.Exchange(ref held.LastRequestTime, TimeUtil.GetMillisecondTime());
             var cost = TextQueueCost(data);
             if (cost > Globals.MaxPushedBytesPerIP - Volatile.Read(ref held.BufferCost)) return;
             try { await SignalRQueue(held, cost, SignalRMessageType.Transaction, judge, new PeerTransactionTurns.Call(address ?? "", default, Pushed: true)); }
