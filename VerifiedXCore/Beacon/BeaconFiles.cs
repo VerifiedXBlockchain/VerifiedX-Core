@@ -29,7 +29,10 @@ namespace VerifiedXCore.Beacon
         private static readonly SemaphoreSlim OneAtATime = new(1, 1);
         /// <summary>Held while the disk is asked or written to, which takes a thread for as long as the disk does: with many uploads on a slow disk the rest of the node has its threads.</summary>
         private static readonly SemaphoreSlim Writing = new(4, 4);
-        private static int _files; // at the last round, and what came since
+        private static int _files; // at the last round, and what came and went since
+        /// <summary>The folders a running round has counted, or that are new since it began, and the files in them: what comes and goes there changes both numbers.</summary>
+        private static HashSet<string>? _counted;
+        private static int _inCounted;
         private static readonly object Room = new();
         private static long _beingWritten;
 
@@ -138,13 +141,21 @@ namespace VerifiedXCore.Beacon
             try
             {
                 if (_files >= MostFiles) return null;
+                if (!Directory.Exists(folder)) _counted?.Add(Path.GetFileName(folder)); // the round may not come by it
                 Directory.CreateDirectory(folder);
                 var part = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".part");
                 File.Create(part).Dispose();
-                _files++;
+                Count(part, 1);
                 return part;
             }
             finally { OneAtATime.Release(); }
+        }
+
+        /// <summary>Counts a file that came or went. <see cref="OneAtATime"/> is held.</summary>
+        private static void Count(string path, int files)
+        {
+            _files += files;
+            if (_counted?.Contains(Path.GetFileName(Path.GetDirectoryName(path)!)) == true) _inCounted += files;
         }
 
         /// <summary>Writes a file as it comes; false once the disk has no room for the next piece. A file that breaks off ends in the reader's own error.</summary>
@@ -195,7 +206,7 @@ namespace VerifiedXCore.Beacon
             {
                 if (!File.Exists(path)) return false;
                 File.Delete(path);
-                Interlocked.Decrement(ref _files);
+                Count(path, -1);
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; } // in use: the next round takes it off
@@ -229,38 +240,56 @@ namespace VerifiedXCore.Beacon
 
         /// <summary>
         /// Takes off every file in the contracts' folders that no row speaks of, for <see cref="KeptUnnamed"/> now: of rows that
-        /// have expired or are done, of uploads that broke off with the node. One file at a time, so that no upload waits long.
+        /// have expired or are done, of uploads that broke off with the node. An upload waits no longer than it takes to count one folder.
         /// </summary>
         internal static async Task TakeOffUnnamedAsync()
         {
-            var kept = 0;
-            foreach (var folder in new DirectoryInfo(BeaconStartup.SaveArea).EnumerateDirectories().Where(d => NFTAssetFileUtility.IsSafeScUidFolder(d.Name)))
+            await OneAtATime.WaitAsync();
+            try { (_counted, _inCounted) = (new(OnDisk), 0); }
+            finally { OneAtATime.Release(); }
+            var all = false;
+            try
             {
-                if (NamedIn(folder.Name) is not { } named) return; // the store cannot be read: nothing is known of any file
-                try
+                foreach (var folder in new DirectoryInfo(BeaconStartup.SaveArea).EnumerateDirectories().Where(d => NFTAssetFileUtility.IsSafeScUidFolder(d.Name)))
                 {
-                    foreach (var file in folder.EnumerateFiles())
+                    if (NamedIn(folder.Name) is not { } named) return; // the store cannot be read: nothing is known of any file
+                    try { await TakeOffUnnamedAsync(folder, named); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
-                        kept++;
-                        if (named.Contains(file.Name) || !IsOld(file.FullName)) continue;
-                        await OneAtATime.WaitAsync();
-                        try
-                        {
-                            // Looked at again: one sent again since the rows were read is new again (IsHere).
-                            if (IsOld(file.FullName) && Delete(file.FullName)) kept--;
-                        }
-                        finally { OneAtATime.Release(); }
+                        ErrorLogUtility.LogError(ex.ToString(), "BeaconFiles.TakeOffUnnamedAsync()"); // this folder cannot be read, the others can
                     }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    ErrorLogUtility.LogError(ex.ToString(), "BeaconFiles.TakeOffUnnamedAsync()"); // this folder cannot be read, the others can
-                }
+                all = true;
+            }
+            finally
+            {
                 await OneAtATime.WaitAsync();
-                try { DeleteIfEmpty(folder); }
+                if (all) _files = _inCounted;
+                _counted = null;
+                OneAtATime.Release();
+            }
+        }
+
+        private static async Task TakeOffUnnamedAsync(DirectoryInfo folder, HashSet<string> named)
+        {
+            foreach (var file in folder.EnumerateFiles())
+            {
+                if (named.Contains(file.Name) || !IsOld(file.FullName)) continue;
+                await OneAtATime.WaitAsync();
+                try { if (IsOld(file.FullName)) Delete(file.FullName); } // looked at again: one sent again since the rows were read is new again (IsHere)
                 finally { OneAtATime.Release(); }
             }
-            Interlocked.Exchange(ref _files, kept);
+            await OneAtATime.WaitAsync();
+            try
+            {
+                if (!_counted!.Contains(folder.Name))
+                {
+                    _inCounted += Directory.EnumerateFiles(folder.FullName).Count(); // at one moment, or one that comes or goes meanwhile is counted twice or not at all
+                    _counted.Add(folder.Name);
+                }
+                DeleteIfEmpty(folder);
+            }
+            finally { OneAtATime.Release(); }
         }
 
         private static bool IsOld(string path) => DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > KeptUnnamed;

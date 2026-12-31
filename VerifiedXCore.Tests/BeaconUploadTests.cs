@@ -233,10 +233,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>One upload, whole; the first line of the answer.</summary>
-        private string Send(int port, string name, long length, string from = Here)
+        private string Send(int port, string name, long length, string from = Here, string uid = Uid)
         {
             var client = Connect(port, from);
-            client.GetStream().Write(UploadOf(name, length));
+            client.GetStream().Write(UploadOf(name, length, uid));
             SendLetters(client, length);
             client.GetStream().Write(End);
             return AnswerOn(client);
@@ -541,6 +541,51 @@ namespace VerifiedXCore.Tests
                 BeaconData.GetBeacon()!.DeleteManySafe(x => x.AssetName == "art0.bin");
                 await ARoundAsync();
                 Assert.StartsWith("HTTP/1.1 200", Send(port, "art4.bin", 0));
+            }
+            finally { BeaconFiles.MostFiles = prior; }
+        }
+
+        /// <summary>A round goes from folder to folder while files come and go in those it has counted already, and in new ones: the number it ends with is what is on the disk.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task A_round_counts_what_comes_and_goes_meanwhile(bool come)
+        {
+            var prior = BeaconFiles.MostFiles;
+            try
+            {
+                var port = await StartBeaconAsync();
+                var uids = Enumerable.Range(0, 600).ToDictionary(i => $"c{i}1", i => $"c{i}:1");
+                foreach (var uid in uids.Values)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(PathOf("art.bin", uid))!);
+                    File.WriteAllText(PathOf("art.bin", uid), "x");
+                    BeaconData.GetBeacon()!.InsertSafe(new BeaconData { SmartContractUID = uid, AssetName = "art.bin", IPAdress = Here, DownloadIPAddress = Here, DeleteAfterDownload = true, AssetExpireDate = TimeUtil.GetTimeForBeaconRelease() });
+                }
+                // In the round's own order, so that it is ahead of them.
+                var folders = new DirectoryInfo(BeaconStartup.SaveArea).EnumerateDirectories().Select(d => uids[d.Name]).ToList();
+                var round = Task.Run(ARoundAsync);
+                var acts = 0;
+                for (; !round.IsCompleted && acts < folders.Count; acts++)
+                {
+                    if (!come)
+                    {
+                        await new P2P.P2PBeaconServer { Context = new NEW03_PrivateBeaconTests.FakeContext(Here) }.BeaconFileIsDownloaded($"[\"{folders[acts]}\",\"art.bin\"]");
+                        continue;
+                    }
+                    var uid = acts % 2 == 0 ? folders[acts] : $"new{acts}:1";
+                    Announce("more.bin", uid: uid);
+                    Assert.StartsWith("HTTP/1.1 200", Send(port, "more.bin", 0, uid: uid));
+                    if (_clients.TryTake(out var sent)) sent.Dispose();
+                }
+                await round;
+                Assert.Equal(folders.Count + (come ? acts : -acts), Files().Length);
+
+                BeaconFiles.MostFiles = Files().Length + 1;
+                Announce("last.bin");
+                Announce("too many.bin");
+                Assert.StartsWith("HTTP/1.1 200", Send(port, "last.bin", 0));
+                Assert.StartsWith("HTTP/1.1 507", Send(port, "too many.bin", 0));
             }
             finally { BeaconFiles.MostFiles = prior; }
         }
