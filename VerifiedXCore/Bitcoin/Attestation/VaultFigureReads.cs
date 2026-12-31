@@ -32,6 +32,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long Reads;
             public bool Admission;
             public bool Settling;
+            public bool Ended;
             public Booking? Booking;
             public long BookedPayments;
             public long BookedRequests;
@@ -49,15 +50,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// waiting payments and restores the caller's scope when the batch ends.
         /// <paramref name="admission"/>: one transaction's admission, which may take what earlier admissions read (above); it
         /// counts only for a scope this call opens, never for one nested in a block's or a pool pass's.
+        /// Work that an operation left running can open one once that operation has ended: it is an operation of its own then.
         /// </summary>
         public static IDisposable Open(bool admission = false, bool settling = false)
         {
             var outer = _scope.Value;
-            if (!settling && outer != null) return NoScope.Instance;
+            var within = outer is { Ended: false };
+            if (!settling && within) return NoScope.Instance;
             var scope = new Scope { Admission = admission && !settling, Settling = settling };
-            if (outer != null) scope.KeyLists = outer.KeyLists; // these follow every write by themselves
+            if (within) scope.KeyLists = outer!.KeyLists; // these follow every write by themselves
             _scope.Value = scope;
-            return new Closer(outer);
+            return new Closer(scope, outer, ownLists: !within);
         }
 
         private static volatile BtcWithdrawals.PayoutRows _admissionRows = new();
@@ -107,6 +110,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
+            // Many admissions can be under way, each until its turn or an answer from elsewhere comes: none holds a vault's keys meanwhile.
+            if (scope?.Admission == true && !OffForTests)
+            {
+                var figureOf = read;
+                read = () => { try { return figureOf(); } finally { scope.KeyLists.LetGo(); } };
+            }
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
             if (scope.Admission && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
             {
@@ -313,11 +322,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private sealed class Closer : IDisposable
         {
+            private readonly Scope _of;
             private readonly Scope? _outer;
+            private readonly bool _ownLists;
 
-            public Closer(Scope? outer) => _outer = outer;
+            public Closer(Scope of, Scope? outer, bool ownLists) => (_of, _outer, _ownLists) = (of, outer, ownLists);
 
-            public void Dispose() => _scope.Value = _outer;
+            public void Dispose()
+            {
+                _scope.Value = _outer;
+                _of.Ended = true;
+                if (_ownLists) _of.KeyLists.LetGo(ended: true); // what it left running still has the scope
+            }
         }
 
         private sealed class NoScope : IDisposable

@@ -42,8 +42,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         else _named.Add(row.ScriptHex, row);
                     }
                 }
-                _order = _named.Keys.Concat(_early != null && !_named.ContainsKey(_early.ScriptHex) ? new[] { _early.ScriptHex } : Array.Empty<string>())
-                    .Select(s => Of(s)!).ToList();
+                _named.TrimExcess(); // grown by doubling, up to half of it can be empty
+                _order = new(_named.Count + 1);
+                foreach (var script in _named.Keys) _order.Add(Of(script)!);
+                if (_early != null && !_named.ContainsKey(_early.ScriptHex)) _order.Add(_early);
                 _order.Sort(InOrder);
             }
 
@@ -159,26 +161,55 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private const int LeastKeptKeys = 16; // fewer are read as quickly as their mark
         internal static int? LeastKeptKeysForTests;
         private const int MostKeyListSteps = 8_192;
-        /// <summary>The keys one operation keeps at most, of all vaults together: about 210 MB. A vault that no longer fits is read each time.</summary>
-        internal const int MostKeptKeys = 600_000;
+        /// <summary>
+        /// The keys one operation keeps at most, of all vaults together: about 510 MB, at some 340 bytes each. A vault that no longer fits is read each
+        /// time it is asked for, at each booking of a block. So there is room for more keys than a block can read even once in its time, at about 8
+        /// microseconds each: with less, a block that asks about many large vaults would read some of them again and again.
+        /// </summary>
+        /// <remarks>Two operations hold lists at the same time: the block that is checked and applied, and the choice for the next one. An admission has
+        /// them only while it reads one figure (<see cref="VaultFigureReads.Read"/>).</remarks>
+        internal const int MostKeptKeys = 1_500_000;
         internal static int? MostKeptKeysForTests;
 
         /// <summary>
         /// The lists of one operation (<see cref="VaultFigureReads"/>). A vault's sweep fees are worked out again after most writes of a block, and
-        /// each time they ask for all its keys, of which a write changes one or two. Another operation starts with none. Work that a block starts and
-        /// leaves running keeps the block's until it ends, and goes by the marks like every other reader. No list is read while
-        /// the lock here is held: a write noted meanwhile is one the list does not know, and all its rows are read again.
+        /// each time they ask for all its keys, of which a write changes one or two. Another operation starts with none, and the lists go when their
+        /// operation ends: work that a block starts and leaves running keeps none of them, and goes by the marks like every other reader. No list is
+        /// read while the lock here is held: a write noted meanwhile is one the list does not know, and all its rows are read again.
         /// </summary>
         internal sealed class KeyLists
         {
             private readonly Dictionary<string, KeyList> _lists = new(StringComparer.Ordinal);
             private int _keys;
+            private bool _ended;
+
+            /// <summary>Tests only: the keys kept now, in these lists and in those of all operations.</summary>
+            internal int KeysForTests { get { lock (_lists) return _keys; } }
+            internal static long KeysOfAllForTests => Interlocked.Read(ref _keysOfAll);
+            private static long _keysOfAll;
+
+            private void Count(int change)
+            {
+                _keys += change;
+                Interlocked.Add(ref _keysOfAll, change);
+            }
+
+            /// <summary>Lets the lists go. With <paramref name="ended"/> none is kept from here on either.</summary>
+            internal void LetGo(bool ended = false)
+            {
+                lock (_lists)
+                {
+                    _ended |= ended;
+                    Count(-_keys);
+                    _lists.Clear();
+                }
+            }
 
             internal List<KeyCoinRow> Of(string vault, LiteDatabase db)
             {
                 KeyList? list;
                 lock (_lists)
-                    if (_lists.Remove(vault, out list)) _keys -= list.Count;
+                    if (_lists.Remove(vault, out list)) Count(-list.Count);
                 if (list != null && list.IsOf(db) && list.Follow()) Interlocked.Increment(ref _keyListsFollowed);
                 else
                 {
@@ -188,7 +219,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 var rows = list.Rows();
                 lock (_lists)
-                    if (_keys + list.Count <= (MostKeptKeysForTests ?? MostKeptKeys) && _lists.TryAdd(vault, list)) _keys += list.Count;
+                    if (!_ended && _keys + list.Count <= (MostKeptKeysForTests ?? MostKeptKeys) && _lists.TryAdd(vault, list)) Count(list.Count);
                 return rows;
             }
 
