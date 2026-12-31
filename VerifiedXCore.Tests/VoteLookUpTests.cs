@@ -18,6 +18,7 @@ namespace VerifiedXCore.Tests
         private const string Voter = "RAbcdefghijkmnopqrstuvwxyz12345678", Topic = "0123456789abcdef0123456789abcdef";
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
+        private BridgeStoreReads? _votes;
 
         public VoteLookUpTests()
         {
@@ -71,9 +72,64 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>From Globals.VoteIsTopicVoteHeight the votes under the key that odd addresses share are asked for only for an odd address, however many they are.</summary>
+        [Fact]
+        public void FromTheHeight_TheVotesOfOddAddresses_AreReadForNoOtherAddress()
+        {
+            var (long_, odd) = (new string('l', 2_000), Voter + "\u200D");
+            Vote.GetVotes()!.InsertBulk(Enumerable.Range(0, 300).Select(i => AVote(i % 2 == 0 ? long_ : odd, "topic" + i)));
+            var height = Globals.VoteIsTopicVoteHeight;
+            Vote AtTheHeight(string address) { var vote = AVote(address, Topic); vote.BlockHeight = height; return vote; }
+            string Keys(Action run)
+            {
+                var read = Assert.Single(_votes!.During(run));
+                Assert.StartsWith($"INDEX SEEK({Vote.VoterIndexName} IN ", read.Mode);
+                return read.Mode[$"INDEX SEEK({Vote.VoterIndexName} IN ".Length..^1];
+            }
+            _votes = BridgeStoreReads.OpenVotes();
+            var (own, shared, both) = ($"[\"{Voter}\"]", "[\"\"]", $"[\"{Voter}\",\"\"]");
+
+            Assert.Equal(own, Keys(() => Assert.False(HasVoted(Voter, Topic, exactly: true))));
+            Assert.Equal(own, Keys(() => Assert.True(Vote.SaveVote(AtTheHeight(Voter)))));
+            Assert.Equal(own, Keys(() => Assert.True(HasVoted(Voter, Topic, exactly: true))));
+            Assert.Equal(own, Keys(() => Assert.False(Vote.SaveVote(AtTheHeight(Voter)))));
+            Assert.Equal(shared, Keys(() => Assert.True(HasVoted(odd, "topic1", exactly: true))));
+            Assert.Equal(shared, Keys(() => Assert.True(HasVoted(long_, "topic0", exactly: true))));
+            Assert.Equal(both, Keys(() => Assert.True(HasVoted(Voter, Topic)))); // below it a vote under an odd spelling can be the same to the database
+        }
+
+        /// <summary>
+        /// Short texts of letters, characters the database passes over and halves of characters, which the store keeps as another text: a node
+        /// that stored the votes with the index there, one that made it later and one without it give one answer.
+        /// </summary>
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        public void OddAddresses_HaveOneAnswer_WheneverTheIndexWasMade(int seed)
+        {
+            const string characters = "aBcZ09\uD800\uDBFF\uDC00\uDFFF\uFFFD\u200D\u180F\u0001\u00E9\u4E16|-";
+            var random = new Random(seed);
+            var texts = Enumerable.Range(0, 120).Select(_ => "R" + string.Concat(Enumerable.Range(0, random.Next(1, 5)).Select(_ => characters[random.Next(characters.Length)])))
+                .Append(Voter).Distinct().ToList();
+            Vote.GetVotes()!.InsertBulk(texts.Where((_, i) => i % 2 == 0).Select(address => AVote(address, Topic)));
+            List<bool> Answers() => texts.SelectMany(address => new[] { HasVoted(address, Topic), HasVoted(address, Topic, exactly: true) }).ToList();
+
+            var storedWithTheIndex = Answers();
+            Assert.True(Vote.GetVotes()!.DropIndex(Vote.VoterIndexName));
+            var without = Answers();
+            Vote.EnsureIndexes(DbContext.DB_Vote);
+            Assert.True(Indexed());
+            var madeLater = Answers();
+
+            string Where(List<bool> answers) => string.Join(", ", texts.SelectMany(a => new[] { a, a + " exactly" }).Where((_, i) => answers[i] != without[i]).Select(Told));
+            Assert.Equal(("", ""), (Where(storedWithTheIndex), Where(madeLater)));
+            Assert.Contains(true, without);
+            Assert.Contains(false, without);
+        }
+
         /// <summary>
         /// One vote kept and one asked for, in every pair of these spellings: some are the same to the database, some only nearly, and some
-        /// stand on the two sides of the longest key. The answer is that of a read of all votes, below Globals.VoteIsTopicVoteHeight and from it.
+        /// stand under the key that odd addresses share. The answer is that of a read of all votes, below Globals.VoteIsTopicVoteHeight and from it.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -85,7 +141,7 @@ namespace VerifiedXCore.Tests
             var longest = new string('n', 200);
             var addresses = new[]
             {
-                Voter, Voter.ToLowerInvariant(), Voter + "\u180F", Voter + "\u0001", Voter + "\u200D", " " + Voter, Voter[..^1], "", null, "|long", "|LONG",
+                Voter, Voter.ToLowerInvariant(), Voter + "\u180F", Voter + "\u0001", Voter + "\u200D", " " + Voter, Voter[..^1], "", null, "|", Voter + "\n", Voter + "\uD800", "\uDC00" + Voter,
                 longest, longest.ToUpperInvariant(), longest + "\u180F", longest + "\u0001", longest + "\u200D", longest + "n", longest[..^1] + "\u180F",
                 new string('\u20AC', 200), new string('l', 2_000), Voter + new string('\u200D', 400),
             };
@@ -106,7 +162,7 @@ namespace VerifiedXCore.Tests
                             {
                                 var expected = exactly ? all.Any(x => x.Address == asked) : all.Count > 0;
                                 if (expected) found++;
-                                if (expected && kept != null && asked != null && kept.Length > 200 != asked.Length > 200) foundAcross++;
+                                if (expected && Plain(kept) != Plain(asked)) foundAcross++;
                                 if (HasVoted(asked, topic, exactly) != expected) wrong.Add($"kept {Told(kept)} on {Told(keptTopic)}, asked {Told(asked)} on {Told(topic)}, exactly {exactly}: {expected} by a read of all");
                             }
                         }
@@ -116,6 +172,8 @@ namespace VerifiedXCore.Tests
             // Where this machine's text tables take the marks for nothing, some of the pairs are one address under two keys.
             if (DbContext.DB_Vote.Collation.Compare(longest, longest + "\u200D") == 0) Assert.True(foundAcross > 0);
         }
+
+        private static bool Plain(string? address) => address is { Length: > 0 and <= 200 } && address.All(c => c < 128 && char.IsLetterOrDigit(c));
 
         private static string Told(string? text) => text == null ? "null" : $"'{string.Concat(text.Take(36).Select(c => c is > ' ' and < '\u007F' ? c.ToString() : $"<{(int)c:X4}>"))}' ({text.Length})";
 

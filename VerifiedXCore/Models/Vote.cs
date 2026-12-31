@@ -46,12 +46,15 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Votes By Voter
+        /// <summary>Letters and digits only, 200 at most, as every address is that a transaction can come from. (The last of it keeps out a text that ends in a line break, which $ alone lets pass.)</summary>
+        private const string PlainAddress = "^[0-9A-Za-z]{1,200}(?![^0-9A-Za-z])$";
         /// <summary>
-        /// The index on <see cref="Address"/>. An address over 200 characters is under '|long': LiteDB refuses a key over 1,023 bytes,
-        /// and the vote's write with it. A changed expression needs a new name: under this one LiteDB keeps the index it has.
+        /// The index on <see cref="Address"/>. A text that is no plain address shares the key '' with all others like it: LiteDB refuses a key
+        /// over 1,023 bytes, and the vote's write with it, and how other characters sort depends on the machine (half a character is kept as
+        /// another text, so it would stand in the wrong place). A changed expression needs a new name: under this one LiteDB keeps the index it has.
         /// </summary>
-        internal const string VoterIndexExpression = "IIF(LENGTH($.Address) <= 200, $.Address, '|long')";
-        internal const string VoterIndexName = "VoterShort";
+        internal const string VoterIndexExpression = "IIF(IS_MATCH($.Address, '" + PlainAddress + "'), $.Address, '')";
+        internal const string VoterIndexName = "VoterPlain";
 
         /// <summary>Indexes the store wherever its database is opened, over the votes it already holds.</summary>
         internal static void EnsureIndexes(LiteDB.LiteDatabase db)
@@ -61,12 +64,15 @@ namespace VerifiedXCore.Models
         }
 
         /// <summary>
-        /// The votes to look through for one of <paramref name="address"/>: those the index has under it, and those with an address too long
-        /// for a key. The look-up's own condition decides which of them it is, so the answer is that of a read of all votes, also
-        /// on a node that could not make the index.
+        /// The votes to look through for one of <paramref name="address"/>. Looked for <paramref name="exactly"/>, they are under its own key.
+        /// Otherwise the database can take another spelling for the same, and those are under the address or under ''. The look-up's own condition
+        /// decides which of them it is, so the answer is that of a read of all votes, also on a node that could not make the index.
         /// </summary>
-        private static LiteDB.ILiteQueryable<Vote> ByVoter(LiteDB.ILiteCollection<Vote> votes, string? address) =>
-            votes.Query().Where(DbQuery.In(VoterIndexExpression, new LiteDB.BsonValue[] { address, "|long" }));
+        private static LiteDB.ILiteQueryable<Vote> ByVoter(LiteDB.ILiteCollection<Vote> votes, string? address, bool exactly)
+        {
+            var plain = address != null && System.Text.RegularExpressions.Regex.IsMatch(address, PlainAddress);
+            return votes.Query().Where(DbQuery.In(VoterIndexExpression, exactly ? new LiteDB.BsonValue[] { plain ? address : "" } : new LiteDB.BsonValue[] { address, "" }));
+        }
 
         #endregion
 
@@ -133,8 +139,9 @@ namespace VerifiedXCore.Models
         {
             var votes = GetVotes();
             if (votes == null) return false;
-            var alike = ByVoter(votes, address).Where(x => x.Address == address && x.TopicUID == topicUID);
-            return height < Globals.VoteIsTopicVoteHeight ? alike.FirstOrDefault() != null : alike.ToEnumerable().Any(x => x.Address == address);
+            var exactly = height >= Globals.VoteIsTopicVoteHeight;
+            var alike = ByVoter(votes, address, exactly).Where(x => x.Address == address && x.TopicUID == topicUID);
+            return exactly ? alike.ToEnumerable().Any(x => x.Address == address) : alike.FirstOrDefault() != null;
         }
         #endregion
 
