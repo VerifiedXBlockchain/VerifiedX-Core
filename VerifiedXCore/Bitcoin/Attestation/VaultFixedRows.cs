@@ -112,6 +112,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var at = PlaceOf(reference);
             var (was, next) = (at >= 0 ? _rows[at] : null, now == null ? null : Pack(now));
             if (_index != null) _changed![reference] = (_changed.TryGetValue(reference, out var earlier) ? earlier.Was : was, next);
+            if (_changed?.Count > Count + 1) (_index, _changed) = (null, null); // nobody asked for long: adding all rows up is less than these by now
             _payments = null;
             _paymentsTried = false;
             if (at >= 0) Remove(at);

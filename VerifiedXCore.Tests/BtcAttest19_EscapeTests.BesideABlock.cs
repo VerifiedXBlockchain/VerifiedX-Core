@@ -240,6 +240,36 @@ namespace VerifiedXCore.Tests
             Assert.InRange(Read(), 1, FiguresOfAVault);
         }
 
+        /// <summary>
+        /// A step of a block, too, reads the vault as it is after its own writes, while the transactions that arrive are still judged by what was kept
+        /// of it before them.
+        /// </summary>
+        [Fact]
+        public async Task ABlocksOwnSteps_TakeNothingThatIsKeptForWhatArrives()
+        {
+            using var heights = new FixedRowHeights();
+            var uid = await AVaultWithCoinsToFix();
+            using var arriving = new Arriving();
+            var above = Transfer(uid, 1_000M, _other);
+            long OfAStep()
+            {
+                using var step = VaultFigureReads.Open();
+                return BtcDepositMaturity.YoungSats(uid);
+            }
+            using var write = StateWriteContext.WritingAt(Tip);
+            using (VaultFigureReads.ForABlocksWrites())
+            {
+                Assert.False(arriving.Judge(above).Said.Ok);
+                var before = OfAStep();
+                for (var i = 1; i <= 3; i++)
+                {
+                    BtcAttestStore.SaveCoin(ARecentCoin(uid, BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex, 9_500 + i, 1_000), null);
+                    Assert.Equal(0, arriving.Judge(above).Read);
+                    Assert.Equal(before + 1_000 * i, OfAStep());
+                }
+            }
+        }
+
         /// <summary>Several that arrive beside a block at once wait for one reading, whatever the block writes meanwhile.</summary>
         [Fact]
         public async Task SeveralThatArriveBesideABlock_TakeOneReading()

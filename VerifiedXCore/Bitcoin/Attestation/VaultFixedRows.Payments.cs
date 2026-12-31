@@ -81,6 +81,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private PaymentIndex? _index;
         /// <summary>The rows written since the index was last in step, by reference: what each was then, and is now.</summary>
         private Dictionary<string, (Row? Was, Row? Now)>? _changed;
+        internal int ChangesNotedForTests => _changed?.Count ?? 0;
 
         /// <summary>
         /// The payments' sums. The first time they are added up from all rows; after that only by the rows written since. Null when a payment spends a

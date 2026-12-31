@@ -300,5 +300,23 @@ namespace VerifiedXCore.Tests
             finally { VaultFixedRows.OpenedForTests = null; }
             Assert.Equal(Text(FromNone(kept)), Text(kept));
         }
+
+        /// <summary>Payments that come and go while nobody asks for the sums: no more of them are noted than there are rows, and the sums are right after.</summary>
+        [Fact]
+        public void PaymentsThatComeAndGoUnasked_AreNotAllNoted()
+        {
+            var history = new History(6, 60);
+            FixedWithdrawal Payment(int i) => history.Fixed($"{i:x64}|{Vault}", new() { history.Coins[i % 60].Outpoint }, noted: true);
+            var kept = VaultFixedRows.Of(Enumerable.Range(0, 10).Select(Payment));
+            kept.PaymentsByKey();
+            for (var i = 10; i < 2_000; i++)
+            {
+                kept.Set($"{i:x64}|{Vault}", Payment(i));
+                if (i % 3 == 0) kept = kept.Copy();
+                kept.Set($"{i:x64}|{Vault}", null);
+                Assert.InRange(kept.ChangesNotedForTests, 0, 12);
+            }
+            Assert.Equal(Text(FromNone(kept)), Text(kept));
+        }
     }
 }
