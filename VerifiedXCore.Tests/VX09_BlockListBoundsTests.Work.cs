@@ -14,13 +14,14 @@ using Moq;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Data;
 using VerifiedXCore.P2P;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
 {
     public partial class VX09_BlockListBoundsTests
     {
-        private static Task WithResource(DefaultHttpContext http, Func<Task> action)
+        private static Task WithResource(DefaultHttpContext http, Func<Task> action, RequestTurns? turns = null)
         {
             var filter = new BlockReplyAttribute();
             var filters = new List<IFilterMetadata> { filter };
@@ -28,9 +29,47 @@ namespace VerifiedXCore.Tests
             var entering = new ResourceExecutingContext(context, filters, new List<IValueProviderFactory>());
             return filter.OnResourceExecutionAsync(entering, async () =>
             {
-                await action();
+                var controller = new ValidatorController();
+                var call = new ActionExecutingContext(context, filters, new Dictionary<string, object>(), controller);
+                async Task<ActionExecutedContext> Read()
+                {
+                    Assert.True(http.Items.ContainsKey(typeof(BlockReplyAttribute)));
+                    await action();
+                    return new ActionExecutedContext(context, filters, controller);
+                }
+                await (turns ?? new RequestTurns()).OnActionExecutionAsync(call, async () =>
+                {
+                    await filter.OnActionExecutionAsync(call, Read);
+                    return new ActionExecutedContext(context, filters, controller);
+                });
                 return new ResourceExecutedContext(context, filters);
             });
+        }
+
+        [Fact]
+        public async Task WaitingForARequestTurnLeavesTheBlockPlaceFree()
+        {
+            var turns = new RequestTurns();
+            var before = RequestTurns.Places;
+            using var end = new CancellationTokenSource();
+            var http = new DefaultHttpContext { RequestAborted = end.Token };
+            http.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.58");
+            try
+            {
+                RequestTurns.Places = RequestTurns.KeptForCasters;
+                var queued = WithResource(http, () => throw new InvalidOperationException("The request has no turn"), turns);
+                try
+                {
+                    Assert.False(queued.IsCompleted);
+                    Assert.Equal(0, BlockServeLimits.PublicUseForTests.Turns);
+                }
+                finally
+                {
+                    end.Cancel();
+                    await queued;
+                }
+            }
+            finally { RequestTurns.Places = before; }
         }
 
         [Theory]

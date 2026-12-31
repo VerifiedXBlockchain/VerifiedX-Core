@@ -27,6 +27,7 @@ namespace VerifiedXCore.P2P
         // Use the connection address, never a name in the request. Public downloads,
         // validators and casters have separate queues, turns and reply budgets.
         private static readonly Pool Public = new(), Validators = new(), Casters = new();
+        private static readonly BusyTurns Busy = new(Casters, Validators, Public);
         internal sealed class Pool
         {
             internal readonly SemaphoreSlim Next = new(1, 1);
@@ -35,8 +36,49 @@ namespace VerifiedXCore.P2P
             internal readonly LinkedList<Place> Delivering = new();
             internal long Capacity => this == Public ? PoolBytes : PoolBytes / 2;
             internal int Serving;
-            internal long LastReply, Bytes;
+            internal long Bytes;
             internal int Count { get { lock (this) return Sources.Count; } }
+        }
+
+        // Only the first waiter of each free pool is here. Give the waiting pools
+        // a round in production order, so a new caller cannot keep jumping the line.
+        // A slow handover occupies its own pool only. Other pools can start again
+        // after the shared pause, even if that reply is still outstanding.
+        internal sealed class BusyTurns
+        {
+            private readonly Pool[] _order;
+            private readonly HashSet<Pool> _waiting = new();
+            private readonly List<Pool> _round = new();
+            private long _next;
+
+            internal BusyTurns(params Pool[] order) => _order = order;
+
+            internal bool TryStart(Pool pool, long now)
+            {
+                lock (_waiting)
+                {
+                    _waiting.Add(pool);
+                    if (now < _next) return false;
+                    if (_round.Count == 0)
+                        foreach (var candidate in _order)
+                            if (_waiting.Contains(candidate)) _round.Add(candidate);
+                    if (_round[0] != pool) return false;
+                    _next = now + MinimumPauseMs;
+                    return true;
+                }
+            }
+
+            // Also leave the round on timeout, disconnect or the end of block work.
+            internal void Leave(Pool pool)
+            {
+                lock (_waiting)
+                    if (_waiting.Remove(pool)) _round.Remove(pool);
+            }
+
+            internal void Replied(long now, long workMs)
+            {
+                lock (_waiting) _next = Math.Max(_next, now + PauseAfter(workMs));
+            }
         }
 
         internal sealed class PeerSlot
@@ -98,9 +140,10 @@ namespace VerifiedXCore.P2P
             return (sb.ToString(), count);
         }
 
-        // Only one waiter per pool polls the count. Others wait off thread, in
-        // arrival order, after taking a place for their own source.
-        private const int BetweenBusyRepliesMs = 20;
+        // Leave time for validation after expensive work, including a read whose
+        // caller left. Time spent waiting for the connection is not work.
+        private const int MinimumPauseMs = 20;
+        internal static long PauseAfter(long workMs) => Math.Clamp(3 * workMs, MinimumPauseMs, 500);
         private const int TurnMs = 1000;
         private const int GraceMs = 2000;
         private const int MiB = 1024 * 1024;
@@ -124,6 +167,7 @@ namespace VerifiedXCore.P2P
             return null;
         }
 
+        // Only the head of each queue polls. Other callers wait off thread.
         private static async Task<Place?> Enter(string ip, TimeSpan wait, CancellationToken ended)
         {
             var pool = BanService.IsCasterIP(ip) ? Casters : BanService.IsValidatorIP(ip) ? Validators : Public;
@@ -150,10 +194,9 @@ namespace VerifiedXCore.P2P
                         lock (pool)
                         {
                             if (ended.IsCancellationRequested) return null;
-                            var room = pool != Public ? pool.Serving < 2
-                                : BlockValidatorService.BlockUnderWay
-                                    ? pool.Serving == 0 && Environment.TickCount64 - pool.LastReply >= BetweenBusyRepliesMs
-                                    : pool.Serving < MaxConcurrentGlobal;
+                            var room = BlockValidatorService.BlockUnderWay
+                                ? pool.Serving == 0 && Busy.TryStart(pool, Environment.TickCount64)
+                                : pool.Serving < (pool == Public ? MaxConcurrentGlobal : 2);
                             if (room)
                             {
                                 pool.Serving++;
@@ -168,7 +211,11 @@ namespace VerifiedXCore.P2P
                         await pool.Returned.WaitAsync(Math.Min(10, left), ended);
                     } while (true);
                 }
-                finally { pool.Next.Release(); }
+                finally
+                {
+                    Busy.Leave(pool);
+                    pool.Next.Release();
+                }
             }
             catch (OperationCanceledException) when (ended.IsCancellationRequested) { return null; }
             finally
@@ -195,6 +242,7 @@ namespace VerifiedXCore.P2P
             private bool _done, _returned;
             private volatile bool _ended;
             internal bool CallerLeft() => _ended;
+            private readonly long _started = Environment.TickCount64;
             private long _bytes, _ready, _until;
 
             internal Place(Pool pool, string key, PeerSlot slot) => (_pool, _key, _slot) = (pool, key, slot);
@@ -221,7 +269,7 @@ namespace VerifiedXCore.P2P
                 lock (_pool) if (!_done && _pending == null) Finish();
             }
 
-            // Start both clocks when the answer is ready. Allow one second
+            // Start both clocks when the answer is ready. Allow five seconds
             // per MiB on top of the initial grace period for delivery.
             internal bool Send(long bytes)
             {
@@ -247,7 +295,7 @@ namespace VerifiedXCore.P2P
                     {
                         ready = true;
                         _ready = now;
-                        _until = now + GraceMs + (bytes * 1000 + MiB - 1) / MiB;
+                        _until = now + GraceMs + (bytes * 5000 + MiB - 1) / MiB;
                         _bytes = bytes;
                         _slot.Bytes += bytes;
                         _pool.Bytes += bytes;
@@ -289,7 +337,9 @@ namespace VerifiedXCore.P2P
             {
                 if (_returned) return;
                 _returned = true;
-                _pool.LastReply = Environment.TickCount64;
+                var now = Environment.TickCount64;
+                var finished = _pending == null ? now : _ready;
+                Busy.Replied(now, finished - _started);
                 _pool.Serving--;
                 if (_pool.Returned.CurrentCount == 0) _pool.Returned.Release();
             }

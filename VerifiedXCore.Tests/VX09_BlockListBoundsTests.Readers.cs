@@ -36,10 +36,14 @@ namespace VerifiedXCore.Tests
             Mock.Get(peer.Context).Setup(x => x.Abort()).Callback(closed.Cancel);
             Mock.Get(validator.Context).Setup(x => x.Abort()).Callback(closed.Cancel);
 
+            // Both hubs send the same list. The HTTP body has a different length,
+            // so finish each handover on its own 2 Mbit/s connection.
+            static Task Read(int bytes) => Task.Delay(TimeSpan.FromSeconds(bytes * 8d / 2_000_000));
             var list = await peer.SendBlockList(4, 4);
             Assert.Same(written, list);
             Assert.InRange(list.Length, 7 * 1024 * 1024, 9 * 1024 * 1024);
             Assert.Equal(list, await validator.SendBlockList(4, 4));
+            var hubs = Read(list.Length);
             var http = new DefaultHttpContext();
             http.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.23");
             var lifetime = new Mock<Microsoft.AspNetCore.Http.Features.IHttpRequestLifetimeFeature>();
@@ -53,18 +57,115 @@ namespace VerifiedXCore.Tests
             await new BlockReplyAttribute().OnResultExecutionAsync(result, async () =>
             {
                 Assert.IsType<OkObjectResult>(result.Result);
-                // The connection completes each reply at 10 Mbit/s, without opening sockets.
-                var size = Math.Max(list.Length, Encoding.UTF8.GetByteCount(content));
-                await Task.Delay(TimeSpan.FromSeconds(size * 8d / 10_000_000));
+                await Read(Encoding.UTF8.GetByteCount(content));
                 Assert.False(closed.IsCancellationRequested);
                 return new ResultExecutedContext(action, result.Filters, result.Result, result.Controller);
             });
+            delivery.Dispose();
+            await hubs;
+            Assert.False(closed.IsCancellationRequested);
+        }
+
+        [Theory]
+        [InlineData(0, 20)]
+        [InlineData(40, 120)]
+        [InlineData(200, 500)]
+        public void ThePauseFollowsPreparationTimeWithinItsBounds(long work, long pause) =>
+            Assert.Equal(pause, BlockServeLimits.PauseAfter(work));
+
+        [Fact]
+        public async Task AReadThatEndsAfterTheCallerLeavesStillSetsThePause()
+        {
+            var before = Globals.IsResyncing;
+            using var caller = new CancellationTokenSource();
+            try
+            {
+                Globals.IsResyncing = true;
+                var wait = TimeSpan.FromSeconds(2);
+                using var first = await BlockServeLimits.Take("192.0.2.120", caller.Token, () => { });
+                Assert.NotNull(first);
+                caller.Cancel();
+                await Task.Delay(80);
+                var returned = Environment.TickCount64;
+                first!.WorkEnded();
+                using var next = await BlockServeLimits.TryEnterAsync("192.0.2.121", wait);
+                Assert.NotNull(next);
+                Assert.True(Environment.TickCount64 - returned >= 200);
+            }
+            finally { Globals.IsResyncing = before; }
+        }
+
+        [Theory]
+        [InlineData("public")]
+        [InlineData("validator")]
+        [InlineData("caster")]
+        public async Task EachPoolServesOneAtATimeOnlyWhileABlockIsUnderWay(string pool)
+        {
+            const string a = "192.0.2.121", b = "192.0.2.122";
+            var before = (Globals.BlockCasters, Globals.NetworkValidators, Globals.IsResyncing);
+            try
+            {
+                Globals.BlockCasters = new();
+                Globals.NetworkValidators = new();
+                foreach (var address in new[] { a, b })
+                {
+                    if (pool == "caster") Globals.BlockCasters.Add(new Peers { PeerIP = address });
+                    if (pool == "validator") Globals.NetworkValidators[address] = new NetworkValidator { IPAddress = address, Address = address };
+                }
+
+                Globals.IsResyncing = false;
+                using (var one = await BlockServeLimits.TryEnterAsync(a, TimeSpan.Zero))
+                using (var two = await BlockServeLimits.TryEnterAsync(b, TimeSpan.Zero))
+                {
+                    Assert.NotNull(one);
+                    Assert.NotNull(two);
+                }
+
+                Globals.IsResyncing = true;
+                var wait = TimeSpan.FromSeconds(2);
+                using var first = await BlockServeLimits.TryEnterAsync(a, wait);
+                Assert.NotNull(first);
+                var waiting = BlockServeLimits.TryEnterAsync(b, wait);
+                var hadToWait = !waiting.IsCompleted;
+                var beforeReturn = Environment.TickCount64;
+                first!.Dispose();
+                using var next = await waiting;
+                Assert.True(hadToWait);
+                Assert.NotNull(next);
+                Assert.True(Environment.TickCount64 - beforeReturn >= 20);
+            }
+            finally { (Globals.BlockCasters, Globals.NetworkValidators, Globals.IsResyncing) = before; }
+        }
+
+        [Fact]
+        public void BusyPoolsShareThePauseAndCastersGoFirstInEachRound()
+        {
+            var caster = new BlockServeLimits.Pool();
+            var validator = new BlockServeLimits.Pool();
+            var peer = new BlockServeLimits.Pool();
+            var busy = new BlockServeLimits.BusyTurns(caster, validator, peer);
+            busy.Replied(100, 0);
+            Assert.False(busy.TryStart(peer, 101));
+            Assert.False(busy.TryStart(validator, 102));
+            Assert.False(busy.TryStart(caster, 119));
+            Assert.False(busy.TryStart(peer, 120));
+            Assert.True(busy.TryStart(caster, 120));
+            busy.Leave(caster);
+            Assert.False(busy.TryStart(validator, 139));
+            busy.Replied(145, 50);
+            Assert.False(busy.TryStart(validator, 294));
+            Assert.False(busy.TryStart(caster, 295));
+            Assert.True(busy.TryStart(validator, 295));
+            busy.Leave(validator);
+            busy.Leave(peer); // Its connection ended before the turn.
+            Assert.True(busy.TryStart(caster, 315));
+            busy.Leave(caster);
         }
 
         [Fact]
         public Task CastersHaveTheirOwnTurnsWhileValidatorsAreReading() => WithCaster(async ip =>
         {
-            Globals.IsResyncing = true;
+            Globals.IsResyncing = false;
             const string a = "192.0.2.101", b = "192.0.2.102";
             var saved = Globals.NetworkValidators;
             Globals.NetworkValidators = new();
@@ -76,7 +177,10 @@ namespace VerifiedXCore.Tests
                 using var two = await BlockServeLimits.TryEnterAsync(b, TimeSpan.Zero);
                 Assert.NotNull(one);
                 Assert.NotNull(two);
+                // Both validator turns are still occupied when the block arrives.
+                Globals.IsResyncing = true;
                 await CheckRound(ip);
+                Globals.IsResyncing = false;
                 two!.Dispose();
                 using var second = await BlockServeLimits.TryEnterAsync(a, TimeSpan.Zero);
                 Assert.Null(second);

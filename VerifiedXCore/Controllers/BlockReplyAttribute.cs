@@ -9,7 +9,7 @@ namespace VerifiedXCore.Controllers
     // The controller returns text before MVC has written it to the response. Keep
     // the same place as a hub reply until the response completes or disconnects.
     [AttributeUsage(AttributeTargets.Method)]
-    internal sealed class BlockReplyAttribute : Attribute, IAsyncResourceFilter, IAsyncResultFilter
+    internal sealed class BlockReplyAttribute : Attribute, IAsyncResourceFilter, IAsyncActionFilter, IAsyncResultFilter
     {
         public bool WaitForCandidate { get; set; }
 
@@ -23,13 +23,17 @@ namespace VerifiedXCore.Controllers
             return !context.RequestAborted.IsCancellationRequested;
         }
 
+        // The global RequestTurns action filter goes first. A request still in
+        // its queue must not hold a place for a block it has not begun to read.
+        public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+        {
+            if (WaitForCandidate || await Take(context.HttpContext)) await next();
+            else context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
+        }
+
         public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
         {
-            try
-            {
-                if (WaitForCandidate || await Take(context.HttpContext)) await next();
-                else context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
-            }
+            try { await next(); }
             finally
             {
                 // VerifyBlock can take its place inside the action. Result filters
