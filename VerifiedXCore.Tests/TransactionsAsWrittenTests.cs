@@ -88,6 +88,7 @@ namespace VerifiedXCore.Tests
         /// judged. A new field fails here until it is one or the other.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void EveryFieldOfATransaction_IsInTheLeaf_OrIsSetByTheNode()
         {
             Globals.TransactionsAsWrittenHeight = 1_000;
@@ -419,6 +420,7 @@ namespace VerifiedXCore.Tests
         /// root is the one it was.
         /// </summary>
         [Fact]
+        [Trait("Category", "CodeRules")]
         public void ATextWithHalfASurrogatePair_HasNoLeaf_InAnyFieldOfATransaction()
         {
             Globals.TransactionsAsWrittenHeight = 1_000;
