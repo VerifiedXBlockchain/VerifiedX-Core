@@ -1270,6 +1270,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <remarks><paramref name="vaultsOfCoins"/>, when given, is told the vault of each coin it holds (PinInPass).</remarks>
         private static void Pin(VaultWithdrawalRow row, BtcCanonicalTx tx, long vfxHeight, LiteDatabase? db, HashSet<string>? vaultsOfCoins = null)
         {
+            PinOrderForTests?.Add((vfxHeight, row.Ref));
             if (CheckFixesAgainstKeptForTests) CheckNotPaidAlready(row, "fixed on coins", vfxHeight, db);
             ChargePinWork(vfxHeight, PinFixCharge + PinCoinWriteCharge * tx.Inputs.Count);
             foreach (var outpoint in tx.Inputs)

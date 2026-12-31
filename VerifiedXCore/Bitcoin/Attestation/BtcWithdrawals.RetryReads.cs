@@ -93,6 +93,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 finally
                 {
                     _keys?.Dispose();
+                    _turnsFound = null;
                     _retryReads = null;
                     _retryReadsDb = null;
                     _rowReadsOpen = false;

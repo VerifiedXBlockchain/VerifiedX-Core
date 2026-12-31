@@ -210,6 +210,55 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        [Fact]
+        public void ACarriedRotationIsReadAgainOnceTheParentIsWholeAndOnlyOnceAtThatTip()
+        {
+            using var gate = new BurnGate(long.MaxValue);
+            BondEveryone();
+            var interim = InstallInterim();
+            var lapse = interim.LapseHeight;
+            StallAt(lapse, 5);
+            VreeElection.ClearCachesForTests();
+            var view = View();
+            var rotation = Signed(view.Build(0), view.Epoch.Electors.Keys.OrderBy(a => a, StringComparer.Ordinal)
+                .Take(view.Epoch.RatifyNeeded).Select(Of));
+            var newcomer = rotation.Casters.First(c => view.Prev.Casters.All(p => p.Address != c.Address)).Address;
+            var parent = lapse + VreeElection.HandoverBlocks - 1;
+            StallAt(parent, 5);
+            var block = BlockAt(parent + 1, Globals.LastBlock.Hash, 0, Members(rotation).Take(3), rotation);
+            gate.Set(lapse - 100);
+            var before = StateData.StateAppliedThrough;
+            var read = VreeElection.HashAt;
+            var reads = 0;
+            try
+            {
+                VreeElection.HashAt = h => { if (h == parent) reads++; return read(h); };
+                StateData.NoteStateAppliedThrough(parent - 1);
+                BondOf(newcomer, slashedAt: lapse + 5);
+                Assert.Equal(VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(block));
+                BondOf(newcomer);
+                StateData.NoteStateAppliedThrough(parent);
+                Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
+                var once = reads;
+                Assert.True(once >= 2);
+                Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
+                Assert.Equal(once, reads);
+
+                CacheTip.StateApplied();
+                Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
+                Assert.True(reads > once);
+                StateData.NoteStateAppliedThrough(parent - 1);
+                BondOf(newcomer, slashedAt: lapse + 5);
+                StateData.NoteStateAppliedThrough(parent);
+                Assert.Equal(VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(block));
+            }
+            finally
+            {
+                VreeElection.HashAt = read;
+                StateData.NoteStateAppliedThrough(before);
+            }
+        }
+
         /// <summary>
         /// A rotation's electorate and ranking are frozen at its lapse: a candidate or elector slashed after it stays in them.
         /// The block that carries the rotation still seats no address slashed below it, and an elector slashed below it signs
