@@ -1589,7 +1589,9 @@ namespace VerifiedXCore
         /// (version 3) names the burn, whose exit is on the chain and not paid by it. Its fee is held to what the chain's own
         /// raises could have reached from the exit's rate, or from the highest rate the burn's holder signed
         /// (BtcWithdrawals.MostExitFeeRate). And an exit's part and a withdrawal of one vault that pay the same address the
-        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead). No
+        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead). Where a payment
+        /// signed on a chain that was left paid one part of an exit, a part the chain never fixed waits 7,200 blocks for its own
+        /// instead of 360 before it is refunded (BtcWithdrawals.NeverFixedPartWaits). No
         /// earlier than SignedPaymentSettlesHeight, ExitPartTakeoverHeight (a part whose coins a payment took waits, and its exit is
         /// not failed at once) and BridgeExitFullReferenceHeight (an exit is signed under its whole burn id); on mainnet
         /// TakeoverPayoutBoundHeight starts no earlier than this.

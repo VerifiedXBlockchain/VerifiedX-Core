@@ -26,6 +26,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Math.Min(BtcCanonicalWithdrawal.MaxFeeRate, Math.Clamp(signedRate, ExitFeeRate, BtcCanonicalWithdrawal.MaxFeeRate) << (MaxPins - 1));
 
         /// <summary>
+        /// Blocks since its exit that a part the chain never fixed on coins waits for its vault to pay it, while the rest of the exit is paid, before it is refunded. One of
+        /// the <paramref name="parts"/> paid by a transaction the chain never fixed was signed for on a chain that was left, and there the parts of an exit are
+        /// fixed together: this one's own payment may be signed as well, and confirm after the refund. It is given as long as a withdrawal is for its booking.
+        /// Told by what is on the parts' rows, whether Bitcoin still shows that payment or not.
+        /// </summary>
+        private static long NeverFixedPartWaits(IEnumerable<VaultWithdrawalRow> parts, long vfxHeight) =>
+            ExitsSettleBySignedPayment(vfxHeight) && parts.Any(p => p.Pins.Any(pin => pin.ByUnfixedPayment == true)) ? BtcAttestRules.HeldForBookingBlocks : VBTCWithdrawalRequest.EXPIRY_BLOCKS;
+
+        /// <summary>Whether a waiting part of an exit is not refunded yet, as its own payment may be signed on the chain that was left (<see cref="NeverFixedPartWaits"/>).</summary>
+        private static bool AwaitsItsOwnPayment(VaultWithdrawalRow part, IEnumerable<VaultWithdrawalRow> parts, long vfxHeight) =>
+            part.State == VaultWithdrawalState.Waiting && part.ReopenedAtBitcoinHeight == 0 && part.Pins.Count == 0
+            && NeverFixedPartWaits(parts, vfxHeight) is > VBTCWithdrawalRequest.EXPIRY_BLOCKS and var wait && part.RequestVfxHeight >= vfxHeight - wait;
+
+        /// <summary>
         /// Whether a kept payment pays a row its destination and amount, whatever its fee: that is judged by what was signed for. The row
         /// is left with the share of its vault's shortfall it is judged with, and an exit's part is paid its share of the
         /// holder's least payout.
