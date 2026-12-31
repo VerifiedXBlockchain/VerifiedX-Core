@@ -72,14 +72,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// What a fee bump or a release mined at <paramref name="height"/> asks for, read from the transaction alone; null when
         /// it does not say. For a node that keeps one over a rewind, which takes away the state <see cref="FeeBumpRef"/> reads.
         /// </summary>
-        internal static (string RequestHash, long FeeRate, bool IsRelease)? FeeBumpAsked(Transaction tx, long height)
+        internal static (string RequestHash, long FeeRate, bool IsRelease, string? ContractUID)? FeeBumpAsked(Transaction tx, long height)
         {
             try
             {
                 if (tx?.TransactionType != TransactionType.VBTC_V2_COIN_PIN || string.IsNullOrWhiteSpace(tx.Data)) return null;
                 var data = ConsensusData.ParseObject(tx.Data, height);
                 return data["WithdrawalRequestHash"]?.ToObject<string?>() is { Length: > 0 } hash && data["FeeRate"]?.ToObject<long?>() is { } rate
-                    ? (hash, rate, data["Function"]?.ToObject<string?>() == ReleaseFunction) : null;
+                    ? (hash, rate, data["Function"]?.ToObject<string?>() == ReleaseFunction, data["ContractUID"]?.ToObject<string?>()) : null;
             }
             catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); return null; }
         }
