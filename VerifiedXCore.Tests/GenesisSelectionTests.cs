@@ -350,10 +350,13 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void AnEmptyStoreMayStartAndWaitForTheSelectedBlock()
+        public async Task AnEmptyStoreMayStartAndWaitForTheSelectedBlock()
         {
             Close();
             Globals.ExpectedGenesisHash = new string('c', 64);
+            Open();
+            await Privacy.PrivacyDbRebuildService.EnsureRebuiltOnceAtStartupAsync(_ => { }); // what a first start writes is no state of a chain
+            Close();
             Open();
             Assert.Null(BlockchainData.GetBlockByHeight(0));
         }
@@ -395,14 +398,17 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
         }
 
-        public static System.Collections.Generic.IEnumerable<object[]> StateOfTheChain() => StateSnapshotService.CommittedTags.Select(t => new object[] { t });
+        public static System.Collections.Generic.IEnumerable<object[]> StateOfTheChain() => StateSnapshotService.Sources.Select(s => new object[] { s.Tag });
 
-        /// <summary>The same for all else the blocks made that every node of a chain has the same: contracts, bonds, seats, votes and what was reported of Bitcoin.</summary>
+        /// <summary>
+        /// The same for each other table the blocks make, those outside the state commitment too: with a burned contract's UID, a name or a vote of
+        /// another chain the node would refuse what the others take.
+        /// </summary>
         [Theory]
         [MemberData(nameof(StateOfTheChain))]
         public void StateWithoutItsBlocks_StopsTheStart(string tag)
         {
-            var (_, db, collection) = StateSnapshotService.CommittedSources.Single(s => s.Tag == tag);
+            var (_, db, collection) = StateSnapshotService.Sources.Single(s => s.Tag == tag);
             var id = db()!.GetCollection(collection).Insert(new LiteDB.BsonDocument { ["_id"] = tag is "btcscript" or "btccoin" or "btcpay" ? "a row" : 7_000_000 });
             var file = DbContext.FileNameOf(db()!);
             Close();
@@ -413,6 +419,15 @@ namespace VerifiedXCore.Tests
             Globals.ExpectedGenesisHash = "";
             Open();
             Assert.NotNull(db()!.GetCollection(collection).FindById(id));
+        }
+
+        /// <summary>A table that a state rebuild wipes is one the start asks: a new one can't be left out. (Nothing writes the old validator table any more.)</summary>
+        [Fact]
+        public void EveryTableARebuildWipes_IsAskedAtTheStart()
+        {
+            var asked = StateSnapshotService.Sources.Select(s => s.Coll);
+            var wiped = StateData.StateCollections().Concat(Bitcoin.Services.VBTCWithdrawalStoreRebuildService.StoreCollections).Append(DbContext.RSRV_VBTC_V2_CONTRACTS);
+            Assert.Equal(new[] { DbContext.RSRV_VBTC_V2_VALIDATORS }, wiped.Except(asked));
         }
 
         /// <summary>

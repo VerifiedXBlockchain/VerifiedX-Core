@@ -73,8 +73,8 @@ namespace VerifiedXCore.Services
             db.GetCollection(collection).Query().Select("$._id").Limit(1).ToList().Count == 0;
 
         // What the blocks made of the state outlives the block store the same way. Block 0 adds its payments to what is there, so on
-        // it the node would count another chain's balances, contracts and bonds as this one's. Every block is stored before its state
-        // is. Asked are the collections every node of a chain has the same (the checkpoints' state commitment).
+        // it the node would count another chain's balances, contracts and bonds as this one's, and judge by its names, votes and burned
+        // contracts. Every block is stored before its state is. Asked is every collection the blocks make, as the snapshots list them.
         internal static string? StateRefusal()
         {
             if (!Selected) return null;
@@ -82,7 +82,7 @@ namespace VerifiedXCore.Services
             try
             {
                 if (!NoBlocks()) return null;
-                foreach (var (_, db, collection) in StateSnapshotService.CommittedSources)
+                foreach (var (_, db, collection) in StateSnapshotService.Sources)
                 {
                     file = DbContext.FileNameOf(db()!);
                     if (!IsEmpty(db()!, collection))

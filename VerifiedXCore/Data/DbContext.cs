@@ -336,12 +336,6 @@ namespace VerifiedXCore.Data
             DB_AccountStateTrei = Open(path + RSRV_DB_ASTATE_TREI);
             DB_SmartContractStateTrei = Open(path + RSRV_DB_SCSTATE_TREI);
             DB_BtcAttest = OpenAttestation(path + RSRV_DB_BTC_ATTEST, mapper);
-            StopIf(Services.GenesisRules.StateRefusal(), DB, DB_AccountStateTrei, DB_SmartContractStateTrei, DB_BtcAttest);
-            if (ConfigExistedAtOpen)
-            {
-                DB_Config = Open(path + RSRV_DB_CONFIG);
-                StopIf(Services.GenesisRules.ConfigRefusal(), DB, DB_AccountStateTrei, DB_SmartContractStateTrei, DB_BtcAttest, DB_Config);
-            }
             static void StopIf(string? why, params LiteDatabase[] opened)
             {
                 if (why == null) return;
@@ -376,6 +370,15 @@ namespace VerifiedXCore.Data
             DB_Shares = Open(path + RSRV_DB_SHARES);
             DB_Privacy = Open(path + RSRV_DB_PRIVACY, mapper);
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
+
+            // Every store the state lies in is open. The state first: the other check notes the chain in the config database.
+            StopIf(Services.GenesisRules.StateRefusal(), Stores().Select(s => s.Db).ToArray());
+            if (ConfigExistedAtOpen)
+            {
+                DB_Config = Open(path + RSRV_DB_CONFIG);
+                StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
+            }
+
             Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 
             PrivacyDbContext.EnsurePrivacyIndexes(DB_Privacy);
