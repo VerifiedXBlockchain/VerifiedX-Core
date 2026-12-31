@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,6 +61,9 @@ namespace VerifiedXCore.Tests
 
         public override void Dispose()
         {
+            // A pass that a test began and did not wait for would go on over the contracts of the next one.
+            var pass = (VBTCService.Backfill)typeof(VBTCService).GetField("_lastBackfill", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            pass.Done.Wait(TimeSpan.FromSeconds(60));
             SmartContractMain.DecompileForTests = null;
             ChangeOrder.RowReadForTests = null;
             VBTCChainView.PassShare.MostChars = 8_000_000;

@@ -134,8 +134,18 @@ namespace VerifiedXCore.Tests
 
         public virtual void Dispose()
         {
-            var keptWrong = GiveBackLocksOracle.StopAndTell();
-            keptWrong.AddRange(KeptInShortWrongly());
+            var keptWrong = new List<string>();
+            try
+            {
+                keptWrong.AddRange(GiveBackLocksOracle.StopAndTell());
+                keptWrong.AddRange(KeptInShortWrongly());
+            }
+            finally { PutBack(); } // also when the store can no longer be read: what stays set is set for every test after this one
+            Assert.True(keptWrong.Count == 0, string.Join(Environment.NewLine, keptWrong));
+        }
+
+        private void PutBack()
+        {
             try { DbContext.CloseDB(); } catch { }
             KeptPaymentsCache.ClearForTests(); // nothing kept in memory of this test's stores
             (KeptPaymentsCache.MaxBytesForTests, KeptPaymentsCache.BlockMaxBytesForTests) = (null, null);
@@ -167,7 +177,6 @@ namespace VerifiedXCore.Tests
             Globals.LastBlock = _priorLastBlock;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
-            Assert.True(keptWrong.Count == 0, string.Join(Environment.NewLine, keptWrong));
         }
 
         protected static V NewKey()
