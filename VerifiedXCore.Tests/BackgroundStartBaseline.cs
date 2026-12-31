@@ -50,9 +50,10 @@ namespace VerifiedXCore.Tests
             ["Models/SmartContracts/SmartContractMain.cs"] = 2,
             ["Nodes/BlockcasterNode.cs"] = 5,
             ["P2P/P2PClient.cs"] = 1,
-            ["P2P/P2PServer.cs"] = 2,
+            ["P2P/P2PServer.cs"] = 3, // the third gives back the places kept for a while: no store
             ["P2P/P2PValidatorClient.cs"] = 3,
             ["P2P/P2PValidatorServer.cs"] = 2,
+            ["P2P/PeerTransactionTurns.cs"] = 1, // lets those that wait for a block's end begin: no store
             ["Privacy/PrivacyApiHelper.cs"] = 1,
             ["Privacy/ShieldedNoteAutoScanner.cs"] = 2,
             ["Program.cs"] = 38,
