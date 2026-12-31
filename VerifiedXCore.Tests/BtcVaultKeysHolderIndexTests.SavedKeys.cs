@@ -116,6 +116,18 @@ namespace VerifiedXCore.Tests
             Save(Key("aa01", "v1", 30, 0, "few"));
             Assert.True(Holds("v1", "few") && Holds("v1", "holder1") && !Holds("v1", "many7"));
 
+            var address = NewAddress(); // kept of a long list, which the names beside it are not
+            Save(Key("aa03", "v3", 30, 0, address));
+            Assert.True(Holds("v3", address) && !Holds("v3", "many7"));
+            Save(Key("aa03", "v3", 30, 0, Enumerable.Range(0, FrostDkgAttestation.MaxParticipants).Select(i => "many" + i).Prepend(address).ToArray()));
+            Assert.True(Holds("v3", address) && Holds("v3", "many7"));
+            Save(Key("aa04", "v4", 30, 0)); // recorded without holders, then with some, then without again
+            Assert.False(Holds("v4", "late"));
+            Save(Key("aa04", "v4", 30, 0, "late"));
+            Assert.True(Holds("v4", "late"));
+            Save(Key("aa04", "v4", 30, 0));
+            Assert.True(!Holds("v4", "late") && Holds("v4", "holder4"));
+
             counts.Reset();
             Save(Key("aa02", "v1", 40, 0, "few", "holder1"));
             Assert.True(Holds("v1", "few") && Holds("v1", "holder1") && !Holds("v1", "many7"));
