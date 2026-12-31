@@ -188,20 +188,70 @@ namespace VerifiedXCore.Bitcoin.FROST
             });
         }
 
-        private sealed record SharedRead(IReadOnlyCollection<string> Addresses, long At);
-        private static volatile SharedRead? _shared;
-
         /// <summary>
-        /// <see cref="FundedValidatorAddresses"/> for the ports that ask for it: one takes what another read within
-        /// <see cref="ValidatorsFreshForMs"/>. Neither waits for the other's read.
+        /// One read for every port that asks: an answer is used for <see cref="ValidatorsFreshForMs"/>, and a port that asks
+        /// while another's read runs takes that one's answer. A read that has not returned for
+        /// <see cref="ValidatorsReadGivenUpAfterMs"/> holds up nobody: the next to ask starts another.
         /// </summary>
-        private static IReadOnlyCollection<string>? SharedValidatorAddresses()
+        internal sealed class SharedRead
         {
-            if (_shared is { } shared && Environment.TickCount64 - shared.At < ValidatorsFreshForMs) return shared.Addresses;
-            var read = FundedValidatorAddresses();
-            if (read != null) _shared = new(read, Environment.TickCount64);
-            return read;
+            private sealed class Running
+            {
+                internal readonly long Since;
+                internal readonly TaskCompletionSource<IReadOnlyCollection<string>?> Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                internal Running(long since) { Since = since; }
+            }
+
+            private readonly Func<IReadOnlyCollection<string>?> _read;
+            private readonly Func<long> _nowMs;
+            private readonly object _gate = new();
+            private (IReadOnlyCollection<string> Addresses, long At)? _last;
+            private Running? _running;
+
+            internal SharedRead(Func<IReadOnlyCollection<string>?> read, Func<long>? nowMs = null)
+            {
+                _read = read;
+                _nowMs = nowMs ?? (() => Environment.TickCount64);
+            }
+
+            /// <summary>The addresses; null when they cannot be known now, or when the read waited for failed. Throws when this caller's own read does.</summary>
+            internal IReadOnlyCollection<string>? Get()
+            {
+                Running? others;
+                Running own;
+                lock (_gate)
+                {
+                    var now = _nowMs();
+                    if (_last is { } last && now - last.At < ValidatorsFreshForMs) return last.Addresses;
+                    others = _running != null && now - _running.Since < ValidatorsReadGivenUpAfterMs ? _running : null;
+                    own = new Running(now);
+                    if (others == null) _running = own;
+                }
+                // Asked in the background only (Validators()), never by a connection.
+                if (others != null) return others.Answer.Task.Wait((int)ValidatorsReadGivenUpAfterMs) ? others.Answer.Task.Result : null;
+
+                IReadOnlyCollection<string>? read = null;
+                try { return read = _read(); }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        // One that was given up on does not replace what a later read found.
+                        if (_running == own)
+                        {
+                            _running = null;
+                            if (read != null) _last = (read, _nowMs());
+                        }
+                    }
+                    own.Answer.SetResult(read);
+                }
+            }
         }
+
+        private static readonly SharedRead _shared = new(FundedValidatorAddresses);
+
+        /// <summary><see cref="FundedValidatorAddresses"/> for the ports that ask for it, read once for all of them (<see cref="SharedRead"/>).</summary>
+        private static IReadOnlyCollection<string>? SharedValidatorAddresses() => _shared.Get();
 
         /// <summary>
         /// Whether <paramref name="address"/> is a validator wherever the FROST port gives a validator a slice of its own: it

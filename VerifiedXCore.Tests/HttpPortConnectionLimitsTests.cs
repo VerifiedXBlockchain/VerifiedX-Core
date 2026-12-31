@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -339,6 +340,61 @@ namespace VerifiedXCore.Tests
             limits.ReadValidators();
             Assert.Equal(Api.PerCaster, limits.Counts().Held);
             await StopAsync(host);
+        }
+
+        /// <summary>Two ports that ask at the same time have one read between them, and so has one that asks soon after; both running ports ask this way.</summary>
+        [Fact]
+        public async Task The_validators_are_read_once_for_every_port_that_asks()
+        {
+            var reads = 0;
+            using var answer = new ManualResetEventSlim();
+            var shared = new FrostConnectionLimits.SharedRead(() =>
+            {
+                var read = Interlocked.Increment(ref reads);
+                answer.Wait(TimeSpan.FromSeconds(10));
+                return new[] { ValidatorIp + read };
+            }, Now);
+            var first = Task.Run(shared.Get);
+            Eventually(() => Volatile.Read(ref reads) == 1, "The first is reading.");
+            var second = Task.Run(shared.Get);
+            await Task.Delay(100);
+            Assert.False(second.IsCompleted);
+            answer.Set();
+            Assert.Same(await first, await second);
+            Assert.Same(await first, shared.Get());
+            Assert.Equal(1, reads);
+
+            Wait(15_000);
+            Assert.Equal(new[] { ValidatorIp + 2 }, shared.Get());
+
+            var asks = typeof(FrostConnectionLimits).GetField("_readValidators", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Assert.Equal(asks.GetValue(FrostConnectionLimits.Server), asks.GetValue(FrostConnectionLimits.CasterApi));
+        }
+
+        /// <summary>A read that does not come back holds up the next only for a minute, and what it finds late replaces nothing; one that fails is made again.</summary>
+        [Fact]
+        public async Task A_read_of_the_validators_that_does_not_end_or_fails_is_made_again()
+        {
+            var reads = 0;
+            using var late = new ManualResetEventSlim();
+            var shared = new FrostConnectionLimits.SharedRead(() =>
+            {
+                switch (Interlocked.Increment(ref reads))
+                {
+                    case 1: late.Wait(TimeSpan.FromSeconds(10)); return new[] { "late" };
+                    case 2: throw new InvalidOperationException("unread");
+                    default: return new[] { "now" };
+                }
+            }, Now);
+            var stuck = Task.Run(shared.Get);
+            Eventually(() => Volatile.Read(ref reads) == 1, "The first is reading.");
+            Wait(60_000);
+            Assert.Throws<InvalidOperationException>(() => shared.Get());
+            Assert.Equal(new[] { "now" }, shared.Get());
+            late.Set();
+            Assert.Equal(new[] { "late" }, await stuck);
+            Assert.Equal(new[] { "now" }, shared.Get());
+            Assert.Equal(3, reads);
         }
 
         /// <summary>A caster's or validator's connection that is turned away is logged, one line a minute at most; another caller's is not.</summary>
