@@ -45,6 +45,7 @@ namespace VerifiedXCore.Tests
         private readonly long _priorCertEnforce = Globals.CertEnforceHeight;
         private readonly string _priorChainRef = BlockchainData.ChainRef;
         private readonly ConcurrentBag<Peers> _priorCasters = Globals.BlockCasters;
+        private readonly ConcurrentDictionary<string, NetworkValidator> _priorValidators = Globals.NetworkValidators;
         private readonly IReadOnlyList<long> _priorHeads = CasterDiscoveryService.LastObservedPeerHeads;
         private readonly Func<string, long, Task<MembershipRecordResponse?>> _priorFetch = CasterDiscoveryService.FetchMembershipResponse;
 
@@ -63,6 +64,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = "";
             Globals.CertEnforceHeight = long.MaxValue;
             Globals.BlockCasters = new ConcurrentBag<Peers>();
+            Globals.NetworkValidators = new(); // A committee from another test would make this test's producer unknown.
             Globals.CasterApprovedBlockHashDict.Clear();   // a block an earlier test's casters agreed on would refuse every other at its height
             Globals.MembershipChainHeight = long.MaxValue;
             Globals.MembershipAnchorRecordHash = "";
@@ -88,6 +90,7 @@ namespace VerifiedXCore.Tests
             BlockDownloadService.BlockDict.Clear();
             Globals.CasterApprovedBlockHashDict.Clear();
             Globals.BlockCasters = _priorCasters;
+            Globals.NetworkValidators = _priorValidators;
             Globals.SyncKnownCastersFromBlockCasters();
             Globals.ValidatorAddress = _priorAddress;
             Globals.IsBlockCaster = _priorCaster;

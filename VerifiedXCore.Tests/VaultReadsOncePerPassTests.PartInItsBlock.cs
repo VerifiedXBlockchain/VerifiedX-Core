@@ -59,8 +59,16 @@ namespace VerifiedXCore.Tests
                 var ids = paysA.Select(Place).OrderBy(t => t, StringComparer.Ordinal).ToArray();
                 var from = BtcAttestStore.CoinsOf(vault.Uid).Single(c => c.ValueSats == 100_000_000);
                 BtcTx payR;
-                var less = 0L;
-                do payR = Spending(from, (ScriptOf(to), 60_000 - 500 - less), (vault.Script, from.ValueSats - 60_000 + less++));
+                // Keep the payment within the allowed shortfall. If all those amounts have been tried,
+                // vary the transaction lock time (the input is final) instead of making the payment too small to match.
+                var variant = 0L;
+                do
+                {
+                    var less = Math.Min(variant, BtcCanonicalWithdrawal.DustSats);
+                    payR = Spending(from, (ScriptOf(to), 60_000 - 500 - less), (vault.Script, from.ValueSats - 60_000 + less));
+                    payR.LockTime = new NBitcoin.LockTime((uint)(variant - less));
+                    variant++;
+                }
                 while (placeBeforeTheClaimed ? string.CompareOrdinal(Place(payR), ids[0]) > 0 : string.CompareOrdinal(Place(payR), ids[1]) < 0);
                 await OverItsBudget(() => MineAndReport(payR));
                 var txid = payR.GetHash().ToString();

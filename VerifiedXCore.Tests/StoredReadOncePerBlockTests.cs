@@ -98,7 +98,7 @@ namespace VerifiedXCore.Tests
         /// The producer's pass over its pool counts the same way. The allowance holds two vaults' reads, not three: the lock
         /// whose read does not fit waits, and one that reads only bodies the block has counted already is still taken from the
         /// height. Below it that lock counts its read again. The vaults take their turns from the previous block's hash, so
-        /// what is taken is worked out from the order the lane takes them in.
+        /// the lane order breaks ties between equally priced reads.
         /// </summary>
         [Theory]
         [InlineData(true)]
@@ -119,14 +119,17 @@ namespace VerifiedXCore.Tests
             foreach (var tx in new[] { first, ofSecond, LockBy(Casters[2], "pool-c", third), laterOfFirst })
                 Assert.True(await TransactionData.AddToPool(tx), "the pool refused a lock");
 
-            // In the lane's order: a lock whose vault the block counted already reads nothing more (from the height); any other
+            // A lock whose vault the block counted already reads nothing more (from the height); any other
             // is taken while its vault's read fits what is left.
             var units = new Dictionary<string, long> { [LockVault] = a, [second] = b, [third] = c };
             string VaultOf(VfxTx t) => units.Keys.Single(v => t.Data!.Contains($"\"{v}\""));
             var expected = new List<string>();
             var (used, counted) = (0L, new HashSet<string>());
-            foreach (var t in new VerifiedXCore.Utilities.MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash)
-                .Order(VerifiedXCore.Utilities.MempoolSizeUtility.Lane.Rest).Where(t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK))
+            var lane = new MempoolSizeUtility.BlockCut(TransactionData.GetPool().FindAll().ToList(), Globals.LastBlock?.Hash)
+                .Order(MempoolSizeUtility.Lane.Rest).Where(t => t.TransactionType == TransactionType.VBTC_V2_BRIDGE_LOCK).ToList();
+            // The first reader gets the lane's first place. The other locks have equal fees and no measured reads,
+            // so shorter transactions come first, with ties in lane order. Even the signatures can differ in length.
+            foreach (var t in lane.Take(1).Concat(lane.Skip(1).OrderBy(MempoolSizeUtility.CandidateBytes)))
             {
                 var read = rule && counted.Contains(VaultOf(t)) ? 0 : units[VaultOf(t)];
                 if (used + read > Globals.MaxBlockContractReadWork / 10 * 9) continue;
