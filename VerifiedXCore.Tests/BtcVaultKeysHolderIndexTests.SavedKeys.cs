@@ -108,6 +108,44 @@ namespace VerifiedXCore.Tests
             Assert.True(scripts.Count() > 40);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AKeySaveIsFollowedWithoutReadingAKey_WithOrWithoutItsOwnTransaction(bool ownTransaction)
+        {
+            using var counts = WithTheIndexBuilt();
+            var db = BtcAttestStore.Db;
+            var key = Key("0001", "v1", 10, 0, "newHolder");
+            var scripts = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+            var prior = scripts.FindById(key.ScriptHex);
+            Assert.NotNull(prior);
+            long? Revision()
+            {
+                var now = BtcVaultKeys.KeyHolderIndex.BeforeSave(db);
+                BtcVaultKeys.KeyHolderIndex.SaveEnded(db, now);
+                return now;
+            }
+            var before = Revision();
+            Assert.NotNull(before);
+            if (ownTransaction) Save(key);
+            else
+            {
+                // Exercise the single-write form directly. SaveScript normally opens a transaction.
+                var from = BtcVaultKeys.KeyHolderIndex.BeforeSave(db);
+                try
+                {
+                    Assert.True(scripts.Update(key));
+                    BtcVaultKeys.KeyHolderIndex.Saved(db, prior, key, from, ownTransaction: false);
+                }
+                finally { BtcVaultKeys.KeyHolderIndex.SaveEnded(db, from); }
+            }
+            Assert.Equal(before + (ownTransaction ? 2 : 1), Revision());
+            counts.Reset();
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("newHolder", 11, 60));
+            Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("holder1", 11, 60));
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts)); // the save handed the key over
+        }
+
         /// <summary>
         /// A vault's holders after a key is saved with a list longer than a ceremony takes, of which the index leaves names out, and after a short one takes
         /// its place. A vault whose keys list the same as before keeps what was gathered.

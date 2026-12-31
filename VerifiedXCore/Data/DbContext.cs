@@ -303,9 +303,11 @@ namespace VerifiedXCore.Data
         {
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
             var headers = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers, byId: true);
-            var db = new LiteDatabase(new StoreRoom(engine, writes, headers), mapper);
+            var young = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.ReadByYoungSats);
+            var db = new LiteDatabase(new StoreRoom(engine, writes, headers, young), mapper);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
             VerifiedXCore.Bitcoin.Attestation.AttestedHeaderTimes.Watch(db, headers);
+            VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Watch(db, young);
             return db;
         }
 

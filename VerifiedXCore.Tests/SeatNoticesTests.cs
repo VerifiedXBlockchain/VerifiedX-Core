@@ -25,6 +25,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath = Globals.CustomPath;
         private readonly Block _priorLastBlock = Globals.LastBlock;
         private readonly (long, long) _prior = (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks);
+        private readonly long _priorApplied = StateData.StateAppliedThrough;
 
         public SeatNoticesTests()
         {
@@ -35,6 +36,7 @@ namespace VerifiedXCore.Tests
             Globals.SeatPopulationHeight = 1_000;
             Globals.SeatChangePointBlocks = 100;
             Globals.LastBlock = new Block { Height = 2_050 };
+            StateData.NoteStateAppliedThrough(2_050);
             SeatNotices.ResetForTests();
         }
 
@@ -43,6 +45,7 @@ namespace VerifiedXCore.Tests
             SeatNotices.ResetForTests();
             (Globals.SeatPopulationHeight, Globals.SeatChangePointBlocks) = _prior;
             Globals.LastBlock = _priorLastBlock;
+            StateData.NoteStateAppliedThrough(_priorApplied);
             try { DbContext.CloseDB(); } catch { }
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -163,6 +166,63 @@ namespace VerifiedXCore.Tests
             Assert.Equal(3, first.Count);                                                    // all three at 1,500, not two of them
             var next = SeatNotices.Events(first[^1].Height, 2_050, max: 2);
             Assert.Equal("xD", Assert.Single(next).Address);
+        }
+
+        /// <summary>
+        /// A wipe that begins while the feed is read takes rows away under it: the answer does not name a height, whose notices a reader
+        /// asking on from there would never be told.
+        /// </summary>
+        [Fact]
+        public void StateTakenBackWhileTheFeedIsRead_IsNotAnsweredAsOfTheTip()
+        {
+            Bond("xA", 1_500);
+            Seat(new ValidatorSeatRow { Address = "xA", State = SeatState.Seat, AgedAtHeight = 1_600, EnteredAtHeight = 1_700 });
+            Assert.Equal((2_050L, 3), (Route(0)["AsOfHeight"]!.Value<long>(), Route(0)["Events"]!.Count()));
+
+            var wiped = false;
+            StoreRoom.OpenForTests = collection =>
+            {
+                if (wiped || collection != ValidatorBond.Collection) return;                  // the bonds are being read, the seats not yet
+                wiped = true;
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    using var block = StoreRoom.ForABlock();
+                    StateData.NoteStateAppliedThrough(-1);                                     // as a wipe does before it removes the first row
+                    DbContext.DB_BtcAttest.GetCollection<ValidatorSeatRow>(ValidatorSeats.Collection).DeleteAll();
+                    StateData.NoteStateAppliedThrough(2_050);
+                }).Wait();
+            };
+            JObject answer;
+            try { using var request = StoreRoom.ForARequest("a"); answer = Route(0); }
+            finally { StoreRoom.OpenForTests = null; }
+            Assert.True(wiped);
+            Assert.Equal((-1L, 0, -1L), (answer["AsOfHeight"]!.Value<long>(), answer["Events"]!.Count(), answer["Alarm"]!["AsOfHeight"]!.Value<long>()));
+        }
+
+        /// <summary>
+        /// A state that misses writes stays at its height while blocks go on, until it is repaired. The feed says nothing meanwhile, and
+        /// asks nothing of the stores: the window of a height left behind would be read from the block store at every question.
+        /// </summary>
+        [Fact]
+        public void AStateThatWaitsForItsRepair_TellsNothing_UntilItIsRepaired()
+        {
+            Bond("xA", 1_500);
+            Seat(new ValidatorSeatRow { Address = "xA", State = SeatState.Seat, AgedAtHeight = 1_600, EnteredAtHeight = 1_700 });
+            StateTreiStatusService.SetIncompleteApply("a write of block 2050 is missing");
+            Assert.Equal(2_049, StateData.StateAppliedThrough);
+            Globals.LastBlock = new Block { Height = 9_000 };
+            Bond("xB", 8_000);
+
+            var asked = new List<string>();
+            StoreRoom.OpenForTests = asked.Add;
+            JObject answer;
+            try { using var request = StoreRoom.ForARequest("a"); answer = Route(0); }
+            finally { StoreRoom.OpenForTests = null; }
+            Assert.Equal((-1L, 0, -1L), (answer["AsOfHeight"]!.Value<long>(), answer["Events"]!.Count(), answer["Alarm"]!["AsOfHeight"]!.Value<long>()));
+            Assert.All(asked, collection => Assert.Equal("state_trei_status", collection));    // what says that it waits, and no more
+
+            StateTreiStatusService.SetSynced(9_000);                                          // rebuilt
+            Assert.Equal((9_000L, 4), (Route(0)["AsOfHeight"]!.Value<long>(), Route(0)["Events"]!.Count()));
         }
 
         /// <summary>Notices are told once the block's state is in: block application drives them.</summary>
