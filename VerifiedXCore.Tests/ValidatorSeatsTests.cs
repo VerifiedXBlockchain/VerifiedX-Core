@@ -43,6 +43,8 @@ namespace VerifiedXCore.Tests
         private readonly long _priorRecord = Globals.BitcoinAttestationRecordHeight;
         private readonly long _priorSeats = Globals.SeatPopulationHeight;
         private readonly long _priorAnchor = Globals.SeatAnchorHeight;
+        private readonly long _priorSeatRolesForAnchor = Globals.SeatRolesHeight;
+        private readonly long _priorAnchorAge = Globals.SeatAnchorAgeHeight;
         private readonly long _priorAge = Globals.SeatAgeBlocks;
         private readonly long _priorPoint = Globals.SeatChangePointBlocks;
         private readonly long _priorWindow = Globals.SeatJoinWindowBlocks;
@@ -67,6 +69,7 @@ namespace VerifiedXCore.Tests
             Globals.BitcoinAttestationRecordHeight = long.MaxValue;
             Globals.SeatPopulationHeight = Seats;
             Globals.SeatAnchorHeight = Anchor;
+            Globals.SeatAnchorAgeHeight = long.MaxValue;
             Globals.SeatAgeBlocks = 300;
             Globals.SeatChangePointBlocks = 100;
             Globals.SeatJoinWindowBlocks = 1_000;   // ten change points: a tenth of N is N / 100 a change point
@@ -88,6 +91,8 @@ namespace VerifiedXCore.Tests
             Globals.BitcoinAttestationRecordHeight = _priorRecord;
             Globals.SeatPopulationHeight = _priorSeats;
             Globals.SeatAnchorHeight = _priorAnchor;
+            Globals.SeatAnchorAgeHeight = _priorAnchorAge;
+            Globals.SeatRolesHeight = _priorSeatRolesForAnchor;
             Globals.SeatAgeBlocks = _priorAge;
             Globals.SeatChangePointBlocks = _priorPoint;
             Globals.SeatJoinWindowBlocks = _priorWindow;
