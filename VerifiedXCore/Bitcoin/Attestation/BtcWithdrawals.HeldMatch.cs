@@ -117,7 +117,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 /// <summary>Find the first row before the best at another address and charge the ordered search as on a fresh match.</summary>
                 public (string? Reference, int Tried) First(int payment, Offer offer, string? before, int room, ref long steps)
                 {
-                    if (before != null && string.CompareOrdinal(_byTree ? _firstInTree : Left.First().Ref, before) >= 0) return (null, 0);
+                    if (before != null && string.CompareOrdinal(_byTree ? _firstInTree : Left.First().Ref, before) >= 0)
+                    {
+                        // Not asked, but kept up with: another address may not come first at the next match.
+                        if (_pays && offer.Round == _round - 1)
+                        {
+                            Advance(payment);
+                            if (Follow(offer, out var kept)) (offer.Round, offer.First) = (_round, kept);
+                        }
+                        return (null, 0);
+                    }
                     if (_asked && !_byTree && Remaining > 4)
                     {
                         _firstInTree = Left.First().Ref;
