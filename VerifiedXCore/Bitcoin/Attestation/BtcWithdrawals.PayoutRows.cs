@@ -5,6 +5,57 @@ namespace VerifiedXCore.Bitcoin.Attestation
 {
     public static partial class BtcWithdrawals
     {
+        // The same tree as for fixed payments. An open row takes its place by request age,
+        // and the share it can leave unpaid depends on this payment as well as the row.
+        internal sealed partial class FixedByAmount
+        {
+            internal void AddOpen(VaultWithdrawalRow row)
+            {
+                Add(row);
+                _byRef[row.Ref].Height = row.RequestVfxHeight;
+            }
+
+            private static readonly IComparer<Point> InOrder = Comparer<Point>.Create((a, b) =>
+                a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
+
+            // Visit each span at the age of its oldest live row. A span may contain rows both
+            // older and younger than another's, so queue its halves and middle separately.
+            internal IEnumerable<string> OpenInOrder(Func<long, long, long, long, bool> fits)
+            {
+                if (!_built || (long)_since.Count * _since.Count > _tree.Length + 64) Build();
+                var next = new PriorityQueue<(int From, int To), Point>(InOrder);
+                void Span(int from, int to)
+                {
+                    if (from >= to) return;
+                    int oldest = _oldest[(from + to) / 2];
+                    if (oldest >= 0) next.Enqueue((from, to), _tree[oldest]);
+                }
+                void One(Point row)
+                {
+                    if (row.Live && fits(row.Lowest, row.Highest, row.Highest, row.Floor))
+                        next.Enqueue((0, 0), row);
+                }
+
+                Span(0, _tree.Length);
+                foreach (var row in _since) One(row);
+                while (next.TryDequeue(out var span, out var point))
+                {
+                    var (from, to) = span;
+                    if (from == to)
+                    {
+                        // The first call of pays may have supplied the vault's figure since this was queued.
+                        if (fits(point.Lowest, point.Highest, point.Highest, point.Floor)) yield return point.Ref;
+                        continue;
+                    }
+                    int m = (from + to) / 2;
+                    if (!fits(_minLowest[m], _minHighest[m], _maxHighest[m], _minFloor[m])) continue;
+                    One(_tree[m]);
+                    Span(from, m);
+                    Span(m + 1, to);
+                }
+            }
+        }
+
         /// <summary>
         /// The rows of a vault that a payment's booking is judged by, read once for one operation (a block's check, its apply, one
         /// admission: <see cref="VaultFigureReads"/>): those held for a booking, and the open ones at an address a payment pays. Every
@@ -78,6 +129,61 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 /// <summary>Rows with a least payout of at most this are read; none yet with -1.</summary>
                 public long ReadTo = -1;
                 public readonly SortedDictionary<(long Height, string Ref), OpenRow> OldestFirst = new(ByAge);
+                private FixedByAmount? _amounts;
+
+                public void Put(OpenRow row)
+                {
+                    OldestFirst[(row.Row.RequestVfxHeight, row.Row.Ref)] = row;
+                    _amounts?.AddOpen(row.Row);
+                }
+
+                public void Remove(OpenRow row)
+                {
+                    OldestFirst.Remove((row.Row.RequestVfxHeight, row.Row.Ref));
+                    if (OldestFirst.Count <= 8) _amounts = null;
+                    else _amounts?.Remove(row.Row.Ref);
+                }
+
+                public IEnumerable<OpenRow> Candidates(OfVault vault, VaultPaymentRow payment, IEnumerable<string> scripts, long most,
+                    Func<(VaultShortfall? Figure, long? Left)> terms)
+                {
+                    if (OldestFirst.Count <= 8 || PaymentIndexOffForTests) return OldestFirst.Values;
+                    if (_amounts == null)
+                    {
+                        var amounts = new FixedByAmount(0, booking: true);
+                        foreach (var row in OldestFirst.Values) amounts.AddOpen(row.Row);
+                        _amounts = amounts;
+                    }
+
+                    var outputs = PaymentOutputs.Of(payment.Outputs, payment.InputSats);
+                    var offers = scripts.SelectMany(outputs.AmountsTo).OrderBy(o => o.Amount).ToArray();
+                    return _amounts.OpenInOrder(Fits).Select(reference => vault.ByRef[reference].Row);
+
+                    bool Fits(long savedLeast, long leastOwed, long mostOwed, long floor)
+                    {
+                        OwedStepsForTests++;
+                        if (floor > most) return false;
+                        // Let pays read the figures on the same first row as the walk.
+                        if (terms() is not ({ } figure, { } left)) return true;
+                        int lo = 0, hi = offers.Length;
+                        while (lo < hi)
+                        {
+                            var mid = (lo + hi) / 2;
+                            if (offers[mid].Amount <= mostOwed) lo = mid + 1; else hi = mid;
+                        }
+                        // Every output has the same fee. The last within the upper bound also
+                        // offers the most toward the minimum payout.
+                        if (lo == 0 || payment.Outputs[offers[lo - 1].Index].Sats < floor) return false;
+                        var offered = offers[lo - 1].Amount;
+                        if (offered >= savedLeast) return true;
+
+                        // A row may also leave its current share unpaid. With nonnegative backing,
+                        // that share rises at most one sat per sat owed, so the least owed bounds
+                        // every current payout in the span. A sweep's sentinel gives no bound.
+                        if (leastOwed <= 0 || figure.BackingSats < 0) return true;
+                        return offered >= leastOwed - ShareOf(figure, leastOwed, left) - BtcCanonicalWithdrawal.DustSats;
+                    }
+                }
             }
 
             internal sealed class OpenRow
@@ -286,17 +392,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// copy it may change, and the vault's own scripts among the row's destination. <paramref name="lookedIn"/>: the rows it was looked for
             /// in, none to begin with. Asked for a second time, that one was not in the store as it is in those: of rows read now.
             /// </summary>
-            public static string? OwedTo(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays, ref PayoutRows? lookedIn)
+            public static string? OwedTo(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays,
+                Func<(VaultShortfall? Figure, long? Left)> terms, ref PayoutRows? lookedIn)
             {
                 PayoutRows? asked = null;
-                string? Owed(PayoutRows rows) => (asked = rows).FirstOwed(vault, payment, vfxHeight, db, pays);
+                string? Owed(PayoutRows rows) => (asked = rows).FirstOwed(vault, payment, vfxHeight, db, pays, terms);
                 var owed = lookedIn == null ? Ask(vault, vfxHeight, db, Owed)
                     : AdmissionRows.Of(vault, db) is { } admissions ? admissions.AskAnew(lookedIn, Owed) : Owed(new PayoutRows());
                 lookedIn = asked;
                 return owed;
             }
 
-            private string? FirstOwed(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays)
+            [ThreadStatic] internal static long OwedRowsForTests, OwedStepsForTests;
+
+            private string? FirstOwed(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays,
+                Func<(VaultShortfall? Figure, long? Left)> terms)
             {
                 if (_of != null) OpenAsOf(vfxHeight);
                 if (Of(vault, vfxHeight, db) is not { } kept) return null;
@@ -311,8 +421,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     HashSet<string>? own = null;
                     var asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var row in At(kept, vault, address.Key, address.Max(p => p.Value), db).OldestFirst.Values)
+                    var maximum = address.Max(p => p.Value);
+                    var at = At(kept, vault, address.Key, maximum, db);
+                    foreach (var row in at.Candidates(kept, payment, address.Select(p => p.Key), maximum, terms))
                     {
+                        OwedRowsForTests++;
                         if (Before(other, row)) break; // and every later one here
                         if (!paid.TryGetValue(row.Row.DestinationScriptHex, out var most) || row.Row.MinPayoutShareSats > most) continue;
                         // Its own payment is judged by the share it was saved with, before the one this payment would leave it.
@@ -460,7 +573,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     group.Add(open);
                 }
                 else open.ItsPaymentIsKept = false; // held for none
-                at.OldestFirst[(row.RequestVfxHeight, row.Ref)] = open;
+                at.Put(open);
                 kept.ByRef[row.Ref] = (at, open);
                 Count(kept, 1);
             }
@@ -468,7 +581,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void TakeOut(OfVault kept, string reference)
             {
                 if (!kept.ByRef.Remove(reference, out var was)) return;
-                was.At.OldestFirst.Remove((was.Row.Row.RequestVfxHeight, reference));
+                was.At.Remove(was.Row);
                 if (was.Row.Payment is { } payment && kept.ByPayment.TryGetValue(payment, out var group) && group.Remove(was.Row) && group.Count == 0)
                     kept.ByPayment.Remove(payment);
                 Count(kept, -1);

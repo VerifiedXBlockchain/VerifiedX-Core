@@ -87,7 +87,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             PayoutRows? lookedIn = null;
             for (var again = false; ; again = true)
             {
-                var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own), ref lookedIn);
+                var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own),
+                    () => (figure, leftTheVault), ref lookedIn);
                 if (owed == null) return null;
                 if (BtcAttestStore.Withdrawal(owed, db) is { } whole && BtcAttestStore.IsOpenPayout(whole.State, vfxHeight >= Globals.SignedPaymentSettlesHeight)
                     && PaidWhateverItsFee(whole, payment, vfxHeight, db, ref figure, ref leftTheVault) && !IsAsClosed(whole, vfxHeight, db)) return whole;

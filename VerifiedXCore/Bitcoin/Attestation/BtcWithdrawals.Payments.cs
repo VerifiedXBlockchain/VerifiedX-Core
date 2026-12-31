@@ -549,7 +549,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// bounds and its oldest live row), not by trying every fixed row at the address: a report's payments were each tried on all
         /// of them, and rows alike only in part (amounts a sat apart, other fee rates) all overlapped.
         /// </summary>
-        internal sealed class FixedByAmount
+        internal sealed partial class FixedByAmount
         {
             private sealed class Point
             {
