@@ -402,10 +402,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         // Beside the totals of a vault's keys stands one number for all the coins its sweeps hold: the sum of a number for each, made of its
         // outpoint and of a secret of this process. The fixed sweeps' rows give the same sum of their inputs. While both agree every input is
         // held, so none is free, and no coin is looked at to know it. The totals are built anew at every start, and so is this.
-        private sealed class SweptRow
+        // The same row says which rows of the vault's keys go with it: each write of them gives it a new mark (KeyList).
+        internal sealed class SweptRow
         {
             [BsonId] public string Id { get; set; } = "";
             public long Sum { get; set; }
+            public long KeysMark { get; set; }
         }
         private static readonly byte[] SweptSecret = RandomNumberGenerator.GetBytes(32);
         private static string SweptId(string vault) => KeyCoinPart(vault) + "|9"; // past the keys' own rows
@@ -426,14 +428,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool HeldBySweep(VaultCoinRow coin) => coin.Status == VaultCoinStatus.Pinned
             && (BtcWithdrawals.IsSweepReference(coin.PinnedToRef) || coin.AlsoPinnedTo?.Any(BtcWithdrawals.IsSweepReference) == true);
 
-        private static void AddSwept(LiteDatabase db, string vault, long change)
+        /// <summary>
+        /// After the rows of a vault's keys, in their transaction: what the coins its sweeps hold come to, and a new mark when rows were written.
+        /// <paramref name="written"/>: the scripts of those rows, null for the coins that name none.
+        /// </summary>
+        private static void MarkVault(LiteDatabase db, string vault, long swept, params string?[] written)
         {
-            if (change == 0) return;
+            if (swept == 0 && written.Length == 0) return;
             var rows = db.GetCollection<SweptRow>(KeyCoins);
             var row = rows.FindById(SweptId(vault)) ?? new SweptRow { Id = SweptId(vault) };
-            row.Sum = unchecked(row.Sum + change);
-            if (row.Sum == 0) rows.Delete(row.Id);
+            row.Sum = unchecked(row.Sum + swept);
+            if (written.Length > 0)
+            {
+                var before = row.KeysMark;
+                row.KeysMark = Interlocked.Increment(ref _nextFreeMark);
+                VaultFigureReads.KeyLists?.Note(db, vault, row.KeysMark, before, written);
+            }
+            if (row.Sum == 0 && row.KeysMark == 0) rows.Delete(row.Id);
             else rows.Upsert(row);
+            if (written.Length > 0) VaultMarkedForTests?.Invoke(db, vault);
         }
 
         /// <summary>An input of a vault's fixed sweeps that is free, though a sweep should hold it: by the script it names, "" for none.</summary>

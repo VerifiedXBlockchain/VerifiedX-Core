@@ -110,6 +110,16 @@ namespace VerifiedXCore.Tests
             return true;
         });
 
+        /// <summary>The same, and what each block keeps of the list of the vault's keys is a fresh reading after every write, the sibling's rows included.</summary>
+        [Fact]
+        public async Task TheKeptListsOfABlock_AreAFreshReading_WhileASiblingIsRecordedAndPaid()
+        {
+            using var watch = new KeptKeyListsWatch();
+            await FromTheHeight_ASiblingPaidBeforeTheKeyFellDueHere_IsWatchedFromItsCeremony();
+            watch.Check();
+            Assert.True(watch.WithKeys > 0 && watch.Followed > 0, $"{watch.WithKeys} compared, {watch.Followed} kept");
+        }
+
         /// <summary>From the height no cap refuses a re-key made on another branch: a capped one left what was paid to its key with no way back.</summary>
         [Fact]
         public async Task FromTheHeight_KeysMadeOnOtherBranches_AreNotCapped() => await WithSiblingRules(true, async () =>

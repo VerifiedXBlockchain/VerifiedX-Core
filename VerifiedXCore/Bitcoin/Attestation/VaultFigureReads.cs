@@ -27,6 +27,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly Dictionary<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> Kept = new();
             public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
             public readonly BtcWithdrawals.PayoutRows PayoutRows = new();
+            public BtcAttestStore.KeyLists KeyLists = new();
             public long Reads;
             public bool Admission;
             public bool Settling;
@@ -52,7 +53,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var outer = _scope.Value;
             if (!settling && outer != null) return NoScope.Instance;
-            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling };
+            var scope = new Scope { Admission = admission && !settling, Settling = settling };
+            if (outer != null) scope.KeyLists = outer.KeyLists; // these follow every write by themselves
+            _scope.Value = scope;
             return new Closer(outer);
         }
 
@@ -63,6 +66,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// admission's are those of the admissions before it, as long as nothing was written: they are never a block's.
         /// </summary>
         internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value is not { } scope ? null : scope.Admission ? _admissionRows : scope.PayoutRows;
+
+        /// <summary>The lists of the vaults' keys and their coins that this flow's scope keeps; null outside one.</summary>
+        internal static BtcAttestStore.KeyLists? KeyLists => OffForTests ? null : _scope.Value?.KeyLists;
 
         /// <summary>What admissions keep between them is let go; one that is at them now ends with what it has.</summary>
         internal static void ForgetAdmissionRows() => _admissionRows = new();
