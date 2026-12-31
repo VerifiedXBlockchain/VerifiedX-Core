@@ -210,10 +210,16 @@ namespace VerifiedXCore.Services
 
         // Only the refused transaction is examined here. An incomplete or unreadable copy tells
         // the node nothing about its state. Private transfers and attestations have their own forms.
-        private static bool HasTransactionEvidence(Transaction tx, long height)
+        // A refusal on the committee is read with the block: a copy whose certificate does not hold under the
+        // committee it was judged by lacks the record that seats its own committee, or that certificate. Neither
+        // is in the block's hash. With both in place, or where no certificate is asked for, it counts as any other.
+        private static bool HasTransactionEvidence(Transaction tx, Block block, string? reason)
         {
+            var height = block.Height;
             try
             {
+                if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusal(reason) && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                    return false;
                 if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                     return PrivateTransactionValidatorService.VerifyPrivateHash(tx, height);
                 if (!TransactionValidatorService.StandardHashMatches(tx, height)) // as the block's own check reads it
@@ -2033,7 +2039,7 @@ namespace VerifiedXCore.Services
                             // Blocks at several heights can arrive out of order. Count across heights, but
                             // allow time for a good copy to arrive and clear the count before starting a restore.
                             if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch
-                                && HasTransactionEvidence(refusedTransaction, block.Height))
+                                && HasTransactionEvidence(refusedTransaction, block, rejectBlockReason))
                             {
                                 var now = TxFailureClockForTests?.Invoke() ?? Environment.TickCount64;
                                 FirstTxFailureAt ??= now;
