@@ -15,6 +15,10 @@ namespace VerifiedXCore.Data
         /// <summary>Test seam: runs before each index is made again, with the table and the index.</summary>
         internal static Action<string, string>? MakingIndexForTests;
 
+        /// <summary>The tables of a store that a repair dropped and did not make again with every index: made again by the next repair, whether or not they exist now.</summary>
+        internal static IEnumerable<string> BeingMadeAnew(LiteDatabase db) =>
+            db.GetCollection(PendingIndexes).FindAll().Select(kept => kept["Collection"].AsString).Distinct(StringComparer.Ordinal).ToList();
+
         internal static void Renew(LiteDatabase db, string name)
         {
             var pending = db.GetCollection(PendingIndexes);

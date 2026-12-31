@@ -846,13 +846,13 @@ namespace VerifiedXCore.Utilities
             Attempt("SmartContractStateTrei", () =>
             {
                 var db = DbContext.DB_SmartContractStateTrei;
-                foreach (var name in db.GetCollectionNames().Where(name => name != TableRenewal.PendingIndexes).ToList())
+                foreach (var name in db.GetCollectionNames().Union(TableRenewal.BeingMadeAnew(db)).Where(name => name != TableRenewal.PendingIndexes).ToList())
                     Clear(db, name, $"SmartContractStateTrei.{name}");
             });
             Attempt("DecShopStateTrei", () =>
             {
                 var db = DbContext.DB_DecShopStateTrei;
-                foreach (var name in db.GetCollectionNames().Where(name => name != TableRenewal.PendingIndexes).ToList())
+                foreach (var name in db.GetCollectionNames().Union(TableRenewal.BeingMadeAnew(db)).Where(name => name != TableRenewal.PendingIndexes).ToList())
                     Clear(db, name, $"DecShopStateTrei.{name}");
             });
             Clear(DbContext.DB_TopicTrei, DbContext.RSRV_TOPIC_TREI);

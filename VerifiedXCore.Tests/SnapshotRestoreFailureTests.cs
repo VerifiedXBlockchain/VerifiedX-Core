@@ -260,6 +260,34 @@ namespace VerifiedXCore.Tests
             finally { TableRenewal.MakingIndexForTests = null; }
         }
 
+        /// <summary>
+        /// The contract store's tables are cleared as the store lists them. One dropped, and the repair stopped before it was made again,
+        /// is no longer listed: the next repair still makes it, from the definitions kept in its store, with every index.
+        /// </summary>
+        [Fact]
+        public void ATableDroppedAndNotMadeAgain_IsMadeByTheNextRepair_WithEveryIndex()
+        {
+            var db = DbContext.DB_SmartContractStateTrei;
+            static List<string> Indexes(LiteDB.LiteDatabase db) => db.GetCollection("$indexes").FindAll().Where(index => index["name"].AsString != "_id")
+                .Select(index => $"{index["collection"].AsString}|{index["name"].AsString}|{index["expression"].AsString}|{index["unique"].AsBoolean}")
+                .OrderBy(x => x, StringComparer.Ordinal).ToList();
+            var table = DbContext.RSRV_SCSTATE_TREI;
+            var before = Indexes(db);
+            Assert.Contains(before, index => index.StartsWith(table + "|", StringComparison.Ordinal));
+            TableRenewal.MakingIndexForTests = (name, _) =>
+            {
+                if (name == table) throw new InvalidOperationException("The node stopped."); // dropped, nothing made again
+            };
+            try { Assert.Throws<IOException>(() => BlockRollbackUtility.WipeChainDerivedState()); }
+            finally { TableRenewal.MakingIndexForTests = null; }
+            Assert.DoesNotContain(table, db.GetCollectionNames());
+
+            BlockRollbackUtility.WipeChainDerivedState();
+            Assert.Equal(before, Indexes(db));
+            Assert.Contains(table, db.GetCollectionNames());
+            Assert.DoesNotContain(TableRenewal.PendingIndexes, db.GetCollectionNames());
+        }
+
         /// <summary>A table that cannot be made anew stops the repair, and says which.</summary>
         [Fact]
         public void ATableThatCannotBeMadeAnew_StopsTheRepair_AndIsNamed()
