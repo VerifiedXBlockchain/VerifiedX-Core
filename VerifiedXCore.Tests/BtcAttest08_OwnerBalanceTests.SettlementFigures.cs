@@ -175,8 +175,8 @@ namespace VerifiedXCore.Tests
                 };
                 Assert.True(await StateData.UpdateTreiFromReserve(rows, Globals.LastBlock));
                 Assert.All(rows, row => Assert.Equal(ReserveTransactionStatus.Confirmed, SavedStatus(row)));
-                // A withdrawal changes only the fees. The next ledger pair changes none of the three figures.
-                Assert.Equal(new long[] { 0, 3, 6, 9, 10, 10 }, reads);
+                // A coin changes all three. A key saved leaves the young sats, for it is not stranded; a withdrawal changes only the fees. The next ledger pair changes none.
+                Assert.Equal(new long[] { 0, 3, 6, 8, 9, 9 }, reads);
             });
 
         [Fact]

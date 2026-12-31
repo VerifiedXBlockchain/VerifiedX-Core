@@ -235,8 +235,18 @@ namespace VerifiedXCore.Services
             internal long OfWaiting(ReserveTransactions row, string recovery)
             {
                 if (row.TransactionType == TransactionType.TX) return 1 + Account(row.FromAddress) + Account(recovery) + Account(row.ToAddress);
+                return 1 + VaultInTransfer + WaitingContract(row);
+            }
+
+            // Settlement already includes the two small account writes in the price of a payment.
+            internal long OfSettlement(ReserveTransactions row) => row.TransactionType == TransactionType.TX
+                ? 1 + (Account(row.FromAddress) - 1) + (Account(row.ToAddress) - 1)
+                : ReserveSettlement.WithFigure + WaitingContract(row);
+
+            private long WaitingContract(ReserveTransactions row)
+            {
                 var uid = row.TransactionType == TransactionType.VBTC_V2_TRANSFER ? Text(Read(row.Data) as JObject, "ContractUID") : LedgerIntegrityRules.DispatchedCall(row.Data).ContractUID;
-                return 1 + VaultInTransfer + Large(Bytes(row.Data), 0) + (string.IsNullOrEmpty(uid) ? 0 : ContractSize(uid));
+                return Large(Bytes(row.Data), 0) + (string.IsNullOrEmpty(uid) ? 0 : ContractSize(uid));
             }
 
             /// <summary>What a token new to an account adds to its row: its id, name and ticker at their longest (LedgerIntegrityRules.MaxTokenNameLength).</summary>

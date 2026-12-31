@@ -24,6 +24,8 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
+        /// <summary>Whether a block is judged or applied now, or the block lock held for other work.</summary>
+        internal static bool BlockUnderWay => ValidateBlockSemaphore.CurrentCount == 0;
 
         private static readonly object CheckpointBeforeBlock = new();
         private static bool _inCheckpointBeforeBlock, _lockKeptForExit;
@@ -951,6 +953,7 @@ namespace VerifiedXCore.Services
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
+            using var pendingTransfers = new ReserveTransactions.BlockReads();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
@@ -2530,6 +2533,7 @@ namespace VerifiedXCore.Services
             using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open();
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
+            using var pendingTransfers = new ReserveTransactions.BlockReads();
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();

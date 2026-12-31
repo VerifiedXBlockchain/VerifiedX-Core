@@ -203,7 +203,9 @@ namespace VerifiedXCore.Utilities
             if (row == null) return null;
             // A payment no longer pending (settled, called back or recovered) can no longer be called back: its time has passed.
             if (row.ReserveTransactionStatus != ReserveTransactionStatus.Pending) return long.MinValue;
-            return (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.SignedReserveWaitHeight ? long.MaxValue : row.ConfirmTimestamp;
+            var next = (Globals.LastBlock?.Height ?? 0) + 1;
+            if (Services.ReserveSettlement.PastCallBack(row, next)) return long.MinValue;
+            return next >= Globals.SignedReserveWaitHeight ? long.MaxValue : row.ConfirmTimestamp;
         }
 
         /// <summary>Serialises admissions, so a capacity decision and the insert it allows cannot interleave with another.</summary>

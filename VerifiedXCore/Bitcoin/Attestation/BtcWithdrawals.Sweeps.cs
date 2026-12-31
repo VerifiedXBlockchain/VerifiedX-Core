@@ -16,7 +16,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// <list type="bullet">
     /// <item><b>When.</b> When a key is replaced, and every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks after
     /// that for whatever the old key holds and no transaction holds: change of a withdrawal fixed before the re-key, a
-    /// deposit somebody still sent to the old address.</item>
+    /// deposit somebody still sent to the old address. From Globals.SweepsInTurnHeight the block start alone
+    /// does this work, in turns from each retry block until all the vaults have had their turn.</item>
     /// <item><b>What.</b> The old key's free coins (up to <see cref="BtcCanonicalWithdrawal.MaxInputs"/>, largest first)
     /// in one transaction with one output to the current key, at <see cref="SweepFeeRate"/>. A withdrawal fixed on the
     /// old key's coins that has stopped moving gives its coins up to the sweep as it would to another withdrawal: the
@@ -219,9 +220,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// are counted (BtcCanonicalWithdrawal.MovableSweeps): a coin no sweep can take, such as one of 576 to 2,085 sats left alone
         /// under a key, kept a fee back from the owner forever that no sweep would pay.</remarks>
         public static long SweepFeesAhead(string? scUID, LiteDatabase? db = null, long vfxHeight = 0) =>
-            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("sweepfees", scUID, vfxHeight, db, () => ReadSweepFeesAhead(scUID, db, vfxHeight)); // once per vault in an operation
+            string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("sweepfees", scUID, vfxHeight, db,
+                () => ReadSweepFeesAhead(scUID, db, vfxHeight), () => BtcAttestStore.SweepFiguresVersion);
 
-        private static long ReadSweepFeesAhead(string scUID, LiteDatabase? db, long vfxHeight)
+        /// <summary>The most a fixed sweep of this many coins, worth this much, can be raised to: never more than they can pay, less the dust it must leave.</summary>
+        internal static long SweepFeeAtCeiling(int coins, long sats) =>
+            Math.Max(0, Math.Min(BtcCanonicalWithdrawal.VSize(coins) * SweepMaxFeeRate, sats - BtcCanonicalWithdrawal.DustSats));
+
+        internal static long ReadSweepFeesAhead(string scUID, LiteDatabase? db, long vfxHeight, bool useTotals = true)
         {
             var (current, several) = BtcAttestStore.EndKey(scUID, newest: true, db);
             if (current == null) return 0;
@@ -239,7 +245,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // outbids it up to BtcCanonicalWithdrawal.MaxFeeRate once it stalls: its moving keys are kept back at that ceiling
             // from the start. Kept back at SweepMaxFeeRate until a part was pinned, an owner that spent its surplus first left
             // the difference to the holders. A vault no lock draws on keeps SweepMaxFeeRate.
-            var exitsCanDraw = atCeiling && VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.OpenLocksOf(scUID).Any(l => l.RemainingAmount > 0);
+            var exitsCanDraw = atCeiling && VerifiedXCore.Bitcoin.Models.VBTCBridgeLockState.HasDrawableLock(scUID);
             long CeilingOf(string script) => exitsCanDraw || exitHeld.Contains(script) ? BtcCanonicalWithdrawal.MaxFeeRate : SweepMaxFeeRate;
             long Payable(long feeSats, long sats) => Math.Max(0, Math.Min(feeSats, sats - BtcCanonicalWithdrawal.DustSats));
             var fixedFor = new HashSet<string>(StringComparer.Ordinal);
@@ -264,7 +270,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             var payments = new List<FixedWithdrawal>();
             // Those with a transaction that can still confirm, by what is said of the newest one: read whole, a vault of many took seconds.
-            var fixedRows = FixedWithdrawal.OfVault(scUID, db).Where(r => r.Pays != null).ToList();
+            // Of the sweeps whose coins are noted only what all of them come to. Below the height the order the store gives the rows in matters.
+            var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
+            var all = movableOnly ? KeptFixedRows.Of(scUID, db) : null;
+            var sums = atCeiling && useTotals && !VaultFixedRows.SumNothingForTests ? all?.PaymentsByKey() : null;
+            // Two spellings of a script can resolve to the same key. Combine those coins in the original walk.
+            if (sums != null && sums.Keys.Keys.Any(s => KeyOfScript(s) is { } key && key.ScriptHex != s)) sums = null;
+            var heldByKey = new Dictionary<string, VaultFixedRows.ByKey>(StringComparer.Ordinal);
+            if (sums != null)
+                foreach (var (script, part) in sums.Keys)
+                    if (Moves(KeyOfScript(script)))
+                    {
+                        if (part.Exit) exitHeld.Add(script);
+                        if (part.Count > 0) heldByKey.Add(script, part);
+                    }
+            var remaining = sums == null ? all?.NotSummed() ?? FixedWithdrawal.OfVault(scUID, db) : all!.Others(sums);
+            var fixedRows = remaining.Where(r => r.Pays != null).ToList();
+            fees += all?.SweepFees(atCeiling) ?? 0;
             // What the coins they spend are worth, from their rows where it is noted: every one read, a vault of many took seconds.
             var coinsOfFixed = CoinsOfFixed(fixedRows.Select(r => (r, atCeiling ? r.NewestCoins : r.NewestCoins.Take(1))), db, out _, script => Moves(KeyOfScript(script)));
             VaultDepositScriptRow? KeyOfScript(string script)
@@ -284,11 +306,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (atCeiling)
                 {
                     var held = inputs.Sum(i => CoinOfFixed(i).Sats);
-                    fees += Math.Max(pinned.Says.NewestFeeSats, Payable(BtcCanonicalWithdrawal.VSize(inputs.Count) * SweepMaxFeeRate, held));
+                    fees += Math.Max(pinned.Says.NewestFeeSats, SweepFeeAtCeiling(inputs.Count, held));
                 }
                 else fees += pinned.Says.NewestFeeSats;
                 fixedFor.UnionWith(inputs);
             }
+            var swept = atCeiling && all != null ? all.SweptAmong(payments.SelectMany(p => p.NewestCoins)) : new HashSet<string>();
             var paymentCoins = new HashSet<string>(StringComparer.Ordinal); // a coin two payments hold (a takeover) is one coin
             foreach (var pinned in payments)
             {
@@ -302,7 +325,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var input in pinned.NewestCoins)
                     {
                         var (sats, heldKey) = CoinOfFixed(input);
-                        if (fixedFor.Contains(input) || !Moves(heldKey)) continue;
+                        if (fixedFor.Contains(input) || swept.Contains(input) || !Moves(heldKey)) continue;
                         if (pinned.IsBridgeExit) exitHeld.Add(heldKey!.ScriptHex);
                         if (paymentCoins.Add(input) && BtcCanonicalWithdrawal.WorthItsInput(sats, SweepFeeRate)) Add(heldKey!.ScriptHex, sats);
                     }
@@ -314,15 +337,65 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (Moves(key) && BtcCanonicalWithdrawal.WorthItsInput(pinned.Says.NewestChangeSats, SweepFeeRate))
                     Add(key!.ScriptHex, pinned.Says.NewestChangeSats);
             }
-            var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
-            // KeyOf may open a query, so finish the coin ranges first. Below
-            // the height the order they come in counts, so all are read.
-            var free = movableOnly
-                ? BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db).ToList()
-                : BtcAttestStore.FreeCoinsOf(scUID, db);
+            // A fixed sweep's inputs must be left out even if a rewind has freed one.
+            // If a key is unknown, keep the original walk. Below the height its order matters too.
+            useTotals = useTotals && movableOnly && !fixedFor.Any(input => coinsOfFixed.GetValueOrDefault(input).KeyScriptHex == null);
+            var keys = useTotals ? BtcAttestStore.CoinsByKey(scUID, db) : new();
+            Dictionary<string, List<long>>? freed = null;
+            useTotals = useTotals && BtcAttestStore.TryFreedOfSweeps(scUID, all, fixedFor, keys, db, out freed);
+
+            long SweepFee(string script, int count, long sats)
+            {
+                var size = BtcCanonicalWithdrawal.VSize(count);
+                return atCeiling ? Payable(size * CeilingOf(script), sats) : size * SweepFeeRate;
+            }
+
+            // Finish the coin ranges before KeyOf opens another query.
+            var free = new List<VaultCoinRow>();
+            if (!movableOnly) free = BtcAttestStore.FreeCoinsOf(scUID, db);
+            else if (!useTotals) free = BtcAttestStore.SweepCoins(scUID, Moves(current) ? null : current.ScriptHex, db).ToList();
+            else
+            {
+                foreach (var key in keys)
+                {
+                    var script = key.ScriptHex;
+                    if (key.FreeCount == 0 || key.Stranded || !(key.Retired || (currentDue && script == current.ScriptHex))) continue;
+                    var held = toMove.GetValueOrDefault(script);
+                    var noted = heldByKey.GetValueOrDefault(script);
+                    // Less those a fixed sweep spends. The coins that name no script are the first key's.
+                    var ofSweeps = freed == null ? null : freed.GetValueOrDefault(script, new()).Concat(key.EarlyMark == 0 ? new() : freed.GetValueOrDefault("", new())).ToList();
+                    var (freeCount, freeSats) = (key.FreeCount - (ofSweeps?.Count ?? 0), key.FreeSats - (ofSweeps?.Sum() ?? 0));
+                    // Read beside a writer they may not belong together. The figure is read again then, but must not fail here.
+                    var agree = freeCount >= 0 && freeSats >= 0;
+                    var count = freeCount + (held?.Count ?? 0) + (noted?.Count ?? 0);
+                    // MovableSweeps sorts the coins to split them into groups. For one group
+                    // only its count and total enter the fee and the minimum output check.
+                    if (agree && count <= BtcCanonicalWithdrawal.MaxInputs)
+                    {
+                        var sats = freeSats + (held?.Sum() ?? 0) + (noted?.Total ?? 0);
+                        if (BtcCanonicalWithdrawal.VSize((int)count) * SweepFeeRate <= sats - BtcCanonicalWithdrawal.DustSats)
+                            fees += SweepFee(script, (int)count, sats);
+                        heldByKey.Remove(script);
+                        toMove.Remove(script);
+                        continue;
+                    }
+                    // Merge the free and payment values before cutting groups. Which key this is, and that it moves, its totals say already
+                    // (KeyCoinRow.SetKey): looked up in the store, a vault of many such keys took one query for each, for every figure.
+                    var values = agree ? BtcAttestStore.FreeValues(scUID, key, db) : null;
+                    if (ofSweeps is { Count: > 0 }) values = values?.Changed(ofSweeps.ConvertAll(sats => -sats));
+                    if (values != null)
+                    {
+                        foreach (var (inputs, sats) in values.Sweeps(held, noted)) fees += SweepFee(script, inputs, sats);
+                        heldByKey.Remove(script);
+                        toMove.Remove(script);
+                    }
+                    else free.AddRange(BtcAttestStore.FreeCoinsForSweep(scUID, script, key.EarlyMark != 0, db));
+                }
+            }
+            var freedOfSweeps = all?.SweptAmong(free.Select(c => c.Outpoint)) ?? new HashSet<string>();
             foreach (var coin in free)
             {
-                if (fixedFor.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
+                if (fixedFor.Contains(coin.Outpoint) || freedOfSweeps.Contains(coin.Outpoint) || !BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, SweepFeeRate)) continue;
                 var key = KeyOf(coin);
                 // FreeCoinsWorth used to be asked with this vault's scripts, compared as written.
                 if (movableOnly && key != null && ((coin.ScriptHex != null && key.ScriptHex != coin.ScriptHex)
@@ -330,15 +403,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (Moves(key))
                     Add(key!.ScriptHex, coin.ValueSats);
             }
+            foreach (var (script, noted) in heldByKey)
+            {
+                toMove.Remove(script, out var other);
+                foreach (var (inputs, sats) in noted.Sweeps(other)) fees += SweepFee(script, inputs, sats);
+            }
             foreach (var (script, values) in toMove)
             {
-                var rate = atCeiling ? CeilingOf(script) : SweepFeeRate;
                 if (movableOnly)
                 {
                     foreach (var (inputs, sats) in BtcCanonicalWithdrawal.MovableSweeps(values, SweepFeeRate))
-                        fees += atCeiling ? Payable(BtcCanonicalWithdrawal.VSize(inputs) * rate, sats) : BtcCanonicalWithdrawal.VSize(inputs) * rate;
+                        fees += SweepFee(script, inputs, sats);
                     continue;
                 }
+                var rate = atCeiling ? CeilingOf(script) : SweepFeeRate;
                 for (var from = 0; from < values.Count; from += BtcCanonicalWithdrawal.MaxInputs)
                 {
                     var inputs = Math.Min(values.Count - from, BtcCanonicalWithdrawal.MaxInputs);
@@ -659,45 +737,68 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static void PlanSweeps(string? scUID, long vfxHeight, LiteDatabase? db = null)
         {
+            if (vfxHeight >= Globals.SweepsInTurnHeight || string.IsNullOrEmpty(scUID)) return;
             using var applying = new ApplyingPins(vfxHeight, db);
-            if (string.IsNullOrEmpty(scUID)) return;
+            PlanVaultSweeps(scUID, vfxHeight, db, null);
+        }
+
+        private static void PlanVaultSweeps(string scUID, long vfxHeight, LiteDatabase? db, SweepVisit? visit)
+        {
             var (keysVersion, commits) = (BtcAttestStore.ScriptsVersion, BtcAttestStore.Commits); // before the keys: a key written or committed after them is read again
-            var keys = BtcAttestStore.ScriptRowsForVault(scUID, db);
-            if (keys.Count < 2) return;
+            var (current, several) = BtcAttestStore.EndKey(scUID, newest: true, db);
+            if (current == null || !several)
+            {
+                if (visit != null) visit.After = null;
+                return;
+            }
             var outerPlan = _planReads;
-            _planReads = new PlanReads(scUID, db, keysVersion, commits, keys); // the keys it read, for every sweep it builds
-            try { PlanSweepsOfKeys(scUID, keys, vfxHeight, db); }
+            _planReads = new PlanReads(scUID, db, keysVersion, commits, BtcAttestStore.FirstScriptRowForVault(scUID, db));
+            try { PlanSweepsOfKeys(scUID, current, vfxHeight, db, visit); }
             finally { _planReads = outerPlan; }
         }
 
-        private static void PlanSweepsOfKeys(string scUID, List<VaultDepositScriptRow> keys, long vfxHeight, LiteDatabase? db)
+        // The keys of a visit are distinct. Fixing a sweep takes only that key's coins.
+        private sealed class SweepHolders
         {
-            var current = keys[^1];
+            public readonly VaultFixedRows Rows;
+            public readonly Dictionary<string, (long Sats, long MadeAtBitcoinHeight, string? KeyScriptHex)> Coins;
+            public readonly ILookup<string, FixedWithdrawal> OnKey;
+
+            public SweepHolders(string vault, VaultDepositScriptRow current, LiteDatabase? db, SweepVisit? visit)
+            {
+                Rows = KeptFixedRows.Of(vault, db);
+                var payments = Rows.NotSummed().Where(r => !r.IsSweep).ToList();
+                Coins = CoinsOfFixed(payments.Select(p => (p, (IEnumerable<string>)p.Coins)), db, out _, script => script != current.ScriptHex);
+                // Count the same coins whether their figures were stored with the payment or had to be read.
+                if (visit != null) visit.Used += Rows.Count + payments.Sum(p => (long)p.Coins.Count);
+                OnKey = payments.SelectMany(p => p.Coins.Select(o => Coins.GetValueOrDefault(o).KeyScriptHex)
+                    .Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, Row: p)))
+                    .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
+            }
+        }
+
+        private static void PlanSweepsOfKeys(string scUID, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db, SweepVisit? visit)
+        {
             long? market = null;
-            // Its fixed withdrawals, read once for all its replaced keys, and those on each key: a sweep fixed below is on one
-            // key's coins, and changes nothing of another's. Read again for each key, a vault of many keys took them all each time.
-            var fixedRows = FixedWithdrawal.OfVault(scUID, db);
-            var payments = fixedRows.Where(r => !r.IsSweep).ToList();
-            var coinsOfFixed = CoinsOfFixed(payments.Select(p => (p, (IEnumerable<string>)p.Coins)), db, out _, script => script != current.ScriptHex); // a sweep takes none of the current key's
-            var onKey = payments.SelectMany(p => p.Coins.Select(o => coinsOfFixed.GetValueOrDefault(o).KeyScriptHex).Where(k => k != null).Distinct(StringComparer.Ordinal).Select(k => (Key: k!, Row: p)))
-                .ToLookup(x => x.Key, x => x.Row, StringComparer.Ordinal);
+            // The earlier rule includes every key named by a payment. In a turn only a key with
+            // held coins needs the vault's fixed withdrawals, once for the whole visit.
+            var holders = visit == null ? new SweepHolders(scUID, current, db, null) : null;
+            var keys = visit?.Keys(scUID, db)
+                ?? BtcAttestStore.SweepKeys(scUID, current.ScriptHex, holders!.OnKey.Select(group => group.Key), db);
             HeldCoins? held = null;
             // Before value order a plan needs the same stopped withdrawals for each rate
             // and replaced key. A sweep only adds a moving holder to its own inputs.
             List<TakeableFact>? stopped = null;
-            foreach (var old in keys.Take(keys.Count - 1))
+            foreach (var old in keys)
             {
-                var onIt = onKey[old.ScriptHex].ToList();
+                if (visit?.Held == true) holders ??= new SweepHolders(scUID, current, db, visit);
+                var onIt = holders?.OnKey[old.ScriptHex].ToList() ?? new List<FixedWithdrawal>();
                 // What a sweep may take: nothing of a key no withdrawal is fixed on.
                 List<(VaultCoinRow Coin, List<FixedWithdrawal> Holders)> TakeableAt(long feeRate) =>
                     onIt.Count == 0 ? new()
                     : vfxHeight >= Globals.CoinsInValueOrderHeight
-                        ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, fixedRows, coinsOfFixed), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
+                        ? TakeableCoinsFor(held ??= ReadHeldCoins(scUID, vfxHeight, db, holders!.Rows, holders.Coins), long.MaxValue, feeRate, vfxHeight, db, old, ofExits: vfxHeight >= Globals.ReplacedKeyCoinsHeight)
                         : TakeableAtRate(stopped ??= ReadTakeableFacts(scUID, vfxHeight, db), feeRate, old);
-                // A replaced key with no free coin and no coin a withdrawal holds has nothing a sweep could take: the
-                // same answer as building one, without reading the market (most re-keyed vaults, most of the time).
-                if (onIt.Count == 0
-                    && BtcAttestStore.FreeCoinsInValueOrder(scUID, old.ScriptHex, withScriptless: old.ScriptHex == keys[0].ScriptHex, largestFirst: true, 0, want: 1, most: 1, _ => true, db).Read == 0) continue;
                 var marketRate = market ??= SweepRateAt(vfxHeight, db);
                 // A withdrawal on the replaced key that has gone unconfirmed past the stopped window gives its coins up
                 // at double its own rate, even when that rate is above the market's: otherwise one that never confirms
@@ -706,7 +807,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var rate = marketRate;
                 // One is on the key its newest transaction spends coins of: an exit part can have an earlier one on another key's.
                 var stalled = StalledOnKeyRate(onIt.Where(r => r.Pays != null
-                    && r.NewestCoins.Any(o => !string.IsNullOrEmpty(o) && coinsOfFixed.GetValueOrDefault(o).KeyScriptHex == old.ScriptHex)), vfxHeight, db);
+                    && r.NewestCoins.Any(o => !string.IsNullOrEmpty(o) && holders!.Coins.GetValueOrDefault(o).KeyScriptHex == old.ScriptHex)), vfxHeight, db);
                 List<string> takenFrom = new();
                 string? reason = null;
                 var tx = stalled > marketRate ? BtcCanonicalWithdrawal.BuildSweep(old, current, stalled, vfxHeight, out takenFrom, out reason, db, TakeableAt) : null;
@@ -764,19 +865,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The keys of the vault a sweep plan (<see cref="PlanSweeps"/>) is for, as it read them, for the sweeps it builds
-        /// (<see cref="IsFirstKey"/>): built one replaced key after another outside a retry pass, each read every key row of the
-        /// vault again. Kept while no key is written (<see cref="BtcAttestStore.ScriptsVersion"/>) nor the store's writes committed (<see cref="BtcAttestStore.Commits"/>), both read before the keys; a sweep's
-        /// fix writes none) and dropped when the plan ends. It lives only in memory, on the thread running the plan.
+        /// The oldest key owns coins recorded without a script, even if the first key a plan visits is a later one.
+        /// Keep it for the plan on this thread until a key is written or the store commits.
         /// </summary>
-        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, long Commits, List<VaultDepositScriptRow> Keys);
+        private sealed record PlanReads(string Vault, LiteDatabase? Db, long ScriptsVersion, long Commits, VaultDepositScriptRow? First);
 
         [ThreadStatic] private static PlanReads? _planReads;
 
-        /// <summary>The vault's keys as the open sweep plan read them, while none has been written since; null outside one.</summary>
-        private static List<VaultDepositScriptRow>? KeysOfPlan(string scUID, LiteDatabase? db) =>
+        private static VaultDepositScriptRow? FirstKeyOfPlan(string scUID, LiteDatabase? db) =>
             _planReads is { } plan && string.Equals(plan.Vault, scUID, StringComparison.Ordinal) && ReferenceEquals(plan.Db, db)
-            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion && plan.Commits == BtcAttestStore.Commits ? plan.Keys : null;
+            && plan.ScriptsVersion == BtcAttestStore.ScriptsVersion && plan.Commits == BtcAttestStore.Commits ? plan.First : null;
 
         /// <summary>
         /// The script of the key a coin is held under (<see cref="BtcAttestStore.ScriptRowOfCoin"/>), looked up once per script in
@@ -794,6 +892,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Every <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks: the sweeps of every vault with a replaced key.</summary>
         private static void PlanAllSweeps(long vfxHeight, LiteDatabase? db)
         {
+            if (vfxHeight >= Globals.SweepsInTurnHeight)
+            {
+                PlanSweepsInTurn(vfxHeight, db);
+                return;
+            }
             if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
             var vaults = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts)
                 .Find(x => x.RetiredAtVfxHeight > 0).Select(x => x.SmartContractUID).Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();

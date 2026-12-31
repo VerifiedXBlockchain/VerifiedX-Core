@@ -10,11 +10,14 @@ namespace VerifiedXCore.Tests
             ["Bitcoin/Attestation/BtcAttestApply.cs"] = 2,
             ["Bitcoin/Attestation/BtcAttestState.cs"] = 16,
             ["Bitcoin/Attestation/BtcAttestStore.HeldByKey.cs"] = 4,
+            ["Bitcoin/Attestation/BtcAttestStore.KeptFree.cs"] = 1, // One upsert of a derived sum beside those totals: in no snapshot, rebuilt from the coins at start and after a restore.
+            ["Bitcoin/Attestation/BtcAttestStore.KeyCoins.cs"] = 3, // One upsert and two updates of derived key totals only.
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 7,
             ["Bitcoin/Attestation/BtcWithdrawals.ExitControl.cs"] = 2,
             ["Bitcoin/Attestation/BtcWithdrawals.Exits.cs"] = 5,
             ["Bitcoin/Attestation/BtcWithdrawals.Rewind.cs"] = 1,
             ["Bitcoin/Attestation/FixedWithdrawal.cs"] = 2,
+            ["Bitcoin/Attestation/KeptFixedRows.cs"] = 1, // The vault's mark beside the rows, this node's own.
             ["Bitcoin/Attestation/VaultClaims.cs"] = 4,
             ["Bitcoin/Attestation/VaultFigures.cs"] = 9,
             ["Bitcoin/Attestation/VaultLedgerStore.cs"] = 6,
@@ -36,7 +39,7 @@ namespace VerifiedXCore.Tests
             ["Data/BlockchainData.cs"] = 1,
             ["Data/DbContext.cs"] = 1,
             ["Data/StateData.Recoveries.cs"] = 1,
-            ["Data/StateData.cs"] = 72,
+            ["Data/StateData.cs"] = 73, // MarkWaiting restamps the reserve transfer through UpsertSafeAsync.
             ["Data/TransactionData.cs"] = 17,
             ["Engines/AuctionEngine.cs"] = 4,
             ["Extensions/StateTreiStampExtensions.cs"] = 37,

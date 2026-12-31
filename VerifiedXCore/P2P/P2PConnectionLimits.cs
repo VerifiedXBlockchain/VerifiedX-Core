@@ -155,9 +155,8 @@ namespace VerifiedXCore.P2P
         {
             var address = RemoteIp.Text(remote);
             if (address == null) return null;
-            var source = RemoteIp.Group(remote, v4Bits: 32, v6Bits: 64)!;
-            var site = remote!.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !remote.IsIPv4MappedToIPv6
-                ? RemoteIp.Group(remote, v6Bits: 48) : null;
+            var source = RemoteIp.Source(remote)!;
+            var site = RemoteIp.Site(remote);
             var budget = _isKnown(address) ? _known : _others;
             lock (_gate)
             {
@@ -198,7 +197,7 @@ namespace VerifiedXCore.P2P
             lock (_gate)
             {
                 if (remote == null) return _others.Held + _known.Held;
-                return _bySource.TryGetValue(RemoteIp.Group(remote, v4Bits: 32, v6Bits: 64)!, out var places) ? places.Count : 0;
+                return _bySource.TryGetValue(RemoteIp.Source(remote)!, out var places) ? places.Count : 0;
             }
         }
 

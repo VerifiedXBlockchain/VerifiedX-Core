@@ -793,7 +793,9 @@ namespace VerifiedXCore.Services
         /// justified in state, from a voter of the link whose bond holds at the target, and the first vote of that voter for
         /// that target. A transaction holds each voter and target once.
         /// </summary>
-        public static string? Refusal(List<Carried>? votes, long height, LiteDatabase? db = null)
+        /// <param name="admission">Whether this node takes the votes into its pool or a block of its own, and does not judge a block:
+        /// then a target above the block's own epoch is refused below Globals.FinalityLeastVotesHeight too.</param>
+        public static string? Refusal(List<Carried>? votes, long height, LiteDatabase? db = null, bool admission = false)
         {
             if (!Active(height)) return "finality votes are not taken at this height";
             if (votes == null) return "the data is not a list of finality votes";
@@ -803,22 +805,25 @@ namespace VerifiedXCore.Services
             {
                 var v = c.Vote;
                 if (!seen.Add($"{v.TargetEpoch}|{v.Voter}")) return $"two votes of {v.Voter} for epoch {v.TargetEpoch}";
-                if (VoteRefusal(c, height, db, seats) is { } why) return $"{v.Voter} for epoch {v.TargetEpoch}: {why}";
+                if (VoteRefusal(c, height, db, seats, admission) is { } why) return $"{v.Voter} for epoch {v.TargetEpoch}: {why}";
             }
             return null;
         }
 
-        private static string? VoteRefusal(Carried c, long height, LiteDatabase? db, Dictionary<(long Source, long Target), List<string>> seatsCache)
+        private static string? VoteRefusal(Carried c, long height, LiteDatabase? db, Dictionary<(long Source, long Target), List<string>> seatsCache, bool admission)
         {
             var v = c.Vote;
+            // By the epoch, before its height is read: the height of an epoch far above the chain's is past what a number holds, and what
+            // comes out says nothing of it.
+            if ((admission || height >= Globals.FinalityLeastVotesHeight) && v.TargetEpoch > FinalityVote.EpochOf(height)) return "the target is above this block";
             var targetHeight = FinalityVote.HeightOf(v.TargetEpoch);
             if (v.TargetEpoch <= FirstEpoch) return "the target is not a checkpoint after the first";
             if (targetHeight + Globals.FinalityVoteDelayBlocks > height) return "the target is too near this block";
             if (v.TargetEpoch < FinalityVote.EpochOf(height) - Globals.FinalityVoteKeepEpochs) return "the target is older than the epochs kept";
             if (!string.Equals(v.ChainId, ConsensusMessageFormatter.ChainIdAt(targetHeight), StringComparison.Ordinal)) return "the vote names another chain";
             // The target is well below this block, so whoever holds the chain up to here holds it: a node that does not, or that holds a justified
-            // checkpoint without its hash, has a fault of its own and says nothing of the vote. An epoch above this block's own got here only because
-            // its height is past what a number holds: no node has a block there, and the vote is refused.
+            // checkpoint without its hash, has a fault of its own and says nothing of the vote. An epoch above this block's own gets here only below
+            // Globals.FinalityLeastVotesHeight, because its height is past what a number holds: where no block has the height it comes out as, the vote is refused.
             var targetHash = BlockchainData.GetBlockHashByHeight(targetHeight);
             if (targetHash == null && v.TargetEpoch <= FinalityVote.EpochOf(height)) throw new NodeStateFaultException($"Block {targetHeight}, which a vote is for, is not held on this node.");
             if (!string.Equals(targetHash, v.TargetHash, StringComparison.OrdinalIgnoreCase)) return "the target is not this chain's checkpoint";
@@ -919,7 +924,7 @@ namespace VerifiedXCore.Services
             var cache = new Dictionary<(long, long), List<string>>();
             for (var epoch = current - Globals.FinalityVoteKeepEpochs; epoch <= current; epoch++)
                 foreach (var held in FinalityVotePool.HeldFor(epoch))
-                    if (held.FirstOrDefault(r => VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache) == null) is { } vote) ready.Add(vote);
+                    if (held.FirstOrDefault(r => VoteRefusal(new Carried(r.Vote, r.Signature), height, db, cache, admission: true) == null) is { } vote) ready.Add(vote);
             return ready;
         }
 

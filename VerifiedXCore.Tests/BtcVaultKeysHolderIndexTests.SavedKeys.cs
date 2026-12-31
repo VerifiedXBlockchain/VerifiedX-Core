@@ -105,7 +105,7 @@ namespace VerifiedXCore.Tests
             Save(Key("aa01", "v1", 30, 0, "holder2", "newHolder"));
             Assert.Equal(31, BtcVaultKeys.FirstBlockNotListing("holder1", 11, 60));
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("newHolder", 31, 60));
-            Assert.Equal(2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the two keys, and the rows Retire looked up
+            Assert.Equal(2 + 2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the two keys, the rows Retire looked up, and what each save of a key that is there compares with
             // A reader that still holds the index of before goes on with its answers.
             Assert.Equal(long.MaxValue, before.FirstGap("holder1", 11, 60));
             Assert.Equal(31, before.FirstGap("newHolder", 31, 60));
@@ -116,7 +116,7 @@ namespace VerifiedXCore.Tests
             Save(Key("0005", "v5", 10, 0, "fifth"));
             foreach (var name in new[] { "third", "fourth", "fifth" }) Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing(name, 11, 60));
             foreach (var i in new[] { 3, 4, 5 }) Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("holder" + i, 11, 60));
-            Assert.Equal(OtherKeys + 1, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(OtherKeys + 1 + 2, counts.Documents(BtcAttestStore.Scripts)); // every key, and the rows the two saves compare with
             AssertAsBuiltWhole(db);
         }
 
@@ -156,7 +156,7 @@ namespace VerifiedXCore.Tests
                 }
                 for (var i = 1; i <= 5; i++) Assert.Equal((height, 0L), (ValidatorBond.Row("holder" + i)!.BondedAtHeight, ValidatorBond.Row("holder" + i)!.ExitHeight));
                 Assert.Equal(20, ValidatorBond.Row("holder6")!.BondedAtHeight);
-                Assert.Equal(5, counts.Documents(BtcAttestStore.Scripts));
+                Assert.Equal(5 + 5, counts.Documents(BtcAttestStore.Scripts)); // and the row each save compares with
             }
             finally { (Globals.ValidatorBondHeight, Globals.KeyShareHoldHeight) = prior; }
         }

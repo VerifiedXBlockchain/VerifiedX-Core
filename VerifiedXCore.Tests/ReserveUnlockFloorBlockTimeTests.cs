@@ -65,6 +65,49 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AReserveWithoutRecovery_CanSendIfItKeepsTheBalanceFloor()
+        {
+            var account = StateData.GetSpecificAccountStateTrei(_reserve)!;
+            account.RecoveryAccount = null;
+            Assert.True(await StateData.GetAccountStateTrei().UpdateSafeAsync(account));
+            var now = TimeUtil.GetTime();
+            var tx = Send(now, now + 86_400);
+            var answer = await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: Globals.PathAuditRulesHeight, blockTimestamp: now);
+            Assert.True(answer.Item1, answer.Item2);
+            Assert.Null(TransactionValidatorService.ReserveFloorRefusal(tx, tx.Amount + tx.Fee + 0.5M));
+            Assert.NotNull(TransactionValidatorService.ReserveFloorRefusal(tx, tx.Amount + tx.Fee + 0.49999999M));
+        }
+
+        [Fact]
+        public async Task ADueVaultSendStillWaiting_StopsAnotherInThePoolProposalAndBlock()
+        {
+            const string uid = "aa:1";
+            var now = TimeUtil.GetTime();
+            var to = AccountData.GetHumanAddress(_vault.Pub);
+            var tx = new Transaction
+            {
+                FromAddress = _reserve, ToAddress = to, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Amount = 0M, Nonce = 0, Timestamp = now, UnlockTime = now + 86_400,
+                Data = JsonConvert.SerializeObject(new { Function = "TransferVBTCV2()", ContractUID = uid, FromAddress = _reserve, ToAddress = to, Amount = 0.1M })
+            };
+            tx.Fee = FeeCalcService.CalculateTXFee(tx);
+            tx.Build();
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, _vault.Key, _vault.Pub);
+            var row = new ReserveTransactions
+            {
+                Hash = new string('a', 64), FromAddress = _reserve, ToAddress = to, TransactionType = tx.TransactionType,
+                ConfirmTimestamp = now - 600, Timestamp = now - 90_000, Height = 1, Data = tx.Data,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending
+            };
+            Assert.True(ReserveTransactions.SaveReserveTx(row));
+            var height = Globals.PathAuditRulesHeight;
+            Assert.Contains("already pending", (await TransactionValidatorService.VerifyTX(tx)).Item2);
+            Assert.Contains("on its way", new ProposalPrecheck(height).DeadReason(tx) ?? "");
+            Assert.Contains("already pending", (await TransactionValidatorService.VerifyTX(tx, blockVerify: true, blockHeight: height, blockTimestamp: now)).Item2);
+            Assert.Equal(0.1M, ReserveTransactions.GetPendingVBTCTransferTotal(_reserve, uid));
+        }
+
+        [Fact]
         public async Task InABlock_TheFloorIsTheBlocksTimestamp_WhateverThisNodesClock()
         {
             // A block stamped two days from now: the node's clock would put both sends far below the floor.

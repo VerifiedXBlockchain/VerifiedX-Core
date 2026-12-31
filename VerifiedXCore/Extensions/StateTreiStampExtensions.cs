@@ -171,9 +171,9 @@ namespace VerifiedXCore.Extensions
         public static int InsertBulkSafe(this ILiteCollection<ReserveTransactions> col, IEnumerable<ReserveTransactions> entities, int batchSize = 5000)
             => DbExtensions.InsertBulkSafe<ReserveTransactions>(col, Stamp(entities), batchSize);
 
-        // A row's body never changes once written: an update moves its status only. The row keeps its stamp and the change
-        // is recorded apart (ReserveStatusChange), so a snapshot slot takes the new status without copying the row and its
-        // data again.
+        // Use an upsert for a change to the body, including WaitedForCoins. An update moves only
+        // the status. The row keeps its stamp and ReserveStatusChange records the new status for
+        // the slots without making them copy the row again.
 
         public static bool UpdateSafe(this ILiteCollection<ReserveTransactions> col, ReserveTransactions entity)
             => RecordStatus(DbExtensions.UpdateSafe<ReserveTransactions>(col, entity), entity);

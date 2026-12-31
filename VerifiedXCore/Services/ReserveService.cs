@@ -31,12 +31,11 @@ namespace VerifiedXCore.Services
         internal static async Task<bool> SettleDue(Block block, Action<Block>? beforeFirst = null)
         {
             var rows = ReserveTransactions.GetReserveTransactionsDb();
-            if (rows == null) return true;
+            if (rows == null && block.Height < Globals.ReserveSettlementHeight) return true;
             var before = block.Timestamp;
-            var handovers = new List<ReserveTransactions>();
             if (block.Height >= Globals.SignedReserveWaitHeight)
             {
-                if (!ReserveTransactions.AnyDue(rows, before)) return true;
+                if (rows != null && !ReserveTransactions.AnyDue(rows, before)) return true;
                 try { before = SettlesBefore(); }
                 catch (Exception ex) when (StateData.IsNodeLocalFault(ex))
                 {
@@ -44,9 +43,12 @@ namespace VerifiedXCore.Services
                     StateTreiStatusService.SetIncompleteApply($"What settles after block {block.Height} could not be read on this node: {ex.Message}");
                     return false;
                 }
-                // A vault that a recovery hands over waits for its coins, not for a time: it goes by the block's date, as below the height.
-                handovers = ReserveTransactions.HandoversDue(rows, block.Timestamp);
             }
+            if (block.Height >= Globals.ReserveSettlementHeight) return await ReserveSettlement.Settle(rows, block, before, beforeFirst);
+            if (rows == null) return true;
+            // A vault handover waits for coins, not for signatures.
+            var handovers = block.Height >= Globals.SignedReserveWaitHeight
+                ? ReserveTransactions.HandoversDue(rows, block.Timestamp) : new List<ReserveTransactions>();
             var due = ReserveTransactions.DueRows(rows, before);
             due.AddRange(handovers.Where(row => row.ConfirmTimestamp >= before));
             if (due.Count == 0) return true;

@@ -2002,7 +2002,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// whose other coins were spent for good meanwhile is dead. With none left it stays held, for the payment to confirm
         /// again or its wait to end.
         /// </summary>
-        private static void ReopenHeld(VaultWithdrawalRow row, Dictionary<string, VaultCoinRow> touched, HashSet<string> unspent, long bitcoinHeight, LiteDatabase? db)
+        private static void ReopenHeld(VaultWithdrawalRow row, Dictionary<string, VaultCoinRow> touched,
+            Dictionary<string, VaultCoinRow> beforeReopening, HashSet<string> unspent, long bitcoinHeight, LiteDatabase? db)
         {
             var others = BtcAttestStore.CoinsAt(row.LiveCoins().Where(o => !unspent.Contains(o)), db);
             var live = row.Pins.Where(p => !p.Dead && !p.Inputs.Any(o => others.GetValueOrDefault(o)?.Status == VaultCoinStatus.Spent)).ToList();
@@ -2013,7 +2014,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.WaitingReason = null;
             BtcAttestStore.SaveWithdrawal(row, db);
             foreach (var outpoint in live.SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal))
-                if (touched.TryGetValue(outpoint, out var taken)) AddHolder(taken, row.Ref); // written by the caller, with the rest of what the rewind does to it
+                if (touched.TryGetValue(outpoint, out var taken))
+                {
+                    // The key totals need the holders as stored, before the first payment returns.
+                    // A coin pinned only for a sweep did not count as held for a payment.
+                    if (!beforeReopening.ContainsKey(outpoint)) beforeReopening.Add(outpoint, Copy(taken));
+                    AddHolder(taken, row.Ref);
+                }
                 else if (others.GetValueOrDefault(outpoint) is { } coin) HoldAgain(coin, row.Ref, db);
             SCLogUtility.Log($"Bitcoin rewind to block {bitcoinHeight}: {paidBy}, which had taken the coins of vBTC withdrawal {row.RequestHash} on {row.SmartContractUID}, is gone; the withdrawal is pinned again.", "BtcWithdrawals.ReopenHeld()");
         }

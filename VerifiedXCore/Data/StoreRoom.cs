@@ -557,6 +557,10 @@ namespace VerifiedXCore.Data
         private int _uncommitted;
         internal bool HasUncommittedWrite => Volatile.Read(ref _uncommitted) != 0;
 
+        // A writer elsewhere in this store does not make the caller a writer.
+        internal static bool WritingOnThisThread(LiteDatabase db) =>
+            EngineAtExit(db) is StoreRoom room && room._transactionWritten.Value == true;
+
         private void EndPendingWrite()
         {
             if (_transactionWritten.Value == true) Interlocked.Decrement(ref _uncommitted);

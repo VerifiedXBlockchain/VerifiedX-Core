@@ -74,6 +74,7 @@ namespace VerifiedXCore.Tests
         private static Heights BudgetOf(Heights heights, string budget) => budget switch
         {
             "none" => heights.At(long.MaxValue, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.DepthAtCreditHeight)),
+            "waits" => heights.At(1, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.CoinWaitsCountedHeight)),
             "coins" => heights.At(1, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight)).At(long.MaxValue, nameof(Globals.CoinsInValueOrderHeight)),
             _ => heights.At(1, nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.CoinsInValueOrderHeight)),
         };
@@ -153,6 +154,40 @@ namespace VerifiedXCore.Tests
 
             await Refunding(10); // what a chain does once
             AssertFourTimesNotSixteen(await Refunding(10), await Refunding(40));
+        }
+
+        /// <summary>
+        /// An exit's vaults hold only coins of their own payments, too small to pay its parts. The block that refunds the parts reads how long those
+        /// coins wait once for each vault, and counts that once: whether it tries the exit again for each part, or counts for the next part what
+        /// the last try counted. The block's budget is spent before, so the refunds' own pass is the first to read it.
+        /// </summary>
+        [Fact]
+        public async Task TheBlockThatRefundsAnExitsParts_CountsOnceHowLongTheirVaultsCoinsWait()
+        {
+            using var heights = BudgetOf(new Heights().At(1, RefundRules), "waits");
+            const int unpaid = 5, spent = 50;
+            try
+            {
+                await Start();
+                var vaults = Enumerable.Range(0, 1 + unpaid).Select(_ => WatchedVaultWithALock()).ToList();
+                foreach (var (vault, _) in vaults) BtcAttest19_EscapeTests.SeedChange(vault, payments: 1, spent, made: 2, sats: 1_000);
+                var burn = await AnExitOn(vaults);                                                             // each part is tried, and says why it waits
+                Paid(Part(burn, vaults[0].Vault));
+                await AdvanceTo(Looks(Tip + 1 + VBTCWithdrawalRequest.EXPIRY_BLOCKS) - 1);
+
+                async Task<(long Counted, long Read)> Refunding(bool forEachPart)
+                {
+                    (BtcWithdrawals.ReadExitForEachPartForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (forEachPart, BtcWithdrawals.PinCoinReadBudget);
+                    await ApplyUnrecorded(Tip + 1);
+                    Assert.All(vaults.Skip(1), v => Assert.Equal(VaultWithdrawalState.Void, Part(burn, v.Vault).State));
+                    return (BtcWithdrawals.PinBudgetUsedForTests - BtcWithdrawals.PinCoinReadBudget, BtcWithdrawals.CoinWaitsReadForTests);
+                }
+                var (each, once) = (await OnACopy(() => Refunding(true)), await OnACopy(() => Refunding(false)));
+                Assert.Equal(each, once);
+                Assert.Equal(unpaid * (1 + spent), once.Read);
+                Assert.True(once.Counted > once.Read, $"{once}");
+            }
+            finally { (BtcWithdrawals.ReadExitForEachPartForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (false, null); }
         }
 
         /// <summary>
@@ -415,8 +450,8 @@ namespace VerifiedXCore.Tests
         /// <summary>Everything the stores of the chain's state hold, a line a row, less the clock time a burn was marked consumed at.</summary>
         private static List<string> AllRowsOfState() =>
             new[] { DbContext.DB_BtcAttest, DbContext.DB_VBTCWithdrawalRequests, DbContext.DB_AccountStateTrei, DbContext.DB_SmartContractStateTrei }.SelectMany((db, i) =>
-                db.GetCollectionNames().OrderBy(name => name, StringComparer.Ordinal).SelectMany(name =>
-                    db.GetCollection(name).FindAll().ToList().Select(row => { if (name == VBTCBridgeConsumedBurn.CollectionName) row.Remove("Timestamp"); return $"{i} {name}: {JsonSerializer.Serialize(row)}"; }).OrderBy(row => row, StringComparer.Ordinal))).ToList();
+                db.GetCollectionNames().Where(name => name != KeptFixedRows.Marks).OrderBy(name => name, StringComparer.Ordinal).SelectMany(name =>
+                    db.GetCollection(name).FindAll().ToList().Select(row => { if (name == VBTCBridgeConsumedBurn.CollectionName) row.Remove("Timestamp"); return $"{i} {name}: {AttestStateComparison.Serialize(name, row)}"; }).OrderBy(row => row, StringComparer.Ordinal))).ToList();
 
         /// <summary>Runs <paramref name="blocks"/> on a copy of the stores as they are, as a node started on them would, and comes back to them.</summary>
         private static async Task<T> OnACopy<T>(Func<Task<T>> blocks)
@@ -463,6 +498,9 @@ namespace VerifiedXCore.Tests
         [InlineData(7, "coins", null)]
         [InlineData(8, "coins", 60)]
         [InlineData(9, "coins", 15)]
+        [InlineData(10, "waits", null)]
+        [InlineData(11, "waits", 700)]
+        [InlineData(12, "waits", 260)]
         public async Task PartsRefundedByReadingTheirExitOnce_LeaveTheStateThatReadingItForEachDid(int seed, string kind, int? budget)
         {
             var random = new Random(seed);
@@ -529,7 +567,8 @@ namespace VerifiedXCore.Tests
                 await AdvanceTo(look - 1);
                 // Come since the last look: coins for some vaults, some too few to pay, and payments nothing had claimed.
                 foreach (var (vault, _) in pool.Take(14).Where(_ => random.Next(3) == 0))
-                    BtcAttest19_EscapeTests.SeedCoins(vault, BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex, 1 + random.Next(3), _ => random.Next(2) == 0 ? 45_000 : 9_000);
+                    if (kind != "waits") BtcAttest19_EscapeTests.SeedCoins(vault, BtcAttestStore.ScriptRowForVault(vault)!.ScriptHex, 1 + random.Next(3), _ => random.Next(2) == 0 ? 45_000 : 9_000);
+                    else BtcAttest19_EscapeTests.SeedChange(vault, payments: 1, spent: 20 + random.Next(30), made: 1 + random.Next(3), sats: random.Next(3) == 0 ? 45_000 : 9_000); // whose wait takes reading
                 foreach (var (vault, _) in pool.Take(14).Where(_ => random.Next(5) == 0))
                     BtcAttestStore.SavePayment(new VaultPaymentRow
                     {

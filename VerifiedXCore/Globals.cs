@@ -1598,6 +1598,17 @@ namespace VerifiedXCore
         public static long SignedExitPaymentSettlesHeight = long.MaxValue;
         public const long SignedExitPaymentSettlesTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a bridge exit whose Base burn is consumed (Bitcoin showed a part of it paid, though a reorganisation
+        /// later dropped that payment) is never failed when its window ends: its burn can be neither exited again nor refunded as a
+        /// whole, so its open parts are refunded to the burner by rule instead (BtcWithdrawals.RefundUnpaidExitParts), each once and
+        /// only once its voiding spend is buried, as for a part of an exit with another part paid. An exit recorded without a burner
+        /// keeps waiting. No earlier than ExitPartRefundHeight, ExitPartUnpaidRefundHeight and ExitPartTakeoverHeight, the rules that
+        /// refund such parts and hold a reopened one until its voiding spend is buried.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long ConsumedBurnExitRefundHeight = long.MaxValue;
+        public const long ConsumedBurnExitRefundTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height a vault coin is credited as backing only when its vault can spend it: not a payment to a key already
         /// replaced, and not one worth no more than its input at the sweep rate unless the vault made it (BtcVaultKeys.Backs);
         /// and a dust coin under a stranded key no longer stops the vault's bridge locks.
@@ -1950,8 +1961,9 @@ namespace VerifiedXCore
         /// checkpoint is justified, or a node found to have diverged, only by votes of at least a third of the seats, rounded up
         /// (Finality.QuorumFor): suspended seats do not vote, so the voters left can be few. While fewer than that can vote finality
         /// waits. From the first change point at this height a node also counts a seat that has no vote yet as heard, by its
-        /// heartbeats, before it names those it did not hear from (SeatRollCallService). No earlier than FinalityEnforceHeight, from
-        /// which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
+        /// heartbeats, before it names those it did not hear from (SeatRollCallService). And a block carries no vote for a checkpoint
+        /// above its own epoch (Finality.Refusal); a node takes none into its pool or a block it makes at any height. No earlier than
+        /// FinalityEnforceHeight, from which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long FinalityLeastVotesHeight = long.MaxValue;
         public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
@@ -2033,12 +2045,19 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
         /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered
-        /// for as long as it waits. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
+        /// until it qualifies. The payment then waits for its settlement turn. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
         /// validator signs none dated long before it came (FinalityVoteService), so for the first 21 hours nothing settles.
         /// (A vault that a recovery hands over later is no payment, and waits for its coins alone.) Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long SignedReserveWaitHeight = long.MaxValue;
         public const long SignedReserveWaitTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the sender of a VOTE holds the validator balance after paying in every block, a downloaded one included, whatever the node
+        /// that judges it is doing (TransactionValidatorService.AsksForTheVotersBalance). A mempool and a proposal are judged for the next block.
+        /// Below it a vote is judged as the previous releases did. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long VoterBalanceAlwaysHeight = long.MaxValue;
+        public const long VoterBalanceAlwaysTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
@@ -2068,6 +2087,18 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the block start gives each vault a turn to move coins from replaced keys.
+        /// Reports and key changes leave that work to the next turn. Unset on mainnet and testnet.
+        /// </summary>
+        public static long SweepsInTurnHeight = long.MaxValue;
+        public const long SweepsInTurnTestnetHeight = long.MaxValue;
+
+        /// <summary>From this height, delayed reserve sends settle in turns after each block. Unset on both public networks.</summary>
+        public static long ReserveSettlementHeight = long.MaxValue;
+        public const long ReserveSettlementTestnetHeight = long.MaxValue;
+
         /// <summary>
         /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
         /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe
@@ -2078,6 +2109,17 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalWorkInTurnsHeight = long.MaxValue;
         public const long WithdrawalWorkInTurnsTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height (with WithdrawalMatchBudgetHeight) what a block's withdrawals read to tell how long their vaults' coins wait is
+        /// counted: once a block for each vault, one for the vault and one for each coin it spent in the Bitcoin blocks that can still hold
+        /// one back. For a vault that spent few it counts for the block's budget; the others share an allowance of their own, and those it has no
+        /// room for take turns in the next blocks, requests and exits in a round each (BtcWithdrawals.CoinReadsAllowance). The held row a block's start
+        /// draws is tried whatever the start has counted before it, and the retry of all waiting rows holds those it has no room to try
+        /// for their turn, so it always comes to its end (BtcWithdrawals.HoldForItsTurn). Before it only the coins looked at counted, whatever their vault had
+        /// spent. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long CoinWaitsCountedHeight = long.MaxValue;
+        public const long CoinWaitsCountedTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height what contract code sends with the language's send() is kept for that one read of the code and
         /// dropped with it (VerifiedXCore.Trillium.TrilliumRepl): in a block from its own height, and outside one (admission,
@@ -3347,6 +3389,10 @@ namespace VerifiedXCore
         /// handshake failures over a week on testnet, invisible because rejections logged nothing.</summary>
         public static ConcurrentDictionary<string, HubCallerContext> P2PCasterDict = new ConcurrentDictionary<string, HubCallerContext>();
         public static ConcurrentDictionary<string, HubCallerContext> BeaconPeerDict = new ConcurrentDictionary<string, HubCallerContext>();        
+        /// <summary>
+        /// What each source of calls has at the hubs (<see cref="Utilities.RemoteIp.Source(string)"/>): an IPv4 address or an IPv6 /64. An unban takes away
+        /// an IPv4 address's; that of a /64 stays, as its other addresses go on with it, and its pace is back to none after four quiet seconds.
+        /// </summary>
         public static ConcurrentDictionary<string, MessageLock> MessageLocks = new ConcurrentDictionary<string, MessageLock>();
         public static ConcurrentDictionary<string, int> TxRebroadcastDict = new ConcurrentDictionary<string, int>();
 
@@ -3364,6 +3410,8 @@ namespace VerifiedXCore
         /// 2.1 MB and the largest transaction about 0.5 MB.
         /// </summary>
         public const int MaxPeerRequestBytesPerIP = 2 * MaxBufferCostPerIP;
+        /// <summary>Up to where a node this one has dialled may fill that with transactions it pushes: they wait here after it has gone too, and leave the others' requests room.</summary>
+        public const int MaxPushedBytesPerIP = MaxPeerRequestBytesPerIP / 8;
         /// <summary>What the requests to the peer hubs hold at this moment, from every IP together, in the same bytes of memory.</summary>
         public static long PeerRequestBytes = 0;
         /// <summary>
@@ -3373,6 +3421,8 @@ namespace VerifiedXCore
         /// hub's traffic takes the other's room.
         /// </summary>
         public const long MaxPeerRequestBytesAllIPs = 20L * MaxPeerRequestBytesPerIP;
+        /// <summary>The part of <see cref="MaxPeerRequestBytesAllIPs"/> only blocks may use, so that waiting transactions and queries never leave a block no room: about twenty of the largest.</summary>
+        public const long PeerRequestBytesForBlocks = 4L * MaxPeerRequestBytesPerIP;
 
         #endregion
 

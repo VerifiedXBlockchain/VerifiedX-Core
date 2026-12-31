@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using LiteDB;
 using VerifiedXCore.Bitcoin.Models;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Models.SmartContracts;
+using VerifiedXCore.Utilities;
 using Xunit;
 
 namespace VerifiedXCore.Tests
@@ -95,6 +97,112 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, ReserveTransactions.HandoversDue(col, 3_001).Count);
             plan = string.Join(" ", DbContext.DB_Reserve.Execute($"EXPLAIN SELECT $ FROM {DbContext.RSRV_RESERVE_TRANSACTIONS} WHERE {ReserveTransactions.HandoverIndexExpression} < 1200").ToEnumerable().Select(d => d.ToString()));
             Assert.Contains(ReserveTransactions.HandoverIndexName, plan);
+        }
+
+        [Fact]
+        public async Task PendingVaultTransfers_AreReadOncePerReserveInABlockUntilTheStoreChanges()
+        {
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            ReserveTransactions Add(string sender, string hash)
+            {
+                var row = new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = hash, FromAddress = sender, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                    ReserveTransactionStatus = ReserveTransactionStatus.Pending, Data = "{\"Amount\":1.25,\"ContractUID\":\"vault\"}"
+                };
+                rows.Insert(row);
+                return row;
+            }
+            decimal Total(string who = "a", string? except = null) =>
+                ReserveTransactions.GetPendingVBTCTransferTotal(who, "vault", except);
+            Add("a", "one");
+            var second = Add("a", "two");
+            Add("b", "three");
+            using (new ReserveTransactions.BlockReads())
+            {
+                var start = TextReads.AskedForTests;
+                Assert.Equal(2.5m, Total());
+                await Task.Yield();
+                Assert.Equal(1.25m, Total(except: "one"));
+                Assert.Equal(1.25m, Total("b"));
+                Assert.Equal(0m, Total("b", "three"));
+                Assert.Equal(3, TextReads.AskedForTests - start);
+
+                second.ReserveTransactionStatus = ReserveTransactionStatus.Confirmed;
+                Assert.True(rows.Update(second));
+                Assert.Equal(1.25m, Total());
+                Assert.True(DbContext.DB_Reserve.BeginTrans());
+                try
+                {
+                    Add("a", "four");
+                    Assert.Equal(2.5m, Total());
+                }
+                finally { Assert.True(DbContext.DB_Reserve.Rollback()); }
+                Assert.Equal(1.25m, Total());
+                Assert.True(rows.Delete(second.Id));
+                var afterDelete = TextReads.AskedForTests;
+                Assert.Equal(1.25m, Total());
+                Assert.Equal(1, TextReads.AskedForTests - afterDelete);
+
+                Assert.Equal(0m, Total("c"));
+                Assert.True(DbContext.DB_Reserve.BeginTrans());
+                try
+                {
+                    Add("c", "five");
+                    Assert.True(DbContext.DB_Reserve.Commit());
+                }
+                catch
+                {
+                    DbContext.DB_Reserve.Rollback();
+                    throw;
+                }
+                Assert.Equal(1.25m, Total("c"));
+            }
+            var outside = TextReads.AskedForTests;
+            Assert.Equal(1.25m, Total());
+            using (new ReserveTransactions.BlockReads()) Assert.Equal(1.25m, Total());
+            Assert.Equal(2, TextReads.AskedForTests - outside);
+        }
+
+        [Fact]
+        public void PendingVaultTransfers_UseOnlyTheWaitingRowsOfTheSender()
+        {
+            var col = ReserveTransactions.GetReserveTransactionsDb()!;
+            const string sender = "reserve";
+            const string index = ReserveTransactions.PendingTransferIndexName;
+            void Add(string hash, string from, TransactionType type, ReserveTransactionStatus status) =>
+                col.Insert(new ReserveTransactions
+                {
+                    Id = Guid.NewGuid(), Hash = hash, FromAddress = from, TransactionType = type,
+                    ReserveTransactionStatus = status, Data = "{\"Amount\":1.25,\"ContractUID\":\"vault\"}"
+                });
+            for (int i = 0; i < 100; i++)
+            {
+                Add("payment" + i, sender, TransactionType.TX, ReserveTransactionStatus.Pending);
+                Add("settled" + i, sender, TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Confirmed);
+            }
+            Add("other", "another", TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            Add("one", sender, TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            Add("two", "RESERVE", TransactionType.VBTC_V2_TRANSFER, ReserveTransactionStatus.Pending);
+            void Check()
+            {
+                var old = col.Query().Where(x => x.FromAddress == sender && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
+                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                Assert.Equal(old.Select(x => x.Hash).OrderBy(h => h),
+                    ReserveTransactions.PendingVBTCTransfers(sender).Select(x => x.Hash).OrderBy(h => h));
+                Assert.Equal(1.25m * old.Count(x => x.Hash != "one"),
+                    ReserveTransactions.GetPendingVBTCTransferTotal(sender, "vault", "one"));
+            }
+            Check();
+            var predicate = ReserveTransactions.PendingTransfersFrom(sender);
+            Assert.Equal(index, col.Query().Where(predicate).GetPlan()["index"]["name"].AsString);
+            Assert.Equal(2, col.Find(predicate).Count());
+            var row = col.FindOne(x => x.Hash == "one");
+            row.ReserveTransactionStatus = ReserveTransactionStatus.CalledBack;
+            col.Update(row);
+            Check();
+            Assert.True(col.DropIndex(index));
+            Check();
         }
 
         /// <summary>Cancellations are indexed (UID; request hash up to 200 characters) and found as the database compares (round 35).</summary>

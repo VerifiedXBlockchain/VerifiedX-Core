@@ -20,7 +20,7 @@ namespace VerifiedXCore.Services
     /// - The two big treis (account state, SC state) are diff-copied via their
     ///   <c>LastModifiedHeight</c> stamp (see StateTreiStampExtensions) plus deletion tombstones;
     ///   every other chain-derived collection is small (&lt;1 MB) and fully re-copied each cycle.
-    /// - A delayed reserve row is copied into a slot once; its later status changes reach the slot as small records
+    /// - A delayed reserve row is copied on creation and again if marked as waiting. Status changes reach the slot as small records
     ///   (ReserveStatusChange) kept beside the rows and applied when the slot is restored.
     /// - From the block path, a slot that must be retaken whole (empty, invalid, left mid-cycle, or its anchor block
     ///   replaced) is copied by a background task while blocks go on; a later cycle brings it to its own block by the
@@ -1451,21 +1451,27 @@ namespace VerifiedXCore.Services
             if (DbContext.DB_Snapshot == null) return false;
             try
             {
+                VerifiedXCore.Bitcoin.Attestation.FixedFigures.NoteAllWorkedOut(false);
                 if (!CopySlotToLive(slotId)) return false;
                 VerifiedXCore.Bitcoin.Attestation.FixedFigures.WorkOutAll(DbContext.DB_BtcAttest); // kept beside the rows, in no slot
                 return true;
             }
             finally
             {
-                // The copied rows changed even if a local table could not be rebuilt.
-                try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(); }
+                VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.Forget(); // the rows changed even if the copy did not end
+                try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildKeyCoins(); }
                 finally
                 {
-                    try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(); }
+                    // The copied rows changed even if a local table could not be rebuilt.
+                    try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildHeldByKey(); }
                     finally
                     {
-                        try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); }
-                        finally { VBTCBridgeLockState.NoteChanged(); }
+                        try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.RebuildPaymentSizes(); }
+                        finally
+                        {
+                            try { VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); }
+                            finally { VBTCBridgeLockState.NoteChanged(); }
+                        }
                     }
                 }
             }
