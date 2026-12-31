@@ -241,7 +241,7 @@ namespace VerifiedXCore.Tests
             yield return ("valapi", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<StartupP2PCaster>(options => ValidatorService.CasterApiKestrel(options, port)), port);
+                return (Build<StartupP2PCaster>(options => ValidatorService.CasterApiKestrel(options, port, FrostConnectionLimits.ForCasterApi(() => Array.Empty<string>()))), port);
             });
             yield return ("arbiter", () =>
             {
