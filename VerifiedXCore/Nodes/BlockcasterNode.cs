@@ -3718,8 +3718,13 @@ namespace VerifiedXCore.Nodes
                             {
                                 if (received.Admitted)
                                 {
-                                    _ = Broadcast("7777", data, "SendTxToMempoolVals");
-
+                                    // Copies can finish waiting together. Only one claims the next relay.
+                                    var sent = Globals.TxLastBroadcastTime;
+                                    var now = TimeUtil.GetTime();
+                                    if (sent.TryGetValue(transaction.Hash, out var last)
+                                        ? now - last > 30 && sent.TryUpdate(transaction.Hash, now, last)
+                                        : sent.TryAdd(transaction.Hash, now))
+                                        _ = Broadcast("7777", data, "SendTxToMempoolVals");
                                 }
                                 else
                                 {
