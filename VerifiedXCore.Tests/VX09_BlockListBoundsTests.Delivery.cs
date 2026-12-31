@@ -91,10 +91,13 @@ namespace VerifiedXCore.Tests
 
         // Keep the completion pending in the fixture, without holding open network connections.
         [Theory]
-        [InlineData("http")]
-        [InlineData("peer")]
-        [InlineData("validator")]
-        public Task AReplyWhoseHandoffNeverEndsLetsTheNextDownloadThrough(string route) => WithCaster(async ip =>
+        [InlineData("http", false)]
+        [InlineData("peer", false)]
+        [InlineData("validator", false)]
+        [InlineData("http", true)]
+        [InlineData("peer", true)]
+        [InlineData("validator", true)]
+        public Task AReplyWhoseHandoffNeverEndsLetsTheNextDownloadThrough(string route, bool besideBlock) => WithCaster(async ip =>
         {
             var ends = new List<CancellationTokenSource>();
             var closed = new List<TaskCompletionSource<bool>>();
@@ -119,6 +122,7 @@ namespace VerifiedXCore.Tests
                         lifetime.Setup(x => x.Abort()).Callback(() => end.Cancel());
                         context.Features.Set(lifetime.Object);
                         Assert.True(await BlockReplyAttribute.Take(context));
+                        Assert.True(((BlockServeLimits.Place)context.Items[typeof(BlockReplyAttribute)]!).Send(1024));
                     }
                     else
                     {
@@ -129,11 +133,17 @@ namespace VerifiedXCore.Tests
                         Assert.NotNull(route == "peer" ? await hub.SendBlock(4) : await hub.SendBlockVal(4));
                     }
                 }
+                Globals.IsResyncing = besideBlock;
                 var next = ListFrom("203.0.113.1", 5, 6);
-                await CheckRound(ip);
-                Assert.Equal(2, Decode(await next.WaitAsync(TimeSpan.FromSeconds(3))).Count);
-                await Task.WhenAll(closed.Select(t => t.Task))
-                    .WaitAsync(TimeSpan.FromSeconds(3));
+                // Observe the download and the last close directly. Starting the
+                // separate MVC host can take longer than either of them.
+                var lastClose = Task.WhenAll(closed.Select(t => t.Task));
+                var first = Task.WhenAny(next, lastClose);
+                var round = CheckRound(ip);
+                Assert.Same(next, await first.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Equal(2, Decode(await next).Count);
+                await round;
+                await lastClose.WaitAsync(TimeSpan.FromSeconds(3));
                 Assert.All(ends, t => Assert.True(t.IsCancellationRequested));
             }
             finally

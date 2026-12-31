@@ -201,6 +201,7 @@ namespace VerifiedXCore.Tests
             public static string? Slow;
             public static TimeSpan SlowBy;
             public static int EmptyAtTheTip;
+            public static string? AlwaysEmpty;
 
             public async Task<Block> SendBlock(long previous)
             {
@@ -209,6 +210,7 @@ namespace VerifiedXCore.Tests
                 Asked.Enqueue((peer, height));
                 if (height != AnsweredAtOnce)
                     await Held.Task;
+                else if (peer == AlwaysEmpty) return null!;
                 else if (EmptyAtTheTip > 0 && System.Threading.Interlocked.Decrement(ref EmptyAtTheTip) >= 0)
                     return null!;
                 else if (peer == Slow)
@@ -220,6 +222,7 @@ namespace VerifiedXCore.Tests
         [Theory]
         [InlineData(0)]
         [InlineData(2)]
+        [InlineData(-1)]
         public async Task The_download_loop_asks_a_corroborated_peer_first_then_the_others_in_turn_and_a_lone_higher_peer_last(int emptyReplies)
         {
             BlockPeerHub.EmptyAtTheTip = emptyReplies;
@@ -274,11 +277,23 @@ namespace VerifiedXCore.Tests
                 BlockDownloadService.BlockDict.Clear();
                 P2PClient.UpdateMaxHeight(tip + 6);
 
+                if (emptyReplies < 0)
+                    BlockPeerHub.AlwaysEmpty = BlockDownloadService.CorroboratedSource(peers[0], peers, tip + 5).NodeIP;
                 var download = BlockDownloadService.GetAllBlocks();
                 await download.WaitAsync(TimeSpan.FromSeconds(60));
 
                 var tipAsks = BlockPeerHub.Asked.Where(a => a.Height == tip + 1).Select(a => a.Peer).ToList();
 
+                if (emptyReplies < 0)
+                {
+                    var silent = BlockPeerHub.AlwaysEmpty!;
+                    Assert.Equal(silent, tipAsks[0]);
+                    Assert.Equal(3, tipAsks.Count(ip => ip == silent));
+                    Assert.NotEqual(silent, tipAsks.Last());
+                    Assert.True(BlockDownloadService.AnsweredSlowly(Globals.Nodes[silent]));
+                    Assert.Equal(BlockDownloadService.MAX_TIP_REFETCHES_WITHOUT_PROGRESS + 3, tipAsks.Count);
+                    return;
+                }
                 // An empty answer is tried again at the same source. Even if both are empty,
                 // neither counts as a refused block or loses the source its next turn.
                 if (emptyReplies == 2)
@@ -286,6 +301,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(tipAsks[0], tipAsks[1]);
                     Assert.True(Globals.Nodes.ContainsKey(tipAsks[0]));
                     Assert.Equal(tipAsks[0], tipAsks[5]);
+                    Assert.Equal(0, Globals.Nodes[tipAsks[0]].EmptyBlockAnswers);
                     Assert.Equal(BlockDownloadService.MAX_TIP_REFETCHES_WITHOUT_PROGRESS + 2, tipAsks.Count);
                     return;
                 }
@@ -302,6 +318,7 @@ namespace VerifiedXCore.Tests
             finally
             {
                 BlockPeerHub.EmptyAtTheTip = 0;
+                BlockPeerHub.AlwaysEmpty = null;
                 BlockPeerHub.Held.TrySetResult();
                 foreach (var connection in connections) await connection.DisposeAsync();
                 await host.StopAsync(TimeSpan.FromSeconds(2));

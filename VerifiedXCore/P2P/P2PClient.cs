@@ -761,12 +761,16 @@ namespace VerifiedXCore.P2P
 
         // A busy source gives the same empty answer as an older node missing
         // this height. Ask it once more within the call's original deadline.
-        internal static async Task<T> AskBlock<T>(HubConnection connection, string method, object?[] args, CancellationToken cancel)
+        internal static async Task<T> AskBlock<T>(HubConnection connection, string method, object?[] args, CancellationToken cancel,
+            Func<bool>? onEmpty = null)
         {
-            var answer = await connection.InvokeCoreAsync<T>(method, args, cancel);
-            if (answer != null && answer is not "" and not "0") return answer;
-            await Task.Delay(125, cancel);
-            return await connection.InvokeCoreAsync<T>(method, args, cancel);
+            for (int attempt = 0; ; attempt++)
+            {
+                var answer = await connection.InvokeCoreAsync<T>(method, args, cancel);
+                if (answer != null && answer is not "" and not "0") return answer;
+                if (onEmpty?.Invoke() == false || attempt != 0) return answer;
+                await Task.Delay(125, cancel);
+            }
         }
 
         public static async Task<long?> GetBlockSpan(long startHeight, long blockSpanBuffer, NodeInfo node)
@@ -885,10 +889,17 @@ namespace VerifiedXCore.P2P
             try
             {
                 using var source = new CancellationTokenSource(BlockRequestTimeoutMs);
-                Block = await AskBlock<Block>(node.Connection, "SendBlock", new object?[] { height - 1 }, source.Token);
+                // Count each empty answer, including a retry, only for heights the peer reports.
+                Block = await AskBlock<Block>(node.Connection, "SendBlock", new object?[] { height - 1 }, source.Token, () =>
+                {
+                    if (height > node.NodeHeight || Interlocked.Increment(ref node.EmptyBlockAnswers) < 3) return true;
+                    node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
+                    return false;
+                });
                 if (Block == null) empty = true;
                 else
                 {
+                    Interlocked.Exchange(ref node.EmptyBlockAnswers, 0);
                     blockSize = Block.Size;
                     if (Block.Height == height) return Block;
                 }

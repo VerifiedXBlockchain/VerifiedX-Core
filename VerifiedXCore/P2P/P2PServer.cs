@@ -516,7 +516,15 @@ namespace VerifiedXCore.P2P
         }
 
         protected WrittenBlock? HandOver(WrittenBlock? block) =>
-            block != null && _blockPlace!.Send(block.Bytes.Length) ? block : null;
+            HandOver(block?.Bytes.Length ?? 4) ? block : null;
+
+        private bool HandOver(int bytes)
+        {
+            if (_blockPlace!.Send(bytes)) return true;
+            // No payload was admitted. Do not hold a turn for the refusal.
+            _blockPlace.Dispose();
+            return false;
+        }
 
         protected override void Dispose(bool disposing)
         {
@@ -539,7 +547,7 @@ namespace VerifiedXCore.P2P
 
             var blockSpan = await Blockchain.GetBlockSpan(startHeight, BlockServeLimits.ClampByteBudget(cumulativeBuffer));
 
-            if (blockSpan == null || !_blockPlace!.Send(20))
+            if (!HandOver(20) || blockSpan == null)
                 return null;
 
             return blockSpan.Value.Item2;
@@ -557,9 +565,9 @@ namespace VerifiedXCore.P2P
             {
                 var (json, count) = BlockServeLimits.BuildListJson(start, end, BlockchainData.GetBlockByHeight);
                 return count > 0 ? json.ToCompress() : null;
-            });
+            }) ?? "0";
             // A compressed block list is base64.
-            return reply != null && _blockPlace!.Send(reply.Length) ? reply : "0";
+            return HandOver(reply.Length) ? reply : "0";
         }
 
         #endregion
@@ -575,6 +583,7 @@ namespace VerifiedXCore.P2P
             }
             catch (Exception ex)
             {
+                _blockPlace?.Dispose();
                 ErrorLogUtility.LogError(ex.Message, "P2PServer.SendBlock()");
                 return null;
             }

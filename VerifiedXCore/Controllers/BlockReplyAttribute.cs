@@ -35,7 +35,10 @@ namespace VerifiedXCore.Controllers
             if (context.HttpContext.Items[typeof(BlockReplyAttribute)] is BlockServeLimits.Place place
                 && context.Result is ObjectResult { Value: string text }
                 && !place.Send(System.Text.Encoding.UTF8.GetByteCount(text)))
+            {
+                place.Dispose();
                 context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
+            }
             await next();
         }
     }

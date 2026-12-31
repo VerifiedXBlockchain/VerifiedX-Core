@@ -298,7 +298,7 @@ namespace VerifiedXCore.Services
                 .ThenBy(n => PeerOrderKey(n.NodeIP), StringComparer.Ordinal).FirstOrDefault() ?? usual;
 
         /// <summary>
-        /// Whether a peer's last answer to a block request took more than half the time allowed, within
+        /// Whether a peer was slow or gave three empty answers for heights it reported, within
         /// <see cref="NO_PROGRESS_EXIT_SECONDS"/> (<see cref="NodeInfo.SlowAnswerUntil"/>, set in P2PClient.GetBlock).
         /// </summary>
         internal static bool AnsweredSlowly(NodeInfo node) => node.SlowAnswerUntil > TimeUtil.GetTime();

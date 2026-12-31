@@ -712,8 +712,8 @@ namespace VerifiedXCore.P2P
             try
             {
                 if (!await TakeBlockPlace()) return null;
-                if (Globals.NetworkBlockQueue.TryGetValue(currentBlock, out var block))
-                    return HandOver(new WrittenBlock(block, BlockOptions));
+                return HandOver(Globals.NetworkBlockQueue.TryGetValue(currentBlock, out var block)
+                    ? new WrittenBlock(block, BlockOptions) : null);
             }
             catch (Exception ex)
             {
