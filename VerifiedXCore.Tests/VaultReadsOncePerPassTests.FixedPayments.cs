@@ -75,5 +75,67 @@ namespace VerifiedXCore.Tests
             Assert.InRange(opened, 1, 40 * block.Length);
             Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(uid, null, height + 1, useTotals: false), BtcWithdrawals.ReadSweepFeesAhead(uid, null, height + 1));
         }
+
+        /// <summary>
+        /// Withdrawals fixed on many keys of a vault, one each. Whether a key was replaced or given up comes with its totals, so a figure looks up no more
+        /// keys for more of them, and it is what a walk over all rows gives: beside a key that was given up, one whose only coin counts nowhere, and the
+        /// current key, before and after it is due.
+        /// </summary>
+        [Fact]
+        public async Task PaymentsFixedOnManyKeys_AreAddedUpWithoutLookingTheirKeysUp()
+        {
+            var looked = new List<long>();
+            foreach (var keys in new[] { 10, 200 })
+            {
+                await Start();
+                using var heights = new KeyListHeights(this);
+                var (uid, script) = await VaultOfKeys(1);
+                await MineAndReport(Pay(script, 3_000_000_000));
+                ReplacedKeysSeed.Keys(new[] { uid }, keys, _pool.Select(v => v.Address).ToList(), Tip);
+                string KeyOf(int i) => i < keys ? ReplacedKeysSeed.Script(uid, i + 1) : BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
+                for (var i = 0; i <= keys; i++)
+                {
+                    var (ofRequest, coin, at) = ($"{3_000_000 + i:x64}|{uid}", $"{7_000_000 + i:x64}:0", KeyOf(i));
+                    var spent = i == 3; // as after a rewind: no longer held, and worth less than its input costs
+                    BtcAttestStore.SaveCoin(new VaultCoinRow
+                    {
+                        Outpoint = coin, SmartContractUID = uid, ScriptHex = at, ValueSats = spent ? 60 : 5_000 + i, CreatedInHeight = 1, CreditedAtVfxHeight = 1,
+                        Status = spent ? VaultCoinStatus.Unspent : VaultCoinStatus.Pinned, PinnedToRef = spent ? null : ofRequest, FreeOf = spent ? uid : null,
+                    }, null);
+                    BtcAttestStore.SaveWithdrawal(new VaultWithdrawalRow
+                    {
+                        Ref = ofRequest, RequestHash = $"{3_000_000 + i:x64}", SmartContractUID = uid, AmountSats = 3_000, FeeRate = 1, RequestVfxHeight = Tip, State = VaultWithdrawalState.Pinned,
+                        DestinationScriptHex = $"0014{i:x40}", Requester = Minter.Address, CoinSats = new() { spent ? 60 : 5_000 + i }, CoinHeights = new() { 1 }, CoinsKeyScriptHex = at,
+                        Pins = new() { new VaultPin { Txid = $"{4_000_000 + i:x64}", Inputs = new() { coin }, FeeRate = 1, FeeSats = 500, DestinationSats = 2_500, PinnedAtVfxHeight = Tip } },
+                    });
+                }
+                var height = Next(retry: false);
+                long Figure()
+                {
+                    var figure = BtcWithdrawals.ReadSweepFeesAhead(uid, null, height);
+                    Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(uid, null, height, useTotals: false), figure);
+                    return figure;
+                }
+                var all = Figure();
+                Assert.True(all > 0);
+
+                var given = BtcAttestStore.ScriptRow(KeyOf(5))!;
+                given.StrandedSinceVfxHeight = Tip;
+                BtcAttestStore.SaveScript(given);
+                var without = Figure();
+                Assert.True(without < all, $"{without} without the key that was given up, {all} with it");
+
+                var due = BtcAttestStore.ScriptRowForVault(uid)!;
+                due.RekeyDueSinceVfxHeight = Tip;
+                BtcAttestStore.SaveScript(due);
+                Assert.True(Figure() > without);
+
+                var before = BtcAttestStore.ScriptRowCallsForTests;
+                BtcWithdrawals.ReadSweepFeesAhead(uid, null, height);
+                looked.Add(BtcAttestStore.ScriptRowCallsForTests - before);
+            }
+            Assert.Equal(looked[0], looked[1]);
+            Assert.InRange(looked[1], 0, 3);
+        }
     }
 }
