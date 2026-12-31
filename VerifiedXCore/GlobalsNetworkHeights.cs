@@ -9,19 +9,19 @@ namespace VerifiedXCore
         public static void ApplyNetworkHeights()
         {
             //Globals.IsCustomTestNet = true;
-            Globals.V4Height = Globals.IsTestNet ? 1 : 3_074_181;//change for mainnet.
-            Globals.V2ValHeight = Globals.IsTestNet ? 0 : 3_074_180;//change for mainnet.
-            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : 3_074_185;//change for mainnet.
-            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH";
+            Globals.V4Height = Globals.IsTestNet ? 1 : MainnetV4Height;
+            Globals.V2ValHeight = Globals.IsTestNet ? 0 : MainnetV2ValHeight;
+            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : MainnetSpecialBlockHeight;
+            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : MainnetGenesisValidator;
             Globals.TXHeightRule5 = Globals.IsTestNet ? 1 : Globals.TXHeightRule5;
-            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : 7_296_200L;
-            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : 7_296_200L;
+            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : MainnetVbtcPrivacyDisableHeight;
+            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalExpiryFixHeight;
+            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalOwnerAddBackFixHeight;
+            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : MainnetVbtcLegacyTransferBypassFixHeight;
+            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : MainnetV2TransferMultiHeight;
+            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : MainnetBridgeBurnBindingHeight;
+            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : MainnetBridgeIntraBlockGuardHeight;
+            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : MainnetWithdrawalEscrowHeight;
             // Testnet restarted from genesis on 2026-10-22 (the move to the VFX signet): the rules that were active on the
             // old chain start at block 1. The bonds and the Bitcoin attestation are staged at 300/400 (Globals.FundLossAuditTestnetHeight).
             Globals.VbtcWithdrawalConcurrencyHeight = Globals.IsTestNet ? 1 : Globals.VbtcWithdrawalConcurrencyHeight;
@@ -64,6 +64,7 @@ namespace VerifiedXCore
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
             Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
+            Globals.PaymentNamedExactlyHeight = Globals.IsTestNet ? Globals.PaymentNamedExactlyTestnetHeight : Globals.PaymentNamedExactlyHeight;
             Globals.TokenIconFormatHeight = Globals.IsTestNet ? Globals.TokenIconFormatTestnetHeight : Globals.TokenIconFormatHeight;
             Globals.CanonicalReadsHeight = Globals.IsTestNet ? Globals.CanonicalReadsTestnetHeight : Globals.CanonicalReadsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
@@ -229,6 +230,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+            Globals.ExpectedGenesisHash = Globals.IsTestNet ? Globals.TestnetGenesisHash : Globals.MainnetGenesisHash;
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
@@ -330,6 +332,9 @@ namespace VerifiedXCore
             // Suspended seats are no voters from the enforce height: from there few voters could decide. On mainnet, which has no finality
             // yet, never without the rule against that.
             Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityLeastVotesHeight, Globals.FinalityEnforceHeight) : Globals.FinalityEnforceHeight;
+            // A booking names its payment exactly from the first one a network takes. Not on testnet, which took bookings before this rule.
+            if (!Globals.IsTestNet)
+                Globals.PaymentNamedExactlyHeight = Math.Min(Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight);
             // A signed payment settles its withdrawal by a booking, and a booking of a payment the chain keeps: on any network.
             Globals.SignedPaymentSettlesHeight = Math.Max(Globals.SignedPaymentSettlesHeight, Math.Max(Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight));
             // And one signed for a bridge exit: the exit's part waits for its booking as a voided one does, and is signed for under its whole burn id.
@@ -696,6 +701,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetSignedExitPaymentSettlesHeight = 259_300;
         /// <summary>
+        /// Marigold's height for payment bookings naming their payment exactly (Globals.PaymentNamedExactlyHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetPaymentNamedExactlyHeight = 259_300;
+        /// <summary>
         /// Marigold's height for paying shares back and closing withdrawals in turns (Globals.WithdrawalWorkInTurnsHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -920,6 +930,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpectedGenesisHash = Globals.CustomTestNetGenesisHash;
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
             Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;
@@ -955,6 +966,7 @@ namespace VerifiedXCore
             Globals.MembershipRunFormHeight = CustomTestNetMembershipRunFormHeight;
             Globals.KeyClassRecordedHeight = CustomTestNetKeyClassRecordedHeight;
             Globals.SignedExitPaymentSettlesHeight = CustomTestNetSignedExitPaymentSettlesHeight;
+            Globals.PaymentNamedExactlyHeight = CustomTestNetPaymentNamedExactlyHeight;
             Globals.ConsumedBurnExitRefundHeight = CustomTestNetConsumedBurnExitRefundHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;

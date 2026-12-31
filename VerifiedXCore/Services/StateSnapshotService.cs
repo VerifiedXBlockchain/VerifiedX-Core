@@ -222,7 +222,7 @@ namespace VerifiedXCore.Services
         /// FORK-TAINT GUARD: True when the slot's recorded block hash matches the block currently
         /// in the local store at the slot's height. Height comparison alone cannot detect a
         /// snapshot taken on a fork branch that ran deeper than the rollback target — the hash
-        /// anchor can. Legacy slots without a recorded hash pass (height check only).
+        /// anchor can. A legacy slot without a hash is usable only while chain selection is open.
         /// </summary>
         public static bool VerifySlotAnchor(SnapshotManifest slot)
         {
@@ -239,7 +239,7 @@ namespace VerifiedXCore.Services
 
         // A different hash proves a slot is stale. A failed read proves nothing about it.
         private static bool AnchorMatches(SnapshotManifest slot) =>
-            string.IsNullOrEmpty(slot.BlockHash) || BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
+            string.IsNullOrEmpty(slot.BlockHash) ? !GenesisRules.Selected : BlockchainData.StoredBlockHashAt(slot.Height) == slot.BlockHash;
 
         /// <summary>
         /// Newest usable slot at or below the target whose block-hash anchor matches the local
@@ -1448,7 +1448,12 @@ namespace VerifiedXCore.Services
         /// all guard flags. Returns false if any source DB handle is unavailable.</summary>
         public static bool RestoreSlotToLive(int slotId)
         {
-            if (DbContext.DB_Snapshot == null) return false;
+            if (DbContext.DB_Snapshot == null || !GenesisRules.MayReplay()) return false;
+            if (GenesisRules.Selected)
+            {
+                var slot = SnapshotManifest.GetManifest()?.FindById(slotId);
+                if (slot == null || !IsUsable(slot) || !VerifySlotAnchor(slot)) return false;
+            }
             try
             {
                 if (!CopySlotToLive(slotId)) return false;
