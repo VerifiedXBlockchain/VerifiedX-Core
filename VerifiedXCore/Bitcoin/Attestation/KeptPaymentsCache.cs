@@ -127,7 +127,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// before each is: the least recently used are let go first. With <see cref="MaxBytes"/> and the views of one destination at a time
         /// it bounds what matching holds of kept payments in a block. A vault whose payments alone are more is read for each ask.
         /// </summary>
-        public const long BlockMaxBytes = 96L << 20;
+        public const long BlockMaxBytes = 512L << 20;
         /// <summary>Tests only: a smaller block limit than <see cref="BlockMaxBytes"/>.</summary>
         internal static long? BlockMaxBytesForTests;
         private static long BlockLimit => BlockMaxBytesForTests ?? BlockMaxBytes;
