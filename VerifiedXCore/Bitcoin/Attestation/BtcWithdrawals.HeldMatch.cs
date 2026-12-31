@@ -128,6 +128,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     string? first = null;
                     if (_pays && (offer.Round != _round - 1 || !Follow(offer, out first)))
                     {
+                        first = null; // nothing of an answer that could not be followed: it may be of a row that is gone
                         // A short walk can stop before seeing the whole address. Do not remember
                         // a partial miss. A wide first offer may use the index but pays for the walk.
                         if (!_byTree && (offer.Outputs.Length < 8 || room < 8 || Remaining <= 4))
@@ -169,8 +170,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private bool Follow(Offer offer, out string? first)
                 {
                     const int nearby = 8;
-                    first = offer.First;
+                    first = null;
                     if (_again.Count > nearby) return false;
+                    first = offer.First;
                     foreach (var row in _again.Values)
                         if ((first == null || string.CompareOrdinal(row.Ref, first) < 0) && offer.Pays(row)) first = row.Ref;
                     if (first == null || first != offer.First) return true;
