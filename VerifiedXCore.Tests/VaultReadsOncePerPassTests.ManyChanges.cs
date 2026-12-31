@@ -34,6 +34,7 @@ namespace VerifiedXCore.Tests
             using var heights = new BookingHeights();
             await Start();
             const long height = 1_000;
+            var transactions = 0; // a transaction is one of a kind, whatever vault it pays
             foreach (var wide in new[] { false, true })
                 foreach (var closedEvery in new[] { 0, 1, 3 }) // none of the earlier rows is closed, all, every third
                     foreach (var others in new[] { 0, 6 })
@@ -45,8 +46,9 @@ namespace VerifiedXCore.Tests
                         var last = HeldForBooking(vault, "z", address, 50_000);
                         foreach (var row in early.Append(last).Concat(Enumerable.Range(0, others).Select(n => HeldForBooking(vault, $"b{n}", address, 90_000)))) BtcAttestStore.SaveWithdrawal(row);
                         (string, long)[] Outputs(long sats) => wide ? Enumerable.Range(0, outputs).Select(i => (address, i == 7 ? sats : 5_000L + i)).ToArray() : new[] { (address, sats) };
-                        var firsts = Enumerable.Range(0, changes).Select(n => BookingPayment(vault, n, 1, height, Outputs(19_000))).ToArray();
-                        foreach (var payment in firsts.Append(BookingPayment(vault, 1_000, 2, height, Outputs(49_000)))) BtcAttestStore.SavePayment(payment);
+                        var firsts = Enumerable.Range(0, changes).Select(n => BookingPayment(vault, transactions + n, 1, height, Outputs(19_000))).ToArray();
+                        foreach (var payment in firsts.Append(BookingPayment(vault, transactions + changes, 2, height, Outputs(49_000)))) BtcAttestStore.SavePayment(payment);
+                        transactions += changes + 1;
 
                         using var operation = VaultFigureReads.Open();
                         Assert.Contains("z", Matched(vault, height));
@@ -99,7 +101,7 @@ namespace VerifiedXCore.Tests
                     row.MinPayoutShareSats = draw.Next(3) == 0 ? row.AmountSats - 1_000 : 0;
                     BtcAttestStore.SaveWithdrawal(row);
                 }
-                var payments = Enumerable.Range(0, paying).Select(n => BookingPayment(vault, n, draw.Next(4), height,
+                var payments = Enumerable.Range(0, paying).Select(n => BookingPayment(vault, 1_000 * round + n, draw.Next(4), height,
                     Enumerable.Range(0, new[] { 1, 2, 7, 8, 9, 40 }[draw.Next(6)]).Select(_ => (addresses[draw.Next(at)], Amount() - 1_000)).ToArray())).ToDictionary(p => p.Txid);
                 foreach (var payment in payments.Values) BtcAttestStore.SavePayment(payment);
 
