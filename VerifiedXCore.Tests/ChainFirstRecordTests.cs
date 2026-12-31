@@ -308,6 +308,22 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Records name no chain. What the committee of an earlier try signed fits this chain where both begin with the same first record, so a chain
+        /// that is started again pins one from another height (CustomTestNetHeightsTests.NoFirstCommittee).
+        /// </summary>
+        [Theory]
+        [InlineData(32, true)]
+        [InlineData(33, false)]
+        public async Task WhatAnEarlierTrySigned_FitsOnlyTheSameFirstRecord(long effective, bool fits)
+        {
+            await BeforeTheFirstBlock("nothing", effective: effective);
+            var earlier = Next(FirstRecord(32, Committee), Casters, "Promotion", Casters[4].Address, Tip + 20);
+            Assert.True(await TakeTheFirstBlock());
+            Assert.Equal(fits, CasterMembershipStore.TryAppend(earlier, out _));
+            Assert.Equal(fits ? 2 : 1, Held().Count);
+        }
+
+        /// <summary>
         /// Before the first block a node that holds another chain's records takes the shipped first record in their place, so that a seed casts
         /// that block with the others. One that holds none is left so: the seeds sign theirs then. Where the release ships none, nothing changes.
         /// </summary>

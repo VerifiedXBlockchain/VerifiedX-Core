@@ -195,6 +195,7 @@ namespace VerifiedXCore.Tests
         /// </summary>
         [Theory]
         [InlineData(32, true)]
+        [InlineData(33, true)] // the next try's
         [InlineData(1, true)]
         [InlineData(7_841_361, false)]
         public async Task LaunchValues_TheCommitteeCanBeReplaced_WhicheverFirstRecordTheSeedsHeld(long effective, bool atOnce)
