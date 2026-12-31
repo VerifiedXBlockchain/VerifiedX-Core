@@ -126,6 +126,8 @@ namespace VerifiedXCore.Tests
             if (first <= 1 || bond <= first || seats <= bond || seats == long.MaxValue) return "the first validators, their bonds and the seats do not follow one another";
             if (heights[nameof(Globals.SeatAnchorAgeHeight)] > seats) return "the seats start before the anchor counts as age";
             if (anchor >= seats || funded > anchor) return "the anchor is not between the funding of the first bonds and the seats";
+            // Later than this, a registration no longer counts as a sign of life, and the chain runs without seats until then.
+            if (seats > Globals.SeatSignOfLifeBlocks) return "the seats start late";
             return funded == 0 ? "the first bonds are dated to block 0" : null;
         }
 
@@ -140,6 +142,10 @@ namespace VerifiedXCore.Tests
         [InlineData(400, 500, 400, 600, 601, false)]
         [InlineData(400, 14_399, 400, 14_500, 0, false)] // dated to block 0
         [InlineData(400, 15_000, 400, 15_100, 0, false)] // dated to block 601, after the anchor
+        [InlineData(400, 500, 400, 21_600, 0, true)]
+        [InlineData(400, 500, 400, 21_601, 0, false)]
+        [InlineData(400, 500, 400, 204_502, 0, false)]
+        [InlineData(200_000, 200_100, 190_000, 200_200, 0, false)]
         [InlineData(400, 500, 400, long.MaxValue, 0, false)]
         public void ANewChainNeedsItsFirstValidatorsBeforeTheBondsAndTheSeatsAfterThem(long first, long bond, long anchor, long seats, long rule, bool seated)
         {
