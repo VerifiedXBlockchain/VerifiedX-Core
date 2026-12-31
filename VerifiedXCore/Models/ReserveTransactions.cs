@@ -2,6 +2,8 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.Utilities;
 using System.ComponentModel.DataAnnotations;
+using VerifiedXCore.Bitcoin.Attestation;
+using Transfers = System.Collections.Generic.List<(string Hash, string? ContractUID, decimal Amount)>;
 
 namespace VerifiedXCore.Models
 {
@@ -258,16 +260,88 @@ namespace VerifiedXCore.Models
         }
         private static readonly AsyncLocal<BlockReads?> _current = new();
 
+        // Admissions alone may share a read. Each reserve store has its own revision and its own answers.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<StoreRoom.CollectionRevision, AdmissionReads> _admissions = new();
+
+        /// <summary>Until the block finishes, arriving transfers can still use the view from before its writes.
+        /// A proposal and a block judge them afresh. The block itself never waits for a sender's read.</summary>
+        internal static IDisposable? ForABlocksWrites() =>
+            DbContext.DB_Reserve is { } db && DbContext.ReserveWrites.TryGetValue(db, out var writes)
+                ? _admissions.GetOrCreateValue(writes).Applying(writes) : null;
+
+        private sealed class AdmissionReads : IDisposable
+        {
+            private readonly TwoGenerationCache<string, (long Version, Transfers Rows)> _senders =
+                new(512, 65_536, entry => entry.Rows.Count, StringComparer.Ordinal);
+            private readonly HashSet<string> _reading = new(StringComparer.Ordinal);
+            private int _blocks;
+            private long _before;
+
+            public IDisposable Applying(StoreRoom.CollectionRevision writes)
+            {
+                lock (_reading)
+                {
+                    if (_blocks++ == 0) _before = writes.Version;
+                    return this;
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (_reading) --_blocks;
+            }
+
+            // A cold read during apply can serve the remaining admissions too. Once apply ends, every
+            // committed or rolled back write has moved the revision past the one used here.
+            private long? Version(StoreRoom.CollectionRevision writes) =>
+                _blocks > 0 ? _before : writes.Pending ? null : writes.Version;
+
+            public Transfers From(string sender, StoreRoom.CollectionRevision writes, Func<(Transfers Rows, bool Complete)> read)
+            {
+                long? version;
+                lock (_reading)
+                {
+                    while (_reading.Contains(sender)) Monitor.Wait(_reading);
+                    version = Version(writes);
+                    if (version.HasValue && _senders.TryGet(sender, out var kept) && kept.Version == version) return kept.Rows;
+                    _reading.Add(sender);
+                }
+
+                try
+                {
+                    var (rows, complete) = read();
+                    if (complete && version.HasValue)
+                    {
+                        lock (_reading)
+                            if (version == Version(writes)) _senders.Set(sender, (version.Value, rows));
+                    }
+                    return rows;
+                }
+                finally
+                {
+                    lock (_reading)
+                    {
+                        _reading.Remove(sender);
+                        Monitor.PulseAll(_reading);
+                    }
+                }
+            }
+        }
+
         /// <summary>The in-flight (Pending) VBTC_V2_TRANSFERs from a reserve address of an amount above zero; none when they cannot be read.</summary>
         internal static List<(string Hash, string? ContractUID, decimal Amount)> PendingVBTCTransfers(string fromAddress)
         {
-            var found = new List<(string Hash, string? ContractUID, decimal Amount)>();
+            var store = DbContext.DB_Reserve;
             try
             {
                 var check = _current.Value;
-                var store = DbContext.DB_Reserve;
                 StoreRoom.CollectionRevision? writes = null;
-                if (check != null && store != null) DbContext.ReserveWrites.TryGetValue(store, out writes);
+                // A producer opens a non-admission scope over its choice. A block has a BlockReads of its own.
+                var arriving = check == null && VaultFigureReads.InAdmission && !VaultFigureReads.OffForTests;
+                if ((check != null || arriving) && store != null) DbContext.ReserveWrites.TryGetValue(store, out writes);
+                if (arriving && writes != null && writes.TransactionWrite.Value == null)
+                    return _admissions.GetOrCreateValue(writes).From(fromAddress, writes, Read);
+
                 var version = writes?.Version ?? 0;
                 // An explicit transaction may see an older snapshot or writes of its own.
                 bool Stable() => check is { Closed: false } && store == DbContext.DB_Reserve && writes != null
@@ -275,22 +349,7 @@ namespace VerifiedXCore.Models
                 if (Stable() && check!.BySender.TryGetValue(fromAddress, out var prior)
                     && prior.Writes == writes && prior.Version == version) return prior.Rows;
 
-                var db = GetReserveTransactionsDb();
-                if (db == null) return found;
-
-                var complete = true;
-                var pending = db.Find(PendingTransfersFrom(fromAddress)).ToList();
-                foreach (var rtx in pending)
-                {
-                    if (string.IsNullOrEmpty(rtx.Data)) continue;
-                    try
-                    {
-                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
-                        var amt = jobj["Amount"]?.ToObject<decimal?>();
-                        if (amt.HasValue && amt.Value > 0) found.Add((rtx.Hash, jobj["ContractUID"]?.ToObject<string>(), amt.Value));
-                    }
-                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); complete = false; }
-                }
+                var (found, complete) = Read();
                 if (complete && Stable()) check!.BySender[fromAddress] = (writes!, version, found);
                 return found;
             }
@@ -299,6 +358,28 @@ namespace VerifiedXCore.Models
                 VerifiedXCore.Data.StateData.IsOutOfMemory(ex);
                 ErrorLogUtility.LogError(ex.ToString(), "ReserveTransactions.PendingVBTCTransfers()");
                 return new();
+            }
+
+            (Transfers, bool) Read()
+            {
+                var found = new Transfers();
+                var db = GetReserveTransactionsDb();
+                if (db == null) return (found, false);
+
+                var complete = true;
+                var pending = db.Find(PendingTransfersFrom(fromAddress)).ToList();
+                foreach (var rtx in pending)
+                {
+                    if (string.IsNullOrEmpty(rtx.Data)) { complete = false; continue; }
+                    try
+                    {
+                        var jobj = VerifiedXCore.Utilities.TextReads.ObjectParse(rtx.Data);
+                        var amt = jobj["Amount"]?.ToObject<decimal?>();
+                        if (amt.HasValue && amt.Value > 0) found.Add((rtx.Hash, jobj["ContractUID"]?.ToObject<string>(), amt.Value));
+                    }
+                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); complete = false; }
+                }
+                return (found, complete && store == DbContext.DB_Reserve);
             }
         }
 
