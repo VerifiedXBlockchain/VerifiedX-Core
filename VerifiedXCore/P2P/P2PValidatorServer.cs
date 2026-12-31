@@ -823,7 +823,7 @@ namespace VerifiedXCore.P2P
                     if (mempool.Exists(x => x.Hash == txReceived.Hash))
                         return "ATMP";
 
-                    if (mempool.Count() != 0)
+                    if (TransactionData.PoolHasMoreThan(mempool, 0))
                     {
                         var txFound = mempool.FindOne(x => x.Hash == txReceived.Hash);
                         if (txFound == null)

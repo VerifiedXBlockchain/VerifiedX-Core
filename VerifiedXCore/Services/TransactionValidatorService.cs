@@ -909,7 +909,7 @@ namespace VerifiedXCore.Services
             if (txExist)
             {
                 var mempool = TransactionData.GetPool();
-                if (mempool.Count() > 0)
+                if (TransactionData.PoolHasMoreThan(mempool, 0))
                 {
                     mempool.DeleteManySafe(x => x.Hash == txRequest.Hash);
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(txRequest.Hash);

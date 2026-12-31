@@ -117,7 +117,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() > 25)
+                if (TransactionData.PoolHasMoreThan(pool, 25))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.NFT_MINT ||
@@ -160,7 +160,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() > 25)
+                if (TransactionData.PoolHasMoreThan(pool, 25))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.SC_MINT ||
@@ -201,7 +201,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() > 25)
+                if (TransactionData.PoolHasMoreThan(pool, 25))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.TKNZ_MINT ||
@@ -243,7 +243,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() > 25)
+                if (TransactionData.PoolHasMoreThan(pool, 25))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.FTKN_MINT ||
@@ -284,7 +284,7 @@ namespace VerifiedXCore.Services
             var pool = TransactionData.GetPool();
             if (pool != null)
             {
-                if (pool.Count() > 0)
+                if (TransactionData.PoolHasMoreThan(pool, 0))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.DSTR);
                     if (waiting.Any(x => !WaitingInVain.Is(x.WithoutData(), row => pool.FindById(row.Id)))) // one whose URL is taken by now fills no place
@@ -354,7 +354,7 @@ namespace VerifiedXCore.Services
             var pool = TransactionData.GetPool();
             if (pool != null)
             {
-                if (pool.Count() > 0)
+                if (TransactionData.PoolHasMoreThan(pool, 0))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.ADNR);
                     if (waiting.Any(x => !WaitingInVain.Is(x.WithoutData(), row => pool.FindById(row.Id)))) // one whose name is taken by now fills no place
@@ -382,7 +382,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() >= 2)
+                if (TransactionData.PoolHasMoreThan(pool, 1))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.VOTE ||
@@ -422,7 +422,7 @@ namespace VerifiedXCore.Services
 
             if (pool != null)
             {
-                if (pool.Count() >= 2)
+                if (TransactionData.PoolHasMoreThan(pool, 1))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress &&
                     (x.TransactionType == TransactionType.VOTE ||
@@ -484,7 +484,7 @@ namespace VerifiedXCore.Services
             // admission cost grow with the pool, refused ones included.
             if (pool != null)
             {
-                if (pool.Count() > 50)
+                if (TransactionData.PoolHasMoreThan(pool, MostTransfersWaiting))
                 {
                     var waiting = TransactionData.WaitingRows(pool, x => x.Hash != tx.Hash && x.FromAddress == tx.FromAddress && x.TransactionType == TransactionType.TX);
                     if (waiting.Count > MostTransfersWaiting)

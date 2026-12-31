@@ -261,33 +261,38 @@ namespace VerifiedXCore.P2P
         /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
         private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
 
-        /// <summary>Gives a place back after a pause, and not while a block is judged or applied (<see cref="MessageLock.RefusedPlaceMs"/>, <see cref="MessageLock.RefusedPlaceBlockMs"/>). At once when the node closes: it waits for the calls it has let in.</summary>
-        private static void FreeLater(SemaphoreSlim place, long pauseMs)
+        /// <summary>Only a refused transaction keeps its place beside a block. All places return on exit.</summary>
+        private static void FreeLater(SemaphoreSlim place, long pauseMs, bool known = false)
         {
             lock (KeptPlaces)
             {
-                KeptPlaces.Add((place, Environment.TickCount64 + Math.Max(0, pauseMs)));
+                KeptPlaces.Add((place, Environment.TickCount64 + Math.Max(0, pauseMs), known));
                 if (_lookingAtPlaces) return;
                 _lookingAtPlaces = true;
             }
             _ = Task.Run(FreeThoseDueAsync);
         }
 
-        private static readonly List<(SemaphoreSlim Place, long Due)> KeptPlaces = new();
+        private static readonly List<(SemaphoreSlim Place, long Due, bool Known)> KeptPlaces = new();
         private static bool _lookingAtPlaces;
 
         /// <summary>One look for all the kept places: many addresses have thousands together.</summary>
         private static async Task FreeThoseDueAsync()
         {
+            const int shortLookMs = 25;
+            var lookMs = shortLookMs;
             while (true)
             {
-                var runs = await NodeShutdown.WaitAsync(TimeSpan.FromMilliseconds(100));
+                var runs = await NodeShutdown.WaitAsync(TimeSpan.FromMilliseconds(lookMs));
                 lock (KeptPlaces)
                 {
-                    var due = Environment.TickCount64 - (BlockValidatorService.BlockUnderWay ? MessageLock.RefusedPlaceBlockMs : 0);
+                    var now = Environment.TickCount64;
+                    lookMs = 100;
+                    var due = now - (BlockValidatorService.BlockUnderWay ? MessageLock.RefusedPlaceBlockMs : 0);
                     KeptPlaces.RemoveAll(kept =>
                     {
-                        if (runs && kept.Due > due) return false;
+                        if (kept.Known) lookMs = shortLookMs;
+                        if (runs && kept.Due > (kept.Known ? now : due)) return false;
                         try { kept.Place.Release(); } catch (SemaphoreFullException) { }
                         return true;
                     });
@@ -330,6 +335,7 @@ namespace VerifiedXCore.P2P
                 return Result;
             }
             var begun = Environment.TickCount64;
+            var known = false;
             try
             {
                 Interlocked.Increment(ref Lock.ConnectionCount);
@@ -338,9 +344,8 @@ namespace VerifiedXCore.P2P
                 if (!call.Pushed) Interlocked.Increment(ref Globals.GlobalConnectionCount);
 
                 PeerTransactionTurns.Serving.Value = call;
-                var task = func();
-                await Task.WhenAll(held, task);
-                Result = await task;
+                Result = await func();
+                known = messageType == SignalRMessageType.Transaction && Result is "AIMP";
             }
             catch (Exception ex)
             {
@@ -349,21 +354,26 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
-                try 
-                { 
-                    Interlocked.Decrement(ref Lock.ConnectionCount);
-                    Interlocked.Add(ref Lock.BufferCost, -sizeCost);
-                    
-                    // HAL-054 Fix: Release global resources
-                    if (!call.Pushed) Interlocked.Decrement(ref Globals.GlobalConnectionCount);
-                    Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
-                    
+                // For a payment already here the pause runs alongside the reply delay. Otherwise a batch
+                // waits for the first replies and then for each pause. Its bytes stay charged until the reply.
+                if (!known) await held;
+                Interlocked.Decrement(ref Lock.ConnectionCount);
+                if (!call.Pushed) Interlocked.Decrement(ref Globals.GlobalConnectionCount);
+                var elapsed = Environment.TickCount64 - begun;
+                if (known)
+                {
+                    FreeLater(semaphore, MessageLock.KnownPlaceMs - elapsed, known: true);
+                    await held;
+                }
+                Interlocked.Add(ref Lock.BufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
+                if (!known)
+                {
                     if (messageType == SignalRMessageType.Transaction && WasNotTaken(Result))
-                        FreeLater(semaphore, MessageLock.RefusedPlaceMs - (Environment.TickCount64 - begun)); // the caller has its answer meanwhile
+                        FreeLater(semaphore, MessageLock.RefusedPlaceMs - elapsed);
                     else
-                        semaphore.Release(); 
-                } 
-                catch { }
+                        semaphore.Release();
+                }
             }
                         
             return Result;            
@@ -617,7 +627,7 @@ namespace VerifiedXCore.P2P
                         return "TFVP";
 
                     var mempool = TransactionData.GetPool();
-                    if (mempool.Count() != 0)
+                    if (TransactionData.PoolHasMoreThan(mempool, 0))
                     {
                         var txFound = mempool.FindOne(x => x.Hash == txReceived.Hash);
                         if (txFound == null)

@@ -835,6 +835,11 @@ namespace VerifiedXCore.Data
             
         }
 
+        /// <summary>Only the row just past the threshold matters. Skip that many primary keys and ask for one
+        /// id, so neither the rest of the index nor any transaction text needs to be read.</summary>
+        internal static bool PoolHasMoreThan(LiteDB.ILiteCollection<Transaction> pool, int count) =>
+            pool.Query().Select("{ _id }").Offset(count).Limit(1).ToList().Count != 0;
+
         public static async Task ClearMempool()
         {
             var pool = GetPool();
@@ -844,7 +849,7 @@ namespace VerifiedXCore.Data
         public static void PrintMemPool()
         {
             var pool = GetPool();
-            if(pool.Count() != 0)
+            if (PoolHasMoreThan(pool, 0))
             {
                 var txs = pool.FindAll().ToList();
                 foreach(var tx in txs)
