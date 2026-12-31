@@ -419,6 +419,24 @@ namespace VerifiedXCore.Tests
             Assert.Contains(lines, l => l.Contains("Seat queued: xNewcomer"));
         }
 
+        [Fact]
+        public void TheConsole_NamesTheFirstValidatorsOfANewChain_WhoseBondsAreDatedBeforeBlockZero()
+        {
+            Assert.Empty(SeatNotices.AfterCommit(2_050));
+            Bond("xFirst", -13_899);
+            Bond("xUnfunded", 0);
+            var lines = SeatNotices.AfterCommit(2_051);
+            Assert.Contains("[SEATS] Bond funded: xFirst (from the start of the chain).", lines);
+            Seat(new ValidatorSeatRow { Address = "xFirst", State = SeatState.Seat, AgedAtHeight = -13_899, EnteredAtHeight = 2_100 });
+            Seat(new ValidatorSeatRow { Address = "xUnfunded", State = SeatState.Out });
+            P("xFirst");
+            lines = SeatNotices.AfterCommit(2_100);
+            Assert.Contains("[SEATS] Seat aged: xFirst (from the start of the chain).", lines);
+            Assert.Contains(lines, l => l.Contains("Seat entered P: xFirst"));
+            Assert.DoesNotContain(lines, l => l.Contains("xUnfunded"));
+            Assert.DoesNotContain(SeatNotices.AfterCommit(2_101), l => l.Contains("xFirst"));  // told once
+        }
+
         /// <summary>
         /// Whether a block is a key step of some bond's exit, answered from heights kept until a bond row is written: the
         /// same answer as reading every bond row (BtcVaultKeys.KeyMayReachAStepAt), without reading them on every block.

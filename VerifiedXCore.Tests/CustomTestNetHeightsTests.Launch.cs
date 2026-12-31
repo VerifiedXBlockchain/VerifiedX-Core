@@ -126,7 +126,7 @@ namespace VerifiedXCore.Tests
             if (first <= 1 || bond <= first || seats <= bond || seats == long.MaxValue) return "the first validators, their bonds and the seats do not follow one another";
             if (heights[nameof(Globals.SeatAnchorAgeHeight)] > seats) return "the seats start before the anchor counts as age";
             if (anchor >= seats || funded > anchor) return "the anchor is not between the funding of the first bonds and the seats";
-            // Later than this, a registration no longer counts as a sign of life, and the chain runs without seats until then.
+            // Until the seats start the chain has no finality votes and no electors: no longer than a sign of life lasts.
             if (seats > Globals.SeatSignOfLifeBlocks) return "the seats start late";
             return funded == 0 ? "the first bonds are dated to block 0" : null;
         }

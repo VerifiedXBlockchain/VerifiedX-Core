@@ -46,6 +46,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, ValidatorBond.CeremonyEligibleBefore(active, seats + 1).Count);
         }
 
+        /// <summary>The first validators' bonds and ages are dated before block 0. The feed tells them in the blocks that recorded them, so a reader that asks from block to block gets each once.</summary>
+        [Fact]
+        public async Task AnchorAge_TheFeedTellsTheFirstValidatorsBondsAndAges_WhenTheyWereRecorded()
+        {
+            await StartWithBonds(400, 500, 400, 600);
+            var first = _old.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Assert.Empty(SeatNotices.Events(0, 500));
+            Assert.Equal(first.Select(a => new SeatNotices.SeatEvent(501, SeatNotices.BondFunded, a, -13_899)), SeatNotices.Events(500, 501));
+            Assert.Empty(SeatNotices.Events(501, 599));
+            await Apply(600);
+            var started = SeatNotices.Events(599, 600);
+            Assert.Equal(first, started.Where(e => e.Kind == SeatNotices.SeatAged && e.Height == 600 && e.At == -13_899).Select(e => e.Address));
+            Assert.Equal(first, started.Where(e => e.Kind == SeatNotices.EnteredP && e.Height == 600).Select(e => e.Address));
+            Assert.Equal(20, started.Count);
+            Assert.Equal(30, SeatNotices.Events(0, 600).Count);
+        }
+
         private async Task StartWithBonds(long grandfather, long bond, long anchor, long seats, long registered = 2, V? later = null)
         {
             ResetForFirstSeats();
