@@ -8,7 +8,10 @@ namespace VerifiedXCore.Tests
         public static readonly Dictionary<string, int> Allowed = new()
         {
             ["Bitcoin/Attestation/BtcAttestState.cs"] = 1,
+            ["Bitcoin/Attestation/BtcAttestStore.KeyCoins.cs"] = 2, // Derived key counts from the vault coins.
+            ["Bitcoin/Attestation/BtcAttestStore.KeptFree.cs"] = 1, // Derived, node-local: a vault's sum over its sweeps' coins, beside the key counts. In no snapshot, rebuilt from the coins at start and after a restore.
             ["Bitcoin/Attestation/BtcAttestStore.HeldByKey.cs"] = 3, // Derived, node-local, rebuilt from the coins.
+            ["Bitcoin/Attestation/BtcAttestStore.Rekeys.cs"] = 2, // Derived, node-local, rebuilt from the keys.
             ["Bitcoin/Attestation/BtcAttestTxValidator.cs"] = 2,
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 5,
             ["Bitcoin/Attestation/FixedWithdrawal.cs"] = 2,

@@ -20,6 +20,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public bool IsCoinbase { get; init; }
         /// <summary>For a new coin: the vault deposit script it pays (which of the vault's keys holds it).</summary>
         public string? ScriptHex { get; init; }
+        // The key read for this output, for the coin totals written during the same application.
+        internal VaultDepositScriptRow? DepositKey { get; init; }
         /// <summary>
         /// For a spend read from the transaction's bytes: the transaction without witness data and every output it pays,
         /// so that what it paid can be matched to a withdrawal or exit part the chain has not fixed on it
@@ -474,7 +476,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var outpoint = BtcAttestStore.OutpointKey(txid, vout);
                 // Already known: one coin, once. (A coin a rewind orphaned is not known: its transaction confirming again creates it again.)
                 if (overlay.ContainsKey(outpoint) || BtcAttestStore.Coin(outpoint, db) is { Status: not VaultCoinStatus.Orphaned }) continue;
-                effects.Add(new BtcCoinEffect { Outpoint = outpoint, SmartContractUID = row.SmartContractUID, Sats = sats, Txid = txid, BitcoinHeight = block, IsCoinbase = isCoinbase, ScriptHex = row.ScriptHex });
+                effects.Add(new BtcCoinEffect { Outpoint = outpoint, SmartContractUID = row.SmartContractUID, Sats = sats, Txid = txid, BitcoinHeight = block, IsCoinbase = isCoinbase, ScriptHex = row.ScriptHex, DepositKey = row });
                 overlay[outpoint] = VaultCoinStatus.Unspent;
             }
 

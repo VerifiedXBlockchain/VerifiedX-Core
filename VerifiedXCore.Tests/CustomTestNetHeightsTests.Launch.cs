@@ -92,7 +92,7 @@ namespace VerifiedXCore.Tests
                         or nameof(Globals.FinalityEnforceHeight) or nameof(Globals.FinalityLeastVotesHeight)
                         or nameof(Globals.TakeoverPayoutBoundHeight) or nameof(Globals.SeatRollCallHeight)
                         or nameof(Globals.FinalityVotersRenewedHeight) or nameof(Globals.EarlyTermEndHeight)
-                        or nameof(Globals.SignedReserveWaitHeight) or nameof(Globals.KeyHoldersBySeatHeight)
+                        or nameof(Globals.SignedReserveWaitHeight) or nameof(Globals.ReserveSettlementHeight) or nameof(Globals.KeyHoldersBySeatHeight)
                         or nameof(Globals.BaseBridgeV6Height) or nameof(Globals.BaseListReferenceRuleHeight)
                         or nameof(Globals.BaseBurnFloorHeight) => height > 1 && (!staged || height != seats),
                     _ => height > 1

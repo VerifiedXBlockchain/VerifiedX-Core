@@ -592,7 +592,7 @@ namespace VerifiedXCore.Services
             foreach (var row in rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Suspended).ToList())
                 Leave(row, height, db);
             var asking = rows.Where(r => r.LeaveRequestedAtHeight > 0 && r.State == SeatState.Seat).ToList();
-            var unswept = MigratesFirst(height) && asking.Count > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HoldersOfUnswept(db) : null;
+            var unswept = MigratesFirst(height) && asking.Count > 0 ? VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.HoldersOfUnswept(asking.Select(r => r.Address).ToList(), db) : null;
             foreach (var row in asking
                          .Where(r => unswept == null || !unswept.Contains(r.Address) || height - r.LeaveRequestedAtHeight >= MigrateFirstMaxBlocks)
                          .OrderBy(r => r.LeaveRequestedAtHeight).ThenBy(r => r.Address, StringComparer.Ordinal)

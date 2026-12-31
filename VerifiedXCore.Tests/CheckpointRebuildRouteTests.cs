@@ -368,6 +368,28 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task Settlement_TheCheckpointAfterTheTurnIncludesTheSameChangesOnReplay()
+        {
+            var prior = Globals.ReserveSettlementHeight;
+            try
+            {
+                Globals.ReserveSettlementHeight = DueAt;
+                await StartTheChain();
+                await BlocksThrough(122);
+                Assert.Equal(DueAt, WorldTrei.GetWorldTreiRecord().ReserveSettledAt);
+                var (rows, commitments) = (Rows(), Commitments(Tip));
+                AssertSettled(rows);
+                Assert.Equal(new[] { "105", "110", "115", "120" }, commitments.Select(c => c.Split(' ')[0]));
+
+                await RebuildAtStartup();
+                AssertSame(rows, Rows());
+                Assert.Equal(commitments, Commitments(Tip));
+                Assert.Equal(DueAt, WorldTrei.GetWorldTreiRecord().ReserveSettledAt);
+            }
+            finally { Globals.ReserveSettlementHeight = prior; }
+        }
+
+        [Fact]
         public async Task ARebuildAtStartup_StampsEveryRowAsTheLiveNodeDid_AndGivesEveryCommitment()
         {
             await StartTheChain();

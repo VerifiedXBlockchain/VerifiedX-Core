@@ -208,7 +208,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = rows.FindById(scUID) ?? new CompletedRow { SmartContractUID = scUID };
             row.Btc += btc;
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            BtcAttestStore.NoteWrittenNotOfCoins();
+            BtcAttestStore.NoteAccountingWrite();
             rows.Upsert(row);
         }
 
@@ -259,7 +259,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var row = credits.FindById(bitcoinHeight) ?? new BlockCreditRow { BitcoinHeight = bitcoinHeight };
             row.ShallowSats += sats;
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
-            BtcAttestStore.NoteWritten();
+            BtcAttestStore.NoteAccountingWrite();
             credits.Upsert(row);
         }
 

@@ -214,6 +214,9 @@ namespace VerifiedXCore
             Globals.WithdrawalMatchBudgetHeight = Globals.IsTestNet ? Globals.WithdrawalMatchBudgetTestnetHeight : Globals.WithdrawalMatchBudgetHeight;
             Globals.WithdrawalWorkInTurnsHeight = Globals.IsTestNet ? Globals.WithdrawalWorkInTurnsTestnetHeight : Globals.WithdrawalWorkInTurnsHeight;
             Globals.CoinWaitsCountedHeight = Globals.IsTestNet ? Globals.CoinWaitsCountedTestnetHeight : Globals.CoinWaitsCountedHeight;
+            Globals.SweepsInTurnHeight = Globals.IsTestNet ? Globals.SweepsInTurnTestnetHeight : Globals.SweepsInTurnHeight;
+            Globals.ExitFeeWorkHeight = Globals.IsTestNet ? Globals.ExitFeeWorkTestnetHeight : Globals.ExitFeeWorkHeight;
+            Globals.ReserveSettlementHeight = Globals.IsTestNet ? Globals.ReserveSettlementTestnetHeight : Globals.ReserveSettlementHeight;
             Globals.ContractSendsPerReadHeight = Globals.IsTestNet ? Globals.ContractSendsPerReadTestnetHeight : Globals.ContractSendsPerReadHeight;
             Globals.OutageRowsBoundHeight = Globals.IsTestNet ? Globals.OutageRowsBoundTestnetHeight : Globals.OutageRowsBoundHeight;
             Globals.CommitmentAccumulatorHeight = Globals.IsTestNet ? Globals.CommitmentAccumulatorTestnetHeight : Globals.CommitmentAccumulatorHeight;
@@ -386,6 +389,9 @@ namespace VerifiedXCore
             Globals.WithdrawalWorkInTurnsHeight = Math.Max(Globals.WithdrawalWorkInTurnsHeight, Globals.WithdrawalMatchBudgetHeight);
             // Counted apart from the block's budget, and what it has no room for waits its turn among the held rows, kept from that height: on any network.
             Globals.CoinWaitsCountedHeight = Math.Max(Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight);
+            // Each sweep reads the largest coins first. Unused places are absent from the commitment.
+            Globals.SweepsInTurnHeight = Math.Max(Globals.SweepsInTurnHeight, Math.Max(Globals.CoinsInValueOrderHeight, Globals.CommitmentDefaultFieldsHeight));
+            Globals.ExitFeeWorkHeight = Math.Max(Math.Max(Globals.ExitFeeWorkHeight, Globals.CommitmentDefaultFieldsHeight), Math.Max(Globals.CoinsInValueOrderHeight, Globals.ExitHolderControlHeight));
             // On mainnet the rules that keep a recovery's, a token credit's and every other bounded row's writes within a row's size limit start no later
             // than an incomplete apply stops the chain (it holds the slashing digest from EvidenceRecordHeight): a write that
             // failed between the two would stop it for good. (Testnet and Marigold set them together or already run both.)
@@ -407,6 +413,7 @@ namespace VerifiedXCore
             // and a recovery goes on from block to block by the rules that move its parts, each of which it needs: on any network.
             Globals.BlockWriteLimitHeight = Math.Max(Globals.BlockWriteLimitHeight, Math.Max(Globals.VaultLedgerHeight,
                 Math.Max(Globals.CsReportV3RulesHeight, Math.Max(Globals.RecoveryOverflowStaysHeight, Globals.ReserveRecoverReadsEveryRowHeight))));
+            Globals.ReserveSettlementHeight = Math.Max(Globals.ReserveSettlementHeight, Math.Max(Globals.BlockWriteLimitHeight, Globals.SignedReserveWaitHeight));
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -643,6 +650,11 @@ namespace VerifiedXCore
         public const long CustomTestNetReportV4RulesHeight = 230_500;
         /// <summary>Marigold starts the withdrawal matching budget separately, after the first group of rules.</summary>
         public const long CustomTestNetWithdrawalMatchBudgetHeight = 245_000;
+        /// <summary>Marigold's provisional height for planning sweeps in turn, to be checked before rollout.</summary>
+        public const long CustomTestNetSweepsInTurnHeight = 259_300;
+        /// <summary>Marigold's provisional height for counting exit fees by part and raising them in turns.</summary>
+        public const long CustomTestNetExitFeeWorkHeight = 259_300;
+        public const long CustomTestNetReserveSettlementHeight = 259_300;
         /// <summary>
         /// Marigold's height for the least number of finality votes (Globals.FinalityLeastVotesHeight): about two days (7,200 blocks a
         /// day) after <see cref="CustomTestNetReportV4RulesHeight"/>, to upgrade every Marigold node first. Move it if the devnet
@@ -678,6 +690,11 @@ namespace VerifiedXCore
         /// <summary>Marigold's provisional height for recovery to the same account. Check against the tip before rollout.</summary>
         public const long CustomTestNetRecoverySameAccountHeight = 259_300;
         /// <summary>
+        /// Marigold's height for vault key rows keeping their vault's class (Globals.KeyClassRecordedHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetKeyClassRecordedHeight = 259_300;
+        /// <summary>
         /// Marigold's height for what a CallBack() costs and leaves (Globals.CallBackCostHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -697,11 +714,6 @@ namespace VerifiedXCore
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
         public const long CustomTestNetVoterBalanceAlwaysHeight = 259_300;
-        /// <summary>
-        /// Marigold's height for vault key rows keeping their vault's class (Globals.KeyClassRecordedHeight): that of
-        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
-        /// </summary>
-        public const long CustomTestNetKeyClassRecordedHeight = 259_300;
         /// <summary>
         /// Marigold's height for signed payments settling their bridge exits (Globals.SignedExitPaymentSettlesHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
@@ -988,6 +1000,9 @@ namespace VerifiedXCore
             Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;
             Globals.WithdrawalWorkInTurnsHeight = CustomTestNetWithdrawalWorkInTurnsHeight;
             Globals.CoinWaitsCountedHeight = CustomTestNetCoinWaitsCountedHeight;
+            Globals.SweepsInTurnHeight = CustomTestNetSweepsInTurnHeight;
+            Globals.ExitFeeWorkHeight = CustomTestNetExitFeeWorkHeight;
+            Globals.ReserveSettlementHeight = CustomTestNetReserveSettlementHeight;
             Globals.ContractSendsPerReadHeight = CustomTestNetReportV4RulesHeight;
             // END v2 marigold
             Globals.BaseBridgeV6Height = CustomTestNetBaseBridgeV6Height;

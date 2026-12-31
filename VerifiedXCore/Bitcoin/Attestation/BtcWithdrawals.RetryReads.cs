@@ -41,7 +41,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public HeldCoins? Held;
             // Source rows only. After another vault settles, rebuild the choices and
             // charge them as a fresh read, including any pin made since the last read.
-            public List<FixedWithdrawal>? Pinned;
+            public VaultFixedRows? Pinned;
+            /// <summary>The references of the rows fixed since those were read.</summary>
+            public List<string>? PinnedSince;
             /// <summary>The takeable coins were kept across a fix (<see cref="PinInPass"/>), not read since it.</summary>
             public bool TakeableKeptAcrossFix;
             /// <summary>The vault's key scripts, as a set (<see cref="OwnScriptsOf"/>).</summary>
@@ -329,9 +331,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Whether this is the vault's first key, under which its coins recorded without a script are held (<see cref="BtcAttestStore.ScriptRowOfCoin"/>).</summary>
         internal static bool IsFirstKey(VaultDepositScriptRow key, LiteDatabase? db) =>
-            (KeysOfPlan(key.SmartContractUID, db) is { } keys ? keys.FirstOrDefault()
-                : db == null ? VaultKeyCheckReads.FirstKey(key.SmartContractUID)
-                : BtcAttestStore.FirstScriptRowForVault(key.SmartContractUID, db))?.ScriptHex == key.ScriptHex;
+            (FirstKeyOfPlan(key.SmartContractUID, db) ?? (db == null ? VaultKeyCheckReads.FirstKey(key.SmartContractUID)
+                : BtcAttestStore.FirstScriptRowForVault(key.SmartContractUID, db)))?.ScriptHex == key.ScriptHex;
 
         // ── The block's budget for reading free coins (from Globals.VaultPinBudgetHeight) ──────────────────
 
@@ -392,7 +393,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public const int NotedPerBlock = 5_000;
         public const int NotedRowCharge = 25;
-        /// <summary>Tests only: a smaller <see cref="NotedPerBlock"/>.</summary>
+        /// <summary>The most one withdrawal, exit part or sweep counts for being fixed: on as many coins as a transaction spends.</summary>
+        private const int LargestFix = PinFixCharge + PinCoinWriteCharge * BtcCanonicalWithdrawal.MaxInputs;
+        /// <summary>
+        /// From Globals.SweepsInTurnHeight each row noted counts what fixing it did (<see cref="PinFixCharge"/> and <see cref="PinCoinWriteCharge"/>
+        /// for each coin), up to all that lets a block fix any: the block's budget, the budget of its own that refunding exit parts has
+        /// (<see cref="CountPinWorkApart"/>), the sweeps' allowance, and the fix that may pass a budget once, for the start's half, the rest of the
+        /// block and the refunds. So those fixed in a block are noted at the next one's start, and none are left over to be read again for
+        /// every figure of their vault. An exit is fixed on all of its vaults at once and can pass a budget by more than one fix. There is
+        /// room for that: every try counts more than its fix, and the refunds come once in <see cref="BtcAttestRules.TakeRetryBlocks"/> blocks.
+        /// </summary>
+        internal static int NotedPerBlockInTurns => 2 * (PinCoinReadBudgetForTests ?? PinCoinReadBudget) + SweepAllowance + 3 * LargestFix;
+        /// <summary>Tests only: a smaller <see cref="NotedPerBlock"/> or <see cref="NotedPerBlockInTurns"/>.</summary>
         internal static int? NotedPerBlockForTests;
         /// <summary>Tests only: a smaller budget.</summary>
         internal static int? PinCoinReadBudgetForTests;
@@ -817,6 +829,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void ChargePinRead(string scUID, int rows, bool always)
         {
+            if (_sweepVisit != null) { _sweepVisit.Used += rows; return; }
             if (_pinBudget == null || _retryReads == null) return; // only the passes of a block's apply count
             if (!always)
             {
@@ -829,6 +842,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Counts work other than reading coins for the block's budget, from Globals.CoinsInValueOrderHeight, in a pass of its apply.</summary>
         internal static void ChargePinWork(long vfxHeight, int units)
         {
+            if (_sweepVisit != null) { _sweepVisit.Used += units; return; }
             if (_pinBudget == null || _retryReads == null || vfxHeight < Globals.CoinsInValueOrderHeight) return;
             if (_chargingCloses) { _pinBudget.Closes.Used += units; return; }
             _pinBudget.Used += units;
@@ -882,6 +896,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static void ChargeHeldCoinRead(string outpointOrRef, int coins, long vfxHeight)
         {
+            if (_sweepVisit != null) { _sweepVisit.CountHeld(outpointOrRef, coins); return; }
             if (_pinBudget == null || _retryReads == null) return;
             // With the vaults counted, and dropped with them; no contract's id begins so.
             if ((_chargedTakeable ??= new HashSet<string>(StringComparer.Ordinal)).Add("held|" + outpointOrRef)) ChargePinWork(vfxHeight, coins);
@@ -1199,7 +1214,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (reads.Pinned == null || reads.TakeableHeight != vfxHeight)
                 {
                     PinnedSetReads++;
-                    reads.Pinned = FixedWithdrawal.OfVault(scUID, db);
+                    (reads.Pinned, reads.PinnedSince) = (KeptFixedRows.Of(scUID, db), null);
+                }
+                if (reads.PinnedSince != null)
+                {
+                    reads.Pinned = reads.Pinned.Copy();
+                    foreach (var reference in reads.PinnedSince) reads.Pinned.Set(reference, FixedWithdrawal.InShortOf(reference, db ?? BtcAttestStore.Db));
+                    reads.PinnedSince = null;
                 }
                 reads.Held = ReadHeldCoins(scUID, vfxHeight, db, reads.Pinned);
                 reads.TakeableHeight = vfxHeight;
@@ -1274,9 +1295,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // ReadHeldCoins orders rows by reference before using their coins.
                     if (!KeepAcrossWritesOffForTests && old.Pinned != null)
                     {
-                        reads.Pinned = old.Pinned;
+                        (reads.Pinned, reads.PinnedSince) = (old.Pinned, old.PinnedSince);
                         if ((db ?? BtcAttestStore.Db).Collation.Compare(vault, row.SmartContractUID) == 0)
-                            reads.Pinned.Add(FixedWithdrawal.Of(row));
+                            (reads.PinnedSince ??= new()).Add(row.Ref);
                     }
                     // A vault's list holds only coins that name it as their vault (ReadTakeableFacts): the list of a vault none of
                     // the spent coins name is kept as it is, without looking through it. The others are copied only when the fix
@@ -1308,8 +1329,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // The settlement asks whether the row's destination is its own vault's (Settle): on the scripts the pass has, as no key
             // is written by it, not on every key row read again once the pass's reads are closed.
             var outer = _settlingScripts;
-            _settlingScripts = string.IsNullOrEmpty(row.SmartContractUID) || RetryReadsOf(row.SmartContractUID, db) == null ? null
-                : (row.SmartContractUID, db, OwnScriptsOf(row.SmartContractUID, db), BtcAttestStore.ScriptsVersion);
+            _settlingScripts = KnownScripts(row.SmartContractUID, db) is { } scripts
+                ? (row.SmartContractUID, db, scripts, BtcAttestStore.ScriptsVersion) : null;
             try { SettleInPassKeeping(row, db, settle); }
             finally { _settlingScripts = outer; }
         }
@@ -1367,7 +1388,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _retryReads[vault] = new VaultReads
                 {
                     Version = afterWrites, Scripts = old.Scripts, CurrentKey = old.CurrentKey, OwnScripts = old.OwnScripts, SignChecked = old.SignChecked, CannotSign = old.CannotSign,
-                    Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null,
+                    Pinned = coinsOf == null && !IsTouched(vault) ? old.Pinned : null, PinnedSince = coinsOf == null && !IsTouched(vault) ? old.PinnedSince : null,
                     TakeableHeight = old.TakeableHeight,
                     Payments = old.Payments, PaymentsFrom = old.PaymentsFrom, PaymentsByDestination = old.PaymentsByDestination,
                 };

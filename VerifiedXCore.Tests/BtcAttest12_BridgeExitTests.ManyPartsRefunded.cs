@@ -450,8 +450,8 @@ namespace VerifiedXCore.Tests
         /// <summary>Everything the stores of the chain's state hold, a line a row, less the clock time a burn was marked consumed at.</summary>
         private static List<string> AllRowsOfState() =>
             new[] { DbContext.DB_BtcAttest, DbContext.DB_VBTCWithdrawalRequests, DbContext.DB_AccountStateTrei, DbContext.DB_SmartContractStateTrei }.SelectMany((db, i) =>
-                db.GetCollectionNames().OrderBy(name => name, StringComparer.Ordinal).SelectMany(name =>
-                    db.GetCollection(name).FindAll().ToList().Select(row => { if (name == VBTCBridgeConsumedBurn.CollectionName) row.Remove("Timestamp"); return $"{i} {name}: {JsonSerializer.Serialize(row)}"; }).OrderBy(row => row, StringComparer.Ordinal))).ToList();
+                db.GetCollectionNames().Where(name => name != KeptFixedRows.Marks).OrderBy(name => name, StringComparer.Ordinal).SelectMany(name =>
+                    db.GetCollection(name).FindAll().ToList().Select(row => { if (name == VBTCBridgeConsumedBurn.CollectionName) row.Remove("Timestamp"); return $"{i} {name}: {AttestStateComparison.Serialize(name, row)}"; }).OrderBy(row => row, StringComparer.Ordinal))).ToList();
 
         /// <summary>Runs <paramref name="blocks"/> on a copy of the stores as they are, as a node started on them would, and comes back to them.</summary>
         private static async Task<T> OnACopy<T>(Func<Task<T>> blocks)

@@ -146,24 +146,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// What <paramref name="ask"/> makes of the match of the vault's held rows to the payments of <paramref name="set"/>. It is kept while
             /// the operation keeps the rows, and made anew for any other than those it keeps.
             /// </summary>
-            public static T WithMatch<T>(string vault, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts, long vfxHeight, LiteDatabase? db,
+            public static T WithMatch<T>(string vault, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, long vfxHeight, LiteDatabase? db,
                 Func<HeldMatch, T> ask)
             {
                 if (Kept(vfxHeight, db) is { } rows && rows.Enter())
                     try
                     {
-                        if (rows.Of(vault, vfxHeight, db) is { } kept && ReferenceEquals(kept.HeldNow, held)) return ask(rows.MatchOf(kept, held, set, ownScripts));
+                        if (rows.Of(vault, vfxHeight, db) is { } kept && ReferenceEquals(kept.HeldNow, held)) return ask(rows.MatchOf(kept, held, set, vault));
                     }
                     finally { rows.Leave(); }
-                return ask(new HeldMatch(held, set, ownScripts, vfxHeight));
+                return ask(new HeldMatch(vault, held, set, vfxHeight, db));
             }
 
             // A claim or a drop changes a payment within its set; any other write of one makes another set.
-            private HeldMatch MatchOf(OfVault kept, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, HashSet<string> ownScripts)
+            private HeldMatch MatchOf(OfVault kept, IReadOnlyCollection<VaultWithdrawalRow> held, KeptPaymentsCache.KeptSet set, string vault)
             {
-                if (kept.Match is { } match && ReferenceEquals(match.Set, set) && match.OwnScripts.SetEquals(ownScripts)) return match;
+                // KeySaved drops this match and Of forgets it on any untracked write, commit or change of store.
+                if (kept.Match is { } match && ReferenceEquals(match.Set, set)) return match;
                 DropMatch(kept);
-                kept.Match = new HeldMatch(held, set, ownScripts, _height);
+                kept.Match = new HeldMatch(vault, held, set, _height, _store);
                 Count(kept, kept.Match.Units);
                 return kept.Match;
             }

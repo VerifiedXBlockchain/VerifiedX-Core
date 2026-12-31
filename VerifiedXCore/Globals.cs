@@ -2084,7 +2084,7 @@ namespace VerifiedXCore
         /// <summary>
         /// From this height a reserve's delayed payment settles once its wait has passed between two checkpoints the validators signed
         /// (ReserveService.SettlesBefore), and no longer by the date of a block alone, which is its maker's word. It can be called back and recovered
-        /// for as long as it waits. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
+        /// until it qualifies. The payment then waits for its settlement turn. No earlier than EarlyTermEndHeight and FinalityLeastVotesHeight. Only checkpoints from this height on count, as from here on a
         /// validator signs none dated long before it came (FinalityVoteService), so for the first 21 hours nothing settles.
         /// (A vault that a recovery hands over later is no payment, and waits for its coins alone.) Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
@@ -2126,6 +2126,22 @@ namespace VerifiedXCore
         /// </summary>
         public static long WithdrawalMatchBudgetHeight = long.MaxValue;
         public const long WithdrawalMatchBudgetTestnetHeight = long.MaxValue;
+
+        /// <summary>
+        /// From this height the block start gives each vault a turn to move coins from replaced keys.
+        /// Reports and key changes leave that work to the next turn. Unset on mainnet and testnet.
+        /// </summary>
+        public static long SweepsInTurnHeight = long.MaxValue;
+        public const long SweepsInTurnTestnetHeight = long.MaxValue;
+
+        /// <summary>Count a holder's rate request by exit parts and spread automatic fee raises across blocks.</summary>
+        public static long ExitFeeWorkHeight = long.MaxValue;
+        public const long ExitFeeWorkTestnetHeight = long.MaxValue;
+
+        /// <summary>From this height, delayed reserve sends settle in turns after each block. Unset on both public networks.</summary>
+        public static long ReserveSettlementHeight = long.MaxValue;
+        public const long ReserveSettlementTestnetHeight = long.MaxValue;
+
         /// <summary>
         /// From this height (with WithdrawalMatchBudgetHeight) two more kinds of work on withdrawals have a share of each block, and what
         /// does not fit goes on in the next blocks from where it stopped, the same on every node: paying back the shares vaults owe
@@ -3423,6 +3439,10 @@ namespace VerifiedXCore
         /// handshake failures over a week on testnet, invisible because rejections logged nothing.</summary>
         public static ConcurrentDictionary<string, HubCallerContext> P2PCasterDict = new ConcurrentDictionary<string, HubCallerContext>();
         public static ConcurrentDictionary<string, HubCallerContext> BeaconPeerDict = new ConcurrentDictionary<string, HubCallerContext>();        
+        /// <summary>
+        /// What each source of calls has at the hubs (<see cref="Utilities.RemoteIp.Source(string)"/>): an IPv4 address or an IPv6 /64. An unban takes away
+        /// an IPv4 address's; that of a /64 stays, as its other addresses go on with it, and its pace is back to none after four quiet seconds.
+        /// </summary>
         public static ConcurrentDictionary<string, MessageLock> MessageLocks = new ConcurrentDictionary<string, MessageLock>();
         public static ConcurrentDictionary<string, int> TxRebroadcastDict = new ConcurrentDictionary<string, int>();
 
@@ -3440,6 +3460,8 @@ namespace VerifiedXCore
         /// 2.1 MB and the largest transaction about 0.5 MB.
         /// </summary>
         public const int MaxPeerRequestBytesPerIP = 2 * MaxBufferCostPerIP;
+        /// <summary>Up to where a node this one has dialled may fill that with transactions it pushes: they wait here after it has gone too, and leave the others' requests room.</summary>
+        public const int MaxPushedBytesPerIP = MaxPeerRequestBytesPerIP / 8;
         /// <summary>What the requests to the peer hubs hold at this moment, from every IP together, in the same bytes of memory.</summary>
         public static long PeerRequestBytes = 0;
         /// <summary>
@@ -3449,6 +3471,8 @@ namespace VerifiedXCore
         /// hub's traffic takes the other's room.
         /// </summary>
         public const long MaxPeerRequestBytesAllIPs = 20L * MaxPeerRequestBytesPerIP;
+        /// <summary>The part of <see cref="MaxPeerRequestBytesAllIPs"/> only blocks may use, so that waiting transactions and queries never leave a block no room: about twenty of the largest.</summary>
+        public const long PeerRequestBytesForBlocks = 4L * MaxPeerRequestBytesPerIP;
 
         #endregion
 

@@ -69,7 +69,7 @@ namespace VerifiedXCore.Tests
     }
 
     [Collection("DbContextSequential")]
-    public class BtcVaultKeysHolderIndexTests : IDisposable
+    public partial class BtcVaultKeysHolderIndexTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
@@ -419,6 +419,50 @@ namespace VerifiedXCore.Tests
             finally { Globals.TreisUpdating = updating; }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AHealthCountOfThirtyExitedHolders_BuildsTheirListingOnceBeforeWriting(bool slice)
+        {
+            var prior = (Globals.KeyShareHoldHeight, Globals.ValidatorBondHeight, Globals.CeremonyLivenessHeight, Globals.KeyClassRecordedHeight, Globals.RetiredKeyHealthHeight);
+            try
+            {
+                Globals.KeyShareHoldHeight = Globals.ValidatorBondHeight = Globals.CeremonyLivenessHeight = Globals.RetiredKeyHealthHeight = 1;
+                Globals.KeyClassRecordedHeight = slice ? 1 : long.MaxValue;
+                const long exit = 100;
+                var least = exit + ValidatorBond.LeastWaitAfter(exit);
+                var height = (least + 99) / 100 * 100;
+                Assert.True(height < exit + ValidatorBond.MostWaitAfter(exit));
+                BtcAttestStore.SaveMeta(new AttestationMetaRow());
+                var bonds = BtcAttestStore.Db.GetCollection<ValidatorBondRow>(ValidatorBond.Collection);
+                for (int i = 1; i <= 30; i++)
+                {
+                    var holder = "exited" + i;
+                    bonds.Insert(new ValidatorBondRow { Address = holder, BondedAtHeight = 2, FundedSinceHeight = 2, ExitHeight = exit });
+                    // Half are retired before the end of the hold. Every key has a count to correct.
+                    var key = Key(i.ToString("x4"), "vault" + i, 50, i % 2 == 0 ? 80 : 0, holder);
+                    key.S3C = true;
+                    key.MinSigners = 1;
+                    key.HealthyHolders = 2;
+                    Save(key);
+                }
+
+                using var reads = CountedAttestStore.Install(DbContext.OpenAttestation);
+                if (slice) BtcVaultKeys.CountHealthSlice(height);
+                else BtcVaultKeys.CheckHealth(height);
+                Assert.Equal(1, reads.AllScriptReads);
+                for (var i = 1; i <= 30; i++)
+                {
+                    var key = BtcAttestStore.ScriptRow(i.ToString("x4"))!;
+                    Assert.Equal(height, key.HealthCheckedAtVfxHeight);
+                    Assert.Equal(i % 2, key.HealthyHolders);
+                    Assert.Equal(i % 2 == 0, key.StrandedSinceVfxHeight == height);
+                    Assert.Equal(KeyHolderIndexOracle.Scan("exited" + i, least, height + 1), BtcVaultKeys.FirstBlockNotListing("exited" + i, least, height + 1));
+                }
+            }
+            finally { (Globals.KeyShareHoldHeight, Globals.ValidatorBondHeight, Globals.CeremonyLivenessHeight, Globals.KeyClassRecordedHeight, Globals.RetiredKeyHealthHeight) = prior; }
+        }
+
         [Fact]
         public void RepeatedUnlockChecks_ReadNoKeyRowsOrCountsUntilAKeyChanges()
         {
@@ -449,7 +493,7 @@ namespace VerifiedXCore.Tests
                 counts.Reset();
                 Assert.Equal(first + 1, ValidatorBond.UnlockAt("holder1", exit, out latest));
                 Assert.False(latest);
-                Assert.Equal(256, counts.Documents(BtcAttestStore.Scripts));
+                Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts)); // the key saved
                 counts.Reset();
                 Assert.Equal(last, ValidatorBond.UnlockAt("holder2", exit, out latest));
                 Assert.True(latest);
@@ -627,7 +671,7 @@ namespace VerifiedXCore.Tests
             }
             Assert.All(errors, e => Assert.Null(e));
             Assert.Equal(1, counts.Queries(BtcAttestStore.Scripts));
-            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
             CheckBothLookups(uid);
         }
 

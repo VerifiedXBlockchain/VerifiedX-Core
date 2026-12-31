@@ -14,8 +14,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// (<see cref="BtcAttestStore.WritesVersion"/>, which moves after every write as well as before), and for another
     /// database or height. Kept for the flow that opened the scope only (and the work it awaits), never across operations,
     /// so no other thread's half-written state reaches it, but for admissions: a scope opened for one transaction's admission
-    /// alone (no block, no pool pass around it) also takes what an earlier admission read under the same version, so each
-    /// owner debit sent to a node, refused ones included, does not walk the vault's coins again. A block's validation and
+    /// alone (no block, no pool pass around it) also takes what an earlier admission read at the same tip, as long as
+    /// nothing of that vault was written, and one of them reads it for all that wait: so each owner debit sent to a node,
+    /// refused ones included, does not walk the vault's coins again, also beside a block that writes other vaults' coins. What a block's own
+    /// apply writes of the vault counts from the end of that apply on (<see cref="ForABlocksWrites"/>). A block's validation and
     /// apply and the producer's choice never take from that: what decides a block is read within its own operation. Outside
     /// a scope every call reads.
     /// </summary>
@@ -26,9 +28,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly Dictionary<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> Kept = new();
             public Dictionary<(string Vault, long Height), LockAnswer>? Locks;
             public readonly BtcWithdrawals.PayoutRows PayoutRows = new();
+            public BtcAttestStore.KeyLists KeyLists = new();
             public long Reads;
             public bool Admission;
             public bool Settling;
+            public Booking? Booking;
+            public long BookedPayments;
+            public long BookedRequests;
         }
 
         /// <summary>What admissions read, across admissions (<see cref="Open"/> with admission), under the same version rule.</summary>
@@ -48,7 +54,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var outer = _scope.Value;
             if (!settling && outer != null) return NoScope.Instance;
-            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling };
+            var scope = new Scope { Admission = admission && !settling, Settling = settling };
+            if (outer != null) scope.KeyLists = outer.KeyLists; // these follow every write by themselves
+            _scope.Value = scope;
             return new Closer(outer);
         }
 
@@ -59,6 +67,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// admission's are those of the admissions before it, as long as nothing was written: they are never a block's.
         /// </summary>
         internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value is not { } scope ? null : scope.Admission ? _admissionRows : scope.PayoutRows;
+
+        /// <summary>The lists of the vaults' keys and their coins that this flow's scope keeps; null outside one.</summary>
+        internal static BtcAttestStore.KeyLists? KeyLists => OffForTests ? null : _scope.Value?.KeyLists;
 
         /// <summary>What admissions keep between them is let go; one that is at them now ends with what it has.</summary>
         internal static void ForgetAdmissionRows() => _admissionRows = new();
@@ -72,18 +83,73 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long ReadsForTests => Interlocked.Read(ref _readsForTests);
         private static long _readsForTests;
 
+        // The transfer check and its comparison with another waiting send share this same entry.
+        // Of the key writes only a change of stranded status affects which young coins count.
+        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.StrandedKeysVersion + Interlocked.Read(ref _coinCommits));
+        private static long _coinCommits;
+        [ThreadStatic] private static (long All, long OfCoins) _writtenAtCommit;
+
+        /// <summary>
+        /// This thread's writes to all databases are committed together (DbContext.Commit): the genesis block, and what is written at the start of a
+        /// node. Until now every other thread read the rows as they were before them: what an admission kept of those ends here. An ordinary block
+        /// does not come here: its vault rows are committed singly or in small groups, each of which drops the vault's figures after its own
+        /// commit (BtcAttestStore). A commit with nothing written on its own thread ends nothing.
+        /// </summary>
+        internal static void Committed()
+        {
+            var written = (BtcAttestStore.WritesOnThisThread, BtcAttestStore.CoinWritesOnThisThread);
+            if (written == _writtenAtCommit) return;
+            if (written.CoinWritesOnThisThread != _writtenAtCommit.OfCoins) Interlocked.Increment(ref _coinCommits);
+            _writtenAtCommit = written;
+            TransferInputsChanged(BtcAttestStore.Db, replaced: true);
+        }
+
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
+            if (scope.Admission && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
+            {
+                var figures = _transfers.GetValue(storeForTransfer, d => new(4_096, StringComparer.Create(d.Collation.Culture, d.Collation.SortOptions)));
+                TransferFigures? entry;
+                lock (figures)
+                {
+                    if (!figures.TryGet(scUID, out entry) || entry == null || entry.Vault != scUID
+                        || entry.Tip != tip.Hash || entry.Height != tip.Height)
+                    {
+                        entry = new TransferFigures(scUID, tip.Hash, tip.Height);
+                        figures.Set(scUID, entry);
+                    }
+                }
+                // Wait only for this vault's read. Writers can discard the entry without waiting for it.
+                lock (entry.Values)
+                {
+                    if (entry.Values.TryGetValue((kind, height), out var known)) return known;
+                    // Young sats outlast the tip: what any admission read of them holds until a coin, a key's stranded status or Bitcoin's height changes.
+                    var coins = YoungVersion;
+                    if (ofCoins && _acrossAdmissions.TryGet((kind, scUID, height), out var young) && young.Version == coins && ReferenceEquals(young.Db, storeForTransfer))
+                        return entry.Values[(kind, height)] = young.Value;
+                    scope.Reads++;
+                    Interlocked.Increment(ref _readsForTests);
+                    var figure = entry.Values[(kind, height)] = read();
+                    if (ofCoins) _acrossAdmissions.Set((kind, scUID, height), (storeForTransfer, coins, figure));
+                    return figure;
+                }
+            }
             var key = (kind, scUID, height);
-            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins' and the keys' own).
-            var version = ofCoins ? BtcAttestStore.CoinsVersion + BtcAttestStore.ScriptsVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
+            // Kept under the store's write version, or one that moves on every write the figure can read (versionOf; ofCoins: the coins and which keys are stranded).
+            var version = ofCoins ? YoungVersion : versionOf?.Invoke() ?? BtcAttestStore.WritesVersion;
             // Settlement and recovery of waiting payments read balances anew but change no bridge locks. Young sats,
             // backing and sweep fees do not read ledger entries. In a block's regular apply keep counting ledger writes:
             // a new bridge lock changes OpenLocksOf, and only its ledger write makes SweepFeesAhead read that again.
-            // Young sats are kept under a version no ledger write moves (BtcAttestStore.CoinsVersion).
-            if (scope.Settling && !ofCoins) version -= BtcAttestStore.LedgerWrites;
+            // The coin version already excludes all these writes. Subtracting them could hide a later credit.
+            if (!ofCoins)
+            {
+                if (scope.Settling) version -= BtcAttestStore.LedgerWrites;
+                // Ledger, payment and spent-holder writes never affect the inputs, even inside a booking.
+                version -= scope.BookedPayments + (scope.Booking?.PaymentWrites ?? 0);
+                if (kind == "sweepfees") version -= scope.BookedRequests;
+            }
             if (scope.Kept.TryGetValue(key, out var kept) && kept.Version == version && ReferenceEquals(kept.Db, db)) return kept.Value;
             // Across admissions the store itself is compared (not the argument, null for the node's own): reopened, it is another.
             var store = scope.Admission ? db ?? BtcAttestStore.Db : null;
@@ -96,10 +162,129 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _readsForTests);
             var value = read();
             // Kept under the version read before it: a write meanwhile moves it on and the next call reads again.
-            scope.Kept[key] = (db, version, value);
+            // A booked request can be briefly fixed inside its booking. Never keep an intermediate answer.
+            if (scope.Booking == null) scope.Kept[key] = (db, version, value);
             if (scope.Admission) _acrossAdmissions.Set(key, (store, version, value));
             return value;
         }
+
+        // Admissions alone can reuse a vault's three inputs at the same tip, whatever kind of transaction asks. Balances,
+        // pending sends and completed withdrawals are still read for each. Keep spelling exact on read,
+        // but invalidate every spelling the store considers equal. A racing read fills only its old entry.
+        private sealed record TransferFigures(string Vault, string? Tip, long Height)
+        {
+            public readonly Dictionary<(string Kind, long Height), long> Values = new();
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
+            VerifiedXCore.Utilities.TwoGenerationCache<string, TransferFigures?>> _transfers = new();
+
+        /// <summary>
+        /// Rows a vault's figures are made of were written (none named: of any vault): what admissions keep of it ends here, or with the block whose
+        /// apply wrote them (<see cref="ForABlocksWrites"/>). <paramref name="replaced"/>: a wipe or a restore, which ends it at once in any case.
+        /// </summary>
+        internal static void TransferInputsChanged(LiteDatabase? db, string? vault = null, bool replaced = false)
+        {
+            if (db == null) return;
+            if (_blockWrites.Value is { } block && block.Note(db, vault) && !replaced) return;
+            Drop(db, vault);
+        }
+
+        private static void Drop(LiteDatabase db, string? vault)
+        {
+            if (!_transfers.TryGetValue(db, out var figures)) return;
+            lock (figures)
+            {
+                if (string.IsNullOrEmpty(vault)) figures.Clear();
+                else if (figures.TryGet(vault, out var entry) && entry != null) figures.Set(vault, null);
+            }
+        }
+
+        /// <summary>
+        /// Opened around the writes of one block's apply. A block can write a vault hundreds of times, and each write ended what admissions keep of
+        /// it: the next one went through all the vault has fixed again, beside the block. Until this is closed they keep what the first of them read
+        /// at this tip, as if they had come a moment earlier, and the vaults written are let go together when it is: the block was applied, or
+        /// not in full, or its apply threw.
+        /// </summary>
+        /// <remarks>
+        /// For admissions alone. The block, its check and the producer's choice take nothing from there, and what is admitted is judged again before
+        /// it goes into a block. A figure first read between two writes of the block is let go with the rest: every vault written is noted, whether
+        /// something is kept of it then or not. Only this flow's writes wait. Another's end it at once, and so do those of work that a block
+        /// started and that goes on after it.
+        /// </remarks>
+        internal static IDisposable ForABlocksWrites()
+        {
+            if (_blockWrites.Value is { Closed: false }) return NoScope.Instance;
+            var writes = new BlockWrites();
+            _blockWrites.Value = writes;
+            return writes;
+        }
+
+        private static readonly AsyncLocal<BlockWrites?> _blockWrites = new();
+
+        /// <summary>Test seam: runs in a block's flow after each write of a vault it noted, with the vault, or null for all.</summary>
+        internal static Action<string?>? NotedForTests;
+
+        private sealed class BlockWrites : IDisposable
+        {
+            private readonly HashSet<(LiteDatabase Db, string? Vault)> _written = new();
+            public bool Closed { get; private set; }
+
+            /// <summary>False once closed: the write ends what is kept by itself.</summary>
+            public bool Note(LiteDatabase db, string? vault)
+            {
+                lock (_written)
+                {
+                    if (Closed) return false;
+                    _written.Add((db, string.IsNullOrEmpty(vault) ? null : vault));
+                }
+                NotedForTests?.Invoke(vault);
+                return true;
+            }
+
+            public void Dispose()
+            {
+                lock (_written) Closed = true; // a write noted before this is let go below, one after it by itself
+                if (ReferenceEquals(_blockWrites.Value, this)) _blockWrites.Value = null;
+                foreach (var (db, vault) in _written) Drop(db, vault);
+                _written.Clear();
+            }
+        }
+
+        // A request that was not fixed can be briefly pinned to an already spent payment, then settled.
+        // Only after settlement is that pin gone again. Count just those writes whose effects
+        // they do not read. Any other write (including another flow's or a bridge lock) still moves
+        // the version past the one expected here. The owner's ledger and add-backs are read each time.
+        internal sealed class Booking : IDisposable
+        {
+            private readonly Scope? _owner;
+            internal readonly string Reference;
+            internal long PaymentWrites;
+            internal long RequestWrites;
+
+            internal Booking(string reference)
+            {
+                Reference = reference;
+                if (_scope.Value is { Admission: false, Settling: false, Booking: null } scope)
+                {
+                    _owner = scope;
+                    scope.Booking = this;
+                }
+            }
+
+            internal bool Settled;
+
+            public void Dispose()
+            {
+                if (_owner == null) return;
+                _owner.Booking = null;
+                if (!Settled) return;
+                _owner.BookedPayments += PaymentWrites;
+                _owner.BookedRequests += RequestWrites;
+            }
+        }
+
+        internal static Booking? CurrentBooking => _scope.Value?.Booking;
 
         private readonly record struct LockAnswer(LiteDatabase Db, long Version, string? Refusal);
         private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, long Height), LockAnswer> _admissionLocks = new(4_096);

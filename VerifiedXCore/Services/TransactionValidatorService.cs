@@ -364,8 +364,9 @@ namespace VerifiedXCore.Services
             using var faults = NodeStateFaultException.Watching();
             // A vault's young sats, backing and sweep fees, read once per vault for this judgment (or for the block or pool
             // pass it is part of): each owner debit and each figure rule read them again. An admission alone also takes what
-            // earlier admissions read while the store was not written (VaultFigureReads).
-            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(admission: blockHeight == null && !blockVerify && !blockDownloads);
+            // earlier admissions read at this tip, across writes of other vaults.
+            using var vaultFigures = VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Open(
+                admission: blockHeight == null && !blockVerify && !blockDownloads);
             // And each vault's keys, read once per vault for the same (VaultKeyCheckReads).
             using var vaultKeys = VerifiedXCore.Bitcoin.Attestation.VaultKeyCheckReads.Open();
             // From StoredReadBudgetHeight (the block's height; admission: tip + 1) every contract body read while the
@@ -909,7 +910,7 @@ namespace VerifiedXCore.Services
             if (txExist)
             {
                 var mempool = TransactionData.GetPool();
-                if (mempool.Count() > 0)
+                if (TransactionData.PoolHasMoreThan(mempool, 0))
                 {
                     mempool.DeleteManySafe(x => x.Hash == txRequest.Hash);
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(txRequest.Hash);
@@ -3344,16 +3345,8 @@ namespace VerifiedXCore.Services
                                             if (rTx.FromAddress != txRequest.FromAddress)
                                                 return (txResult, "From address does not match the reserve tx from address. Cannot call back.");
 
-                                            // In a block (from the height) the row is finalized by the first block
-                                            // timed after its unlock time, on every node alike, and the block's own
-                                            // timestamp must be before the unlock time (with the margin): after a halt
-                                            // across the unlock time, the first block would otherwise still carry a
-                                            // call-back of a payment whose time had passed. The clock is read only at
-                                            // admission, so that a call-back past its time is not sent. From
-                                            // SignedReserveWaitHeight a payment waits past that time for the checkpoints
-                                            // that settle it, and is its sender's until then: pending is all it takes.
-                                            if ((blockHeight ?? (Globals.LastBlock?.Height ?? 0) + 1) < Globals.SignedReserveWaitHeight
-                                                && ClockRules.CallBackPassed(rTx.ConfirmTimestamp, blockTime, callBackNow))
+                                            // Use this block's height for both the signed wait and the parent's settlement cutoff.
+                                            if (ClockRules.CallBackPassed(rTx, blockTime, callBackNow, dataReaderHeight))
                                                 return (txResult, blockTime != null
                                                     ? "This TX had passed by its block's time and can no longer be called back."
                                                     : "This TX has already passed and can no longer be called back.");

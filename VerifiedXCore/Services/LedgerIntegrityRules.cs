@@ -3767,9 +3767,21 @@ namespace VerifiedXCore.Services
                 return TimestampOutsideItsBlockMessage;
             if (tx.Timestamp - blockTime > Globals.MaxFutureSkewSeconds + BlockTimeMarginSeconds || blockTime - tx.Timestamp > AgedRequestMaxAgeSeconds)
                 return TimestampOutsideItsBlockMessage;
-            if (string.IsNullOrEmpty(blockValidator) || !WithdrawalKeyHolders(tx).Contains(blockValidator))
+            if (string.IsNullOrEmpty(blockValidator) || !HoldsWithdrawalKey(tx, blockValidator))
                 return AgedRequestProducerMessage;
             return VBTCWithdrawalRequest.MinedRowRefusal(tx.Hash);
+        }
+
+        internal static bool HoldsWithdrawalKey(Transaction tx, string address)
+        {
+            if (string.IsNullOrEmpty(address)) return WithdrawalKeyHolders(tx).Contains(address);
+            foreach (var (scUid, _) in VBTCService.GetVbtcV2WithdrawalOutflows(tx))
+            {
+                if (Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.HoldsIn(scUid, address, Bitcoin.Attestation.BtcAttestStore.Db)) return true;
+                if (VBTCService.IsKnownVault(scUid, VBTCService.RuleHeight)) continue;
+                if (VBTCChainView.GetVault(scUid)?.Feature.ValidatorAddressesSnapshot?.Contains(address, StringComparer.Ordinal) == true) return true;
+            }
+            return false;
         }
 
         /// <summary>The validators that hold a share of any key of any vault a withdrawal request names: state, the same on every node.</summary>

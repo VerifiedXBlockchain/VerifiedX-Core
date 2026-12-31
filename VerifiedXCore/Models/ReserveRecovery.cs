@@ -25,6 +25,8 @@ namespace VerifiedXCore.Models
         /// <summary>The block that carried the Recover(), and its time.</summary>
         public long Height { get; set; }
         public long Timestamp { get; set; }
+        // Freeze the cutoff at the parent of the Recover(), including through a restore halfway through.
+        public long? PayBefore { get; set; }
         public Parts Part { get; set; }
         /// <summary>The place in <see cref="Part"/> it has come to, a key of the index it is read by; empty before the first (which the database gives back as null).</summary>
         public string After { get => _after; set => _after = value ?? ""; }

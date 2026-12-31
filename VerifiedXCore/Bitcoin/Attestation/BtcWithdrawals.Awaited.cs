@@ -39,7 +39,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 bool Fits() => Units <= units && Work <= work && Charge <= allowance;
                 Units += held.Count;
                 if (!Fits()) return false;
-                var own = OwnScriptsOf(vault, db);
                 var since = _height - BtcAttestRules.RememberedPaymentBlocks;
                 var set = PaymentsSeenSince(vault, since, _height, db);
                 // Count the whole stored window once, including claimed and dropped
@@ -52,7 +51,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (Charge > allowance) Units = allowance * PartUnitsPerCharge + 1;
                     return false;
                 }
-                return PayoutRows.WithMatch(vault, held, set, own, _height, db, match => Match(match, allowance, work));
+                using var keys = VaultKeyCheckReads.Open();
+                return PayoutRows.WithMatch(vault, held, set, _height, db, match => Match(match, allowance, work));
             }
 
             /// <summary>

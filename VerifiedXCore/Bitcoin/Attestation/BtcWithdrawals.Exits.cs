@@ -479,15 +479,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// transaction at the same block, and nobody decides anything. A part too small to bear the next fee keeps the
         /// transactions it has. Without this a part fixed at 10 sat/vB while Bitcoin asks for more would hold its
         /// coins and its locks for as long as that lasted, with the vBTC behind it already burned on Base.
+        /// From ExitFeeWorkHeight a pass that did not fit continues in the following blocks.
         /// </summary>
         private static void RaiseStuckExitFees(long vfxHeight, LiteDatabase? db)
         {
-            if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0) return;
-            // Only those the rule raises are read with their transactions.
-            foreach (var due in FixedWithdrawal.RaisedByRule(db)
-                         // A sweep is raised sooner: the key it empties is one whose holders are leaving (plan 8.8).
-                         .Where(r => r.Pays != null && vfxHeight >= r.Says.NewestAt + (r.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks))
-                         .OrderBy(r => r.Ref, StringComparer.Ordinal))
+            var inTurns = vfxHeight >= Globals.ExitFeeWorkHeight;
+            var meta = inTurns ? BtcAttestStore.GetMeta(db) : null;
+            if (vfxHeight % BtcAttestRules.TakeRetryBlocks != 0 && meta?.FeeRaises == null) return;
+            var dueRows = inTurns ? FeeRaiseTurn(vfxHeight, meta, db) : FixedWithdrawal.DueForRaise(vfxHeight, db)
+                .Where(r => r.Pays != null && DueAt(r) <= vfxHeight).OrderBy(r => r.Ref, StringComparer.Ordinal);
+            foreach (var due in dueRows)
             {
                 var raise = NextExitRaise(due, db);
                 if (raise == null) continue; // the fee would leave too little to pay, passes the cap, or a coin is not there (a rewind)
@@ -507,6 +508,45 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        private static long DueAt(FixedWithdrawal row) =>
+            row.Says.NewestAt + (row.IsSweep ? SweepStuckBlocks : BtcAttestRules.StuckPinBlocks);
+
+        private const int RaisesPerBlock = 256, RaiseInputsPerBlock = 2_048;
+
+        // Freeze the end of the pass. Each block reads the rows still fixed and due by that
+        // height, so a part paid or replaced since the last block no longer takes a place.
+        private static IEnumerable<FixedWithdrawal> FeeRaiseTurn(long height, AttestationMetaRow? meta, LiteDatabase? db)
+        {
+            var pass = meta?.FeeRaises ?? new FeeRaisePass { StartedAt = height };
+            var due = FixedWithdrawal.DueForRaise(pass.StartedAt, db, pass, RaisesPerBlock + 1)
+                .Where(r => RuleMayRaise(r) && DueAt(r) <= pass.StartedAt)
+                .Select(r => (Row: r, Due: DueAt(r), Tag: BtcAttestStore.OrderTagOf(r.Ref)))
+                .Where(x => x.Due > pass.DueAt || x.Due == pass.DueAt && string.CompareOrdinal(x.Tag, pass.AfterTag) > 0)
+                .OrderBy(x => x.Due).ThenBy(x => x.Tag, StringComparer.Ordinal);
+            int tried = 0, inputs = 0;
+            foreach (var (row, at, tag) in due)
+            {
+                // Even an unsuccessful replacement reads its inputs. Leave the first that
+                // did not fit for the next block, and advance past every attempt.
+                // BuildReplacement never reads more than MaxInputs, even for an old row.
+                var cost = Math.Min(row.NewestCoins.Count, BtcCanonicalWithdrawal.MaxInputs);
+                if (tried == RaisesPerBlock || inputs + cost > RaiseInputsPerBlock)
+                {
+                    if (meta == null) throw new System.IO.IOException("Missing vault state for the fee raises.");
+                    meta.FeeRaises = pass;
+                    BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
+                    yield break;
+                }
+                tried++;
+                inputs += cost;
+                (pass.DueAt, pass.AfterTag) = (at, tag);
+                yield return row;
+            }
+            if (meta?.FeeRaises == null) yield break;
+            meta.FeeRaises = null;
+            BtcAttestStore.SaveMeta(meta, db, placeOnly: true);
+        }
+
         /// <summary>
         /// The replacement the rule would fix next on a pinned exit part (or sweep): twice its newest fee rate, on the same
         /// coins, the fee out of the amount paid. Null when there is none: the rate would pass the cap, the part has its
@@ -517,9 +557,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         private static (BtcCanonicalTx Tx, long Rate)? NextExitRaise(FixedWithdrawal part, LiteDatabase? db, Dictionary<string, VaultCoinRow>? coins = null)
         {
-            if (part.Says.LivePayments >= MaxPins || part.Pays is not { } pays) return null;
-            if (NextRuleRate(pays, part.IsSweep) is not { } rate) return null;
-            if (!BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats)) return null;
+            if (NextRuleRateOf(part) is not { } rate) return null;
             var replacement = BtcCanonicalWithdrawal.BuildReplacement(part.SmartContractUID, part.DestinationScriptHex, part.PayableSats, rate, part.NewestCoins, part.Ref, out _, db, coins);
             // Not below the part's share of the holder's least payout: the raises stop there (and the part may be taken).
             if (replacement != null && part.MinPayoutShareSats > 0 && replacement.DestinationSats < part.MinPayoutShareSats) return null;
@@ -527,6 +565,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>The rate after <paramref name="pays"/> in the rule's raises: twice it, or null past the cap.</summary>
+        private static long? NextRuleRateOf(FixedWithdrawal part) =>
+            part.Says.LivePayments >= MaxPins || part.Pays is not { } pays || NextRuleRate(pays, part.IsSweep) is not { } rate
+                || !BtcCanonicalWithdrawal.CanPayAtLeast(part.PayableSats, rate, part.NewestCoins.Count, part.MinPayoutShareSats) ? null : rate;
+
+        /// <summary>Whether the rule may raise it once more, as far as it says itself: its coins are read only then.</summary>
+        internal static bool RuleMayRaise(FixedWithdrawal row) => (row.IsBridgeExit || row.IsSweep) && NextRuleRateOf(row) != null;
+
         private static long? NextRuleRate(long pays, bool isSweep)
         {
             long rate;

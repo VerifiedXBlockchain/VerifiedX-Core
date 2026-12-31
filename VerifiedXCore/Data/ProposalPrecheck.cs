@@ -156,7 +156,7 @@ namespace VerifiedXCore.Data
                     return "its sender no longer holds the balance a vote needs";
             }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).
-            if (ClockRules.ProducerRefusal(tx, facts.Clock) is { } byTheClock)
+            if (ClockRules.ProducerRefusal(tx, facts.Clock, _height) is { } byTheClock)
                 return byTheClock;
             // A creation of a contract the state already holds (another's, a burned one's, a watched vault's, one minted): the
             // full check refuses it before any code is read (LedgerIntegrityRules.CreationRefusedByState), read once a contract and sender.

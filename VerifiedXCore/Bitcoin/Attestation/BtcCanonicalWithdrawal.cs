@@ -342,6 +342,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>Whether a coin of <paramref name="sats"/> is worth more than the fee its input adds (57.5 vB) at <paramref name="feeRate"/>.</summary>
         public static bool WorthItsInput(long sats, long feeRate) => sats * 2 > 115L * feeRate;
 
+        private static long _sweepWalks;
+        internal static void NoteSweepWalk() => Interlocked.Increment(ref _sweepWalks);
+        internal static long SweepWalksForTests => Interlocked.Read(ref _sweepWalks);
+
         /// <summary>
         /// The sweeps that could move coins of these values under one key at <paramref name="feeRate"/>, as
         /// <see cref="BuildSweep"/> chooses them: the coins worth their input, largest first, up to <see cref="MaxInputs"/> a
@@ -350,6 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public static IEnumerable<(int Inputs, long Sats)> MovableSweeps(IEnumerable<long> values, long feeRate)
         {
+            NoteSweepWalk();
             var worth = values.Where(v => WorthItsInput(v, feeRate)).OrderByDescending(v => v).ToList();
             for (var i = 0; i < worth.Count; i += MaxInputs)
             {

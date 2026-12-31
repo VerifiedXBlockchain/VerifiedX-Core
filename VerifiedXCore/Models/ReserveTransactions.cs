@@ -26,6 +26,9 @@ namespace VerifiedXCore.Models
         public TransactionType TransactionType { get; set; }
         public ReserveTransactionStatus ReserveTransactionStatus { get; set; }
 
+        /// <summary>The transfer had a turn and is still recoverable, including a vault waiting for deposits to mature.</summary>
+        public bool WaitedForCoins { get; set; }
+
         /// <summary>
         /// Block height at which this row was last written. Stamped by the typed overloads in
         /// <see cref="Extensions.StateTreiStampExtensions"/> and used by StateSnapshotService to copy only changed rows
@@ -56,7 +59,7 @@ namespace VerifiedXCore.Models
             var due = DbQuery.LT(DueIndexExpression, before);
             var recovering = ReserveRecovery.OpenByReserve();
             var rows = !ReserveRecovery.AnyOpen() ? col.Find(due)
-                : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType }").ToEnumerable()
+                : col.Query().Where(due).Select("{ _id: $._id, FromAddress: $.FromAddress, Hash: $.Hash, ConfirmTimestamp: $.ConfirmTimestamp, TransactionType: $.TransactionType, WaitedForCoins: $.WaitedForCoins }").ToEnumerable()
                     .Where(row => !(recovering(row["FromAddress"].AsString) is { } recovery && StateData.TakesBack(recovery, LiteDB.BsonMapper.Global.ToObject<ReserveTransactions>(row))))
                     .Select(row => row["_id"]).ToList().Select(id => col.FindById(id)).Where(x => x != null);
             return rows.Where(x => x.ConfirmTimestamp < before && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
@@ -230,18 +233,53 @@ namespace VerifiedXCore.Models
         #endregion
 
         #region Get pending vBTC V2 reserve-transfer total
+        // The sender is already indexed. Use a non-address for plain payments and rows that no longer wait.
+        internal const string PendingTransferIndexName = "PendingVaultTransfers";
+        internal const string PendingTransferIndexExpression =
+            "IIF($.ReserveTransactionStatus = 'Pending' AND $.TransactionType = 'VBTC_V2_TRANSFER', $.FromAddress, false)";
+
+        internal static BsonExpression PendingTransfersFrom(string fromAddress) => DbQuery.EQ(PendingTransferIndexExpression, fromAddress);
+
+        // Keep the parsed rows for one block check. The contract and the transfer to leave out
+        // can differ on each call, so TotalOf still takes them from the caller.
+        internal sealed class BlockReads : IDisposable
+        {
+            private readonly BlockReads? _outer = _current.Value;
+            internal readonly System.Collections.Concurrent.ConcurrentDictionary<string, (StoreRoom.CollectionRevision Writes,
+                long Version, List<(string Hash, string? ContractUID, decimal Amount)> Rows)> BySender = new(StringComparer.Ordinal);
+            internal volatile bool Closed;
+            internal BlockReads() => _current.Value = this;
+            public void Dispose()
+            {
+                Closed = true;
+                BySender.Clear();
+                _current.Value = _outer;
+            }
+        }
+        private static readonly AsyncLocal<BlockReads?> _current = new();
+
         /// <summary>The in-flight (Pending) VBTC_V2_TRANSFERs from a reserve address of an amount above zero; none when they cannot be read.</summary>
         internal static List<(string Hash, string? ContractUID, decimal Amount)> PendingVBTCTransfers(string fromAddress)
         {
             var found = new List<(string Hash, string? ContractUID, decimal Amount)>();
             try
             {
+                var check = _current.Value;
+                var store = DbContext.DB_Reserve;
+                StoreRoom.CollectionRevision? writes = null;
+                if (check != null && store != null) DbContext.ReserveWrites.TryGetValue(store, out writes);
+                var version = writes?.Version ?? 0;
+                // An explicit transaction may see an older snapshot or writes of its own.
+                bool Stable() => check is { Closed: false } && store == DbContext.DB_Reserve && writes != null
+                    && writes.TransactionWrite.Value == null && !writes.Pending && writes.Version == version;
+                if (Stable() && check!.BySender.TryGetValue(fromAddress, out var prior)
+                    && prior.Writes == writes && prior.Version == version) return prior.Rows;
+
                 var db = GetReserveTransactionsDb();
                 if (db == null) return found;
 
-                var pending = db.Query().Where(x => x.FromAddress == fromAddress
-                    && x.TransactionType == TransactionType.VBTC_V2_TRANSFER
-                    && x.ReserveTransactionStatus == ReserveTransactionStatus.Pending).ToList();
+                var complete = true;
+                var pending = db.Find(PendingTransfersFrom(fromAddress)).ToList();
                 foreach (var rtx in pending)
                 {
                     if (string.IsNullOrEmpty(rtx.Data)) continue;
@@ -251,8 +289,9 @@ namespace VerifiedXCore.Models
                         var amt = jobj["Amount"]?.ToObject<decimal?>();
                         if (amt.HasValue && amt.Value > 0) found.Add((rtx.Hash, jobj["ContractUID"]?.ToObject<string>(), amt.Value));
                     }
-                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); }
+                    catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); complete = false; }
                 }
+                if (complete && Stable()) check!.BySender[fromAddress] = (writes!, version, found);
                 return found;
             }
             catch (Exception ex)

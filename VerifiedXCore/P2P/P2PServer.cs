@@ -142,12 +142,17 @@ namespace VerifiedXCore.P2P
                 throw new HubException("Server at maximum capacity. Too many global connections.");
             }
 
-            if (Globals.PeerRequestBytes + sizeCost > Globals.MaxPeerRequestBytesAllIPs)
+            if (Globals.PeerRequestBytes + sizeCost > MostPeerRequestBytes(messageType))
             {
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
 
-            if (Globals.MessageLocks.TryGetValue(ipAddress, out var Lock))
+            // A transaction that waits for a place stops waiting when its connection ends: nobody hears its answer, and it holds its bytes.
+            // One that finds a place is judged to its end, also when its sender has left.
+            var gone = messageType == SignalRMessageType.Transaction ? context.ConnectionAborted : default;
+            var call = new PeerTransactionTurns.Call(ipAddress, gone, Pushed: false);
+            var source = RemoteIp.Source(ipAddress); // what it has here goes by this; a ban, and the nodes this one knows, by the address itself
+            if (Globals.MessageLocks.TryGetValue(source, out var Lock))
             {
                 Lock.RecordRequest(now);
                 if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
@@ -158,21 +163,35 @@ namespace VerifiedXCore.P2P
                     throw new HubException("Too much buffer usage.  Message was dropped.");
                 }
 
-                return await SignalRQueue(Lock, sizeCost, messageType, func);
+                return await SignalRQueue(Lock, sizeCost, messageType, func, call);
             }
             else
             {
                 var newLock = new MessageLock { BufferCost = 0, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
-                if (Globals.MessageLocks.TryAdd(ipAddress, newLock))
-                    return await SignalRQueue(newLock, sizeCost, messageType, func);
+                if (Globals.MessageLocks.TryAdd(source, newLock))
+                    return await SignalRQueue(newLock, sizeCost, messageType, func, call);
                 else
                 {
-                    Lock = Globals.MessageLocks[ipAddress];
+                    Lock = Globals.MessageLocks[source];
                     Lock.RecordRequest(now);
 
-                    return await SignalRQueue(Lock, sizeCost, messageType, func);
+                    return await SignalRQueue(Lock, sizeCost, messageType, func, call);
                 }
             }
+        }
+
+        /// <summary>
+        /// A transaction that a node this one has dialled pushes to it: judged by <paramref name="judge"/>, which answers as a hub method does, at the
+        /// places and in the bytes the node's address has for those it sends to the hubs. It hears no answer, so none is held, and one there is
+        /// no room for is left out: other peers bring it too.
+        /// </summary>
+        internal static async Task TakePushed(string? address, string data, Func<Task<string>> judge)
+        {
+            var held = Globals.MessageLocks.GetOrAdd(RemoteIp.Source(address ?? ""), _ => new MessageLock()); // a push does not raise the pace of its hub calls
+            var cost = TextQueueCost(data);
+            if (cost > Globals.MaxPushedBytesPerIP - Volatile.Read(ref held.BufferCost)) return;
+            try { await SignalRQueue(held, cost, SignalRMessageType.Transaction, judge, new PeerTransactionTurns.Call(address ?? "", default, Pushed: true)); }
+            catch (HubException) { }
         }
 
         // Legacy overload for backward compatibility - defaults to Query type
@@ -213,7 +232,7 @@ namespace VerifiedXCore.P2P
         /// Atomically adds a request's cost to its peer's budget and to the peer hubs' total, or throws without
         /// charging either when one of them would be exceeded. The caller releases the cost when the request ends.
         /// </summary>
-        private static void ReserveBufferCost(MessageLock Lock, int sizeCost)
+        private static void ReserveBufferCost(MessageLock Lock, int sizeCost, SignalRMessageType messageType)
         {
             if (sizeCost < 0)
                 throw new HubException("Too much buffer usage.  Message was dropped.");
@@ -227,7 +246,7 @@ namespace VerifiedXCore.P2P
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
 
-            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > Globals.MaxPeerRequestBytesAllIPs)
+            if (Interlocked.Add(ref Globals.PeerRequestBytes, sizeCost) > MostPeerRequestBytes(messageType))
             {
                 Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                 Interlocked.Add(ref Lock.BufferCost, -sizeCost);
@@ -235,7 +254,56 @@ namespace VerifiedXCore.P2P
             }
         }
 
-        private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func)
+        /// <summary>What the requests of every address together may hold for one of this kind to be let in: a part is kept for blocks.</summary>
+        private static long MostPeerRequestBytes(SignalRMessageType messageType) =>
+            Globals.MaxPeerRequestBytesAllIPs - (messageType == SignalRMessageType.Block ? 0 : Globals.PeerRequestBytesForBlocks);
+
+        /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
+        private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
+
+        /// <summary>Only a refused transaction keeps its place beside a block. All places return on exit.</summary>
+        private static void FreeLater(SemaphoreSlim place, long pauseMs, bool known = false)
+        {
+            lock (KeptPlaces)
+            {
+                KeptPlaces.Add((place, Environment.TickCount64 + Math.Max(0, pauseMs), known));
+                if (_lookingAtPlaces) return;
+                _lookingAtPlaces = true;
+            }
+            _ = Task.Run(FreeThoseDueAsync);
+        }
+
+        private static readonly List<(SemaphoreSlim Place, long Due, bool Known)> KeptPlaces = new();
+        private static bool _lookingAtPlaces;
+
+        /// <summary>One look for all the kept places: many addresses have thousands together.</summary>
+        private static async Task FreeThoseDueAsync()
+        {
+            const int shortLookMs = 25;
+            var lookMs = shortLookMs;
+            while (true)
+            {
+                var runs = await NodeShutdown.WaitAsync(TimeSpan.FromMilliseconds(lookMs));
+                lock (KeptPlaces)
+                {
+                    var now = Environment.TickCount64;
+                    lookMs = 100;
+                    var due = now - (BlockValidatorService.BlockUnderWay ? MessageLock.RefusedPlaceBlockMs : 0);
+                    KeptPlaces.RemoveAll(kept =>
+                    {
+                        if (kept.Known) lookMs = shortLookMs;
+                        if (runs && kept.Due > (kept.Known ? now : due)) return false;
+                        try { kept.Place.Release(); } catch (SemaphoreFullException) { }
+                        return true;
+                    });
+                    if (KeptPlaces.Count > 0) continue;
+                    _lookingAtPlaces = false;
+                    return;
+                }
+            }
+        }
+
+        private static async Task<T> SignalRQueue<T>(MessageLock Lock, int sizeCost, SignalRMessageType messageType, Func<Task<T>> func, PeerTransactionTurns.Call call)
         {
             // HAL-16 Fix: Select appropriate semaphore based on message type
             // This prevents TXs from blocking blocks - critical for chain health
@@ -249,27 +317,35 @@ namespace VerifiedXCore.P2P
 
             // The cost is charged before the request waits for its slot: a waiting request already holds its
             // decoded payload, so it counts against the per-peer and global budgets like a running one.
-            ReserveBufferCost(Lock, sizeCost);
+            ReserveBufferCost(Lock, sizeCost, messageType);
 
             // The delay runs from the request's arrival, so the time it waits for a slot counts toward it. Started once the
             // slot was taken, a burst's later requests waited out every earlier batch's delay before their own and passed
             // the caller's timeout. A block is never held: the peer's other traffic raises its level, and a block held
             // behind its transactions reached the validators late or not at all. Its single slot and the budgets still bound it.
-            var delayMs = messageType == SignalRMessageType.Block ? 0 : Lock.DelayMs;
+            var delayMs = messageType == SignalRMessageType.Block || call.Pushed ? 0 : Lock.DelayMs;
             var held = delayMs == 0 ? Task.CompletedTask : Task.Delay(delayMs);
 
             T Result = default;
+            try { if (!semaphore.Wait(0)) await semaphore.WaitAsync(call.Gone); }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Add(ref Lock.BufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
+                return Result;
+            }
+            var begun = Environment.TickCount64;
+            var known = false;
             try
             {
-                await semaphore.WaitAsync();
                 Interlocked.Increment(ref Lock.ConnectionCount);
                 
                 // HAL-054 Fix: Track global resources
-                Interlocked.Increment(ref Globals.GlobalConnectionCount);
+                if (!call.Pushed) Interlocked.Increment(ref Globals.GlobalConnectionCount);
 
-                var task = func();
-                await Task.WhenAll(held, task);
-                Result = await task;
+                PeerTransactionTurns.Serving.Value = call;
+                Result = await func();
+                known = messageType == SignalRMessageType.Transaction && Result is "AIMP";
             }
             catch (Exception ex)
             {
@@ -278,18 +354,26 @@ namespace VerifiedXCore.P2P
             }
             finally
             {
-                try 
-                { 
-                    Interlocked.Decrement(ref Lock.ConnectionCount);
-                    Interlocked.Add(ref Lock.BufferCost, -sizeCost);
-                    
-                    // HAL-054 Fix: Release global resources
-                    Interlocked.Decrement(ref Globals.GlobalConnectionCount);
-                    Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
-                    
-                    semaphore.Release(); 
-                } 
-                catch { }
+                // For a payment already here the pause runs alongside the reply delay. Otherwise a batch
+                // waits for the first replies and then for each pause. Its bytes stay charged until the reply.
+                if (!known) await held;
+                Interlocked.Decrement(ref Lock.ConnectionCount);
+                if (!call.Pushed) Interlocked.Decrement(ref Globals.GlobalConnectionCount);
+                var elapsed = Environment.TickCount64 - begun;
+                if (known)
+                {
+                    FreeLater(semaphore, MessageLock.KnownPlaceMs - elapsed, known: true);
+                    await held;
+                }
+                Interlocked.Add(ref Lock.BufferCost, -sizeCost);
+                Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
+                if (!known)
+                {
+                    if (messageType == SignalRMessageType.Transaction && WasNotTaken(Result))
+                        FreeLater(semaphore, MessageLock.RefusedPlaceMs - elapsed);
+                    else
+                        semaphore.Release();
+                }
             }
                         
             return Result;            
@@ -300,6 +384,7 @@ namespace VerifiedXCore.P2P
         #region Receive Block
         public async Task<bool> ReceiveBlock(Block nextBlock)
         {
+            var arrived = Environment.TickCount64;
             try
             {
                 // HAL-16 Fix: Use Block semaphore to ensure blocks are NEVER blocked by TXs
@@ -334,7 +419,8 @@ namespace VerifiedXCore.P2P
                             if (!BlockcasterNode.StageGossipOrWithdrawPin(nextBlock, IP))
                                 return false;
 
-                            await BlockValidatorService.ValidateBlocks();
+                            using (StagedBlockArrival.Count(nextBlock, IP, arrived))
+                                await BlockValidatorService.ValidateBlocks();
 
                             string data = "";
                             data = JsonConvert.SerializeObject(nextBlock);
@@ -541,7 +627,7 @@ namespace VerifiedXCore.P2P
                         return "TFVP";
 
                     var mempool = TransactionData.GetPool();
-                    if (mempool.Count() != 0)
+                    if (TransactionData.PoolHasMoreThan(mempool, 0))
                     {
                         var txFound = mempool.FindOne(x => x.Hash == txReceived.Hash);
                         if (txFound == null)

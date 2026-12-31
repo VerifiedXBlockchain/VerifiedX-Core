@@ -279,7 +279,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Why a booking names no vault the chain watches, or null.</summary>
         private static string? VaultRefusal(string scUID, LiteDatabase? db) =>
-            string.IsNullOrEmpty(scUID) || BtcAttestStore.ScriptRowForVault(scUID, db) is not { } key || !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
+            string.IsNullOrEmpty(scUID) ||
+            (db == null ? VaultKeyCheckReads.CurrentKey(scUID) : BtcAttestStore.ScriptRowForVault(scUID, db)) is not { } key ||
+            !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
                 ? $"no vault {scUID} is watched (a booking names the vault's UID exactly)" : null;
 
         /// <summary>
@@ -424,11 +426,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 SCLogUtility.Log($"Vault {booking.ContractUID}: payment {booking.Txid} booked for the bridge exit of burn {booking.Burn}, which was not paid by it; it settles {plan.Draft.Ref}.", "BtcPaymentBooking.Apply()");
                 return;
             }
+            // Closing a fixed withdrawal changes the sweep fees. A missing or refunded
+            // request has no fixed row before the booking and none after it.
+            using var figures = !plan.OnChain || WasRefunded(plan.Draft) ? new VaultFigureReads.Booking(plan.Draft.Ref) : null;
             if (plan.OnChain)
             {
                 if (plan.DebitAgain > 0M && !Data.StateData.DebitVbtcWithdrawalEscrow(booking.ContractUID, plan.Draft.Requester, plan.DebitAgain))
                     throw new IOException($"Payment booking {tx.Hash}: {plan.DebitAgain} refunded to {plan.Draft.Requester} on vault {booking.ContractUID} could not be debited again.");
                 BtcWithdrawals.SettleByVouchedPayment(plan.Draft, plan.Payment, vfxHeight);
+                if (figures != null) figures.Settled = plan.Draft.State == VaultWithdrawalState.Settled;
                 SCLogUtility.Log($"Vault {booking.ContractUID}: payment {booking.Txid} booked for withdrawal request {plan.Request.Hash} of {plan.Draft.Requester}, which was not paid by it{(plan.DebitAgain > 0M ? $"; the {plan.DebitAgain} it was refunded is debited again" : "")}.",
                     "BtcPaymentBooking.Apply()");
                 return;
@@ -439,6 +445,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 ?? throw new IOException($"Payment booking {tx.Hash}: withdrawal request {plan.Request.Hash} was recorded but its row on vault {booking.ContractUID} was not written.");
             if (!BtcWithdrawals.ClaimNamedPayment(row, plan.Payment, vfxHeight))
                 throw new IOException($"Payment booking {tx.Hash}: payment {booking.Txid} did not settle withdrawal request {plan.Request.Hash} it was judged to pay.");
+            figures!.Settled = row.State == VaultWithdrawalState.Settled;
             SCLogUtility.Log($"Vault {booking.ContractUID}: payment {booking.Txid} booked against {plan.Request.FromAddress} for withdrawal request {plan.Request.Hash}, which a rewind had removed.",
                 "BtcPaymentBooking.Apply()");
         }
