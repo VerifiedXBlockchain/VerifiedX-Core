@@ -21,9 +21,9 @@ namespace VerifiedXCore.Tests
         {
             const int pairs = 50, free = 25_000;
             await Start();
+            using var bookings = new BookingHeights(); // first: it puts back what it found, after putBack has
             var limits = BudgetHeights();
             var putBack = MarigoldExitRulesFromOne();
-            using var bookings = new BookingHeights();
             var clock = TransactionData.ProposalMilliseconds;
             var prior = (Globals.StrictBookingAttestationsHeight, Globals.CanonicalReadsHeight, Globals.DepositMaturityHeight,
                 Globals.SweepAndStepAgreeHeight, Globals.VaultAccountingV3Height, Globals.WithdrawalWorkInTurnsHeight,

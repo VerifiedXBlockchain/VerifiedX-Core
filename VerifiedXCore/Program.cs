@@ -403,7 +403,15 @@ namespace VerifiedXCore
             if (coldChainSnapshot)
                 await LocalDbSnapshotService.CreateChainSnapshotAsync();
 
-            StartupService.StartupDatabase();// initializes databases
+            try { StartupService.StartupDatabase(); }
+            catch (GenesisRules.WrongChainException ex)
+            {
+                // The block store is closed and no other stores have been opened.
+                Console.WriteLine(ex.Message);
+                ErrorLogUtility.LogError(ex.Message, "Program.Main()");
+                Environment.ExitCode = NodeShutdown.StayDownCode;
+                return;
+            }
 
             if (Globals.VBTCDefaultAssetOnly)
                 _ = NFTAssetFileUtility.AssociateDefaultVBTCLogosForExistingContracts(); //associates default logo with existing vBTC V2 contracts (no beacons)

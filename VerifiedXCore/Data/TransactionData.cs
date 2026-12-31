@@ -18,43 +18,32 @@ namespace VerifiedXCore.Data
 {
     internal class TransactionData
     {
-        public static bool GenesisTransactionsCreated = false;
-        public static async Task CreateGenesisTransction()
+        internal static IEnumerable<Transaction> GenesisPayments(IReadOnlyDictionary<string, decimal> balanceSheet)
         {
-            if (GenesisTransactionsCreated != true)
+            var timeStamp = TimeUtil.GetTime();
+            foreach (var item in balanceSheet)
             {
-                var trxPool = TransactionData.GetPool();
-                await trxPool.DeleteAllSafeAsync();
-                var timeStamp = TimeUtil.GetTime();
-
-                var balanceSheet = GenesisBalanceUtility.GenesisBalances();
-                foreach(var item in balanceSheet)
+                var addr = item.Key;
+                var balance = item.Value;
+                var gTrx = new Transaction
                 {
-                    var addr = item.Key;
-                    var balance = item.Value;
-                    var gTrx = new Transaction
-                    {
-                        Amount = balance,
-                        Height = 0,
-                        FromAddress = "rbx_genesis_transaction",
-                        ToAddress = addr,
-                        Fee = 0,
-                        Hash = "", //this will be built down below. showing just to make this clear.
-                        Timestamp = timeStamp,
-                        Signature = "COINBASE_TX",
-                        TransactionType = TransactionType.TX,
-                        Nonce = 0
-                    };
+                    Amount = balance,
+                    Height = 0,
+                    FromAddress = "rbx_genesis_transaction",
+                    ToAddress = addr,
+                    Fee = 0,
+                    Hash = "", //this will be built down below. showing just to make this clear.
+                    Timestamp = timeStamp,
+                    Signature = "COINBASE_TX",
+                    TransactionType = TransactionType.TX,
+                    Nonce = 0
+                };
 
-                    gTrx.Build();
-
-                    AddToPool(gTrx);
-
-                }
-
+                gTrx.Build();
+                yield return gTrx;
             }
-
         }
+
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
@@ -2871,12 +2860,15 @@ namespace VerifiedXCore.Data
         /// same moment were each judged without the other, and both waited although no block takes them together. As
         /// <see cref="AdmitSubmitted"/> does for one submitted here. One that came in from another peer while it was judged waits
         /// already, whatever came in after it, and is not judged again: its own arrival is no reason to, and a caller deletes the copy
-        /// that was refused.
+        /// that was refused. While a block is judged or applied, most wait for its end first, each time (<see cref="P2P.PeerTransactionTurns"/>).
         /// </summary>
         internal static async Task<Received> AdmitReceived(Transaction tx, LiteDB.ILiteCollection<Transaction> pool, bool twSkipVerify = false)
         {
             for (var judged = 0; judged < MostJudgements; judged++)
             {
+                using var turn = await P2P.PeerTransactionTurns.TakeAsync(); // for each time it is judged
+                if (turn.SenderLeft) return new(true, true, false, "Its sender left while it waited for a block's end.");
+                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, ""); // from another peer meanwhile
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
                 if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
                 {

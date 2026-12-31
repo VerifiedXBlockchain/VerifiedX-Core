@@ -308,6 +308,11 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             DB = Open(path + RSRV_DB_NAME, mapper);
+            if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
+            {
+                DB.Dispose();
+                throw new Services.GenesisRules.WrongChainException(why);
+            }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);
@@ -566,6 +571,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
+            VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Committed(); // and what admissions kept of a vault's figures (genesis and the start; an ordinary block does not commit here)
         }
 
         public static void Rollback(string location = "", string message = "")
@@ -663,6 +669,7 @@ namespace VerifiedXCore.Data
             DB_Privacy.Commit();
             DB_BtcAttest.Commit();
             VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteCommitted(); // what a check of transactions kept of vault keys is read again
+            VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Committed(); // and what admissions kept of a vault's figures (genesis and the start; an ordinary block does not commit here)
 
             //dispose connection to DB
             CloseDB();
