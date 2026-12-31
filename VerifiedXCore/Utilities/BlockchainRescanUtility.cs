@@ -57,7 +57,7 @@ namespace VerifiedXCore.Utilities
                 return result;//block rejected
             }
 
-            if (!newBlock.MerkleRoot.Equals(block.MerkleRoot))
+            if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
             {
                 return result;//block rejected
             }
@@ -78,6 +78,7 @@ namespace VerifiedXCore.Utilities
                 {
                     //validate transactions.
                     bool rejectBlock = false;
+                    LedgerIntegrityRules.NormalizeTransactionHeights(block); // as validation and apply do
                     foreach (Models.Transaction transaction in block.Transactions)
                     {
                         if (transaction.FromAddress != "Coinbase_TrxFees" && transaction.FromAddress != "Coinbase_BlkRwd")

@@ -37,9 +37,9 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
-        private async Task<ClusterSetup> Stand(bool namesTheChain = false)
+        private async Task<ClusterSetup> Stand(bool namesTheChain = false, bool asWritten = false)
         {
-            var setup = await NewSetup(producers: 1, namesTheChain);
+            var setup = await NewSetup(producers: 1, namesTheChain, asWritten: asWritten);
             var self = Casters[0];
             AccountData.GetAccounts().InsertSafe(new Account { Address = self.Address, PublicKey = self.Pub, PrivateKey = Secret(self), IsValidating = true });
             Globals.ValidatorAddress = self.Address;
@@ -199,15 +199,25 @@ namespace VerifiedXCore.Tests
         /// that was committed when the others took the one its producer served, at the size limit too.
         /// </summary>
         [Theory]
-        [InlineData(0, false)]
-        [InlineData(-61, false)]
-        [InlineData(-62, true)]
-        public async Task ABlockWithoutItsStateRoot_IsTakenBeforeAndAfterItIsCommitted_OrByNobody(int over, bool taken)
+        [InlineData(0, false, false)]
+        [InlineData(-61, false, false)]
+        [InlineData(-62, true, false)]
+        [InlineData(0, false, true)]
+        [InlineData(-61, false, true)]
+        [InlineData(-62, true, true)]
+        public async Task ABlockWithoutItsStateRoot_IsTakenBeforeAndAfterItIsCommitted_OrByNobody(int over, bool taken, bool asWritten)
         {
-            await Stand();
+            await Stand(asWritten: asWritten);
             var block = LargestBlock(over);
             block.Transactions.Last().Data += new string('y', block.StateRoot.Length - 2);   // what the state root made up; without one the block says "null"
             block.StateRoot = null!;
+            for (var length = block.ValidatorSignature.Length; asWritten && (!block.HasItsRoot() || block.ValidatorSignature.Length != length);)
+            {   // it is the block of that payment, and as long as it was
+                block.Timestamp++;
+                block.MerkleRoot = block.MerkleRootOf();
+                block.Hash = block.GetBlockHash();
+                block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producers[0].Key, Producers[0].Pub);
+            }
             var served = JsonConvert.SerializeObject(block);
             block.SetTextsOutsideTheHash();   // as it is before a block is stored
             var committed = JsonConvert.SerializeObject(block);

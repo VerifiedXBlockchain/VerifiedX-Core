@@ -89,6 +89,54 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
         }
 
+        /// <summary>
+        /// A chain on which blocks commit to their transactions as written from the first one: its genesis is taken, has its root when the store
+        /// is read and opened again, and the next block is taken on it.
+        /// </summary>
+        [Fact]
+        public async Task AChainWhoseBlocksCommitToTheirTransactionsAsWrittenFromTheFirst_StartsAndGoesOn()
+        {
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight) = (0, 0, 0);
+                var genesis = Genesis();
+                Globals.ExpectedGenesisHash = genesis.Hash;
+                Assert.True(genesis.HasItsRoot());
+                var other = Genesis();
+                other.Transactions[0].Data = "x";
+                Assert.False(other.HasItsRoot());
+                Assert.False(await BlockValidatorService.ValidateBlock(other, false));
+                Assert.True(await BlockValidatorService.ValidateBlock(genesis, false));
+                Close();
+                Open();
+                var kept = BlockchainData.GetBlockByHeight(0)!;
+                Assert.True(kept.HasItsRoot());
+                Assert.Equal((genesis.Hash, genesis.Hash), (kept.Hash, kept.GetBlockHash()));
+                Assert.Null(kept.Transactions.Single().Signature);
+
+                var key = TestKeys.New();
+                var pub = "04" + Convert.ToHexString(key.publicKey().toString()).ToLowerInvariant();
+                var producer = AccountData.GetHumanAddress(pub);
+                Globals.LastBlock = kept;
+                Globals.IsChainSynced = true;
+                var reward = new Transaction { FromAddress = "Coinbase_BlkRwd", ToAddress = producer, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 0.0M };
+                reward.Amount = BlockVersionUtility.GetBlockVersion(1) < 4 ? BlockchainData.GetBlockReward() : 0.0M;
+                reward.Build();
+                var next = new Block
+                {
+                    Height = 1, Version = BlockVersionUtility.GetBlockVersion(1), PrevHash = kept.Hash, Timestamp = TimeUtil.GetTime(), NumOfTx = 1, Validator = producer,
+                    ValidatorAnswer = ProofUtility.ComputeVrf(pub, 1, VrfSeed.ThirdInput(1, kept.Hash) ?? kept.Hash).ProofHash, ChainRefId = BlockchainData.ChainRef, Transactions = new[] { reward },
+                };
+                next.MerkleRoot = next.MerkleRootOf();
+                next.Hash = next.GetBlockHash();
+                next.ValidatorSignature = SignatureService.CreateSignature(next.Hash, key, pub);
+                Assert.True(await BlockValidatorService.ValidateBlock(next, false), BlockDiagnostics.MostRecentRollbackTag());
+                Assert.True(BlockchainData.GetBlockByHeight(1)!.HasItsRoot());
+            }
+            finally { (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight) = prior; }
+        }
+
         [Fact]
         public void SelectionFiltersBeforeTakingTheLowestHash_AndGossipChecksTheSameBlock()
         {

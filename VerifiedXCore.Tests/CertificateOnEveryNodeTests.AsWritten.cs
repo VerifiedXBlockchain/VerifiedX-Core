@@ -1,0 +1,173 @@
+using System;
+using System.Linq;
+using System.Threading.Tasks;
+using VerifiedXCore.Data;
+using VerifiedXCore.Models;
+using VerifiedXCore.Services;
+using Xunit;
+
+namespace VerifiedXCore.Tests
+{
+    public partial class CertificateOnEveryNodeTests
+    {
+        /// <summary>
+        /// From Globals.TransactionsAsWrittenHeight a block commits to its transactions as they are written: with its producer's hash
+        /// and its committee's certificate, one whose payment is written differently from the one its producer signed for is not taken,
+        /// by any way a block comes in. The refusal says nothing about this node's state, and the producer's own block is taken after it.
+        /// </summary>
+        [Theory]
+        [InlineData("hub", "signature")]
+        [InlineData("hub", "fee")]
+        [InlineData("message 7", "signature")]
+        [InlineData("message 7", "fee")]
+        [InlineData("download", "signature")]
+        [InlineData("download", "fee")]
+        public async Task ABlockWhosePaymentIsWrittenDifferently_IsNotTaken_AndItsProducersIs(string route, string written)
+        {
+            await StartTheChain();
+            var tip = Tip;
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes) = (tip + 1, tip + 1, new(), 0, 10_485_760);
+                var payment = PaymentFrom(Minter);
+                payment.Fee = 0.011M;
+                payment.Build();
+                payment.Signature = SignatureService.CreateSignature(payment.Hash, Minter.Key, Minter.Pub);
+                var good = NextBlock(Committee.Take(3), null, payment);
+                var copy = Relayed(good);
+                var paid = copy.Transactions.Last();
+                if (written == "signature") paid.Signature = SignedAgain(paid, Minter);
+                else (paid.Fee, paid.Nonce) = (0.01M, 10);
+                Assert.Equal((good.Hash, good.MerkleRoot, payment.Hash), (copy.GetBlockHash(), copy.MerkleRoot, paid.GetHash()));
+                Assert.True(ConsensusCertificateVerifier.HasValidCertificate(copy.ForCertificateCheck()));
+                Assert.True(good.HasItsRoot());
+
+                var since = DateTime.UtcNow;
+                await Send(route, copy, Peer);
+                Assert.Equal(tip, Tip);
+                Assert.Null(BlockchainData.GetBlockByHeight(good.Height));
+                Assert.Equal(new[] { HashStep }, StepsSince(since)); // the root is in the hash the block is judged by
+                Assert.Equal(0, BlockValidatorService.ConsecutiveTxFailures);
+                Assert.False(copy.HasItsRoot());
+
+                await Send(route, good, "172.28.11.2");
+                Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
+                var kept = BlockchainData.GetBlockByHeight(good.Height)!;
+                Assert.Equal(Block.TransactionText(payment), Block.TransactionText(kept.Transactions.Last()));
+                Assert.True(kept.HasItsRoot());
+            }
+            finally
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes) = prior;
+                Globals.NetworkValidators.TryRemove(Producer.Address, out _);
+            }
+        }
+
+        /// <summary>
+        /// A copy whose transactions carry other values in the fields a node writes itself (id, height, rating, status) is its producer's
+        /// block, by every way it can come: they are set to their plain values before anything is measured, so a payment as large as
+        /// a block may carry is no larger for them, and the block is stored without them.
+        /// </summary>
+        [Theory]
+        [InlineData("hub")]
+        [InlineData("validators' hub")]
+        [InlineData("message 7")]
+        [InlineData("download")]
+        [InlineData("the casters' own store")]
+        [InlineData("a check on the side")]
+        [InlineData("fork recovery")]
+        public async Task TheFieldsANodeWritesItself_AreSetBeforeABlockIsMeasured_ByEveryWay(string route)
+        {
+            await StartTheChain();
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes) = (Tip + 1, Tip + 1, new(), 0, 10_485_760);
+                var payment = PaymentFrom(Minter);
+                (payment.Fee, payment.Height) = (0.011M, Tip + 1);
+                for (int room = 1_000, length = 0; room != 0;)
+                {
+                    payment.Data = new string('m', length += room);
+                    payment.Build();
+                    payment.Signature = SignatureService.CreateSignature(payment.Hash, Minter.Key, Minter.Pub);
+                    room = LedgerIntegrityRules.DefaultMaxTxSizeBytes - Newtonsoft.Json.JsonConvert.SerializeObject(payment).Length;
+                }
+                var good = NextBlock(Committee.Take(3), null, payment);
+                var copy = Relayed(good);
+                foreach (var tx in copy.Transactions)
+                    (tx.Id, tx.Height, tx.TransactionRating, tx.TransactionStatus) = (LiteDB.ObjectId.NewObjectId(), long.MinValue, (TransactionRating)int.MinValue, (TransactionStatus)int.MinValue);
+                Assert.False(TransactionValidatorService.VerifyTXSize(copy.Transactions.Last(), LedgerIntegrityRules.DefaultMaxTxSizeBytes));
+                Assert.True(copy.HasItsRoot());
+
+                if (route == "a check on the side") Assert.True(await BlockValidatorService.ValidateBlockForTask(copy, false));
+                else if (route == "fork recovery") Assert.Null(ForkCorrectionService.TransactionIntegrityError(copy));
+                else await Send(route, copy, Peer);
+                if (route is "a check on the side" or "fork recovery")
+                    Assert.True(await BlockValidatorService.ValidateBlock(copy, false));
+
+                Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
+                var kept = BlockchainData.GetBlockByHeight(good.Height)!;
+                Assert.True(kept.HasItsRoot());
+                foreach (var tx in kept.Transactions)
+                    Assert.Equal((good.Height, null, null), (tx.Height, tx.TransactionRating, tx.TransactionStatus));
+            }
+            finally
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes) = prior;
+                Globals.NetworkValidators.TryRemove(Producer.Address, out _);
+            }
+        }
+
+        /// <summary>A block by the way it comes in; the copy given is the one that is judged.</summary>
+        private async Task Send(string route, Block sent, string from)
+        {
+            var block = Relayed(sent);
+            block.Size = BlockStaging.LocalSize(block);
+            Globals.NetworkValidators[Producer.Address] = new NetworkValidator { Address = Producer.Address, PublicKey = Producer.Pub, IPAddress = from };
+            switch (route)
+            {
+                case "hub": await Sender(from).ReceiveBlock(block); break;
+                case "validators' hub": await new P2P.P2PValidatorServer { Context = Sender(from).Context, Clients = Sender(from).Clients }.ReceiveBlockVal(block); break;
+                case "message 7": await Nodes.ValidatorNode.ReceiveConfirmedBlock(Newtonsoft.Json.JsonConvert.SerializeObject(block), from); break;
+                case "download":
+                    await Globals.BlocksDownloadSlim.WaitAsync();
+                    try
+                    {
+                        Assert.True(BlockStaging.Stage(block, from));
+                        await BlockValidatorService.ValidateBlocks(true);
+                    }
+                    finally { Globals.BlocksDownloadSlim.Release(); }
+                    break;
+                case "the casters' own store":
+                    try
+                    {
+                        SigningRecord.ResetForTests();
+                        AttestationGuard.ResetForTests();
+                        AttestationGuard.UseDatabaseStoreForTests();
+                        Assert.True(AttestationGuard.TryClaim(block));
+                        AttestationGuard.ForgetMemoryForTests();
+                        Assert.True(await BlockValidatorService.ValidateBlock(AttestationGuard.SignedBlockAt(block.Height)!, false));
+                    }
+                    finally
+                    {
+                        SigningRecord.ResetForTests();
+                        AttestationGuard.ResetForTests();
+                    }
+                    break;
+                default: throw new ArgumentException(route);
+            }
+        }
+
+        /// <summary>Another signature of the same sender over the same transaction.</summary>
+        private static string SignedAgain(Transaction tx, V by)
+        {
+            var again = EllipticCurve.Ecdsa.sign(tx.Hash, by.Key);
+            if (again.s > EllipticCurve.Curves.secp256k1.N / 2) again = new EllipticCurve.Signature(again.r, EllipticCurve.Curves.secp256k1.N - again.s);
+            var signature = again.toBase64() + "." + tx.Signature.Split('.', 2)[1];
+            Assert.NotEqual(tx.Signature, signature);
+            Assert.True(SignatureService.VerifySignature(by.Address, tx.Hash, signature));
+            return signature;
+        }
+    }
+}

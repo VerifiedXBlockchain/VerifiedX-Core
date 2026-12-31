@@ -583,6 +583,7 @@ namespace VerifiedXCore.Data
             foreach (var trx in trxs)
             {
                 trx.Height = height;
+                Block.SetFieldsOutsideTheRoot(height, trx);
             }
             return trxs;
         }
@@ -920,6 +921,7 @@ namespace VerifiedXCore.Data
                 Services.MembershipChain.WriteRow(block);
                 Services.BlockApplyRecord.BeforeStoring(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
+                foreach (var tx in block.Transactions) Block.SetFieldsOutsideTheRoot(block.Height, tx); // a first block is stored without having been judged by its transactions
 
                 // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.
                 using (var writes = new DbExtensions.FailureScope(DbContext.RSRV_BLOCKS))

@@ -95,7 +95,7 @@ namespace VerifiedXCore.Services
                 // The hash (and so the certificate) covers the merkle root, not the transactions: a certified header with
                 // other transactions would roll the node back and only then fail validation.
                 if (correctBlock.Transactions == null || correctBlock.NumOfTx != correctBlock.Transactions.Count
-                    || correctBlock.MerkleRootOf() != correctBlock.MerkleRoot)
+                    || !correctBlock.HasItsRoot())
                 {
                     LogUtility.Log($"[ForkCorrection] Rejecting correction from {casterIP}: the block's transactions do not match its header (height {height}).", "ForkCorrectionService");
                     return;

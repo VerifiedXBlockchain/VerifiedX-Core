@@ -30,9 +30,9 @@ namespace VerifiedXCore.Tests
         private List<string?> _others = new();
 
         /// <summary>The first producer's block in a sound copy and a damaged one, and a plain block of each producer after it.</summary>
-        private async Task<ClusterSetup> Blocks(bool namesTheChain = true, int casters = 5)
+        private async Task<ClusterSetup> Blocks(bool namesTheChain = true, int casters = 5, bool asWritten = false)
         {
-            var setup = await NewSetup(producers: 3, namesTheChain, casters);
+            var setup = await NewSetup(producers: 3, namesTheChain, casters, asWritten);
             var now = TimeUtil.GetTime();
             _block = BlockBy(Producers[0], now, null, Payment(Casters[0].Address));
             (_sound, _damaged) = (JsonConvert.SerializeObject(_block), JsonConvert.SerializeObject(Damaged(_block)));
@@ -66,6 +66,42 @@ namespace VerifiedXCore.Tests
             using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
             Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : _damaged, 60, 0, 1, 2, 3), "the height is held");
             AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+        }
+
+        /// <summary>
+        /// From the height a block commits to its transactions as they are written, a round takes the first producer's block, a full one too,
+        /// where every caster is served it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhereABlockCommitsToItsTransactionsAsWritten_TheFirstProducersIsTaken(bool full)
+        {
+            var setup = await Blocks(asWritten: true);
+            if (full) _sound = JsonConvert.SerializeObject(_block = LargestBlock());
+            Assert.True(_block.HasItsRoot());
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, _ => _sound, 60, 0, 1, 2, 3), "the height is held");
+            AllOnTheFirstBlock(cluster, 0, 1, 2, 3);
+        }
+
+        /// <summary>
+        /// A copy that does not have its block's root is not taken from the producer that serves it: two casters are without the block,
+        /// and the height passes all the same, on one block for all.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoSoundCopiesTwoWithoutTheirRoot_AndASilentCaster_TheHeightPasses(bool asWritten)
+        {
+            var setup = await Blocks(asWritten: asWritten);
+            var copy = JsonConvert.DeserializeObject<VfxBlock>(_damaged)!;
+            if (!asWritten) copy.Transactions.Last().Hash = new string('a', 64);
+            Assert.False(copy.HasItsRoot());
+            using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
+            Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : JsonConvert.SerializeObject(copy), 60, 0, 1, 2, 3), "the height is held");
+            _out.WriteLine($"the first producer's block is {_block.Hash[..8]}");
+            Assert.Single(new[] { 0, 1, 2, 3 }.Select(i => cluster.At(i).Hash).Distinct());
         }
 
         /// <summary>

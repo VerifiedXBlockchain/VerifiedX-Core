@@ -1093,7 +1093,7 @@ namespace VerifiedXCore.Services
                     // NEW-25: genesis transactions skip VerifyTX; bind their contents to their hashes (and so to the
                     // genesis block hash that block 1 links to).
                     if (block.Transactions.Any(t => LedgerIntegrityRules.ContentMatchesHash(t) != null)
-                        || !block.MerkleRoot.Equals(new Block { Transactions = block.Transactions }.MerkleRootOf()))
+                        || !block.HasItsRoot())
                     {
                         DbContext.Rollback("BlockValidatorService.ValidateBlock()-genesisContent");
                         return result;
@@ -1585,7 +1585,7 @@ namespace VerifiedXCore.Services
                     return result;//block rejected
                 }
 
-                if (!newBlock.MerkleRoot.Equals(block.MerkleRoot))
+                if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
                 {
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-11");
                     return result;//block rejected
@@ -2619,7 +2619,7 @@ namespace VerifiedXCore.Services
                 return result;//block rejected
             }
 
-            if (!newBlock.MerkleRoot.Equals(block.MerkleRoot))
+            if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
             {
                 ValidatorLogUtility.Log("Block validated failed due to merkel root not matching", "BlockValidatorService.ValidateBlockForTask()");
                 return result;//block rejected
