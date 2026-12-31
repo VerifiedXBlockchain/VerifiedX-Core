@@ -208,5 +208,44 @@ namespace VerifiedXCore.Tests
             }
             finally { RestoreBudgetHeights(limits); }
         }
+
+        /// <summary>
+        /// Two vaults whose held withdrawals fill the room for kept rows between them, asked for in turns: each is read once. A held one stands among the held and the open ones, and was
+        /// counted for both, so half as many as there is room for put one another out at every booking.
+        /// </summary>
+        [Fact]
+        public async Task HeldWithdrawalsOfTwoVaultsInTurns_AreKeptOnceEach()
+        {
+            const int held = 200;
+            using var heights = new BookingHeights();
+            await Start();
+            var vaults = new List<(VaultWithdrawalRow Settled, VaultPaymentRow Payment)>();
+            for (var v = 0; v < 2; v++)
+            {
+                var uid = (await CreateVault(Tip + 1, keyHolders: Signers)).Uid;
+                var payment = BookingPayment(uid, 100 + v, 100, Tip, (DestinationHex, 14_000));
+                using (StateWriteContext.WritingAt(Tip))
+                {
+                    BtcAttestStore.SavePayment(payment);
+                    for (var n = 0; n < held; n++) BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, DestinationHex, 15_000, 1.ToString("x64")));
+                }
+                vaults.Add((new VaultWithdrawalRow { Ref = "settled|" + uid, SmartContractUID = uid, State = VaultWithdrawalState.Settled }, payment));
+            }
+            BtcWithdrawals.PayoutRows.MostKept = 3 * held;
+            using var counts = CountedAttestStore.Install();
+            using var operation = VaultFigureReads.Open();
+            var reads = new List<long>();
+            foreach (var v in new[] { 0, 1, 0, 1, 0 })
+            {
+                counts.Reset();
+                var (settled, payment) = vaults[v];
+                Assert.Equal(held, BtcWithdrawals.PayoutRows.HeldOf(settled.SmartContractUID, Tip + 1, null).Count);
+                Assert.Equal($"{0:x8}|{settled.SmartContractUID}", BtcWithdrawals.OwedInstead(settled, payment, Tip + 1, null)?.Ref);
+                reads.Add(counts.Documents(BtcAttestStore.Withdrawals));
+            }
+            Assert.All(reads.Take(2), n => Assert.InRange(n, 2 * held, 2 * held + 10));
+            Assert.All(reads.Skip(2), n => Assert.InRange(n, 0, 10));
+            Assert.InRange(VaultFigureReads.PayoutRows!.Units, 2 * held, 3 * held);
+        }
     }
 }

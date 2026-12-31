@@ -385,7 +385,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var held = HeldRows(vault, vfxHeight, db);
                     kept.Held = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
-                    foreach (var row in held) TakeHeld(kept, WithoutTransactions(row));
+                    foreach (var row in held) TakeHeld(kept, kept.ByRef.TryGetValue(row.Ref, out var open) && open.Row.Row.State == VaultWithdrawalState.Held ? open.Row.Row : WithoutTransactions(row));
                 }
                 return kept.HeldNow ??= kept.Held.Values.ToArray();
             }
@@ -397,7 +397,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 kept.HeldNow = null;
                 kept.Held![row.Ref] = row;
                 if (!string.IsNullOrEmpty(row.DestinationScriptHex)) kept.HeldAt[row.DestinationScriptHex] = kept.HeldAt.GetValueOrDefault(row.DestinationScriptHex) + 1;
-                Count(kept, 1);
+                if (!kept.ByRef.ContainsKey(row.Ref)) Count(kept, 1);
             }
 
             private bool DropHeld(OfVault kept, string reference)
@@ -406,7 +406,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 kept.HeldNow = null;
                 kept.Match?.Remove(was);
                 if (!string.IsNullOrEmpty(was.DestinationScriptHex) && --kept.HeldAt[was.DestinationScriptHex] == 0) kept.HeldAt.Remove(was.DestinationScriptHex);
-                Count(kept, -1);
+                if (!kept.ByRef.ContainsKey(reference)) Count(kept, -1);
                 return true;
             }
 
@@ -591,6 +591,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private void Put(OfVault kept, AtAddress at, VaultWithdrawalRow row)
             {
                 TakeOut(kept, row.Ref);
+                // One that is kept as held already is the same row there and here, and counts once.
+                VaultWithdrawalRow? held = null;
+                if (row.State == VaultWithdrawalState.Held && kept.Held?.TryGetValue(row.Ref, out held) == true) row = held!;
                 var open = new OpenRow { Row = row };
                 if (row.State == VaultWithdrawalState.Held)
                 {
@@ -601,7 +604,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else open.ItsPaymentIsKept = false; // held for none
                 at.Put(open);
                 kept.ByRef[row.Ref] = (at, open);
-                Count(kept, 1);
+                if (kept.Held?.ContainsKey(row.Ref) != true) Count(kept, 1);
             }
 
             private void TakeOut(OfVault kept, string reference)
@@ -610,7 +613,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 was.At.Remove(was.Row);
                 if (was.Row.Payment is { } payment && kept.ByPayment.TryGetValue(payment, out var group) && group.Remove(was.Row) && group.Count == 0)
                     kept.ByPayment.Remove(payment);
-                Count(kept, -1);
+                if (kept.Held?.ContainsKey(reference) != true) Count(kept, -1);
             }
 
             private static bool ItsPaymentIsKeptOf(OfVault kept, OpenRow row, long vfxHeight, LiteDatabase? db)
