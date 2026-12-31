@@ -93,19 +93,23 @@ namespace VerifiedXCore.Models
         }
         #endregion
 
+        /// <summary>
+        /// Whether a VOTE whose Data names <paramref name="function"/> is counted in the block at <paramref name="height"/>: any below
+        /// Globals.VoteIsTopicVoteHeight, a TopicVote() from it. The check of a transaction and the apply both ask here.
+        /// </summary>
+        internal static bool Counts(string? function, long height) => height < Globals.VoteIsTopicVoteHeight || function == "TopicVote()";
+
         #region Get Specific Address Vote For Topic - Returns bool
-        public static bool CheckSpecificAddressVoteOnTopic(string address, string topicUID)
+        /// <summary>
+        /// Whether <paramref name="address"/> has voted on the topic, as the block at <paramref name="height"/> asks. The database gives the rows its own
+        /// comparison finds; from Globals.VoteIsTopicVoteHeight one with exactly this address counts.
+        /// </summary>
+        public static bool CheckSpecificAddressVoteOnTopic(string address, string topicUID, long height)
         {
             var votes = GetVotes();
-            if (votes != null)
-            {
-                var vote = votes.Query().Where(x => x.Address == address && x.TopicUID == topicUID).FirstOrDefault();
-                if (vote != null)
-                {
-                    return true;
-                }
-            }
-            return false;
+            if (votes == null) return false;
+            var alike = votes.Query().Where(x => x.Address == address && x.TopicUID == topicUID);
+            return height < Globals.VoteIsTopicVoteHeight ? alike.FirstOrDefault() != null : alike.ToEnumerable().Any(x => x.Address == address);
         }
         #endregion
 
@@ -120,8 +124,7 @@ namespace VerifiedXCore.Models
             }
             else
             {
-                var voteRecData = votes.FindOne(x => x.TopicUID == vote.TopicUID && x.Address == vote.Address);
-                if (voteRecData != null)
+                if (CheckSpecificAddressVoteOnTopic(vote.Address, vote.TopicUID, vote.BlockHeight))
                 {
                     return false;
                 }
