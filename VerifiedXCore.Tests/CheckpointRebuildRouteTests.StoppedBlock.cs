@@ -27,6 +27,8 @@ namespace VerifiedXCore.Tests
             Directory.CreateDirectory(to);
             foreach (var file in Directory.GetFiles(from))
             {
+                // The process logger can still be writing after the stores close. Keep all database files and their journals.
+                if (Path.GetFileName(file).Equals("errorlog.txt", StringComparison.OrdinalIgnoreCase)) continue;
                 using var source = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 using var copy = File.Create(Path.Combine(to, Path.GetFileName(file)));
                 source.CopyTo(copy);
