@@ -15,7 +15,7 @@ namespace VerifiedXCore.Tests
     /// (Program.cs / the Warden), then the config read through Config.ProcessConfig.
     /// </summary>
     [Collection("GlobalCasterState")]
-    public class CustomTestNetHeightsTests : IDisposable
+    public partial class CustomTestNetHeightsTests : IDisposable
     {
         /// <summary>Long fields named like heights that are not rule activations, or that are set elsewhere.</summary>
         private static readonly HashSet<string> NotRuleHeights = new(StringComparer.Ordinal)

@@ -910,6 +910,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static async Task<bool> ValidateBlock(Block block, bool ignoreAdjSignatures, bool blockDownloads = false, bool validateOnly = false, bool updateCLI = false, bool skipCasterCheck = false, string? source = null)
         {
+            if (block == null || GenesisRules.Refusal(block) != null) return false;
             // Judged with no read budget of an API request this work may have been started from (each transaction's judgment
             // opens its own): every node judges a block's reads alike.
             using var noRequestBudget = VerifiedXCore.Trillium.ContractReadScope.Suspend();
@@ -2536,6 +2537,7 @@ namespace VerifiedXCore.Services
             bool result = false;
 
             if (block == null) return result; //null block submitted. reject 
+            if (GenesisRules.Refusal(block) != null) return false;
             if (Globals.DatabaseCorruptionDetected) return result; // a node whose block store misses blocks produces none (ValidateBlockOnce)
 
             if (block.Height != 0)

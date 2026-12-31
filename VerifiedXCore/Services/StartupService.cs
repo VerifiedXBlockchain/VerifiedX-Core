@@ -532,23 +532,19 @@ namespace VerifiedXCore.Services
                 Console.WriteLine("The encpass password is not this wallet's password; the wallet stays locked.");
             }
         }
+        internal static string NetworkChainRef => Globals.IsTestNet
+            ? "t_testnet1"
+            : "m1_Gi9RNxviAq1TmvuPZsZBzdAa8AWVJtNa7cm1dFaT4dWDbdqSNSTh";
+
         internal static void SetBlockchainChainRef()
         {
-            //58 mainnet b
-            //BlockchainData.ChainRef = "m_Gi9RNxviAq1TmvuPZsZBzdAa8AWVJtNa7cm1dFaT4dWDbdqSNSTh";
-
-            BlockchainData.ChainRef = "m1_Gi9RNxviAq1TmvuPZsZBzdAa8AWVJtNa7cm1dFaT4dWDbdqSNSTh";
-            if (Globals.IsTestNet)
-            {
-                //testnet
-                BlockchainData.ChainRef = "t_testnet1";
-            }
-
+            BlockchainData.ChainRef = NetworkChainRef;
             LogUtility.Log("VFX ChainRef - " + BlockchainData.ChainRef, "StartupService.SetBlockchainChainRef()");
         }
 
         internal static void CheckBlockRefVerToDb()
         {
+            if (GenesisRules.Selected) return; // Already checked at open. Never migrate a selected chain automatically.
             var genesisBlock = BlockchainData.GetGenesisBlock();
             if(genesisBlock != null)
             {
@@ -1864,9 +1860,7 @@ namespace VerifiedXCore.Services
                 //put the old chain reference id here to reset chain for ALL nodes
                 if (genesisBlock.ChainRefId == "t_Gi9RNxviAq1TmvuPZsZBzdAa8AWVJtNa7cm1dFaT4dWDbdqSNSTh")
                 {
-                    TransactionData.CreateGenesisTransction();
-
-                    TransactionData.GenesisTransactionsCreated = true;
+                    TransactionData.ClearMempool().GetAwaiter().GetResult();
 
                     var accounts = AccountData.GetAccounts();
                     var transactions = TransactionData.GetAll();

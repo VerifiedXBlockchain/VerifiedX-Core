@@ -28,34 +28,16 @@ namespace VerifiedXCore.Data
         static SemaphoreSlim BlockAddLock = new SemaphoreSlim(1, 1);
 
         #region Initialize Chain
-        internal static async Task InitializeChain()
+        internal static async Task InitializeChain(IReadOnlyDictionary<string, decimal>? balances = null)
         {
-            var blocks = BlockData.GetBlocks();
-            
-            if (blocks.FindOne(x => true) == null)
-            {
-                var genesisTime = DateTime.UtcNow;
+            if (BlockData.GetBlocks().FindOne(x => true) != null) return;
 
-                DbContext.BeginTrans();
-                TransactionData.CreateGenesisTransction();
-
-                //Get all transaction in pool. This can be used to create multiple accounts to receive funds at start of chain
-                var trxPool = TransactionData.GetPool();
-                var transactions = trxPool.FindAll().ToList();
-
-                var block = BlockData.CreateGenesisBlock(transactions);
-
-                // add the genesis block to our new blockchain
-                AddBlock(block);
-
-                //Updates state trei
-                StateData.CreateGenesisWorldTrei(block);
-
-                // clear mempool
-                await trxPool.DeleteAllSafeAsync();
-
-                DbContext.Commit();
-            }
+            // The balance sheet is the whole first block. Pool admission and sender limits apply only to later transactions.
+            balances ??= GenesisBalanceUtility.GenesisBalances();
+            var block = BlockData.CreateGenesisBlock(TransactionData.GenesisPayments(balances).ToList());
+            GenesisRules.RequireBalances(block, balances);
+            await StoreBlock(block, notifyCLI: false, createGenesis: true);
+            await TransactionData.GetPool().DeleteAllSafeAsync();
         }
 
         #endregion
@@ -880,8 +862,32 @@ namespace VerifiedXCore.Data
         /// and the store are as they were. The tip used to move first, and a failed write was logged and swallowed (twice: the
         /// store's write wrapper swallows it too), so the caller applied the state of a block the node did not hold.
         /// </summary>
-        public static async Task AddBlock(Block block, bool notifyCLI = false)
+        public static Task AddBlock(Block block, bool notifyCLI = false) =>
+            StoreBlock(block, notifyCLI, createGenesis: false);
+
+        // A LiteDB transaction belongs to the thread that opened it. Wait for the pool and the
+        // block lock first, then write the local genesis and its accounts without yielding.
+        private static void StoreGenesis(ILiteCollection<Block> blocks, Block block)
         {
+            using var writes = new DbExtensions.FailureScope(DbContext.RSRV_BLOCKS, DbContext.RSRV_WSTATE_TREI, DbContext.RSRV_ASTATE_TREI);
+            try
+            {
+                DbContext.BeginTrans();
+                blocks.InsertSafe(block);
+                if (writes.Count == 0) StateData.CreateGenesisWorldTrei(block);
+                if (writes.Count != 0) throw new BlockNotStoredException(0, "could not write the first block and its state");
+                DbContext.Commit();
+            }
+            catch
+            {
+                DbContext.Rollback("Creating the first block");
+                throw;
+            }
+        }
+
+        private static async Task StoreBlock(Block block, bool notifyCLI, bool createGenesis)
+        {
+            GenesisRules.RequireMatch(block);
             while(Globals.TreisUpdating)
             {
                 await Task.Delay(200);
@@ -920,6 +926,8 @@ namespace VerifiedXCore.Data
                 {
                     if (FailBlockInsertForTests?.Invoke() == true)
                         DbExtensions.NoteFailure(DbContext.RSRV_BLOCKS);
+                    else if (createGenesis)
+                        StoreGenesis(blocks, block);
                     else
                         await blocks.InsertSafeAsync(block);
                     if (writes.Count > 0)
