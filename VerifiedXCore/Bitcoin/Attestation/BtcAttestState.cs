@@ -2230,9 +2230,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _sharesRead;
 
         /// <summary>Whether the vault (as stored on its rows) has a row in the turns.</summary>
-        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
+        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null)
+        {
+            TurnLookupsForTests++;
+            return (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
                 .Any(x => x.TurnKey != null && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal));
+        }
+
+        internal static long TurnLookupsForTests;
 
         /// <summary>The rows of the vault's pass, by ref (at most a pass's rows).</summary>
         internal static List<VaultWithdrawalRow> PassRowsOf(string scUID, LiteDatabase? db = null) =>

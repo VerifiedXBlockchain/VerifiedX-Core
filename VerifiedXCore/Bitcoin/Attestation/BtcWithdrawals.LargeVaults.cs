@@ -285,16 +285,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return true;
         }
 
+        // A retry pass needs only the existence of a place, never a choice of row. A save (including
+        // a batch of waiting reasons), rollback, wipe or restore changes WithdrawalWritesVersion.
+        [ThreadStatic] private static Dictionary<string, long>? _turnsFound;
+        internal static bool ReadTurnEachTimeForTests;
+        internal static List<(long Height, string Ref)>? PinOrderForTests;
+
+        private static bool HasPlace(string vault, LiteDatabase? db)
+        {
+            if (_retryReads == null || !ReferenceEquals(_retryReadsDb, db) || ReadTurnEachTimeForTests)
+                return BtcAttestStore.HasRowInTurns(vault, db);
+            var version = BtcAttestStore.WithdrawalWritesVersion;
+            var found = _turnsFound ??= new(StringComparer.Ordinal);
+            if (found.TryGetValue(vault, out var read) && read == version) return true;
+            if (!BtcAttestStore.HasRowInTurns(vault, db)) return false;
+            found[vault] = version;
+            return true;
+        }
+
         /// <summary>
         /// A row that needs a part of its vault's pass, and is in none: it leads its vault into the turns when the vault has no row there (one
         /// row a vault waits there between passes). Otherwise it joins the vault's next pass, found then by since when it is held.
         /// </summary>
         private static void EnterTurns(VaultWithdrawalRow row, LiteDatabase? db, bool save = true)
         {
-            // Asked of the store each time (one look-up): what a node remembers of an earlier block or another thread is never the answer.
-            if (row.TurnKey != null || row.MatchMark is { Pass: > 0 } || BtcAttestStore.HasRowInTurns(row.SmartContractUID, db)) return;
+            if (row.TurnKey != null || row.MatchMark is { Pass: > 0 } || HasPlace(row.SmartContractUID, db)) return;
             row.TurnKey = TurnKeyOf(TurnWaitOf(row), row);
-            if (save) BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
+            if (!save) return; // its caller can still defer the write to the end of the pass
+            BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
+            if (_turnsFound != null && ReferenceEquals(_retryReadsDb, db) && row.TurnKey != null
+                && row.SmartContractUID.Length != 0 && row.SmartContractUID == row.SmartContractUID.Trim())
+                _turnsFound[row.SmartContractUID] = BtcAttestStore.WithdrawalWritesVersion;
         }
 
         /// <summary>
