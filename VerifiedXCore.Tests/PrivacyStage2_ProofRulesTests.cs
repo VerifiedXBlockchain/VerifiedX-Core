@@ -320,7 +320,9 @@ namespace VerifiedXCore.Tests
             TipBelow();
             Globals.MempoolNullifiers.Clear();
             StateData.GetAccountStateTrei().InsertSafe(new AccountStateTrei { Key = PrivacyConstants.ShieldedPoolAddress, Balance = 5M, Nonce = 0 });
-            TransactionData.GetPool().InsertSafe(new Transaction { Hash = "pending-pool-debit", FromAddress = PrivacyConstants.ShieldedPoolAddress, ToAddress = NewAddress(), Amount = 10M, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.TX });
+            // Only individually payable debits count. Together these still reserve 10 against a balance of 5.
+            for (var nonce = 0; nonce < 2; nonce++)
+                TransactionData.GetPool().InsertSafe(new Transaction { Hash = $"pending-pool-debit-{nonce}", FromAddress = PrivacyConstants.ShieldedPoolAddress, ToAddress = NewAddress(), Amount = 5M, Nonce = nonce, Timestamp = TimeUtil.GetTime(), TransactionType = TransactionType.TX });
             var nullifier = RealNullifier();
             var tx = Unshield(1M, new[] { nullifier }, Array.Empty<PrivateShieldedOutput>());
             await VerifiedXCore.Nodes.NodeDataProcessor.ProcessData("7777", Newtonsoft.Json.JsonConvert.SerializeObject(tx), "203.0.113.9");
@@ -328,7 +330,7 @@ namespace VerifiedXCore.Tests
             Assert.DoesNotContain(Globals.MempoolNullifiers.Values, h => h == tx.Hash);
             // ... and a spend of the same note is admitted.
             var again = Unshield(0.5M, new[] { nullifier }, Array.Empty<PrivateShieldedOutput>());
-            TransactionData.GetPool().DeleteManySafe(x => x.Hash == "pending-pool-debit");
+            TransactionData.GetPool().DeleteManySafe(x => x.Hash == "pending-pool-debit-0" || x.Hash == "pending-pool-debit-1");
             var (ok, msg) = await TransactionValidatorService.VerifyTX(again);
             Assert.True(ok, msg);
         }

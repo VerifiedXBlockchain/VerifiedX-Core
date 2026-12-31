@@ -74,17 +74,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row == null || !row.IsBridgeExit || row.State != VaultWithdrawalState.Waiting || row.ReopenedAtBitcoinHeight == 0) continue;
                 var revived = row.Pins.Where(p => p.Dead && !p.IsRelease && p.Inputs.Any(unspent.Contains) && p.Inputs.All(Available)).ToList();
                 if (revived.Count == 0) continue;
-                foreach (var pin in revived) pin.Dead = false;
-                row.State = VaultWithdrawalState.Pinned;
-                row.ClosedAtVfxHeight = 0;
-                row.ReopenedAtBitcoinHeight = 0;
-                row.WaitingReason = null;
-                BtcAttestStore.SaveWithdrawal(row, db);
+                PaidByThemAgain(row, revived, bitcoinHeight, db);
                 // Its other coins are held for it again; the coins this rewind frees are held by SetHolders below.
                 foreach (var o in revived.SelectMany(p => p.Inputs).Distinct(StringComparer.Ordinal).Where(o => !unspent.Contains(o)))
                     HoldAgain(BtcAttestStore.Coin(o, db)!, row.Ref, db);
-                ErrorLogUtility.LogError($"Bitcoin rewind to {bitcoinHeight}: the spend that voided the part of bridge exit {row.ExitBurnHash} on {row.SmartContractUID} is gone; its earlier transaction is its payment again.", "BtcWithdrawals.TakeBack()");
             }
+        }
+
+        /// <summary>A voided exit part's earlier transactions are its payment again; its coins are held for it by the caller.</summary>
+        private static void PaidByThemAgain(VaultWithdrawalRow part, List<VaultPin> revived, long bitcoinHeight, LiteDatabase? db)
+        {
+            foreach (var pin in revived) pin.Dead = false;
+            part.State = VaultWithdrawalState.Pinned;
+            part.ClosedAtVfxHeight = 0;
+            part.ReopenedAtBitcoinHeight = 0;
+            part.WaitingReason = null;
+            BtcAttestStore.SaveWithdrawal(part, db);
+            ErrorLogUtility.LogError($"Bitcoin rewind to {bitcoinHeight}: the spend that voided the part of bridge exit {part.ExitBurnHash} on {part.SmartContractUID} is gone; its earlier transaction is its payment again.", "BtcWithdrawals.TakeBack()");
         }
 
         /// <summary>A coin that was not spent is held for a row whose transactions count again, beside whoever holds it now.</summary>
@@ -111,6 +117,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var touched = BtcAttestStore.CoinsTouchedAbove(bitcoinHeight, db).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
             if (touched.Count == 0) return;
             using var rowReads = RowReadsOnce(db); // a row once until it is saved, not again for each of its coins
+            var lostParts = ExitPartsLostAbove(bitcoinHeight, vfxHeight, db);
 
             // Completions that rested on an orphaned block.
             var completed = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
@@ -127,6 +134,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (row?.State == VaultWithdrawalState.Held && row.HeldForTxid == coin.SpentByTxid)
                         held[row.Ref] = row;
                 }
+            }
+            // One held because the coin it waits for was lost (CloseWhatWaitsForLostCoins) is on none of the coins the payment spent, which may be another vault's.
+            if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight)
+            {
+                var dropped = touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight).Select(c => c.SpentByTxid).OfType<string>().ToHashSet(StringComparer.Ordinal);
+                if (dropped.Count > 0)
+                    foreach (var row in BtcAttestStore.WithdrawalsInState(VaultWithdrawalState.Held, db).Where(r => r.HeldForTxid is { } by && dropped.Contains(by)))
+                        held.TryAdd(row.Ref, row);
             }
             foreach (var row in completed.Values)
                 Unsettle(row, bitcoinHeight, rewind, db);
@@ -171,13 +186,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     continue; // created and spent at or below the height: untouched (not selected, in fact)
                 }
-                if (next.Status == coin.Status && next.PinnedToRef == coin.PinnedToRef && next.SpentByTxid == coin.SpentByTxid && next.SpentInHeight == coin.SpentInHeight
-                    && RefsOn(next).SequenceEqual(RefsOn(coin), StringComparer.Ordinal))
+                var stored = beforeReopening?.GetValueOrDefault(coin.Outpoint) ?? coin;
+                var before = vfxHeight >= Globals.PaymentsOnOtherCoinsHeight ? stored : coin; // a dropped coin held again has nothing else that changes
+                if (next.Status == before.Status && next.PinnedToRef == before.PinnedToRef && next.SpentByTxid == before.SpentByTxid && next.SpentInHeight == before.SpentInHeight
+                    && RefsOn(next).SequenceEqual(RefsOn(before), StringComparer.Ordinal))
                     continue;
-                BtcAttestStore.SaveCoin(next, beforeReopening?.GetValueOrDefault(coin.Outpoint) ?? coin, db);
+                BtcAttestStore.SaveCoin(next, stored, db);
                 vaults.Add(coin.SmartContractUID);
             }
 
+            ReviveLostExitParts(lostParts, bitcoinHeight, db);
             SCLogUtility.Log($"Bitcoin rewind to block {bitcoinHeight} ({rewind?.Hash}): {touched.Count} coin(s) of {vaults.Count} vault(s) taken back, {completed.Count} completion(s) reversed.", "BtcWithdrawals.OnRewind()");
             RetryWaiting(vaults, vfxHeight, db);
         }

@@ -121,7 +121,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 case VaultWithdrawalState.Waiting:
                     return "This withdrawal has no Bitcoin transaction yet. Cancel it and request again with the fee rate you want.";
                 case VaultWithdrawalState.Held:
-                    return $"Bitcoin transaction {row.HeldForTxid}, signed before the chain was rewound, spent this withdrawal's coins, and a payment signed for it then may have confirmed or still confirm, so no other is fixed for it. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm one.";
+                    return $"Bitcoin transaction {row.HeldForTxid} took the coins this withdrawal was to be paid from, and a payment signed for it may have confirmed or still confirm, so no other is fixed for it. It is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm one.";
                 default:
                     return $"This withdrawal is already closed ({row.State}).";
             }

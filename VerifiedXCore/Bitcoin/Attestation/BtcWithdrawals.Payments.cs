@@ -1256,6 +1256,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 WriteNewPayments();
                 var wasSeenAt = kept.SeenAtVfxHeight;
                 kept.Dropped = false;
+                // What had claimed it was settled by another payment since, or this one would have settled that again: it is free for whom it was signed for.
+                if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight) kept.ClaimedByRef = null;
                 kept.BitcoinHeight = spend.BitcoinHeight;
                 kept.SeenAtVfxHeight = vfxHeight;
                 kept.ReportHash = report?.Hash;
@@ -1902,14 +1904,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// twice. Its transactions are left as they are, for a Bitcoin rewind that drops the payment (<see cref="ReopenHeld"/>); its
         /// other coins are free, or <paramref name="freeInTurn"/> (<see cref="FreeCoinsOfHeld"/>).
         /// </summary>
-        private static void HoldForBooking(VaultWithdrawalRow row, string txid, long vfxHeight, LiteDatabase? db, bool freeInTurn)
+        /// <param name="why">Where the payment did not spend its own coins: what it did.</param>
+        private static void HoldForBooking(VaultWithdrawalRow row, string txid, long vfxHeight, LiteDatabase? db, bool freeInTurn, string? why = null)
         {
             if (!freeInTurn) CountClosing(row);
             row.State = VaultWithdrawalState.Held;
             row.HeldForTxid = txid;
             row.CoinsToFree = freeInTurn ? true : null;
             row.HeldUntilVfxHeight = vfxHeight + BtcAttestRules.HeldForBookingBlocks;
-            row.WaitingReason = $"its coins were spent by Bitcoin transaction {txid}, signed before the chain was rewound; it is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm a payment signed for it";
+            row.WaitingReason = $"{why ?? $"its coins were spent by Bitcoin transaction {txid}, signed before the chain was rewound"}; it is refunded after block {row.HeldUntilVfxHeight} unless its key holders confirm a payment signed for it";
             BtcAttestStore.SaveWithdrawal(row, db);
             if (!freeInTurn) ReleasePinnedCoins(row, db);
             else if (_pinBudget != null) _pinBudget.CloseTurnsUsed += PinCoinWriteCharge; // its row's write is of the block's share: the less is closed after it
