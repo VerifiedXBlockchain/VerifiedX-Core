@@ -770,6 +770,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coins.EnsureIndex(x => x.FreeOf);
             try { coins.EnsureIndex(PlaceToCloseIndexName, PlaceToCloseIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coins to close index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { coins.EnsureIndex(OrphanedHeldIndexName, OrphanedHeldIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Dropped coins still held index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { coins.EnsureIndex("SweepCoins", SweepCoinsExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
@@ -1541,6 +1543,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long? LastPlaceToClose(LiteDatabase? db = null) =>
             (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, 1L, long.MaxValue))
                 .OrderByDescending(BsonExpression.Create(PlaceToCloseIndexExpression)).Limit(1).ToList().FirstOrDefault()?.HoldersToClose;
+
+        /// <summary>The index on the coins a Bitcoin rewind dropped that are still written down for a withdrawal: 1 for those, 0 for every other coin.</summary>
+        internal const string OrphanedHeldIndexExpression = "IIF($.Status = 'Orphaned' AND $.PinnedToRef != null, 1, 0)";
+        internal const string OrphanedHeldIndexName = "OrphanedHeld";
+
+        /// <summary>The coins of every vault that a Bitcoin rewind dropped and that are still written down for a withdrawal, by outpoint. Nearly always none.</summary>
+        internal static List<VaultCoinRow> OrphanedCoinsHeld(LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(DbQuery.EQ(OrphanedHeldIndexExpression, 1))
+                .Where(c => c.Status == VaultCoinStatus.Orphaned && c.PinnedToRef != null).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
 
         /// <summary>Moves on after every write of a coin's place (<see cref="VaultCoinRow.HoldersToClose"/>). Node-local; never stored.</summary>
         internal static long PlacesToCloseWrites => Interlocked.Read(ref _placesToCloseWrites);

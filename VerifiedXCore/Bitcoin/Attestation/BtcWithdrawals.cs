@@ -525,6 +525,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                     WriteNewPayments();
                     if (closes != null) CloseHoldersAfterReport(closes.Coins, vfxHeight, db);
+                    CloseWhatWaitsForLostCoins(effects, vfxHeight, db);
                 }
                 finally
                 {
@@ -616,9 +617,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         continue;
                     }
                     // Settled by a payment the chain never fixed, taken for it by what that pays: it may have been signed for an equal withdrawal
-                    // that was not back yet, and this one, its own, is owed to that one instead (from SignedPaymentSettlesHeight).
+                    // that was not back yet, and this one, its own, is owed to that one instead (from SignedPaymentSettlesHeight). The same where
+                    // this one is such a payment, and after a rewind the row's own confirmed first (from PaymentsOnOtherCoinsHeight).
                     if (vfxHeight >= Globals.SignedPaymentSettlesHeight && row.State == VaultWithdrawalState.Settled && (!row.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)) && !row.IsSweep
-                        && row.Pins.Any(p => p.Txid == row.SettledTxid && p.ByUnfixedPayment == true))
+                        && (row.Pins.Any(p => p.Txid == row.SettledTxid && p.ByUnfixedPayment == true) || vfxHeight >= Globals.PaymentsOnOtherCoinsHeight && pin.ByUnfixedPayment == true))
                     {
                         owedToAnother = true;
                         continue;
@@ -1418,9 +1420,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// confirmed, in a block a Bitcoin reorganisation then dropped) will never exist again. A withdrawal pinned on
         /// such a coin could never be paid and, being pinned, could never be cancelled or expire; it is closed and
         /// refunded here, and its requester can ask again. Reached only after a deep reorganisation.
+        /// From Globals.PaymentsOnOtherCoinsHeight each report's spends tell it instead (<see cref="CloseWhatWaitsForLostCoins"/>): a
+        /// withdrawal settled by an equal one's payment has transactions on other coins, which can still confirm.
         /// </summary>
         private static void CloseWhatRestedOnItsOtherTransactions(VaultWithdrawalRow row, string? confirmedTxid, long vfxHeight, LiteDatabase? db)
         {
+            if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight) return;
             // Looked for at once: nearly always none of them is there. What is closed below makes no coin orphaned, nor any other.
             var orphaned = BtcAttestStore.CoinsAt(row.Pins.Where(p => p.Txid != confirmedTxid)
                     .SelectMany(p => new[] { BtcAttestStore.OutpointKey(p.Txid, 0), BtcAttestStore.OutpointKey(p.Txid, 1) }), db)
@@ -1432,17 +1437,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (!orphaned.Contains(BtcAttestStore.OutpointKey(lost.Txid, vout))) continue;
                     var coin = BtcAttestStore.Coin(BtcAttestStore.OutpointKey(lost.Txid, vout), db);
                     if (coin == null || coin.Status != VaultCoinStatus.Orphaned) continue;
-                    foreach (var holder in HoldersOf(coin, db))
-                    {
-                        foreach (var pin in holder.Pins.Where(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
-                            pin.Dead = true;
-                        if (holder.Pins.All(p => p.Dead))
-                            Close(holder, VaultWithdrawalState.Void, vfxHeight, db,
-                                $"its coin {coin.Outpoint} can never exist: Bitcoin transaction {lost.Txid}, which would create it, lost to {confirmedTxid ?? "another transaction"}");
-                        else
-                            BtcAttestStore.SaveWithdrawal(holder, db);
-                    }
+                    CloseHoldersOfLost(coin, HoldersOf(coin, db), lost.Txid, confirmedTxid ?? "another transaction", vfxHeight, db);
                 }
+        }
+
+        /// <summary>The transactions that need a coin which can never exist are dead; a withdrawal with no other is closed and refunded.</summary>
+        private static void CloseHoldersOfLost(VaultCoinRow coin, List<VaultWithdrawalRow> holders, string madeBy, string lostTo, long vfxHeight, LiteDatabase? db)
+        {
+            foreach (var holder in holders)
+            {
+                foreach (var pin in holder.Pins.Where(p => !p.Dead && p.Inputs.Contains(coin.Outpoint)))
+                    pin.Dead = true;
+                if (holder.Pins.All(p => p.Dead))
+                    Close(holder, VaultWithdrawalState.Void, vfxHeight, db,
+                        $"its coin {coin.Outpoint} can never exist: Bitcoin transaction {madeBy}, which would create it, lost to {lostTo}");
+                else
+                    BtcAttestStore.SaveWithdrawal(holder, db);
+            }
         }
 
         /// <summary>
