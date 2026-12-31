@@ -1,0 +1,199 @@
+using System.IO.Pipelines;
+using System.Net.Sockets;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
+
+namespace VerifiedXCore.P2P
+{
+    /// <summary>
+    /// One connection of a port with limits, from its admission until its socket is closed. The server is done with a
+    /// connection's requests before its caller has the answers: up to 64 KB wait in the server, and as much as the send
+    /// buffer takes in the system, for as long as the caller does not read. A port's connection guard
+    /// (<see cref="P2PConnectionLimits.Guard"/>, <see cref="Bitcoin.FROST.FrostConnectionLimits.Guard"/>) therefore
+    /// gives a place back only after <see cref="FinishAsync"/>, when the answers have arrived or were dropped and nothing
+    /// of the connection is left. On Linux the system says what has arrived. Elsewhere the server's own part is waited for
+    /// and up to one send buffer stays with the system, uncounted.
+    /// </summary>
+    internal sealed class ConnectionEnd
+    {
+        /// <summary>How long a caller may take nothing of what still waits for it once its requests are done.</summary>
+        internal static readonly TimeSpan NothingReadFor = TimeSpan.FromSeconds(5);
+        /// <summary>The slowest a caller may read what still waits, after <see cref="NothingReadFor"/> of grace: what a FROST answer asks for too.</summary>
+        internal const int SlowestBytesPerSecond = 16 * 1024;
+        /// <summary>How long a server that stops waits for what a connection still has inside it.</summary>
+        private const int StoppingMs = 1000;
+
+        /// <summary>Whether the system says how much of what was sent has arrived. Tests set it to false.</summary>
+        internal static bool SystemKnowsWhatArrived = OperatingSystem.IsLinux();
+
+        private readonly ConnectionContext _connection;
+        private readonly Socket? _socket;
+        private readonly IDuplexPipe? _transport;
+        private readonly CountedOutput? _output;
+        private volatile bool _askedToEnd;
+
+        private ConnectionEnd(ConnectionContext connection)
+        {
+            _connection = connection;
+            _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
+            if (_socket == null) return;
+            // From here on closing the socket drops what still waits to be sent: a connection cut off leaves nothing behind.
+            Linger(dropWhatWaits: true);
+            _transport = connection.Transport;
+            _output = new CountedOutput(_transport.Output);
+            connection.Transport = new CountedTransport(_transport.Input, _output);
+        }
+
+        /// <summary>Takes a connection over that has just been admitted, before anything is read from it or sent.</summary>
+        internal static ConnectionEnd Begin(ConnectionContext connection) => new(connection);
+
+        /// <summary>
+        /// Ends the connection once nothing is served on it any more, and returns when its socket is closed. What still waits
+        /// for the caller is sent, for as long as the caller reads it: when it takes nothing for <see cref="NothingReadFor"/>, or
+        /// takes longer than that and <see cref="SlowestBytesPerSecond"/> give it, the rest is dropped. A server that stops does
+        /// not wait. Never throws.
+        /// </summary>
+        /// <param name="waitForCaller">
+        /// False for a connection whose one answer is so small that the system may keep it: the server closes the socket itself, as
+        /// soon as this returns, whatever its caller reads.
+        /// </param>
+        internal async Task FinishAsync(bool waitForCaller = true)
+        {
+            if (_socket == null) return;
+            if (!waitForCaller)
+            {
+                Linger(dropWhatWaits: false);
+                return;
+            }
+            var stopping = _connection.Features.Get<IConnectionLifetimeNotificationFeature>()?.ConnectionClosedRequested ?? default;
+            bool ServerStops() => stopping.IsCancellationRequested && !_askedToEnd;
+
+            SendWhatWasWritten();
+            var began = Environment.TickCount64;
+            var lastTaken = began;
+            long arrivedBefore = -1, longest = 0;
+            for (var round = 0; !ServerStops(); round++)
+            {
+                if (!TryLook(out var open, out var arrived) || !open) break;
+                var left = _output!.Written - arrived;
+                if (left <= 0) break;
+                var now = Environment.TickCount64;
+                if (arrivedBefore < 0) longest = (long)NothingReadFor.TotalMilliseconds + left * 1000 / SlowestBytesPerSecond;
+                if (arrived != arrivedBefore) (arrivedBefore, lastTaken) = (arrived, now);
+                if (now - lastTaken >= NothingReadFor.TotalMilliseconds || now - began >= longest)
+                {
+                    CutOff();
+                    return;
+                }
+                try { await PauseAsync(round, _askedToEnd ? default : stopping); }
+                catch (OperationCanceledException) { }
+            }
+            await CloseInOrderAsync(ServerStops() ? StoppingMs : (int)NothingReadFor.TotalMilliseconds);
+        }
+
+        /// <summary>
+        /// Lets the connection end by itself: after the answer it is serving, or now if it serves none. What it has sent still
+        /// arrives, which it does not when the connection is cut off. False when there is no server to ask.
+        /// </summary>
+        internal bool AskToEnd()
+        {
+            if (_connection.Features.Get<IConnectionLifetimeNotificationFeature>() is not { } lifetime) return false;
+            _askedToEnd = true;
+            lifetime.RequestClose();
+            return true;
+        }
+
+        /// <summary>Whether something that was sent has not arrived yet. False where the system does not say.</summary>
+        internal bool IsStillSending => _socket != null && TryLook(out var open, out var arrived) && open && _output!.Written > arrived;
+
+        /// <summary>Closes the socket as soon as the system has everything, and cuts the connection off if that takes longer than <paramref name="withinMs"/>.</summary>
+        private async Task CloseInOrderAsync(int withinMs)
+        {
+            Linger(dropWhatWaits: false);
+            _transport!.Output.Complete(); // the server closes the socket after the last of it
+            var began = Environment.TickCount64;
+            for (var round = 0; !_socket!.SafeHandle.IsClosed; round++)
+            {
+                if (Environment.TickCount64 - began >= withinMs)
+                {
+                    Linger(dropWhatWaits: true);
+                    CutOff();
+                    return;
+                }
+                await PauseAsync(round);
+            }
+        }
+
+        /// <summary>Between two looks: hardly any time at first, when the server needs a moment to send, and up to a tenth of a second later.</summary>
+        private static async Task PauseAsync(int round, CancellationToken until = default)
+        {
+            const int AtOnce = 10;
+            if (round < AtOnce) await Task.Yield();
+            else await Task.Delay(Math.Min(1 << Math.Min(round - AtOnce, 7), 100), until);
+        }
+
+        private void CutOff() => _connection.Abort(new ConnectionAbortedException("The end of its answers was not read."));
+
+        /// <summary>What was written and not sent on its way goes out, as it would when the server ends the output itself.</summary>
+        private void SendWhatWasWritten()
+        {
+            // Not waited for: a caller that does not read holds it up. Its result says nothing more than TryLook does.
+            try { if (_transport!.Output.UnflushedBytes > 0) _ = _transport.Output.FlushAsync(); }
+            catch (InvalidOperationException) { } // the output has ended: the socket is closed
+        }
+
+        /// <summary>Whether closing the socket drops what still waits to be sent, or leaves it with the system to deliver.</summary>
+        private void Linger(bool dropWhatWaits)
+        {
+            try { _socket!.LingerState = new LingerOption(dropWhatWaits, 0); }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
+        }
+
+        /// <summary>
+        /// Whether the connection is <paramref name="open"/>, and how many bytes have <paramref name="arrived"/> at its other side
+        /// (Linux: TCP_INFO, tcpi_state and tcpi_bytes_acked). False where the system does not say.
+        /// </summary>
+        private bool TryLook(out bool open, out long arrived)
+        {
+            const int Tcp = 6, TcpInfo = 11, StateClosed = 7, BytesAckedAt = 120;
+            (open, arrived) = (false, 0);
+            if (!SystemKnowsWhatArrived) return false;
+            Span<byte> info = stackalloc byte[BytesAckedAt + sizeof(long)];
+            try
+            {
+                if (_socket!.GetRawSocketOption(Tcp, TcpInfo, info) < info.Length) return false;
+            }
+            catch (ObjectDisposedException) { return true; }
+            catch (SocketException) { return false; }
+            open = info[0] != StateClosed;
+            arrived = BitConverter.ToInt64(info[BytesAckedAt..]);
+            return true;
+        }
+
+        private sealed record CountedTransport(PipeReader Input, PipeWriter Output) : IDuplexPipe;
+
+        /// <summary>The connection's output, with a count of what was written to it. Only <see cref="FinishAsync"/> ends it.</summary>
+        private sealed class CountedOutput : PipeWriter
+        {
+            private readonly PipeWriter _to;
+            private long _written;
+
+            internal CountedOutput(PipeWriter to) { _to = to; }
+            internal long Written => Interlocked.Read(ref _written);
+
+            public override void Advance(int bytes)
+            {
+                Interlocked.Add(ref _written, bytes);
+                _to.Advance(bytes);
+            }
+
+            public override Memory<byte> GetMemory(int sizeHint = 0) => _to.GetMemory(sizeHint);
+            public override Span<byte> GetSpan(int sizeHint = 0) => _to.GetSpan(sizeHint);
+            public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) => _to.FlushAsync(cancellationToken);
+            public override void CancelPendingFlush() => _to.CancelPendingFlush();
+            public override void Complete(Exception? exception = null) { }
+            public override bool CanGetUnflushedBytes => _to.CanGetUnflushedBytes;
+            public override long UnflushedBytes => _to.UnflushedBytes;
+        }
+    }
+}

@@ -187,7 +187,7 @@ namespace VerifiedXCore.P2P
 
         /// <summary>
         /// Kestrel connection middleware: a connection its source or the port has no room for, or one from a banned
-        /// address, ends here before a byte of it is read; any other holds its place until it closes.
+        /// address, ends here before a byte of it is read; any other holds its place until its socket is closed.
         /// </summary>
         public ConnectionDelegate Guard(ConnectionDelegate next)
         {
@@ -198,7 +198,14 @@ namespace VerifiedXCore.P2P
                 // For the hubs' requests over this connection (HubTransports).
                 connection.Items[typeof(P2PConnectionLimits)] = this;
                 connection.Items[typeof(Held)] = place;
-                try { await next(connection); }
+                try
+                {
+                    var end = ConnectionEnd.Begin(connection);
+                    try { await next(connection); }
+                    // A negotiate's answer is a few hundred bytes. Its connection ends at once, whatever its client reads: its
+                    // place may be another's already, and it would fill the room for closing connections.
+                    finally { await end.FinishAsync(waitForCaller: !place.Negotiated); }
+                }
                 finally { Release(place); }
             };
         }

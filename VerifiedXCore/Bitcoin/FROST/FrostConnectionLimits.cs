@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.AspNetCore.Connections;
 using VerifiedXCore.Bitcoin.Services;
+using VerifiedXCore.P2P;
 using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.FROST
@@ -388,7 +389,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// Kestrel connection middleware: a connection its source has no room for ends here, before TLS and before a
-        /// byte of a request is read; any other holds its place until it closes.
+        /// byte of a request is read; any other holds its place until its socket is closed (<see cref="ConnectionEnd"/>).
         /// </summary>
         public ConnectionDelegate Guard(ConnectionDelegate next)
         {
@@ -397,7 +398,12 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var place = TryAdmit((connection.RemoteEndPoint as IPEndPoint)?.Address, connection);
                 if (place == null) return;
                 connection.Features.Set(place);
-                try { await next(connection); }
+                try
+                {
+                    var end = place.End = ConnectionEnd.Begin(connection);
+                    try { await next(connection); }
+                    finally { await end.FinishAsync(); }
+                }
                 finally { place.Dispose(); }
             };
         }
@@ -412,7 +418,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             if (place == null) { await next(); return; }
             // A connection whose address no longer has a validator's room, by the time this answer starts or before,
             // serves this request and then closes, so its caller connects again and is placed as what it is now. One
-            // whose answer had already started is closed, and gives its place back, once the answer has been sent.
+            // whose answer had already started ends, and gives its place back, once the answer has arrived.
             place.RequestStarted();
             context.Response.OnStarting(() =>
             {
@@ -558,6 +564,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 ErrorLogUtility.LogError($"Validator addresses could not be read: {ex.Message}", "FrostConnectionLimits.ReadValidators");
             }
             var closing = new List<Place>();
+            var ending = new List<Place>();
             lock (_gate)
             {
                 // No answer (not synced, or the read failed) keeps what is held; an answer is applied, an empty one too.
@@ -567,7 +574,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 {
                     // Connections placed as a validator's whose address no longer has that room give it back: an idle one
                     // is closed now, one serving a request closes once that is answered (TrackRequest), or at the next
-                    // read that still finds it serving. Kept counted for as long as a request took, the places of
+                    // read that still finds it serving. One whose last answer has not arrived yet ends once it has, with
+                    // the same limit. Kept counted for as long as a request took, the places of
                     // addresses that had lost the room let one validator moving from address to address hold many.
                     // The other way too: a connection placed as another caller's whose address now has a validator's room
                     // (placed before this node first read the set, after a restart, or before its validator registered)
@@ -579,6 +587,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                         {
                             if (HasItsRoomLocked(place)) continue;
                             if (place.Requests > 0 && !place.Demoted) place.Demoted = true;
+                            else if (!place.Demoted && place.End?.IsStillSending == true)
+                            {
+                                place.Demoted = true;
+                                ending.Add(place);
+                            }
                             else
                             {
                                 ReleaseLocked(place);
@@ -592,6 +605,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             // Outside the lock: closing runs the closed connection's own release, which takes it.
             foreach (var place in closing) place.Close("Its address no longer has the room it was placed in.");
+            foreach (var place in ending) place.CloseIfDemoted();
         }
 
         /// <summary>
@@ -676,6 +690,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal int Requests;
             internal long IdleSince;
             internal bool Released;
+            /// <summary>How its connection ends; null for a place without one.</summary>
+            internal ConnectionEnd? End;
             /// <summary>The registered validator address this connection was placed for; null when placed as another source.</summary>
             internal string? ValidatorAddress;
             /// <summary>The caster's address this connection was placed for; null when placed as another source.</summary>
@@ -710,15 +726,15 @@ namespace VerifiedXCore.Bitcoin.FROST
                 get { lock (_limits._gate) return Demoted; }
             }
 
-            /// <summary>After an answer has been sent: a demoted connection with no request on it gives its place back and closes.</summary>
+            /// <summary>
+            /// After an answer has been sent: a demoted connection with no request on it ends. The answer may still be on its
+            /// way, so the connection is not cut off, and keeps its place until it has ended.
+            /// </summary>
             internal void CloseIfDemoted()
             {
                 lock (_limits._gate)
-                {
                     if (!Demoted || Requests > 0 || Released) return;
-                    _limits.ReleaseLocked(this);
-                }
-                Close("Its address no longer has the room it was placed in.");
+                if (End?.AskToEnd() != true) Close("Its address no longer has the room it was placed in.");
             }
 
             internal void RequestEnded()
