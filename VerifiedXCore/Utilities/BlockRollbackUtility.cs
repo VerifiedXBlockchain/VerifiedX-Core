@@ -821,13 +821,13 @@ namespace VerifiedXCore.Utilities
                         failed.Add(name);
                         Console.WriteLine($"[WipeChainDerivedState] Data pages remain in {name}.");
                     }
-                    var store = DbContext.Stores().FirstOrDefault(s => ReferenceEquals(s.Db, db)).Name ?? "its store";
+                    var store = DbContext.FileNameOf(db);
                     foreach (var (name, count) in entries)
                     {
                         var indexes = db.GetCollection("$indexes").Count(DbQuery.EQ("collection", name));
                         if (count <= 2L * indexes || failed.Contains(name)) continue;
                         failed.Add(name);
-                        Console.WriteLine($"[WipeChainDerivedState] Index entries remain in {name}, whose rows are gone: remove the file of {store} and rebuild the state.");
+                        Console.WriteLine($"[WipeChainDerivedState] Index entries remain in {name}, whose rows are gone: remove the file {store} and rebuild the state.");
                     }
                 });
             }

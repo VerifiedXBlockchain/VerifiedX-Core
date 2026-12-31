@@ -331,7 +331,8 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(records, error.Message);
             }
             finally { Console.SetOut(priorOut); }
-            Assert.Contains("remove the file of DB_vBTC", output.ToString());
+            Assert.Contains("remove the file ", output.ToString());
+            Assert.Equal(DbContext.RSRV_DB_PRIVACY, DbContext.FileNameOf(DbContext.DB_Privacy)); // the file on disk, for a store the node opened
         }
 
         private const int RowsInTheTable = 1000;

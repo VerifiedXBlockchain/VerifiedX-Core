@@ -43,8 +43,8 @@ namespace VerifiedXCore.Data
                 }
                 catch (Exception ex)
                 {
-                    var store = DbContext.Stores().FirstOrDefault(s => ReferenceEquals(s.Db, db)).Name ?? "its store";
-                    throw new IOException($"The index {index["Name"].AsString} of {name} could not be made again ({ex.Message}). The next repair makes it; if it still cannot, remove the file of {store} and rebuild the state.", ex);
+                    var store = DbContext.FileNameOf(db);
+                    throw new IOException($"The index {index["Name"].AsString} of {name} could not be made again ({ex.Message}). The next repair makes it; if it still cannot, remove the file {store} and rebuild the state.", ex);
                 }
             }
             pending.DeleteMany(DbQuery.EQ("Collection", name));

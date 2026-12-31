@@ -1355,6 +1355,26 @@ namespace VerifiedXCore.Services
 
         internal static bool SlotHoldsItsRowsForTests(SnapshotManifest slot) => SlotHoldsItsRows(slot);
 
+        /// <summary>
+        /// Whether each slot table that deletion records are applied through reaches every row through its key index as through its ids: a
+        /// key index that lost an entry would let a later deletion miss its row in the table and in the digest alike.
+        /// </summary>
+        private static bool KeyIndexesWhole(int slotId)
+        {
+            foreach (var spec in Specs.Where(s => s.TombstoneTag != null && s.KeyField != null && s.KeyField != "_id"))
+            {
+                var name = SlotCollName(slotId, spec.Tag);
+                var table = DbContext.DB_Snapshot!.GetCollection(name);
+                var key = "$." + spec.KeyField;
+                // Read in the order of the key index only where there is one: otherwise the read would sort the whole table.
+                if (!DbContext.DB_Snapshot.GetCollection("$indexes").Find(DbQuery.EQ("collection", name)).Any(index => index["expression"].AsString == key)) continue;
+                var byIds = table.Query().Select("{ _id }").ToEnumerable().LongCount();
+                var byKey = table.Query().OrderBy(key).Select("{ _id }").ToEnumerable().LongCount();
+                if (byIds != byKey) return false;
+            }
+            return true;
+        }
+
         /// <summary>Whether a slot's tables hold the rows it was marked valid with. A slot marked without digests is taken as it is.</summary>
         private static bool SlotHoldsItsRows(SnapshotManifest slot)
         {
@@ -1362,7 +1382,7 @@ namespace VerifiedXCore.Services
             try
             {
                 var now = ReadDigests(slot.SlotId).ToRecord();
-                return marked.Count == now.Count && marked.All(kv => now.TryGetValue(kv.Key, out var digest) && digest == kv.Value);
+                return marked.Count == now.Count && marked.All(kv => now.TryGetValue(kv.Key, out var digest) && digest == kv.Value) && KeyIndexesWhole(slot.SlotId);
             }
             catch (Exception ex)
             {

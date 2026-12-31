@@ -85,6 +85,73 @@ namespace VerifiedXCore.Tests
             });
         }
 
+        /// <summary>
+        /// A slot whose contract key index lost the write that added one entry still holds every row and gives its digests; a later deletion
+        /// record of that contract would then miss the row in the table and in the digest alike. The picker counts each such table's rows
+        /// through its key index as through its ids, and passes the slot over.
+        /// </summary>
+        [Fact]
+        public async Task ASlotWhoseKeyIndexLostAnEntry_IsNotRestored()
+        {
+            await WithBlockStore(async () =>
+            {
+                StateWriteContext.SetHeight(35);
+                for (var i = 0; i < 40; i++) SmartContractStateTrei.SaveSmartContract(NewContract("sc:" + i));
+                StateWriteContext.Clear();
+                await AnchoredCycle(40);
+                await AnchoredCycle(50);
+                await AnchoredCycle(60);
+                var rolled = StateSnapshotService.GetSlots().Single(x => x.Height == 40).SlotId;
+                _snap.Checkpoint();
+                var before = File.ReadAllBytes(_snapPath);
+                StateWriteContext.SetHeight(65);
+                SmartContractStateTrei.SaveSmartContract(NewContract("sc:made-at-65")); // one row, and one key entry, more in the slot
+                StateWriteContext.Clear();
+                await AnchoredCycle(70);
+                Assert.Equal(rolled, StateSnapshotService.PickVerifiedSlotForRestore(70)!.SlotId);
+                _snap.Checkpoint();
+                var after = File.ReadAllBytes(_snapPath);
+                var held = SlotTables(_snap, rolled);
+                var table = $"s{rolled}_scstate";
+
+                const int size = 8192;
+                var lostEntry = 0;
+                var trialPath = _snapPath + ".trial";
+                var prior = DbContext.DB_Snapshot;
+                try
+                {
+                    for (var at = size; at + size <= Math.Min(before.Length, after.Length); at += size)
+                    {
+                        if (before.AsSpan(at, size).SequenceEqual(after.AsSpan(at, size))) continue;
+                        var lost = (byte[])after.Clone();
+                        Array.Copy(before, at, lost, at, size);
+                        File.WriteAllBytes(trialPath, lost);
+                        try
+                        {
+                            using var trial = new LiteDatabase(new ConnectionString { Filename = trialPath, Connection = ConnectionType.Direct });
+                            var rows = trial.GetCollection(table);
+                            bool sameRows, keyMissing;
+                            try
+                            {
+                                sameRows = DictionaryEquals(SlotTables(trial, rolled), held);
+                                keyMissing = rows.Query().OrderBy("$.SmartContractUID").Select("{ _id }").ToEnumerable().Count() < rows.Query().Select("{ _id }").ToEnumerable().Count();
+                            }
+                            catch (Exception) { continue; }
+                            if (!sameRows || !keyMissing) continue; // other damage: the digests find it
+                            lostEntry++;
+                            DbContext.DB_Snapshot = trial;
+                            var picked = StateSnapshotService.PickVerifiedSlotForRestore(70);
+                            Assert.True(picked == null || picked.SlotId != rolled, $"page {at / size}: the slot was restored with a key index that lost an entry");
+                        }
+                        catch (LiteException) { }
+                        finally { DbContext.DB_Snapshot = prior; }
+                    }
+                }
+                finally { try { File.Delete(trialPath); File.Delete(Path.Combine(Path.GetDirectoryName(trialPath)!, Path.GetFileNameWithoutExtension(trialPath) + "-log.db")); } catch { } }
+                Assert.True(lostEntry > 0, "no lost page write took an entry from the key index alone");
+            });
+        }
+
         private static bool DictionaryEquals(Dictionary<string, List<string>> a, Dictionary<string, List<string>> b) =>
             a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var rows) && rows.SequenceEqual(kv.Value));
     }
