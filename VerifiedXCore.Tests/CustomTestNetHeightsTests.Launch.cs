@@ -110,6 +110,44 @@ namespace VerifiedXCore.Tests
             var late = InvalidStarts(Globals.MainnetGenesisHash, heights).Select(name => $"{name} = {heights[name]}").ToList();
             Assert.True(late.Count == 0, "Mainnet settings to choose before launch" + Environment.NewLine + string.Join(Environment.NewLine, late));
             Assert.Empty(LateRules(Globals.MainnetGenesisHash, heights));
+            Assert.Null(NoFirstSeats(Globals.MainnetGenesisHash, heights));
+        }
+
+        /// <summary>
+        /// Why a new chain with these heights has no seats until a bond is as old as Globals.SeatAgeBlocks, or null. Its first validators register in
+        /// blocks, so the bonds start after the block that decides who they are, and the seats once those bonds were seen funded: in the
+        /// block after the bonds start, dated back by the ceremony age (Services.ValidatorBond), where a date of 0 reads as not funded.
+        /// </summary>
+        private static string? NoFirstSeats(string genesis, IReadOnlyDictionary<string, long> heights)
+        {
+            if (string.IsNullOrEmpty(genesis)) return null;
+            var (first, bond, seats) = (heights[nameof(Globals.ValidatorBondGrandfatherHeight)], heights[nameof(Globals.ValidatorBondHeight)], heights[nameof(Globals.SeatPopulationHeight)]);
+            var (anchor, funded) = (heights[nameof(Globals.SeatAnchorHeight)], bond + 1 - Services.ValidatorBond.CeremonyAgeBlocks);
+            if (first <= 1 || bond <= first || seats <= bond || seats == long.MaxValue) return "the first validators, their bonds and the seats do not follow one another";
+            if (heights[nameof(Globals.SeatAnchorAgeHeight)] > seats) return "the seats start before the anchor counts as age";
+            if (anchor >= seats || funded > anchor) return "the anchor is not between the funding of the first bonds and the seats";
+            return funded == 0 ? "the first bonds are dated to block 0" : null;
+        }
+
+        [Theory]
+        [InlineData(400, 500, 400, 600, 0, true)]
+        [InlineData(400, 500, 400, 501, 0, true)]
+        [InlineData(0, 0, 0, 0, 0, false)]               // every setting at the start: nobody has registered yet
+        [InlineData(1, 1, 1, 1, 0, false)]
+        [InlineData(400, 400, 400, 600, 0, false)]
+        [InlineData(400, 500, 400, 500, 0, false)]
+        [InlineData(400, 500, 600, 600, 0, false)]       // as an anchor left from another chain
+        [InlineData(400, 500, 400, 600, 601, false)]
+        [InlineData(400, 14_399, 400, 14_500, 0, false)] // dated to block 0
+        [InlineData(400, 15_000, 400, 15_100, 0, false)] // dated to block 601, after the anchor
+        [InlineData(400, 500, 400, long.MaxValue, 0, false)]
+        public void ANewChainNeedsItsFirstValidatorsBeforeTheBondsAndTheSeatsAfterThem(long first, long bond, long anchor, long seats, long rule, bool seated)
+        {
+            var heights = MainnetHeights();
+            (heights[nameof(Globals.ValidatorBondGrandfatherHeight)], heights[nameof(Globals.ValidatorBondHeight)], heights[nameof(Globals.SeatAnchorHeight)]) = (first, bond, anchor);
+            (heights[nameof(Globals.SeatPopulationHeight)], heights[nameof(Globals.SeatAnchorAgeHeight)]) = (seats, rule);
+            Assert.Equal(seated, NoFirstSeats(new string('a', 64), heights) == null);
+            Assert.Null(NoFirstSeats("", heights));
         }
 
         [Fact]
