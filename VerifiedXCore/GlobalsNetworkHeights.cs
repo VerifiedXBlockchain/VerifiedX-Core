@@ -64,6 +64,7 @@ namespace VerifiedXCore
             Globals.BridgeExitFullReferenceHeight = Globals.IsTestNet ? Globals.BridgeExitFullReferenceTestnetHeight : Globals.BridgeExitFullReferenceHeight;
             Globals.OrphanedPaymentBookingHeight = Globals.IsTestNet ? Globals.OrphanedPaymentBookingTestnetHeight : Globals.OrphanedPaymentBookingHeight;
             Globals.StrictBookingAttestationsHeight = Globals.IsTestNet ? Globals.StrictBookingAttestationsTestnetHeight : Globals.StrictBookingAttestationsHeight;
+            Globals.PaymentNamedExactlyHeight = Globals.IsTestNet ? Globals.PaymentNamedExactlyTestnetHeight : Globals.PaymentNamedExactlyHeight;
             Globals.TokenIconFormatHeight = Globals.IsTestNet ? Globals.TokenIconFormatTestnetHeight : Globals.TokenIconFormatHeight;
             Globals.CanonicalReadsHeight = Globals.IsTestNet ? Globals.CanonicalReadsTestnetHeight : Globals.CanonicalReadsHeight;
             Globals.CanonicalSignatureHeight = Globals.IsTestNet ? Globals.CanonicalSignatureTestnetHeight : Globals.CanonicalSignatureHeight;
@@ -330,6 +331,9 @@ namespace VerifiedXCore
             // Suspended seats are no voters from the enforce height: from there few voters could decide. On mainnet, which has no finality
             // yet, never without the rule against that.
             Globals.FinalityLeastVotesHeight = Globals.IsTestNet ? Math.Max(Globals.FinalityLeastVotesHeight, Globals.FinalityEnforceHeight) : Globals.FinalityEnforceHeight;
+            // A booking names its payment exactly from the first one a network takes. Not on testnet, which took bookings before this rule.
+            if (!Globals.IsTestNet)
+                Globals.PaymentNamedExactlyHeight = Math.Min(Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight);
             // A signed payment settles its withdrawal by a booking, and a booking of a payment the chain keeps: on any network.
             Globals.SignedPaymentSettlesHeight = Math.Max(Globals.SignedPaymentSettlesHeight, Math.Max(Globals.OrphanedPaymentBookingHeight, Globals.VreeActivationHeight));
             // And one signed for a bridge exit: the exit's part waits for its booking as a voided one does, and is signed for under its whole burn id.
@@ -696,6 +700,11 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetSignedExitPaymentSettlesHeight = 259_300;
         /// <summary>
+        /// Marigold's height for payment bookings naming their payment exactly (Globals.PaymentNamedExactlyHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetPaymentNamedExactlyHeight = 259_300;
+        /// <summary>
         /// Marigold's height for paying shares back and closing withdrawals in turns (Globals.WithdrawalWorkInTurnsHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -955,6 +964,7 @@ namespace VerifiedXCore
             Globals.MembershipRunFormHeight = CustomTestNetMembershipRunFormHeight;
             Globals.KeyClassRecordedHeight = CustomTestNetKeyClassRecordedHeight;
             Globals.SignedExitPaymentSettlesHeight = CustomTestNetSignedExitPaymentSettlesHeight;
+            Globals.PaymentNamedExactlyHeight = CustomTestNetPaymentNamedExactlyHeight;
             Globals.ConsumedBurnExitRefundHeight = CustomTestNetConsumedBurnExitRefundHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
             Globals.RecoveryOverflowStaysHeight = CustomTestNetReportV4RulesHeight;
