@@ -29,8 +29,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// What a file sent to a beacon costs the node: the file goes to disk as it comes, nothing else of the request is kept.
-    /// Over real sockets, on the host as the node builds it.
+    /// What a file sent to a beacon costs the node: the file goes to disk as it comes, nothing else of the request is kept, and the
+    /// beacon's own round takes off the disk what nobody can ask for any more. Over real sockets, on the hosts as the node builds them.
     /// </summary>
     [Collection("DbContextSequential")]
     public class BeaconUploadTests : IDisposable
@@ -63,6 +63,8 @@ namespace VerifiedXCore.Tests
             (Globals.CustomPath, BeaconStartup.SaveArea, Globals.SelfBeacon, Globals.HttpClientFactory, AssetStorage.FreeDiskBytes, Globals.ValidatorAddress) = _prior;
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { } // a file still held by the OS is left for the temp cleaner
         }
+
+        private static SemaphoreSlim BeaconRound => (SemaphoreSlim)typeof(BeaconService).GetField("BeaconServiceLock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
 
         // ── The hosts, and what is sent to them ──────────────────────────────────────────────────
 
@@ -183,6 +185,34 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < 100; i++) ThreadPool.QueueUserWorkItem(_ => ran.Signal());
             ran.Wait(TimeSpan.FromSeconds(10));
             Assert.True(clock.ElapsedMilliseconds < 2_000, $"Other work waited {clock.ElapsedMilliseconds} ms.");
+        }
+
+        /// <summary>Many uploads on a disk that takes its time hold a few threads only.</summary>
+        [Fact]
+        public async Task Uploads_on_a_slow_disk_leave_the_node_its_threads()
+        {
+            var port = await StartBeaconAsync();
+            var uploads = new List<TcpClient>();
+            foreach (var network in Enumerable.Range(0, 2))
+            {
+                Announce("art.bin", $"198.51.{network}.1");
+                for (var i = 0; i < 100; i++)
+                {
+                    uploads.Add(Connect(port, $"198.51.{network}.1"));
+                    uploads[^1].GetStream().Write(UploadOf("art.bin", MiB));
+                }
+            }
+            await Eventually(() => Files().Length == uploads.Count, "All have begun.");
+            AssetStorage.FreeDiskBytes = _ => { Thread.Sleep(30); return long.MaxValue / 2; }; // asked before each piece is written
+            var some = Encoding.ASCII.GetBytes(new string('a', 64 * 1024));
+            foreach (var client in uploads) client.GetStream().Write(some);
+            Thread.Sleep(500);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var ran = new CountdownEvent(100); // not disposed: work that waits longer than the test still reports to it
+            for (var i = 0; i < 100; i++) ThreadPool.QueueUserWorkItem(_ => ran.Signal());
+            ran.Wait(TimeSpan.FromSeconds(10));
+            Assert.True(clock.ElapsedMilliseconds < 1_000, $"Other work waited {clock.ElapsedMilliseconds} ms.");
+            AssetStorage.FreeDiskBytes = _ => long.MaxValue / 2; // they end soon
         }
 
         /// <summary>A name, an extension or a contract that is not taken is refused at once: none of the file has been sent yet.</summary>
@@ -310,5 +340,175 @@ namespace VerifiedXCore.Tests
             Assert.StartsWith("HTTP/1.1 " + status, AnswerOn(client));
             Assert.Equal(status == "200" ? new[] { "file" } : Array.Empty<string>(), Files().Select(File.ReadAllText));
         }
+
+        /// <summary>The beacon's own round takes an expired file off the disk.</summary>
+        [Fact]
+        public async Task An_expired_file_is_deleted()
+        {
+            Announce("art.bin");
+            var port = await StartBeaconAsync();
+            var client = Connect(port);
+            client.GetStream().Write(UploadOf("art.bin", 1_000));
+            SendLetters(client, 1_000);
+            client.GetStream().Write(End);
+            Assert.StartsWith("HTTP/1.1 200", AnswerOn(client));
+            Assert.Equal(1_000, new FileInfo(PathOf("art.bin")).Length);
+
+            Age("art.bin");
+            BeaconData.GetBeacon()!.UpdateManySafe(x => new BeaconData { AssetExpireDate = 1 }, x => true);
+            await ARoundAsync();
+            Assert.Null(BeaconData.GetBeaconData());
+            Assert.Empty(Files());
+            Assert.Empty(Directory.GetDirectories(BeaconStartup.SaveArea));
+        }
+
+        private static void Age(string name, double days = 2) => File.SetLastWriteTimeUtc(PathOf(name), DateTime.UtcNow.AddDays(-days));
+
+        /// <summary>One round of the beacon's own (<see cref="BeaconService.BeaconRunService"/>), to its end.</summary>
+        private static async Task ARoundAsync()
+        {
+            using var stop = new CancellationTokenSource();
+            Announce("its first act", uid: "ee:1", expires: 1);
+            var running = BeaconService.BeaconRunService(stop.Token);
+            await Eventually(() => !BeaconData.GetBeacon()!.Exists(x => x.SmartContractUID == "ee:1") && BeaconRound.CurrentCount == 1, "The round ends.");
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        }
+
+        /// <summary>
+        /// A round leaves what somebody may still ask for: a file another row names, one sent again since, one still coming in, and what is not a
+        /// contract's file. It takes off what an upload left that ended with the node, and what is left of a file whose rows are gone.
+        /// </summary>
+        [Fact]
+        public async Task A_round_takes_off_only_what_no_row_names()
+        {
+            void Store(string name, string uid = Uid)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(PathOf(name, uid))!);
+                File.WriteAllText(PathOf(name, uid), "x");
+                File.SetLastWriteTimeUtc(PathOf(name, uid), DateTime.UtcNow.AddDays(-2));
+            }
+            File.WriteAllText(Path.Combine(BeaconStartup.SaveArea, "beacon_ref.bak"), "a-reference");
+            File.SetLastWriteTimeUtc(Path.Combine(BeaconStartup.SaveArea, "beacon_ref.bak"), DateTime.UtcNow.AddDays(-9));
+            Announce("both.bin", expires: 1);
+            Announce("both.bin", "10.0.0.2");
+            Announce("gone.bin", expires: 1);
+            Announce("only.bin", uid: "aa:1");
+            foreach (var name in new[] { "both.bin", "gone.bin", "left.bin", "new.bin", Guid.NewGuid().ToString("N") + ".part" }) Store(name);
+            Store("only.bin", "aa:1");
+            Store("only.bin", "bb:1"); // of another contract
+            File.SetLastWriteTimeUtc(PathOf("new.bin"), DateTime.UtcNow.AddMinutes(-50));
+
+            await ARoundAsync();
+            Assert.Equal(new[] { "both.bin", "new.bin", "only.bin", "beacon_ref.bak" }.OrderBy(x => x), Files().Select(Path.GetFileName).OrderBy(x => x));
+            Assert.True(File.Exists(PathOf("only.bin", "aa:1")));
+        }
+
+        /// <summary>A file that was here before is found by a new upload, and is then as new: a round just after leaves it for its receiver.</summary>
+        [Fact]
+        public async Task A_file_sent_again_is_kept_as_a_new_one()
+        {
+            var port = await StartBeaconAsync();
+            Announce("art.bin");
+            Assert.StartsWith("HTTP/1.1 200", Send(port, "art.bin", 1_000));
+            Age("art.bin");
+            Assert.StartsWith("HTTP/1.1 202", Send(port, "art.bin", 1_000));
+            BeaconData.GetBeacon()!.DeleteAll(); // as a round sees it that read the rows before they were announced
+            await ARoundAsync();
+            Assert.Equal(1_000, new FileInfo(PathOf("art.bin")).Length);
+
+            // Not by an address that has announced another file only: nobody waits for this one.
+            Age("art.bin");
+            Announce("other.bin");
+            Assert.StartsWith("HTTP/1.1 202", Send(port, "art.bin", 1_000));
+            await ARoundAsync();
+            Assert.Empty(Files());
+        }
+
+        /// <summary>A folder that cannot be read does not keep a round from the others.</summary>
+        [Fact]
+        public async Task A_round_goes_on_after_a_folder_it_cannot_read()
+        {
+            if (OperatingSystem.IsWindows()) return; // no such folder can be made simply there
+            var folders = Enumerable.Range(0, 9).Select(i => Directory.CreateDirectory(Path.Combine(BeaconStartup.SaveArea, "aa" + i)).FullName).ToList();
+            foreach (var folder in folders)
+            {
+                File.WriteAllText(Path.Combine(folder, "art.bin"), "x");
+                File.SetLastWriteTimeUtc(Path.Combine(folder, "art.bin"), DateTime.UtcNow.AddDays(-2));
+            }
+            void Mode(string mode) => System.Diagnostics.Process.Start("chmod", new[] { mode, folders[4] })!.WaitForExit();
+            Mode("000");
+            try { await ARoundAsync(); }
+            finally { Mode("755"); }
+            Assert.Equal(new[] { folders[4] }, Directory.GetDirectories(BeaconStartup.SaveArea));
+        }
+
+        /// <summary>A downloaded file goes at once where the beacon is set so, but not while another receiver waits for it.</summary>
+        [Fact]
+        public async Task A_downloaded_file_goes_once_nobody_else_waits_for_it()
+        {
+            Announce("art.bin", to: "xA");
+            Announce("art.bin", "10.0.0.2", to: "xB");
+            BeaconData.GetBeacon()!.UpdateManySafe(x => new BeaconData { DeleteAfterDownload = true }, x => true);
+            Directory.CreateDirectory(Path.GetDirectoryName(PathOf("art.bin"))!);
+            File.WriteAllText(PathOf("art.bin"), "x");
+            foreach (var (receiver, left) in new[] { ("198.51.100.1", 1), ("198.51.100.2", 0) })
+            {
+                var row = BeaconData.GetBeaconData()![0].Id;
+                BeaconData.GetBeacon()!.UpdateManySafe(x => new BeaconData { DownloadIPAddress = receiver }, x => x.Id == row);
+                await new P2P.P2PBeaconServer { Context = new NEW03_PrivateBeaconTests.FakeContext(receiver) }.BeaconFileIsDownloaded($"[\"{Uid}\",\"art.bin\"]");
+                Assert.Equal(left, Files().Length);
+            }
+        }
+
+        /// <summary>Uploads at once, on a disk with little room: they leave the node what it needs itself.</summary>
+        [Fact]
+        public async Task A_beacon_leaves_the_node_room_on_the_disk()
+        {
+            const long floor = 5L * 1024 * MiB, room = 10 * MiB;
+            AssetStorage.FreeDiskBytes = _ => floor + room - Files().Sum(f => { try { return new FileInfo(f).Length; } catch (FileNotFoundException) { return 0; } });
+            var port = await StartBeaconAsync();
+            var uploads = Enumerable.Range(0, 20).Select(i =>
+            {
+                Announce($"art{i}.bin");
+                return Task.Factory.StartNew(() =>
+                {
+                    var client = Connect(port);
+                    try
+                    {
+                        client.GetStream().Write(UploadOf($"art{i}.bin", 2 * MiB));
+                        SendLetters(client, 2 * MiB);
+                        client.GetStream().Write(End);
+                        return AnswerOn(client);
+                    }
+                    catch (IOException) { return "turned away"; }
+                }, TaskCreationOptions.LongRunning);
+            }).ToArray();
+            var answers = await Task.WhenAll(uploads);
+            Assert.InRange(Files().Sum(f => new FileInfo(f).Length), 0, room);
+            Assert.InRange(answers.Count(a => a.StartsWith("HTTP/1.1 200")), 0, 5);
+        }
+
+        /// <summary>Files without content take no room, but each takes an entry of the file system: a beacon keeps no more than a disk has room for.</summary>
+        [Fact]
+        public async Task A_beacon_keeps_a_limited_number_of_files()
+        {
+            var prior = BeaconFiles.MostFiles;
+            try
+            {
+                await ARoundAsync(); // counts what is here: nothing
+                BeaconFiles.MostFiles = 3;
+                var port = await StartBeaconAsync();
+                var answers = new List<string>();
+                for (var i = 0; i < 5; i++) { Announce($"art{i}.bin"); answers.Add(Send(port, $"art{i}.bin", 0).Substring(0, 12)); }
+                Assert.Equal(new[] { "HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 507", "HTTP/1.1 507" }, answers);
+                Age("art0.bin");
+                BeaconData.GetBeacon()!.DeleteManySafe(x => x.AssetName == "art0.bin");
+                await ARoundAsync();
+                Assert.StartsWith("HTTP/1.1 200", Send(port, "art4.bin", 0));
+            }
+            finally { BeaconFiles.MostFiles = prior; }
+        }
+
     }
 }

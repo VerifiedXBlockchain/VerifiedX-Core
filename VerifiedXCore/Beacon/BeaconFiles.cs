@@ -8,7 +8,7 @@ namespace VerifiedXCore.Beacon
 {
     /// <summary>
     /// What a beacon keeps on its disk. A file goes there as it comes, and the node holds nothing of an upload in memory beyond the
-    /// piece it is writing.
+    /// piece it is writing. A file nobody can ask for any more is taken off, and the node keeps the room it needs itself.
     /// </summary>
     internal static class BeaconFiles
     {
@@ -18,10 +18,22 @@ namespace VerifiedXCore.Beacon
         internal const int MostBesideTheFile = 16 * 1024;
         private const int LongestBoundary = 128, Piece = 16 * 1024, HeadersOfAPart = 512;
 
-        /// <summary>Held where a file is found, or given its name, so that of two uploads of one file the first that is whole stays.</summary>
+        /// <summary>The free space uploads leave on the beacon's disk: the node saves its blocks there too.</summary>
+        internal const long MinFreeDiskBytes = 5L * 1024 * 1024 * 1024;
+        /// <summary>The most files kept. Each takes an entry of the file system, however short it is, and a disk has about one for every 16 KB. (Tests lower it.)</summary>
+        internal static int MostFiles = 1_000_000;
+        /// <summary>A file no row speaks of stays this long: it may still be coming in, or have been sent again just now.</summary>
+        internal static readonly TimeSpan KeptUnnamed = TimeSpan.FromHours(1);
+
+        /// <summary>Held where a file is found, given its name or taken off, so that none is taken off between the first and the last.</summary>
         private static readonly SemaphoreSlim OneAtATime = new(1, 1);
-        /// <summary>Held while the disk is written to, which takes a thread for as long as the disk does: with many uploads on a slow disk the rest of the node has its threads.</summary>
+        /// <summary>Held while the disk is asked or written to, which takes a thread for as long as the disk does: with many uploads on a slow disk the rest of the node has its threads.</summary>
         private static readonly SemaphoreSlim Writing = new(4, 4);
+        private static int _files; // at the last round, and what came since
+        private static readonly object Room = new();
+        private static long _beingWritten;
+
+        private static readonly StringComparer OnDisk = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
         /// <summary>Takes one upload of an address that has announced files of the contract: the status to answer, and what to say.</summary>
         internal static async Task<(int Status, string? Said)> TakeAsync(HttpRequest request, string? ipAddress, string scUID)
@@ -35,7 +47,7 @@ namespace VerifiedXCore.Beacon
             if (!BeaconPaths.ExtensionAllowed(file.FileName))
                 return (StatusCodes.Status403Forbidden, "No file was uploaded. Extension was found in auto reject list.");
             var row = AnnouncedAs(ipAddress, scUID, file.FileName);
-            if (File.Exists(path))
+            if (await IsHereAsync(path, sentAgain: row != null))
             {
                 // Read to its end, or a sender on a slow line is cut off and takes the file for not sent.
                 await file.Section.Body.DrainAsync(default);
@@ -47,10 +59,11 @@ namespace VerifiedXCore.Beacon
             if (row == null)
                 return (StatusCodes.Status403Forbidden, "No upload is registered for this asset.");
 
-            var part = await StartAsync(path);
+            var part = await StartAsync(path, request.ContentLength ?? 0);
+            if (part == null) return NoRoom();
             try
             {
-                await WriteAsync(file.FileStream!, part);
+                if (!await WriteAsync(file.FileStream!, part)) return NoRoom();
                 await request.Body.DrainAsync(default); // a request cut off after its file is not taken either
                 if (!await NameAsync(part, path)) return (StatusCodes.Status202Accepted, null);
             }
@@ -61,6 +74,18 @@ namespace VerifiedXCore.Beacon
             BeaconData.GetBeacon()?.UpdateManySafe(x => new BeaconData { AssetReceiveDate = received, AssetExpireDate = expires }, x => x.Id == row);
             return (StatusCodes.Status200OK, "File uploaded successfully!");
         }
+
+        private static (int, string?) NoRoom()
+        {
+            var now = TimeUtil.GetTime();
+            if (now - Interlocked.Read(ref _saidFull) >= 600)
+            {
+                Interlocked.Exchange(ref _saidFull, now);
+                LogUtility.Log($"The beacon refuses files: it leaves {MinFreeDiskBytes / (1024 * 1024 * 1024)} GB of its disk free and keeps at most {MostFiles} files.", "BeaconFiles.TakeAsync()");
+            }
+            return (StatusCodes.Status507InsufficientStorage, "This beacon has no room for the file now.");
+        }
+        private static long _saidFull;
 
         /// <summary>The first file of a form sent in parts. Null when there is none, or more before it than <see cref="MostBesideTheFile"/>.</summary>
         private static async Task<FileMultipartSection?> FileOfAsync(HttpRequest request)
@@ -85,32 +110,70 @@ namespace VerifiedXCore.Beacon
         private static int? AnnouncedAs(string? ipAddress, string scUID, string assetName) =>
             BeaconData.AnnouncedFrom(ipAddress!, scUID).FirstOrDefault(x => x.AssetName == assetName)?.Id;
 
-        /// <summary>A new file in the contract's folder under a name of its own, which no row speaks of and nobody can ask for.</summary>
-        private static async Task<string> StartAsync(string path)
+        private static async Task<bool> IsHereAsync(string path, bool sentAgain)
         {
+            await OneAtATime.WaitAsync();
+            try { return IsHere(path, sentAgain); }
+            finally { OneAtATime.Release(); }
+        }
+
+        /// <summary>Whether a file is here already. One that is sent again, by an address with a row for it, stays for as long as a new one would.</summary>
+        private static bool IsHere(string path, bool sentAgain)
+        {
+            if (!File.Exists(path)) return false;
+            try { if (sentAgain) File.SetLastWriteTimeUtc(path, DateTime.UtcNow); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // being read (Windows), or another user's: it is here all the same
+            return true;
+        }
+
+        /// <summary>A new file in the contract's folder under a name of its own, which no row speaks of and nobody can ask for. Null when there is no room.</summary>
+        private static async Task<string?> StartAsync(string path, long announced)
+        {
+            Directory.CreateDirectory(BeaconStartup.SaveArea);
+            await Writing.WaitAsync();
+            try { if (!HasRoom(announced)) return null; }
+            finally { Writing.Release(); }
             var folder = Path.GetDirectoryName(path)!;
             await OneAtATime.WaitAsync();
             try
             {
+                if (_files >= MostFiles) return null;
                 Directory.CreateDirectory(folder);
                 var part = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".part");
                 File.Create(part).Dispose();
+                _files++;
                 return part;
             }
             finally { OneAtATime.Release(); }
         }
 
-        /// <summary>Writes a file as it comes. One that breaks off ends in the reader's own error.</summary>
-        private static async Task WriteAsync(Stream from, string part)
+        /// <summary>Writes a file as it comes; false once the disk has no room for the next piece. A file that breaks off ends in the reader's own error.</summary>
+        private static async Task<bool> WriteAsync(Stream from, string part)
         {
             var piece = new byte[Piece];
-            await using var to = new FileStream(part, FileMode.Open, FileAccess.Write, FileShare.Read, bufferSize: 0, useAsync: true);
+            await using var to = new FileStream(part, FileMode.Open, FileAccess.Write, FileShare.Read, bufferSize: 0, useAsync: true); // no buffer: what is written is off the free space
             for (int read; (read = await from.ReadAsync(piece)) > 0;)
             {
                 await Writing.WaitAsync();
-                try { await to.WriteAsync(piece.AsMemory(0, read)); }
+                try
+                {
+                    lock (Room)
+                    {
+                        if (!HasRoom(read)) return false;
+                        _beingWritten += read;
+                    }
+                    try { await to.WriteAsync(piece.AsMemory(0, read)); }
+                    finally { lock (Room) _beingWritten -= read; }
+                }
                 finally { Writing.Release(); }
             }
+            return true;
+        }
+
+        /// <summary>Whether the disk keeps <see cref="MinFreeDiskBytes"/> with so many more bytes on it, and with what other uploads are writing at this moment.</summary>
+        private static bool HasRoom(long bytes)
+        {
+            lock (Room) return AssetStorage.FreeDiskBytes(BeaconStartup.SaveArea) - _beingWritten - bytes >= MinFreeDiskBytes;
         }
 
         /// <summary>Gives a file that came whole its name. False when another upload brought the same file meanwhile: that one stays.</summary>
@@ -119,7 +182,7 @@ namespace VerifiedXCore.Beacon
             await OneAtATime.WaitAsync();
             try
             {
-                if (File.Exists(path)) return false;
+                if (IsHere(path, sentAgain: true)) return false;
                 File.Move(part, path);
                 return true;
             }
@@ -132,9 +195,10 @@ namespace VerifiedXCore.Beacon
             {
                 if (!File.Exists(path)) return false;
                 File.Delete(path);
+                Interlocked.Decrement(ref _files);
                 return true;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; } // in use
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; } // in use: the next round takes it off
         }
 
         /// <summary>Takes off what is left of an upload that brought nothing, and its folder with it when there is nothing else in it.</summary>
@@ -148,7 +212,61 @@ namespace VerifiedXCore.Beacon
         private static void DeleteIfEmpty(DirectoryInfo folder)
         {
             try { if (!folder.EnumerateFileSystemInfos().Any()) folder.Delete(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // the next round tries again
         }
+
+        /// <summary>Takes off the file of a row that is done, unless another row still speaks of it.</summary>
+        internal static async Task DoneWithAsync(string scUID, string assetName)
+        {
+            if (!BeaconPaths.TryResolve(BeaconStartup.SaveArea, scUID, assetName, out var path)) return;
+            await OneAtATime.WaitAsync();
+            try
+            {
+                if (NamedIn(Path.GetFileName(Path.GetDirectoryName(path)!))?.Contains(assetName) == false) Delete(path);
+            }
+            finally { OneAtATime.Release(); }
+        }
+
+        /// <summary>
+        /// Takes off every file in the contracts' folders that no row speaks of, for <see cref="KeptUnnamed"/> now: of rows that
+        /// have expired or are done, of uploads that broke off with the node. One file at a time, so that no upload waits long.
+        /// </summary>
+        internal static async Task TakeOffUnnamedAsync()
+        {
+            var kept = 0;
+            foreach (var folder in new DirectoryInfo(BeaconStartup.SaveArea).EnumerateDirectories().Where(d => NFTAssetFileUtility.IsSafeScUidFolder(d.Name)))
+            {
+                if (NamedIn(folder.Name) is not { } named) return; // the store cannot be read: nothing is known of any file
+                try
+                {
+                    foreach (var file in folder.EnumerateFiles())
+                    {
+                        kept++;
+                        if (named.Contains(file.Name) || !IsOld(file.FullName)) continue;
+                        await OneAtATime.WaitAsync();
+                        try
+                        {
+                            // Looked at again: one sent again since the rows were read is new again (IsHere).
+                            if (IsOld(file.FullName) && Delete(file.FullName)) kept--;
+                        }
+                        finally { OneAtATime.Release(); }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    ErrorLogUtility.LogError(ex.ToString(), "BeaconFiles.TakeOffUnnamedAsync()"); // this folder cannot be read, the others can
+                }
+                await OneAtATime.WaitAsync();
+                try { DeleteIfEmpty(folder); }
+                finally { OneAtATime.Release(); }
+            }
+            Interlocked.Exchange(ref _files, kept);
+        }
+
+        private static bool IsOld(string path) => DateTime.UtcNow - File.GetLastWriteTimeUtc(path) > KeptUnnamed;
+
+        /// <summary>The names of the files rows speak of in a contract's folder. Null when the rows cannot be read.</summary>
+        private static HashSet<string>? NamedIn(string folder) => BeaconData.GetBeacon() is not { } rows ? null
+            : BeaconData.InFolder(rows, folder).Where(x => OnDisk.Equals(x.Folder, folder)).Select(x => x.AssetName).ToHashSet(OnDisk);
     }
 }
