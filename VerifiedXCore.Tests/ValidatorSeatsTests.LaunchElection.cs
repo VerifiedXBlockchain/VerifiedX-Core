@@ -134,13 +134,14 @@ namespace VerifiedXCore.Tests
                 Assert.NotEqual(long.MaxValue, Globals.CertEnforceHeight);
             }
 
-            /// <summary>Stores a block and applies it, in the order a node does.</summary>
+            /// <summary>Stores a block and applies it, in the order a node does. It arrived when it was made.</summary>
             public async Task Take(Block block)
             {
                 MembershipChain.WriteRow(block);
                 BlockchainData.GetBlocks().InsertSafe(block);
                 Assert.True(await StateData.UpdateTreis(block));
                 Globals.LastBlock = block;
+                Globals.LastBlockAddedTimestamp = block.Timestamp;
                 MembershipChain.AfterCommit(block);
             }
 
@@ -163,23 +164,21 @@ namespace VerifiedXCore.Tests
             }
 
             /// <summary>
-            /// The first block of an elected committee: made by a validator with its proof, given the record by the casters that certify it, and
-            /// taken by a node that does not hold the record.
+            /// The first block of an elected committee: made by a validator's node as it makes its own, given the record by the casters that certify
+            /// it, and judged whole and taken by a node that does not hold the record. With a certificate of validators it did not elect it is not taken.
             /// </summary>
             public async Task TakeTheFirstBlockOf(CasterMembershipRecord elected, V producer)
             {
                 var before = Globals.LastBlock;
                 Assert.Null(VrfSeed.Ineligibility(producer.Address, before.Height + 1));
-                var block = Next(before.Height + 1);
-                (block.Validator, block.VrfMix) = (producer.Address, null);
-                Assert.True(BlockVrf.Attach(block, before, producer.Key.secret.ToString("x")));
-                block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, producer.Key, producer.Pub);
+                var block = await Made(before, producer);
                 Assert.Null(BlockVrf.Refusal(block, BlockVrf.PreviousOf(block)));
 
                 VreeElection.AttachRecord(block);
                 Assert.Equal(elected.RecordHash, block.MembershipRecord?.RecordHash);
                 Certify(block, _validators.Except(Members(elected)).Take(3));
                 Assert.False(ConsensusCertificateVerifier.HasValidCertificate(block)); // validators it did not elect
+                var notElected = Relayed(block);
                 Certify(block, Members(elected).Take(3));
 
                 Assert.True(CasterMembershipStore.RestoreRecordsFrom(elected, new List<CasterMembershipRecord>())); // a node the news has not reached
@@ -187,10 +186,32 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
                 Assert.Null(VreeElection.PrepareBlockRecord(block));
                 Assert.True(ConsensusCertificateVerifier.HasValidCertificate(block));
-                Assert.True(VreeService.AdoptFromBlock(block, out var refusal), refusal);
-                await Take(block);
+                Assert.False(await BlockValidatorService.ValidateBlock(notElected, false));
+                Assert.Equal("BlockValidatorService.ValidateBlock()-cert", BlockDiagnostics.MostRecentRollbackTag());
+                Assert.Equal(before.Hash, Globals.LastBlock.Hash);
+                Assert.NotEqual(elected.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+                var taken = await BlockValidatorService.ValidateBlock(Relayed(block), false);
+                Assert.True(taken, BlockDiagnostics.MostRecentRollbackTag());
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(block.Height, StateData.StateAppliedThrough); // in full, or the node would hold its state for repair
+                Assert.Equal(elected.RecordHash, BlockchainData.GetBlockByHeight(block.Height)!.MembershipRecord?.RecordHash);
                 Assert.Equal(elected.RecordHash, MembershipChain.RecordFor(block.Height + 1)!.RecordHash);
                 Assert.Equal(elected.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+            }
+
+            private static Block Relayed(Block block) => JsonConvert.DeserializeObject<Block>(JsonConvert.SerializeObject(block))!;
+
+            /// <summary>The next block as the node of <paramref name="producer"/> makes it: with its reward, its answer for the round and its proof, checked by itself.</summary>
+            private static async Task<Block> Made(Block before, V producer)
+            {
+                var height = before.Height + 1;
+                AccountData.GetAccounts().InsertSafe(new Account { Address = producer.Address, PublicKey = producer.Pub, PrivateKey = producer.Key.secret.ToString("x"), IsValidating = true });
+                Globals.ValidatorAddress = producer.Address;
+                var answer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, before.Hash) ?? before.Hash).ProofHash;
+                var block = await BlockchainData.CraftBlock_V5(producer.Address, 0, answer, height, validateOnly: true);
+                Assert.True(block != null, BlockDiagnostics.MostRecentRollbackTag());
+                Assert.Equal(before.Hash, block!.PrevHash);
+                return block;
             }
 
             /// <summary>The certificate of these casters, in the text the block's height asks for.</summary>
