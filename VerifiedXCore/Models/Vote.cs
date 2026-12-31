@@ -45,6 +45,37 @@ namespace VerifiedXCore.Models
 
         #endregion
 
+        #region Votes By Voter
+        /// <summary>Letters and digits only, 200 at most, as every address is that a transaction can come from. (The last of it keeps out a text that ends in a line break, which $ alone lets pass.)</summary>
+        private const string PlainAddress = "^[0-9A-Za-z]{1,200}(?![^0-9A-Za-z])$";
+        /// <summary>
+        /// The index on <see cref="Address"/>. A text that is no plain address shares the key '' with all others like it: LiteDB refuses a key
+        /// over 1,023 bytes, and the vote's write with it, and how other characters sort depends on the machine (half a character is kept as
+        /// another text, so it would stand in the wrong place). A changed expression needs a new name: under this one LiteDB keeps the index it has.
+        /// </summary>
+        internal const string VoterIndexExpression = "IIF(IS_MATCH($.Address, '" + PlainAddress + "'), $.Address, '')";
+        internal const string VoterIndexName = "VoterPlain";
+
+        /// <summary>Indexes the store wherever its database is opened, over the votes it already holds.</summary>
+        internal static void EnsureIndexes(LiteDB.LiteDatabase db)
+        {
+            try { db.GetCollection(DbContext.RSRV_VOTE).EnsureIndex(VoterIndexName, LiteDB.BsonExpression.Create(VoterIndexExpression)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Voter index: {ex.Message}", "Vote.EnsureIndexes()"); }
+        }
+
+        /// <summary>
+        /// The votes to look through for one of <paramref name="address"/>. Looked for <paramref name="exactly"/>, they are under its own key.
+        /// Otherwise the database can take another spelling for the same, and those are under the address or under ''. The look-up's own condition
+        /// decides which of them it is, so the answer is that of a read of all votes, also on a node that could not make the index.
+        /// </summary>
+        private static LiteDB.ILiteQueryable<Vote> ByVoter(LiteDB.ILiteCollection<Vote> votes, string? address, bool exactly)
+        {
+            var plain = address != null && System.Text.RegularExpressions.Regex.IsMatch(address, PlainAddress);
+            return votes.Query().Where(DbQuery.In(VoterIndexExpression, exactly ? new LiteDB.BsonValue[] { plain ? address : "" } : new LiteDB.BsonValue[] { address, "" }));
+        }
+
+        #endregion
+
         #region Get Specific Topic Votes
         public static IEnumerable<Vote>? GetSpecificTopicVotes(string tUID)
         {
@@ -93,19 +124,24 @@ namespace VerifiedXCore.Models
         }
         #endregion
 
+        /// <summary>
+        /// Whether a VOTE whose Data names <paramref name="function"/> is counted in the block at <paramref name="height"/>: any below
+        /// Globals.VoteIsTopicVoteHeight, a TopicVote() from it. The check of a transaction and the apply both ask here.
+        /// </summary>
+        internal static bool Counts(string? function, long height) => height < Globals.VoteIsTopicVoteHeight || function == "TopicVote()";
+
         #region Get Specific Address Vote For Topic - Returns bool
-        public static bool CheckSpecificAddressVoteOnTopic(string address, string topicUID)
+        /// <summary>
+        /// Whether <paramref name="address"/> has voted on the topic, as the block at <paramref name="height"/> asks. The database gives the rows its own
+        /// comparison finds; from Globals.VoteIsTopicVoteHeight one with exactly this address counts.
+        /// </summary>
+        public static bool CheckSpecificAddressVoteOnTopic(string address, string topicUID, long height)
         {
             var votes = GetVotes();
-            if (votes != null)
-            {
-                var vote = votes.Query().Where(x => x.Address == address && x.TopicUID == topicUID).FirstOrDefault();
-                if (vote != null)
-                {
-                    return true;
-                }
-            }
-            return false;
+            if (votes == null) return false;
+            var exactly = height >= Globals.VoteIsTopicVoteHeight;
+            var alike = ByVoter(votes, address, exactly).Where(x => x.Address == address && x.TopicUID == topicUID);
+            return exactly ? alike.ToEnumerable().Any(x => x.Address == address) : alike.FirstOrDefault() != null;
         }
         #endregion
 
@@ -120,8 +156,7 @@ namespace VerifiedXCore.Models
             }
             else
             {
-                var voteRecData = votes.FindOne(x => x.TopicUID == vote.TopicUID && x.Address == vote.Address);
-                if (voteRecData != null)
+                if (CheckSpecificAddressVoteOnTopic(vote.Address, vote.TopicUID, vote.BlockHeight))
                 {
                     return false;
                 }

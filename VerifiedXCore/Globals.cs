@@ -2121,6 +2121,13 @@ namespace VerifiedXCore
         public static long VoterBalanceAlwaysHeight = long.MaxValue;
         public const long VoterBalanceAlwaysTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height a VOTE's Function is TopicVote() (a mempool asks for it at every height; Vote.Counts), and the voter's address is compared
+        /// exactly (Vote.CheckSpecificAddressVoteOnTopic).
+        /// No earlier than PathAuditRulesHeight, from which a topic's id is plain ASCII. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long VoteIsTopicVoteHeight = long.MaxValue;
+        public const long VoteIsTopicVoteTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
         /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin

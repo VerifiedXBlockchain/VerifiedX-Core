@@ -1145,11 +1145,11 @@ namespace VerifiedXCore.Data
                                 {
                                     var function = (string)jobj["Function"];
                                     Vote vote = jobj["Vote"].ToObject<Vote>();
-                                    if (vote != null)
+                                    if (vote != null && Vote.Counts(function, block.Height))
                                     {
                                         vote.Id = 0;
                                         vote.TransactionHash = tx.Hash;
-                                        vote.BlockHeight = tx.Height;
+                                        vote.BlockHeight = block.Height;
                                         var result = Vote.SaveVote(vote);
                                         if (result)
                                         {
