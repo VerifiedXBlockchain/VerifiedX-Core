@@ -36,16 +36,20 @@ namespace VerifiedXCore.Tests
             Assert.False(TransactionData.PoolHasMoreThan(pool, 0));
         }
 
-        [Fact]
-        public async Task AnAlreadyWaitingAnswer_KeepsOnlyThePlace_AndGivesItBackEvenBesideABlock()
+        [Theory]
+        [InlineData("node")]
+        [InlineData("validator")]
+        public async Task AnAlreadyWaitingAnswer_KeepsOnlyThePlace_AndGivesItBackEvenBesideABlock(string hub)
         {
             await Start();
             const string ip = "172.29.4.6";
             var caller = Caller(ip);
+            var payment = Payment(Funded(), 1M);
+            TransactionData.GetPool().Insert(payment);
             await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
             try
             {
-                var answer = await P2PServer.SignalRQueue(caller, 512, SignalRMessageType.Transaction, () => Task.FromResult("AIMP"));
+                var answer = await Send(hub, caller, payment);
                 Assert.Equal("AIMP", answer);
                 var message = Globals.MessageLocks[ip];
                 Assert.Equal((Places - 1, 0, 0), (message.TxSemaphore.CurrentCount, message.ConnectionCount, message.BufferCost));
@@ -82,8 +86,10 @@ namespace VerifiedXCore.Tests
             Assert.Equal(Globals.MaxMempoolEntries, pool.Count());
         }
 
-        [Fact]
-        public async Task APeerPassingOnKnownAndNewPayments_HasEveryOneAnswered()
+        [Theory]
+        [InlineData("node")]
+        [InlineData("validator")]
+        public async Task APeerPassingOnKnownAndNewPayments_HasEveryOneAnswered(string hub)
         {
             await Start();
             var known = Enumerable.Range(0, 500).Select(i => Payment(Funded(), 1M + i / 1000M)).ToArray();
@@ -92,7 +98,7 @@ namespace VerifiedXCore.Tests
             pool.InsertBulk(known);
             const string ip = "172.29.4.5";
             var caller = Caller(ip);
-            var all = known.Concat(fresh).Select(tx => Send("node", caller, tx).WaitAsync(P2PClient.RelayAnswerLimit));
+            var all = known.Concat(fresh).Select(tx => Send(hub, caller, tx).WaitAsync(P2PClient.RelayAnswerLimit));
             var answers = await Task.WhenAll(all);
             Assert.All(answers.Take(known.Length), answer => Assert.Equal("AIMP", answer));
             Assert.All(answers.Skip(known.Length), answer => Assert.Equal("ATMP", answer));
