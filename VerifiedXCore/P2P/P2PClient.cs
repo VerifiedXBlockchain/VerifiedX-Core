@@ -759,12 +759,26 @@ namespace VerifiedXCore.P2P
 
         #region Get Block Span
 
+        // A busy source gives the same empty answer as an older node missing
+        // this height. Ask it once more within the call's original deadline.
+        internal static async Task<T> AskBlock<T>(HubConnection connection, string method, object?[] args, CancellationToken cancel,
+            Func<bool>? onEmpty = null)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                var answer = await connection.InvokeCoreAsync<T>(method, args, cancel);
+                if (answer != null && answer is not "" and not "0") return answer;
+                if (onEmpty?.Invoke() == false || attempt != 0) return answer;
+                await Task.Delay(125, cancel);
+            }
+        }
+
         public static async Task<long?> GetBlockSpan(long startHeight, long blockSpanBuffer, NodeInfo node)
         {
             try
             {
-                var source = new CancellationTokenSource(10000);
-                var blockSpan = await node.Connection.InvokeCoreAsync<long?>("SendBlockSpan", args: new object?[] { startHeight, blockSpanBuffer }, source.Token);
+                using var source = new CancellationTokenSource(10000);
+                var blockSpan = await AskBlock<long?>(node.Connection, "SendBlockSpan", new object?[] { startHeight, blockSpanBuffer }, source.Token);
 
                 if (blockSpan == null)
                     return null;
@@ -819,24 +833,12 @@ namespace VerifiedXCore.P2P
 
             try
             {
-                var source = new CancellationTokenSource(10000);
-                var blockSpan = await node.Connection.InvokeCoreAsync<string>("SendBlockList", args: new object?[] { heightSpan.Item1, heightSpan.Item2 }, source.Token);
-                if (!string.IsNullOrEmpty(blockSpan))
-                {
-                    if(blockSpan != "0")
-                    {
-                        // VX-20: bounded (it decompressed without limit, so a small reply could allocate gigabytes).
-                        var blockSpanList = DecodeBlockSpan(blockSpan);
-                        if(blockSpanList?.Count > 0)
-                        {
-                            return blockSpanList;
-                        }
-                    }
-                    else
-                    {
-                        return null;
-                    }
-                }
+                using var source = new CancellationTokenSource(10000);
+                var blockSpan = await AskBlock<string>(node.Connection, "SendBlockList", new object?[] { heightSpan.Item1, heightSpan.Item2 }, source.Token);
+                if (string.IsNullOrEmpty(blockSpan) || blockSpan == "0") return null;
+                // VX-20: bounded (it decompressed without limit, so a small reply could allocate gigabytes).
+                var blockSpanList = DecodeBlockSpan(blockSpan);
+                if (blockSpanList?.Count > 0) return blockSpanList;
             }
             catch (InvalidDataException ex)
             {
@@ -883,15 +885,23 @@ namespace VerifiedXCore.P2P
             var startTime = DateTime.Now;
             long blockSize = 0;
             Block Block = null;
+            var empty = false;
             try
             {
-                var source = new CancellationTokenSource(BlockRequestTimeoutMs);
-                Block = await node.Connection.InvokeCoreAsync<Block>("SendBlock", args: new object?[] { height - 1 }, source.Token);
-                if (Block != null)
+                using var source = new CancellationTokenSource(BlockRequestTimeoutMs);
+                // Count each empty answer, including a retry, only for heights the peer reports.
+                Block = await AskBlock<Block>(node.Connection, "SendBlock", new object?[] { height - 1 }, source.Token, () =>
                 {
+                    if (height > node.NodeHeight || Interlocked.Increment(ref node.EmptyBlockAnswers) < 3) return true;
+                    node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
+                    return false;
+                });
+                if (Block == null) empty = true;
+                else
+                {
+                    Interlocked.Exchange(ref node.EmptyBlockAnswers, 0);
                     blockSize = Block.Size;
-                    if (Block.Height == height)
-                        return Block;
+                    if (Block.Height == height) return Block;
                 }
             }
             catch { }
@@ -903,12 +913,13 @@ namespace VerifiedXCore.P2P
                     node.TotalDataSent += blockSize;
                     node.SendingBlockTime += (DateTime.Now - startTime).Milliseconds;
                     // An answer that took more than half the time allowed: the peer is passed over for a while (BlockDownloadService).
-                    if ((DateTime.Now - startTime).TotalMilliseconds > BlockRequestTimeoutMs / 2)
+                    if (!empty && (DateTime.Now - startTime).TotalMilliseconds > BlockRequestTimeoutMs / 2)
                         node.SlowAnswerUntil = TimeUtil.GetTime() + BlockDownloadService.NO_PROGRESS_EXIT_SECONDS;
                 }
             }
 
-            await P2PClient.RemoveNode(node);
+            // An unavailable reply leaves this peer eligible for another turn.
+            if (!empty) await P2PClient.RemoveNode(node);
 
             return null;
         }

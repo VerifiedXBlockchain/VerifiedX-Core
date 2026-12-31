@@ -86,7 +86,8 @@ namespace VerifiedXCore.Services
                 var coinbaseError = LedgerIntegrityRules.CoinbaseShape(tx); // NEW-16
                 if (coinbaseError != null)
                     Add("NEW-16 coinbase shape", coinbaseError);
-                if (((LedgerIntegrityRules.IsCoinbase(tx) && height == Globals.SpecialBlockHeight) || height == 0) && LedgerIntegrityRules.ContentMatchesHash(tx) is string contentError) // NEW-25 (correction: genesis and the special block)
+                // From TransactionsAsWrittenHeight the special block's rewards are held to its root instead (ScanChain).
+                if (((LedgerIntegrityRules.IsCoinbase(tx) && height == Globals.SpecialBlockHeight && height < Globals.TransactionsAsWrittenHeight) || height == 0) && LedgerIntegrityRules.ContentMatchesHash(tx) is string contentError) // NEW-25 (correction: genesis and the special block)
                     Add("NEW-25 coinbase/genesis content vs hash", contentError);
 
                 var uidError = LedgerIntegrityRules.ContractUids(tx, height); // NEW-10
@@ -326,7 +327,10 @@ namespace VerifiedXCore.Services
                         progress?.Invoke($"Scanned heights 0..{block.Height - 1} of {tip} — {hits.Count} hit(s) so far");
                     blockCount++;
                     LedgerIntegrityRules.NormalizeTransactionHeights(block); // NEW-13: as validation and apply do
-                    if (block.Height == 0 && block.Transactions != null && block.MerkleRoot != new Block { Transactions = block.Transactions }.MerkleRootOf()) // NEW-25
+                    if (block.Height == Globals.SpecialBlockHeight && block.Height > 0 && block.Height >= Globals.TransactionsAsWrittenHeight
+                        && block.Transactions != null && !block.HasItsRoot()) // NEW-25: its rewards, as judged there
+                        hits.Add(new Hit(block.Height, "", TransactionType.TX, "NEW-25 special block merkle root", "The special block's merkle root does not match its transactions."));
+                    if (block.Height == 0 && block.Transactions != null && !block.HasItsRoot()) // NEW-25
                         hits.Add(new Hit(0, "", TransactionType.TX, "NEW-25 genesis merkle root", "Genesis merkle root does not match its transactions."));
                     var createdInBlock = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // NEW-06
                     var debitsInBlock = new Dictionary<SameBlockDebitGuard.DebitKey, (int N, decimal Sum, Transaction Last)>(); // NEW-07

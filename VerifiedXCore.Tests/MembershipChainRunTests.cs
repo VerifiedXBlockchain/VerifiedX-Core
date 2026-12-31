@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using Xunit;
@@ -56,6 +57,97 @@ namespace VerifiedXCore.Tests
             Assert.Equal(_anchor.RecordHash, MembershipChain.RecordFor(start.Height + 1)!.RecordHash);
             Assert.Equal(start.Hash, Data.BlockchainData.GetBlockByHeight(start.Height)!.Hash);
             Assert.Single(Data.BlockchainData.GetBlockByHeight(start.Height)!.MembershipRun!);
+        }
+
+        /// <summary>The chain has started, and the next block carries the fourth caster's demotion, certified by the committee before it.</summary>
+        private async Task<Block> TheBlockWithADemotion(bool afterAnother = false)
+        {
+            await StartAtTheHeight();
+            Assert.True(await Take(NextBlock(null, new List<CasterMembershipRecord> { _anchor })));
+            if (afterAnother) Assert.True(await Take(NextBlock(Casters.Take(3), null)));
+            return NextBlock(Casters.Take(3), new List<CasterMembershipRecord> { Next(_anchor, Casters.Take(3), "Demotion", Casters[3].Address, Tip + 1) });
+        }
+
+        /// <summary>A copy of the block, under its hash, its producer's signature and its certificate, with something else in or beside its run.</summary>
+        private Block WithAnother(Block block, string field)
+        {
+            var copy = Relayed(block);
+            var record = Assert.Single(copy.MembershipRun!);
+            if (field == "a caster's IP") record.Casters[0].PeerIP = "10.9.9.9";
+            if (field == "an unsigned list") record.Replaced = new List<string> { "|" };
+            if (field == "an unsigned epoch hash") record.EpochHash = "|";
+            if (field == "a carried record") copy.MembershipRecord = _anchor;
+            Assert.Equal(block.Hash, copy.GetBlockHash());
+            Assert.NotNull(MembershipChain.RunRefusal(copy));
+            return copy;
+        }
+
+        private static async Task IsTaken(Block block)
+        {
+            await BlockValidatorService.ValidateBlocks();
+            Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            Assert.Equal(JsonConvert.SerializeObject(block.MembershipRun![0].Casters), JsonConvert.SerializeObject(Data.BlockchainData.GetBlockByHeight(block.Height)!.MembershipRun![0].Casters));
+        }
+
+        /// <summary>A block's hash covers of a record in its run the number, the hash and the signatures: the copy whose run holds takes the place of one whose run does not.</summary>
+        [Theory]
+        [InlineData("a caster's IP", true)]
+        [InlineData("a caster's IP", false)]
+        [InlineData("an unsigned list", true)]
+        [InlineData("an unsigned list", false)]
+        [InlineData("an unsigned epoch hash", true)]
+        [InlineData("an unsigned epoch hash", false)]
+        [InlineData("a carried record", true)]
+        [InlineData("a carried record", false)]
+        public async Task OfTwoCopiesOfABlockWithARun_TheOneWhoseRunHoldsIsStaged(string field, bool copyFirst)
+        {
+            var block = await TheBlockWithADemotion();
+            var copy = WithAnother(block, field);
+
+            Assert.True(BlockStaging.TryStageGossip(copyFirst ? copy : block, "10.9.0.2"));
+            Assert.Equal(copyFirst, BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.1"));
+
+            await IsTaken(block);
+        }
+
+        /// <summary>
+        /// Where this node cannot judge a run yet, the first copy keeps its place, whichever it is. That is no verdict: once it can, the copy whose run
+        /// holds takes the place of the other.
+        /// </summary>
+        [Theory]
+        [InlineData("behind", true)]
+        [InlineData("behind", false)]
+        [InlineData("state not complete", true)]
+        [InlineData("state not complete", false)]
+        [InlineData("no records", true)]
+        [InlineData("no records", false)]
+        public async Task ARunThisNodeCannotJudgeYet_RefusesNoCopy(string why, bool copyFirst)
+        {
+            var block = await TheBlockWithADemotion(afterAnother: true);
+            var copy = WithAnother(block, "a caster's IP");
+            var (tip, applied) = (Globals.LastBlock, Data.StateData.StateAppliedThrough);
+            Assert.True(MembershipChain.CanJudge(block));
+            try
+            {
+                if (why == "behind") Globals.LastBlock = Data.BlockchainData.GetBlockByHeight(tip.Height - 1)!;
+                if (why == "state not complete") Data.StateData.NoteStateAppliedThrough(tip.Height - 1);
+                if (why == "no records") Globals.MembershipAnchorRecordHash = new string('0', 64);
+                MembershipChain.ResetForTests();
+                Assert.False(MembershipChain.CanJudge(block));
+
+                Assert.True(BlockStaging.TryStageGossip(copyFirst ? copy : block, "10.9.0.2"));
+                Assert.False(BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.1"));
+            }
+            finally
+            {
+                Globals.LastBlock = tip;
+                Data.StateData.NoteStateAppliedThrough(applied);
+                Globals.MembershipAnchorRecordHash = _anchor.RecordHash;
+                MembershipChain.ResetForTests();
+            }
+
+            Assert.Equal(copyFirst, BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.3"));
+            await IsTaken(block);
         }
 
         [Fact]

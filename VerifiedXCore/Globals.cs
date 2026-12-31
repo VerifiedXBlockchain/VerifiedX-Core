@@ -2370,6 +2370,16 @@ namespace VerifiedXCore
         public static long BlockHashV2Height = long.MaxValue;
         public const long BlockHashV2TestnetHeight = 420_700L;
         /// <summary>
+        /// From this height a block commits to its transactions as they are written: a leaf of its merkle tree is the hash of the
+        /// whole transaction, its signature with it and each field with its length (Block.MerkleRootOf), instead of the
+        /// transaction's own hash. The block's hash covers the root in both its forms, so nothing else of the header changes.
+        /// Blocks below it keep their root. Never below CanonicalInputHeight on any network (GlobalsNetworkHeights): the root has one
+        /// spelling for each amount, and from there a transaction's own hash takes no other.
+        /// Unset (long.MaxValue) on mainnet and testnet; on a restarted mainnet its genesis.
+        /// </summary>
+        public static long TransactionsAsWrittenHeight = long.MaxValue;
+        public const long TransactionsAsWrittenTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height the owner of an S3C vault may move its key to S3C validators of its choosing: a signed move
         /// request (VBTC_V2_S3C_VAULT_MOVE, refused while a withdrawal of the vault is pinned) makes the key due, the owner
         /// leads the key ceremony, the chain records the new key as it records any re-key, and the old key's holders sweep

@@ -820,7 +820,7 @@ namespace VerifiedXCore.Utilities
             if (height >= Globals.CertEnforceHeight && !Services.ForkCorrectionService.HasValidCertificate(replacement))
                 return $"the block at {height} carries no valid committee certificate.";
             if (replacement.Transactions == null || replacement.NumOfTx != replacement.Transactions.Count
-                || replacement.MerkleRootOf() != replacement.MerkleRoot)
+                || !replacement.HasItsRoot())
                 return $"the block at {height} carries transactions its header does not.";
             var txError = Services.ForkCorrectionService.TransactionIntegrityError(replacement);
             return txError == null ? null : $"the block at {height}: {txError}";

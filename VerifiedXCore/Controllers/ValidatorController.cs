@@ -520,6 +520,7 @@ namespace VerifiedXCore.Controllers
 
         [HttpGet]
         [Route("GetBlock/{blockHeight}")]
+        [BlockReply]
         public ActionResult<string?> GetBlock(long blockHeight)
         {
             // A committed height serves the committed block only. The round draft used to come first, so a caster whose
@@ -546,9 +547,7 @@ namespace VerifiedXCore.Controllers
             var tip = Globals.LastBlock?.Height ?? -1;
             if (blockHeight >= 0 && blockHeight <= tip)
             {
-                var committed = BlockchainData.GetBlockByHeight(blockHeight);
-                if (committed != null)
-                    return Ok(JsonConvert.SerializeObject(committed));
+                if (P2P.BlockReplies.ForHttp(blockHeight) is { } committed) return Ok(committed);
             }
 
             return Ok("0");
@@ -1274,6 +1273,7 @@ namespace VerifiedXCore.Controllers
 
         [HttpGet]
         [Route("GetApproval/{blockHeight}")]
+        [BlockReply]
         public ActionResult<string?> GetApproval(long blockHeight)
         {
             if (Globals.CasterRoundDict.ContainsKey(blockHeight))
@@ -1905,6 +1905,7 @@ namespace VerifiedXCore.Controllers
 
         [HttpGet]
         [Route("VerifyBlock/{nextBlock}/{**proofHash}")]
+        [BlockReply(WaitForCandidate = true)]
         public async Task<ActionResult<string>> VerifyBlock(long nextBlock, string proofHash)
         {
             // From the proof-rules height, a node without its PLONK verifier does not hand out a block it produced.
@@ -1919,8 +1920,13 @@ namespace VerifiedXCore.Controllers
                 block = Globals.NextValidatorBlock;
             }
 
-            if(block != null && block.Height == nextBlock)
+            if (block != null && block.Height == nextBlock)
+            {
+                // Wait for the candidate before taking a place for the reply.
+                if (HttpContext != null && !await BlockReplyAttribute.Take(HttpContext))
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable);
                 return Ok(JsonConvert.SerializeObject(block));
+            }
             
             return BadRequest();
         }

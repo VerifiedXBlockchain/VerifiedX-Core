@@ -199,6 +199,15 @@ namespace VerifiedXCore.Services
             return Convert.ToHexString(sha256.ComputeHash(Encoding.UTF8.GetBytes("CASTER-ENTRIES-V1|" + joined))).ToLowerInvariant();
         }
 
+        /// <summary>
+        /// Identity of one COPY of a record: every field as the copy carries it, each value written apart from the next, and none, empty and
+        /// missing apart. A record's hash leaves its signatures out, and joins or skips others, so copies under one record hash can be
+        /// judged differently.
+        /// </summary>
+        public static string ComputeCopyHash(CasterMembershipRecord r) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(JsonConvert.SerializeObject(r, WholeCopy)))).ToLowerInvariant();
+        private static readonly JsonSerializerSettings WholeCopy = new() { StringEscapeHandling = StringEscapeHandling.EscapeNonAscii };
+
         /// <summary>What this node signed for one rung of one election (Id = epoch hash | rung).</summary>
         public class ElectionSignMark
         {

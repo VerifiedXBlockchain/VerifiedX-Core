@@ -45,6 +45,8 @@ namespace VerifiedXCore.Tests
         public string FirstBlock { get; set; } = "";
         /// <summary>Whether the next height is signed in the form that names the chain, or in the one before it.</summary>
         public bool NamesTheChain { get; set; } = true;
+        /// <summary>Whether the next height's block commits to its transactions as they are written (Globals.TransactionsAsWrittenHeight).</summary>
+        public bool AsWritten { get; set; }
         /// <summary>Whether the casters' log is on, with which each shows its rounds on the screen.</summary>
         public bool ShowsItsRounds { get; set; }
 
@@ -55,7 +57,7 @@ namespace VerifiedXCore.Tests
     /// <summary>A node at the tip a cluster starts from, with the membership chain started there and certificates required from the next height.</summary>
     public abstract class ClusterGround : MembershipChainTestBase
     {
-        private readonly long _priorV2 = Globals.SlashableMessageV2Height, _priorProof = Globals.ReleaseProofHeight;
+        private readonly long _priorV2 = Globals.SlashableMessageV2Height, _priorProof = Globals.ReleaseProofHeight, _priorAsWritten = Globals.TransactionsAsWrittenHeight;
         private readonly string _priorAnchorJson = Globals.MembershipAnchorRecordJson;
         private readonly ConcurrentDictionary<string, NetworkValidator> _priorValidators = Globals.NetworkValidators;
         private readonly bool _priorResumed = CasterSeatService.ResumeConfirmed;
@@ -67,6 +69,7 @@ namespace VerifiedXCore.Tests
         {
             Globals.SlashableMessageV2Height = _priorV2;
             Globals.ReleaseProofHeight = _priorProof;
+            Globals.TransactionsAsWrittenHeight = _priorAsWritten;
             Globals.MembershipAnchorRecordJson = _priorAnchorJson;
             Globals.NetworkValidators = _priorValidators;
             CasterSeatService.ResumeConfirmed = _priorResumed;
@@ -87,13 +90,13 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The casters, <paramref name="producers"/> producers in the order the next height elects them, and the first block.</summary>
-        private protected async Task<ClusterSetup> NewSetup(int producers, bool namesTheChain = true, int casters = 5)
+        private protected async Task<ClusterSetup> NewSetup(int producers, bool namesTheChain = true, int casters = 5, bool asWritten = false)
         {
             var setup = new ClusterSetup
             {
                 CasterKeys = Enumerable.Range(0, casters).Select(_ => Secret(NewKey())).ToList(),
                 ProducerKeys = Enumerable.Range(0, producers).Select(_ => Secret(NewKey())).ToList(),
-                PayerKey = Secret(NewKey()), StartedAt = TimeUtil.GetTime() - 60, NamesTheChain = namesTheChain,
+                PayerKey = Secret(NewKey()), StartedAt = TimeUtil.GetTime() - 60, NamesTheChain = namesTheChain, AsWritten = asWritten,
             };
             var committee = setup.CasterKeys.Select(FromSecret).ToList();
             var record = new CasterMembershipRecord
@@ -153,6 +156,7 @@ namespace VerifiedXCore.Tests
             ConsensusMessageFormatter.UseGenesisForTests(new string('0', 64));
             Globals.CertEnforceHeight = Tip + 1;
             Globals.SlashableMessageV2Height = Globals.ReleaseProofHeight = setup.NamesTheChain ? Tip + 1 : long.MaxValue;
+            Globals.TransactionsAsWrittenHeight = setup.AsWritten ? Tip + 1 : long.MaxValue;
         }
 
         /// <summary>The next block, made by <paramref name="producer"/> at <paramref name="time"/> with these transactions.</summary>
@@ -220,7 +224,7 @@ namespace VerifiedXCore.Tests
             var other = NewKey();
             copy.Transactions.Last().Signature = SignatureService.CreateSignature(copy.Transactions.Last().Hash, other.Key, other.Pub);
             Assert.Equal(block.Hash, copy.GetBlockHash());
-            Assert.Equal(block.MerkleRoot, copy.MerkleRootOf());
+            Assert.Equal(block.Height < Globals.TransactionsAsWrittenHeight, copy.HasItsRoot());
             return copy;
         }
     }

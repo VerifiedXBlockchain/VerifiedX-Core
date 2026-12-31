@@ -583,6 +583,7 @@ namespace VerifiedXCore.Data
             foreach (var trx in trxs)
             {
                 trx.Height = height;
+                Block.SetFieldsOutsideTheRoot(height, trx);
             }
             return trxs;
         }
@@ -786,9 +787,12 @@ namespace VerifiedXCore.Data
             // before any coinbase check). The special block's coinbases skip the reward/recipient checks below, so their
             // contents are bound to their hashes there. NEW-25 (correction): only there - decimal scale is not preserved
             // in storage, and 2,262,322 mainnet coinbases (399,792; 811,860-3,074,180) do not recompute.
+            // From TransactionsAsWrittenHeight the block's root covers them, which every caller has compared, and they have
+            // its spelling instead of the one their hash was taken over: the hash is asked for below it, and in a first block.
             if (block.Transactions.Any(tx => Services.LedgerIntegrityRules.IsCoinbase(tx)
                 && (Services.LedgerIntegrityRules.CoinbaseShape(tx) != null
-                    || (block.Height == Globals.SpecialBlockHeight && Services.LedgerIntegrityRules.ContentMatchesHash(tx) != null))))
+                    || (block.Height == Globals.SpecialBlockHeight && (block.Height < Globals.TransactionsAsWrittenHeight || block.Height == 0)
+                        && Services.LedgerIntegrityRules.ContentMatchesHash(tx) != null))))
                 return false;
 
             if (block.Height == Globals.SpecialBlockHeight)
@@ -920,6 +924,7 @@ namespace VerifiedXCore.Data
                 Services.MembershipChain.WriteRow(block);
                 Services.BlockApplyRecord.BeforeStoring(block);
                 block.SetTextsOutsideTheHash(); // the store keeps the block's own, whatever the copy received carried
+                foreach (var tx in block.Transactions) Block.SetFieldsOutsideTheRoot(block.Height, tx); // a first block is stored without having been judged by its transactions
 
                 // The store's write wrappers log a failed write and return as if it had landed: the failure is counted here.
                 using (var writes = new DbExtensions.FailureScope(DbContext.RSRV_BLOCKS))

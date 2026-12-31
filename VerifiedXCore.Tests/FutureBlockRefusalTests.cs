@@ -51,7 +51,7 @@ namespace VerifiedXCore.Tests
         private static Block FutureBlock() => new()
         {
             Height = H, Hash = "future-block", Validator = "xProducer", Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 600,
-            Transactions = new List<Transaction>(),
+            MerkleRoot = "", Transactions = new List<Transaction>(),
         };
 
         [Fact]

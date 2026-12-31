@@ -39,6 +39,7 @@ namespace VerifiedXCore.Tests
         private const string TxStep = "BlockValidatorService.ValidateBlock()-13";
         private const string CertStep = "BlockValidatorService.ValidateBlock()-cert";
         private const long OldSeq = 3;
+        private const string BtcDest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
         private readonly long _priorBinding = Globals.BridgeBurnBindingHeight;
         private readonly long _priorGuard = Globals.BridgeIntraBlockGuardHeight;
@@ -158,17 +159,24 @@ namespace VerifiedXCore.Tests
             return id;
         }
 
-        /// <summary>A pool unlock sent by the first caster, voted by <paramref name="voters"/>.</summary>
-        private VfxTx Unlock(IEnumerable<V> voters, decimal amount = 0.004M)
+        private static string NewBurn() => "0x" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+
+        /// <summary>A caster's vote for a burn, naming the first caster as the handler it agreed to.</summary>
+        private CasterConsensusVote Vote(V caster, string burn, string type, long sats, string destination, long voted) => new()
         {
-            var burn = "0x" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            CasterAddress = caster.Address, BaseBurnTxHash = burn, BurnType = type, Timestamp = voted, AgreedHandler = _casters[0].Address,
+            Signature = SignatureService.CreateSignature(BridgeCasterConsensus.BuildBoundVoteMessage(burn, type, sats, destination, voted), caster.Key, caster.Pub),
+            HandlerSignature = SignatureService.CreateSignature(BridgeCasterConsensus.BuildConfirmationHandlerMessage(burn, caster.Address, _casters[0].Address, voted), caster.Key, caster.Pub),
+        };
+
+        /// <summary>A pool unlock sent by the first caster, voted by <paramref name="voters"/>; <paramref name="late"/>'s vote, listed after theirs, is older than a vote may be.</summary>
+        private VfxTx Unlock(IEnumerable<V> voters, decimal amount = 0.004M, V? late = null)
+        {
+            var burn = NewBurn();
             var sats = (long)(amount * 100_000_000M);
             var voted = TimeUtil.GetTime();
-            var votes = voters.Select(c => new CasterConsensusVote
-            {
-                CasterAddress = c.Address, BaseBurnTxHash = burn, BurnType = "POOL_EXIT", Timestamp = voted,
-                Signature = SignatureService.CreateSignature(BridgeCasterConsensus.BuildBoundVoteMessage(burn, "POOL_EXIT", sats, Minter.Address, voted), c.Key, c.Pub),
-            }).ToList();
+            var votes = voters.Select(c => Vote(c, burn, "POOL_EXIT", sats, Minter.Address, voted)).ToList();
+            if (late != null) votes.Add(Vote(late, burn, "POOL_EXIT", sats, Minter.Address, voted - BridgeCasterConsensus.VoteMaxAgeSeconds - 60));
             var data = new JObject
             {
                 ["Function"] = "VBTCBridgePoolUnlock()", ["TotalAmount"] = amount, ["TotalAmountSats"] = sats, ["VfxDestinationAddress"] = Minter.Address,
@@ -176,11 +184,31 @@ namespace VerifiedXCore.Tests
                 ["Allocations"] = JArray.FromObject(new[] { new PoolUnlockAllocation { LockId = Lock(amount), SmartContractUID = Vault, UnlockAmount = amount } }),
                 ["CasterConsensusVotes"] = JArray.FromObject(votes),
             };
+            return FromTheFirstCaster(TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, data);
+        }
+
+        /// <summary>An exit to Bitcoin of a burn, sent by the first caster and voted by the whole committee at <paramref name="voted"/>.</summary>
+        private VfxTx Exit(string burn, IEnumerable<V> voters, long voted)
+        {
+            const decimal amount = 0.004M;
+            const long sats = 400_000;
+            var allocation = new PoolUnlockAllocation { LockId = Lock(amount), SmartContractUID = Vault, UnlockAmount = amount };
+            return FromTheFirstCaster(TransactionType.VBTC_V2_BRIDGE_EXIT_TO_BTC, new JObject
+            {
+                ["Function"] = "VBTCBridgeExitToBTC()", ["ContractUID"] = Vault, ["LockId"] = allocation.LockId,
+                ["Amount"] = amount, ["AmountSats"] = sats, ["TotalAmount"] = amount, ["TotalAmountSats"] = sats, ["BtcDestination"] = BtcDest, ["BaseBurnTxHash"] = burn,
+                ["Allocations"] = JArray.FromObject(new[] { allocation }), ["BtcWithdrawals"] = JValue.CreateNull(),
+                ["CasterConsensusVotes"] = JArray.FromObject(voters.Select(c => Vote(c, burn, "BTC_EXIT", sats, BtcDest, voted))),
+            });
+        }
+
+        private VfxTx FromTheFirstCaster(TransactionType type, JObject data)
+        {
             var sender = _casters[0];
             var tx = new VfxTx
             {
                 Timestamp = TimeUtil.GetTime(), FromAddress = sender.Address, ToAddress = sender.Address, Amount = 0.0M, Fee = 0.0M, Nonce = 0,
-                TransactionType = TransactionType.VBTC_V2_BRIDGE_POOL_UNLOCK, Data = data.ToString(Formatting.None),
+                TransactionType = type, Data = data.ToString(Formatting.None),
             };
             tx.Build();
             tx.Signature = SignatureService.CreateSignature(tx.Hash, sender.Key, sender.Pub);
@@ -626,6 +654,91 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(new[] { TxStep }, StepsSince(since));
             Assert.Equal(_new.RecordSeq, HeldSeq());
+            Assert.Equal(block.Height, Tip);
+        }
+
+        /// <summary>The download loop's validation of a copy of <paramref name="block"/> from another peer, on a node catching up.</summary>
+        private static async Task Download(VfxBlock block, int peer, bool certificate)
+        {
+            Globals.IsChainSynced = false;
+            var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+            if (!certificate) copy.ConsensusCertificate = null;
+            Assert.Equal(block.Hash, copy.GetBlockHash());
+            Assert.True(BlockStaging.Stage(copy, $"10.9.1.{peer}"));
+            await Globals.BlocksDownloadSlim.WaitAsync();
+            try { await BlockValidatorService.ValidateBlocks(); }
+            finally { Globals.BlocksDownloadSlim.Release(); }
+        }
+
+        /// <summary>
+        /// The next block's unlock has the votes of two of three casters, and one more that is too old to count. A node still
+        /// on the four-caster record needs three and refuses it, and the refusal names the vote left out for its time. A copy
+        /// without the certificate its committee signed says nothing about this node's state, so however often such copies
+        /// come they count towards no restore. The node finds its older record as it does today: the refusal asks for a newer
+        /// one, and once peers hand it over the block is taken.
+        /// </summary>
+        [Fact]
+        public async Task CopiesWithoutTheirCertificate_RefusedOnAnOlderRecord_CountTowardsNoRestore_AndTheRecordIsStillAskedFor()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Globals.BridgeVotesBoundToAttemptHeight = 1;
+            using var clock = new ProbationWhileRunningTests.RecoveryClock();
+            var block = NextBlock(_casters.Take(3), Unlock(_casters.Take(2), late: _casters[2]));
+            var (_, reason) = await TransactionValidatorService.VerifyTX(block.Transactions[1], false, true, false, null, false, block.Height, block.Timestamp);
+            Assert.Contains(BridgeCasterConsensus.VoteOutsideAttemptTimeReason, reason);
+
+            for (var i = 1; i <= 14; i++)
+            {
+                var since = DateTime.UtcNow;
+                await Download(block, i, certificate: false);
+                Assert.Equal(new[] { TxStep }, StepsSince(since));
+                Assert.Equal(0, BlockValidatorService.ConsecutiveTxFailures);
+                Assert.Empty(clock.Scheduled);
+                clock.Now += 10_000;
+            }
+            Assert.True(_pulls > 0);
+
+            PeersHoldTheNewRecord();
+            ValidatorMembershipPull.ResetForTests(); // a pull is due
+            await Download(block, 20, certificate: false);
+            Assert.Equal(_new.RecordSeq, HeldSeq());
+            Assert.Equal(block.Height, Tip);
+        }
+
+        /// <summary>
+        /// A node whose own state is wrong still finds out. It has an exit of this burn failed later than the network has it, so
+        /// it takes the votes of the burn's next exit for older ones and refuses the block. Copies with the certificate its
+        /// committee signed count, and after ten over a minute a restore is scheduled, as before; copies without it, in
+        /// between, neither count nor clear the count. With the row as the network has it the block is taken.
+        /// </summary>
+        [Fact]
+        public async Task ANodeWithAWrongExitRow_StillCountsTheRefusalsOfCertifiedCopies_UntilARestoreIsScheduled()
+        {
+            await StartWithTheRecordBeforeTheChange();
+            Globals.BridgeVotesBoundToAttemptHeight = 1;
+            using var clock = new ProbationWhileRunningTests.RecoveryClock();
+            var burn = NewBurn();
+            BlockchainData.GetBlocks().InsertSafe(new VfxBlock { Height = 5, Hash = "h5", Timestamp = TimeUtil.GetTime() - 100, Transactions = new List<VfxTx>() });
+            VBTCBridgeBtcExitState.GetCollection().Insert(new VBTCBridgeBtcExitState { BaseBurnTxHash = burn, BtcTxHash = "FAILED:expired@6", ExitVfxHeight = 5 });
+            var block = NextBlock(_casters, Exit(burn, _casters, TimeUtil.GetTime()));
+
+            var scheduled = 0;
+            for (var i = 1; i <= 10; i++)
+            {
+                Assert.Empty(clock.Scheduled);
+                await Download(block, 2 * i, certificate: false);
+                Assert.Equal(i - 1, BlockValidatorService.ConsecutiveTxFailures);
+                var since = DateTime.UtcNow;
+                await Download(block, 2 * i + 1, certificate: true);
+                Assert.Equal(new[] { TxStep }, StepsSince(since));
+                Assert.Equal(i == 10 ? 0 : i, BlockValidatorService.ConsecutiveTxFailures);
+                clock.Now += 10_000;
+                scheduled = clock.Scheduled.Count;
+            }
+            Assert.Equal(1, scheduled);
+
+            VBTCBridgeBtcExitState.GetCollection().DeleteMany(x => x.BaseBurnTxHash == burn);
+            await Download(block, 40, certificate: true);
             Assert.Equal(block.Height, Tip);
         }
 

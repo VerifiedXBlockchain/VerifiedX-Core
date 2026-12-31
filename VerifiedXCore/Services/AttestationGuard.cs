@@ -334,7 +334,7 @@ namespace VerifiedXCore.Services
             {
                 return block?.Transactions != null && block.NumOfTx == block.Transactions.Count
                     && block.Transactions.All(t => t != null && !string.IsNullOrEmpty(t.Hash))
-                    && string.Equals(block.MerkleRoot, block.MerkleRootOf(), StringComparison.Ordinal)
+                    && block.HasItsRoot()
                     && string.Equals(block.GetBlockHash(), block.Hash, StringComparison.Ordinal);
             }
             catch { return false; }

@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
             {
                 Height = height, ChainRefId = BlockchainData.ChainRef, PrevHash = Globals.LastBlock.Hash,
                 Version = BlockVersionUtility.GetBlockVersion(height), Timestamp = TimeUtil.GetTime() + timestampOffset,
-                Validator = signer.Address, MerkleRoot = "m", Transactions = new List<Transaction>(),
+                Validator = signer.Address, MerkleRoot = "", Transactions = new List<Transaction>(),
             };
             b.Hash = b.GetBlockHash();
             b.ValidatorSignature = SignatureService.CreateSignature(b.Hash, signer.Key, signer.Pub);

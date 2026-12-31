@@ -1206,7 +1206,7 @@ namespace VerifiedXCore.Utilities
             why = "";
             if (block == null) { why = "is missing"; return false; }
             if (block.GetBlockHash() != block.Hash) { why = "is not its own hash"; return false; }
-            if (block.Transactions == null || block.MerkleRootOf() != block.MerkleRoot) { why = "does not carry the transactions its merkle root names"; return false; }
+            if (block.Transactions == null || !block.HasItsRoot()) { why = "does not carry the transactions its merkle root names"; return false; }
             return true;
         }
 
@@ -1395,6 +1395,12 @@ namespace VerifiedXCore.Utilities
                     try
                     {
                         response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        if (response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+                        {
+                            response.Dispose();
+                            await Task.Delay(125, fetch.Token);
+                            response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        }
                         if (response != null && response.IsSuccessStatusCode)
                         {
                             blockJson = await VerifiedXCore.Services.CasterDiscoveryService.ReadBodyBoundedAsync(response.Content, NodeHttp.MaxBlockAnswerBytes, fetch.Token);

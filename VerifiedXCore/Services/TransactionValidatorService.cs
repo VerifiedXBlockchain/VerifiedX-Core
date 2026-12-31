@@ -436,6 +436,11 @@ namespace VerifiedXCore.Services
                 }
             }
 
+            // From TransactionsAsWrittenHeight a block over a transaction without a leaf has no root and is refused at it. Outside
+            // a block such a transaction is refused here, so none is admitted to a pool or proposed.
+            if (blockHeight == null && (Globals.LastBlock?.Height ?? 0) + 1 >= Globals.TransactionsAsWrittenHeight && Block.TransactionLeaf(txRequest) == null)
+                return (false, "This transaction can be in no block: one of its texts holds half of a surrogate pair, or its hash is not hex.");
+
             // Data with a JSON comment reads as no call to the rules below and as a call to the code that runs it, so it is
             // refused before any rule or contract code reads it: at admission always, in a block from JsonCommentDataRuleHeight.
             if ((blockHeight == null || blockHeight >= Globals.JsonCommentDataRuleHeight) && LedgerIntegrityRules.DataHasJsonComment(txRequest.Data))

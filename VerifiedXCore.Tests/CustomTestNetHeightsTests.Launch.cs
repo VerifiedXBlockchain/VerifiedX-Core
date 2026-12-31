@@ -48,6 +48,7 @@ namespace VerifiedXCore.Tests
                 (nameof(Globals.KeyClassRecordedHeight), nameof(Globals.BitcoinAttestationRecordHeight)),
                 (nameof(Globals.KeyClassRecordedHeight), nameof(Globals.DepthAtCreditHeight))
             };
+            // BlockHashV2Height and TransactionsAsWrittenHeight are no pair: TheBlockHashAndTheRoot_StartInEitherOrder.
             foreach (var (first, second) in pairs)
                 if (heights[first] > heights[second]) yield return (first, second);
         }
@@ -474,6 +475,28 @@ namespace VerifiedXCore.Tests
             heights[first]++;
             Assert.Empty(LateRules("", heights));
             Assert.Equal((first, second), Assert.Single(LateRules(genesis, heights)));
+        }
+
+        /// <summary>
+        /// A new main network needs both the block hash over each field with its length (Globals.BlockHashV2Height) and the root over the
+        /// transactions as they are written (Globals.TransactionsAsWrittenHeight) from its start, as every rule, but neither needs the other before
+        /// it. The hash covers the root and the number of transactions in both its forms. The older form joins the time and the number, so
+        /// a digit can go from one to the other; the number is then more than twice what it was, or less than half of it, and a tree over
+        /// so many transactions has another depth and another root. No digit goes from the number to the producer's address or back: no
+        /// address starts with one. A chain in each order: TransactionsAsWrittenTests.TheRootAndTheBlockHash_StartInEitherOrder.
+        /// </summary>
+        [Theory]
+        [InlineData(0, 1)]
+        [InlineData(1, 0)]
+        public void TheBlockHashAndTheRoot_StartInEitherOrder(long hash, long root)
+        {
+            var genesis = new string('a', 64);
+            var heights = LaunchHeights(0);
+            (heights[nameof(Globals.BlockHashV2Height)], heights[nameof(Globals.TransactionsAsWrittenHeight)]) = (hash, root);
+            Assert.Empty(LateRules(genesis, heights));
+            Assert.Empty(InvalidStarts(genesis, heights));
+            foreach (var name in new[] { nameof(Globals.BlockHashV2Height), nameof(Globals.TransactionsAsWrittenHeight) })
+                Assert.Equal(name, Assert.Single(InvalidStarts(genesis, new Dictionary<string, long>(heights) { [name] = long.MaxValue })));
         }
 
         [Fact]

@@ -240,6 +240,7 @@ namespace VerifiedXCore
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
+            Globals.TransactionsAsWrittenHeight = Globals.IsTestNet ? Globals.TransactionsAsWrittenTestnetHeight : Globals.TransactionsAsWrittenHeight;
             Globals.S3CVaultMoveHeight = Globals.IsTestNet ? Globals.S3CVaultMoveTestnetHeight : Globals.S3CVaultMoveHeight;
             Globals.BridgeGiveBackMinimumHeight = Globals.IsTestNet ? Globals.BridgeGiveBackMinimumTestnetHeight : Globals.BridgeGiveBackMinimumHeight;
             Globals.SweepAndStepAgreeHeight = Globals.IsTestNet ? Globals.SweepAndStepAgreeTestnetHeight : Globals.SweepAndStepAgreeHeight;
@@ -420,6 +421,8 @@ namespace VerifiedXCore
             Globals.BlockWriteLimitHeight = Math.Max(Globals.BlockWriteLimitHeight, Math.Max(Globals.VaultLedgerHeight,
                 Math.Max(Globals.CsReportV3RulesHeight, Math.Max(Globals.RecoveryOverflowStaysHeight, Globals.ReserveRecoverReadsEveryRowHeight))));
             Globals.ReserveSettlementHeight = Math.Max(Globals.ReserveSettlementHeight, Math.Max(Globals.BlockWriteLimitHeight, Globals.SignedReserveWaitHeight));
+            // A block's root has one spelling for each amount, so it starts no earlier than a transaction's own hash takes only that one: on any network.
+            Globals.TransactionsAsWrittenHeight = Math.Max(Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight);
             // A correction or resume list this node cannot apply as every node does (a malformed entry, one at or below the
             // burn height) stops it here, as unreadable chain epochs do.
             Services.SlashCorrections.Validate(Globals.SlashCorrections, Globals.SlashBurnHeight);
@@ -688,6 +691,12 @@ namespace VerifiedXCore
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
         public const long CustomTestNetCoinWaitsCountedHeight = 259_300;
+        /// <summary>
+        /// Marigold's height for blocks that commit to their transactions as they are written (Globals.TransactionsAsWrittenHeight):
+        /// about two days after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, to upgrade every Marigold node first. Move it with
+        /// the tip on the day the build rolls out. A seat change point (107,500 + 277 x 600).
+        /// </summary>
+        public const long CustomTestNetTransactionsAsWrittenHeight = 273_700;
         /// <summary>
         /// Marigold's height for the form of the records in a membership run (Globals.MembershipRunFormHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
@@ -1019,6 +1028,7 @@ namespace VerifiedXCore
             Globals.WithdrawalMatchBudgetHeight = CustomTestNetWithdrawalMatchBudgetHeight;
             Globals.WithdrawalWorkInTurnsHeight = CustomTestNetWithdrawalWorkInTurnsHeight;
             Globals.CoinWaitsCountedHeight = CustomTestNetCoinWaitsCountedHeight;
+            Globals.TransactionsAsWrittenHeight = CustomTestNetTransactionsAsWrittenHeight;
             Globals.SweepsInTurnHeight = CustomTestNetSweepsInTurnHeight;
             Globals.ExitFeeWorkHeight = CustomTestNetExitFeeWorkHeight;
             Globals.ReserveSettlementHeight = CustomTestNetReserveSettlementHeight;

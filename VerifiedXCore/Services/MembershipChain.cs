@@ -373,6 +373,19 @@ namespace VerifiedXCore.Services
                 && ShippedAnchor() != null ? Math.Max(Globals.MembershipChainHeight, Globals.ReportV3RemainderRulesHeight) : null;
 
         /// <summary>
+        /// Whether this node can judge the records <paramref name="block"/> carries now (<see cref="Judging"/>, <see cref="RunRefusal"/>): the block
+        /// is on its tip, whose state is complete, and the records in force before it are here, unless its run begins with the anchor.
+        /// </summary>
+        public static bool CanJudge(Block block)
+        {
+            var tip = Globals.LastBlock;
+            return Configured && block.Height >= Globals.MembershipChainHeight
+                && tip != null && block.Height == tip.Height + 1 && block.PrevHash == tip.Hash && StateData.StateAppliedThrough >= tip.Height
+                && (ChainBefore(block.Height) != null
+                    || string.Equals(block.MembershipRun?.FirstOrDefault()?.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
         /// Why the run <paramref name="block"/> carries is not one this chain can take at its height, or null. Reads the
         /// block, the blocks below it and nothing else: no clock, no tip, no record this node holds.
         /// </summary>

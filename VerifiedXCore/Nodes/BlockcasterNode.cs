@@ -2528,10 +2528,10 @@ namespace VerifiedXCore.Nodes
                         {
                             var uri = $"http://{bestPeerIP.Replace("::ffff:", "")}:{Globals.ValAPIPort}/valapi/validator/GetBlock/{h}";
                             var json = await NodeHttp.GetForShortReplyAsync(uri, catchUpDeadline.Token, TimeSpan.FromSeconds(5), NodeHttp.MaxBlockAnswerBytes);
-                            // No block for a height the source said it holds: it has nothing more to give this time.
+                            // Both attempts can find it busy. Leave the height for the next round.
                             if (string.IsNullOrEmpty(json) || json == "0")
                             {
-                                ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} has no block {h}. Stopping catch-up.");
+                                ConsoleWriterService.OutputValCaster($"[HeightSync] {bestPeerIP} did not serve block {h}. Retrying next round.");
                                 break;
                             }
                             // Judged as text before any of it is built: no block of any height holds more objects and lists.
@@ -4760,6 +4760,9 @@ namespace VerifiedXCore.Nodes
                 return false;
             // Nor is the approval of this caster's own round withdrawn for a copy of its block that was not staged.
             if (RoundHoldsAnotherCopyOf(block))
+                return false;
+            // Nor while a block is judged: it can be the one the pin names, and validation asks for its pin.
+            if (BlockValidatorService.JudgingABlock)
                 return false;
             if (_gossipPins.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash))
                 && Globals.CasterApprovedBlockHashDict.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash)))

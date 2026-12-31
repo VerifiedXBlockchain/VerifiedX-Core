@@ -23,7 +23,7 @@ namespace VerifiedXCore.Tests
         private static Block BlockWith(List<CasterAttestation> entries) => new()
         {
             Height = Height, Hash = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), PrevHash = new string('b', 64),
-            Validator = "xProducer", Timestamp = TimeUtil.GetTime(),
+            Validator = "xProducer", Timestamp = TimeUtil.GetTime(), MerkleRoot = "", Transactions = new List<Transaction>(),
             ConsensusCertificate = new ConsensusCertificate { BlockHeight = Height, Attestations = entries },
         };
 

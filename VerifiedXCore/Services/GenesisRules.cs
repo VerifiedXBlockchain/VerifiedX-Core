@@ -21,7 +21,7 @@ namespace VerifiedXCore.Services
                     return "The genesis header does not match its hash.";
                 if (block.Transactions == null || block.NumOfTx != block.Transactions.Count
                     || block.Transactions.Any(t => t == null || LedgerIntegrityRules.ContentMatchesHash(t) != null)
-                    || block.MerkleRoot != block.MerkleRootOf())
+                    || !block.HasItsRoot())
                     return "The genesis transactions do not match the header.";
                 return null;
             }

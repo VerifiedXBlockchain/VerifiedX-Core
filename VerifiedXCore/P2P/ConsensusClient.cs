@@ -188,8 +188,8 @@ namespace VerifiedXCore.P2P
             Block Block = null;
             try
             {
-                var source = new CancellationTokenSource(HeartBeatTimeout);
-                Block = await node.Connection.InvokeCoreAsync<Block>("SendBlock", args: new object?[] { height - 1 }, source.Token);
+                using var source = new CancellationTokenSource(HeartBeatTimeout);
+                Block = await P2PClient.AskBlock<Block>(node.Connection, "SendBlock", new object?[] { height - 1 }, source.Token);
                 if (Block != null)
                 {
                     blockSize = Block.Size;
