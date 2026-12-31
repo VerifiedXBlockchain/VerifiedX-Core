@@ -21,8 +21,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal sealed class AdmissionRows
         {
             private const int MostVaults = 4_096;
-            /// <summary>The most kept of all vaults together, counted as <see cref="PayoutRows.MostKept"/>, and fewer: these stay from block to block, and one admission reads a vault once.</summary>
+            /// <summary>
+            /// The most kept of all vaults together, counted as <see cref="PayoutRows.MostKept"/>, before those nobody has asked for in
+            /// <see cref="KeptForBlocks"/> blocks make room. The others stay up to four times that, as many as there: with bookings on several
+            /// vaults in turn, the one asked for longest ago is the next to be asked for, and would be read again for each.
+            /// </summary>
             internal static int MostKept = 100_000;
+            internal const long KeptForBlocks = 2 * BtcAttestRules.TakeRetryBlocks;
             private const int MostHeights = 3; // the tip's and the next, and one behind while the tip moves
 
             private static readonly object _gate = new(); // of the table and what is counted there; nothing is read under it
@@ -31,7 +36,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private static long _asks, _keptOfAll;
 
             private readonly string _key;
-            private long _asked, _counted, _answers; // what is kept of it as last counted, and of that what is in _awaited
+            private long _asked, _askedAt, _counted, _answers; // what is kept of it as last counted, and of that what is in _awaited
             private volatile bool _beingWritten;
             private volatile PayoutRows? _rows;
             // What the held ones wait for, by height and by the vault as it was asked for. The lock of all that is kept of the vault, too.
@@ -52,7 +57,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (!ReferenceEquals(store, _store)) DropAll();
                     _store = store;
                     if (!_vaults.TryGetValue(key, out var kept)) _vaults[key] = kept = new AdmissionRows(key);
-                    kept._asked = ++_asks;
+                    (kept._asked, kept._askedAt) = (++_asks, Globals.LastBlock?.Height ?? 0);
                     return kept;
                 }
             }
@@ -157,7 +162,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _counted = units;
                     while ((_keptOfAll > MostKept || _vaults.Count > MostVaults) && _vaults.Count > 1)
                     {
-                        var others = _vaults.Values.Where(v => !ReferenceEquals(v, this));
+                        var any = _keptOfAll > 4L * MostKept || _vaults.Count > MostVaults;
+                        var others = _vaults.Values.Where(v => !ReferenceEquals(v, this) && (any || v._askedAt < _askedAt - KeptForBlocks)).ToList();
+                        if (others.Count == 0) break;
                         if (_vaults.Count <= MostVaults && others.Where(v => v._rows != null).MinBy(v => v._asked) is { } withRows)
                         {
                             withRows._rows = null; // whoever is at them ends with what it has

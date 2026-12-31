@@ -159,6 +159,57 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Bookings on several vaults in turn, whose rows together are more than are kept of vaults nobody asks for: each vault's are read once. With four
+        /// times as many the one asked for longest ago makes room, and after some blocks each that was not asked for meanwhile.
+        /// </summary>
+        [Fact]
+        public async Task BookingsOnSeveralVaultsInTurn_ReadTheRowsOfEachOnce()
+        {
+            const int few = 4;
+            using var heights = new BookingHeights();
+            await Start();
+            var books = new List<VfxTx>();
+            for (var n = 0; n < 4; n++)
+            {
+                var (uid, _, booked) = await PaymentsToBook(1, ofPaid: true);
+                RowsOfEveryState(uid);
+                books.Add(booked.Single());
+            }
+            using var counts = CountedAttestStore.Install();
+            using var arriving = new ArrivingBookings();
+            var said = arriving.Judge(books[0]);
+            Assert.InRange(said.Rows, 4 * OfEachState, 4 * OfEachState + few);
+            var each = (int)BtcWithdrawals.AdmissionRows.KeptForTests.Units; // more than its rows
+            BtcWithdrawals.AdmissionRows.MostKept = 2 * each;
+            foreach (var booking in books.Skip(1)) Assert.InRange(arriving.Judge(booking).Rows, 4 * OfEachState, 4 * OfEachState + few);
+            for (var round = 0; round < 3; round++)
+                foreach (var booking in books) Assert.InRange(arriving.Judge(booking).Rows, 0, few);
+            Assert.Equal(said.Said, arriving.Judge(books[0]).Said);
+            Assert.InRange(BtcWithdrawals.AdmissionRows.KeptForTests.Units, 3 * each + 1, 5 * each);
+
+            BtcWithdrawals.AdmissionRows.MostKept = 3 * each / 4; // four times that holds three of them
+            Assert.InRange(arriving.Judge(books[3]).Rows, 0, few); // makes room: the second was asked for longest ago
+            Assert.InRange(BtcWithdrawals.AdmissionRows.KeptForTests.Units, 1, 3 * each);
+            Assert.InRange(arriving.Judge(books[0]).Rows, 0, few);
+            Assert.InRange(arriving.Judge(books[1]).Rows, 3 * OfEachState, 4 * OfEachState + few);
+
+            BtcWithdrawals.AdmissionRows.MostKept = 2 * each;
+            foreach (var booking in books) arriving.Judge(booking);
+            using (new TipLater(BtcWithdrawals.AdmissionRows.KeptForBlocks + 1))
+            {
+                arriving.Judge(books[2]);
+                Assert.InRange(BtcWithdrawals.AdmissionRows.KeptForTests.Units, each, 2 * each);
+            }
+        }
+
+        private sealed class TipLater : IDisposable
+        {
+            private readonly VerifiedXCore.Models.Block _tip = Globals.LastBlock;
+            public TipLater(long blocks) => Globals.LastBlock = new VerifiedXCore.Models.Block { Height = _tip.Height + blocks, Timestamp = _tip.Timestamp, Hash = _tip.Hash };
+            public void Dispose() => Globals.LastBlock = _tip;
+        }
+
+        /// <summary>
         /// With room for the rows of one vault only, those of the others go. What their held withdrawals wait for stays, so none of them is read again
         /// for the next booking, whichever vault's it is.
         /// </summary>
@@ -174,7 +225,7 @@ namespace VerifiedXCore.Tests
                     for (var n = 0; n < 50; n++) BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, BookingAddress(n % 5), 15_000, 1.ToString("x64")));
                     BtcAttestStore.SavePayment(BookingPayment(uid, 7, 100, Tip, (BookingAddress(3), 14_000)));
                 }
-            BtcWithdrawals.AdmissionRows.MostKept = 60;
+            BtcWithdrawals.AdmissionRows.MostKept = 15; // four times that while they are asked for
             using var counts = CountedAttestStore.Install();
             using var arriving = new ArrivingBookings();
             (string, long) Asked(string uid) => arriving.Admitted(() => Text(BtcWithdrawals.FullAwaited(uid, Tip + 1, null)));
@@ -188,7 +239,7 @@ namespace VerifiedXCore.Tests
             for (var round = 0; round < 3; round++)
                 foreach (var uid in vaults) Assert.Equal(0, Asked(uid).Item2);
             // With room for what three wait for, those least recently asked for are read again.
-            BtcWithdrawals.AdmissionRows.MostKept = 56;
+            BtcWithdrawals.AdmissionRows.MostKept = 14;
             using (StateWriteContext.WritingAt(Tip)) BtcAttestStore.SavePayment(BookingPayment(vaults[0], 7, 100, Tip, (BookingAddress(3), 14_000)));
             Assert.Equal(50, Asked(vaults[0]).Item2);
             Assert.Equal((56, 3), BtcWithdrawals.AdmissionRows.KeptForTests);
