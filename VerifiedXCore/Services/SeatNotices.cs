@@ -66,6 +66,29 @@ namespace VerifiedXCore.Services
         public static string LevelOf(int waiting, int n) =>
             n <= 0 || waiting <= 0 ? "none" : waiting * 2 >= n ? "half" : waiting * 3 >= n ? "third" : waiting * 10 >= n ? "tenth" : "none";
 
+        /// <summary>
+        /// The feed as the route answers it: the events above <paramref name="sinceHeight"/> and the alarm, as of the last block whose
+        /// state is written. A block is the tip before its state is (BlockchainData.AddBlock), and a reader that asks on from the tip
+        /// was never told what that block then wrote. Nothing, as of -1, while the state is rebuilt, restored or waits for that, or when
+        /// it was taken back as it was read.
+        /// </summary>
+        public static (long AsOfHeight, List<SeatEvent> Events, AlarmFigures Alarm) Feed(long sinceHeight)
+        {
+            var takenBack = StateData.TimesTakenBack; // read before the height
+            var through = Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough);
+            if (through >= 0 && IsWhole())
+            {
+                var (events, alarm) = (Events(sinceHeight, through), AlarmAt(through));
+                // Asked again after the rows were read: both are noted before the first row is removed.
+                if (IsWhole() && StateData.TimesTakenBack == takenBack) return (through, events, alarm);
+            }
+            return (-1, new List<SeatEvent>(), new AlarmFigures { AsOfHeight = -1 });
+
+            // One that waits for its repair is missing writes, and its height stands still while the tip goes on: every question would
+            // read the window of that height from the block store again, which the scans at the tip no longer keep.
+            static bool IsWhole() => !StateTreiStatusService.IsBeingReplaced() && !StateTreiStatusService.HoldsStateAppliedThroughDown();
+        }
+
         /// <summary>The events above <paramref name="sinceHeight"/> and at or below the tip, oldest first, at most <paramref name="max"/>.</summary>
         public static List<SeatEvent> Events(long sinceHeight, long tip, int max = 500, LiteDatabase? db = null)
         {
@@ -105,21 +128,30 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static long FundingToldAt(long funded, long bonded) => funded < bonded ? bonded + 1 : funded;
 
-        /// <summary>The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P.</summary>
+        /// <summary>
+        /// The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P. The rows can
+        /// hold what a block above <paramref name="tip"/> wrote, as while it is being applied: what names that block is left out.
+        /// </summary>
         public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
         {
             var next = tip + 1;
             // A bond that has exited is leaving, not joining, though it stays held through its wait (and, from
             // Globals.KeyShareHoldHeight, while a current key lists it): it is neither waiting nor in the eligible set. The first
             // bonds of a new chain are dated before block 0; only 0 is not funded.
-            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight != 0 && b.ExitHeight == 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight != 0 && FundingToldAt(b.FundedSinceHeight, b.BondedAtHeight) <= tip
+                && (b.ExitHeight == 0 || b.ExitHeight > tip) && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
             var set = ValidatorSeats.SetInForceAt(next, db);
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
             // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
             // latest registration or heartbeat does (chain data, read the way the operator declarations are).
-            var s3c = set != null
-                ? new HashSet<string>(ValidatorSeats.AllRows(db).Where(r => r.IsS3C).Select(r => r.Address), StringComparer.Ordinal)
-                : DeclaredS3C(tip, funded);
+            // Of the rows a block above the tip wrote, one public again names that block; one that is S3C was public before only if its
+            // last declaration up to the tip says so.
+            var rows = set != null ? ValidatorSeats.AllRows(db).ToList() : new List<ValidatorSeatRow>();
+            var asked = set != null ? rows.Where(r => r.IsS3C && r.LastSignOfLifeHeight > tip).Select(r => r.Address).ToList() : funded;
+            var declared = asked.Count > 0 ? DeclaredS3C(tip, asked) : new Dictionary<string, bool>();
+            var s3c = new HashSet<string>(set != null
+                ? rows.Where(r => r.PublicSinceHeight > tip || (r.IsS3C && declared.GetValueOrDefault(r.Address, true))).Select(r => r.Address)
+                : declared.Where(d => d.Value).Select(d => d.Key), StringComparer.Ordinal);
             var waiting = funded.Where(a => !members.Contains(a) && !s3c.Contains(a)).OrderBy(a => a, StringComparer.Ordinal).ToList();
             var n = set != null ? set.Members.Count : funded.Count(a => !s3c.Contains(a));
             var operators = OperatorAlarms(tip, waiting, members, n);
@@ -137,10 +169,10 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// The addresses among <paramref name="candidates"/> whose latest registration or heartbeat in the sign-of-life window
-        /// declared them S3C (a transaction without the flag leaves the last one standing).
+        /// What the latest registration or heartbeat of each of <paramref name="candidates"/> in the sign-of-life window declared: S3C or
+        /// not (a transaction without the flag leaves the last one standing). One that declared neither there is left out.
         /// </summary>
-        private static HashSet<string> DeclaredS3C(long tip, IEnumerable<string> candidates)
+        private static Dictionary<string, bool> DeclaredS3C(long tip, IEnumerable<string> candidates)
         {
             var wanted = new HashSet<string>(candidates, StringComparer.Ordinal);
             var latest = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -161,7 +193,7 @@ namespace VerifiedXCore.Services
                 });
                 if (declared is bool s3c) latest[tx.FromAddress] = s3c;
             }
-            return new HashSet<string>(latest.Where(kv => kv.Value).Select(kv => kv.Key), StringComparer.Ordinal);
+            return latest;
         }
 
         /// <summary>

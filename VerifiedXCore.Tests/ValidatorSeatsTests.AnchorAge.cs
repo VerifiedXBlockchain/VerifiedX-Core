@@ -269,6 +269,13 @@ namespace VerifiedXCore.Tests
             Assert.Equal(funded, ValidatorBond.Row(v.Address)!.FundedSinceHeight);
             Assert.False(ValidatorSeats.MaySitBy(v.Address, funded + FullAge - 1));
             Assert.True(ValidatorSeats.MaySitBy(v.Address, funded + FullAge));
+
+            // The feed still tells the funding of the bond that ended, in the block that recorded it, beside the new one's.
+            Assert.Equal(new[]
+            {
+                new SeatNotices.SeatEvent(BondRule + 1, SeatNotices.BondFunded, v.Address, BondRule + 1 - ValidatorBond.CeremonyAgeBlocks),
+                new SeatNotices.SeatEvent(funded, SeatNotices.BondFunded, v.Address, funded),
+            }, SeatNotices.Events(0, funded).Where(e => e.Kind == SeatNotices.BondFunded && e.Address == v.Address));
         }
 
         [Fact]
