@@ -29,7 +29,7 @@ namespace VerifiedXCore.Bitcoin.Services
     ///
     /// The nonce decides whether this node vetoes, so it is not taken on one provider's word. Every provider is asked,
     /// each searching for itself (what one provider says a range holds, or does not hold, is not taken for another's
-    /// search), and what a provider's search comes to is that provider's sighting: the event's block, its place in the
+    /// search), and what a provider's search comes to is that provider's sighting: the event's block and its time, its place in the
     /// block and its nonce. The nonce is known once BaseRpc.RequiredAgreement providers, at different addresses, have
     /// the same sighting. A provider that makes an event up, or leaves the last one out, has a sighting no other
     /// shares; until two agree the nonce is not known yet (<see cref="ProposedUnder"/> is null).
@@ -96,9 +96,9 @@ namespace VerifiedXCore.Bitcoin.Services
         /// <summary>
         /// The pending removal's event as one provider has it: the block it is in, its place in the block, and the admin
         /// nonce it carries (it carries what the contract shows of the removal, or it would not be this removal's).
-        /// <paramref name="At"/> is when the provider's search came to it.
+        /// <paramref name="Time"/> is the block's; <paramref name="At"/> is when the provider's search came to it.
         /// </summary>
-        private sealed record Sighting(BigInteger Block, BigInteger LogIndex, BigInteger Nonce, long At = 0);
+        private sealed record Sighting(BigInteger Block, BigInteger LogIndex, BigInteger Nonce, BigInteger Time = default, long At = 0);
 
         /// <summary>How far one provider's search for one removal's event has come. Touched by that provider's attempts only.</summary>
         private sealed class Search
@@ -115,8 +115,8 @@ namespace VerifiedXCore.Bitcoin.Services
             public long ReadWholeAt;
         }
 
-        /// <summary>By removal (<see cref="IdentityOf"/>): the nonce it was proposed under.</summary>
-        private static readonly ConcurrentDictionary<string, BigInteger> Found = new(StringComparer.Ordinal);
+        /// <summary>By removal (<see cref="IdentityOf"/>): the nonce it was proposed under, and the time of the block that was in.</summary>
+        private static readonly ConcurrentDictionary<string, (BigInteger Nonce, BigInteger Time)> Found = new(StringComparer.Ordinal);
         /// <summary>By removal (<see cref="IdentityOf"/>) and provider: how far that provider's search for its event has come.</summary>
         private static readonly ConcurrentDictionary<string, Search> Searches = new(StringComparer.Ordinal);
         /// <summary>By removal and provider: what that provider's search came to.</summary>
@@ -146,7 +146,13 @@ namespace VerifiedXCore.Bitcoin.Services
         private static string KeyOf(BaseBridgeService.PendingRemoval pending) => IdentityOf(BaseBridgeService.ContractAddress, pending);
 
         /// <summary>The nonce this pending removal was proposed under, when a search has found it; null while it is not known. Reads nothing from Base.</summary>
-        internal static BigInteger? ProposedUnder(BaseBridgeService.PendingRemoval pending) => Found.TryGetValue(KeyOf(pending), out var nonce) ? nonce : null;
+        internal static BigInteger? ProposedUnder(BaseBridgeService.PendingRemoval pending) => Found.TryGetValue(KeyOf(pending), out var found) ? found.Nonce : null;
+
+        /// <summary>
+        /// The time of the block this pending removal was proposed in, known with its nonce (<see cref="ProposedUnder"/>). Not its eta less the
+        /// contract's delay: the delay may have been changed since. Reads nothing from Base.
+        /// </summary>
+        internal static BigInteger? ProposedAt(BaseBridgeService.PendingRemoval pending) => Found.TryGetValue(KeyOf(pending), out var found) ? found.Time : null;
 
         /// <summary>How many attempts were made for this pending removal (tests).</summary>
         internal static int AttemptsFor(BaseBridgeService.PendingRemoval pending) => Attempts.TryGetValue(KeyOf(pending), out var attempts) ? attempts : 0;
@@ -184,7 +190,7 @@ namespace VerifiedXCore.Bitcoin.Services
             if (AttemptForTests != null)
             {
                 Attempts.AddOrUpdate(key, 1, (_, n) => n + 1);
-                if (await AttemptForTests(pending) is { } told) Found[key] = told;
+                if (await AttemptForTests(pending) is { } told) Found[key] = (told, pending.Eta - pending.Delay);
                 return;
             }
 
@@ -216,9 +222,9 @@ namespace VerifiedXCore.Bitcoin.Services
             if (asked[0] != 0) Attempts.AddOrUpdate(key, 1, (_, n) => n + 1);
 
             var agreed = Sightings.Where(s => s.Key.StartsWith(key + "|", StringComparison.Ordinal))
-                .GroupBy(s => (s.Value.Block, s.Value.LogIndex, s.Value.Nonce))
+                .GroupBy(s => (s.Value.Block, s.Value.LogIndex, s.Value.Nonce, s.Value.Time))
                 .FirstOrDefault(g => g.Count() >= BaseRpc.RequiredAgreement);
-            if (agreed != null) Found[key] = agreed.Key.Nonce;
+            if (agreed != null) Found[key] = (agreed.Key.Nonce, agreed.Key.Time);
         }
 
         /// <summary>
@@ -257,6 +263,7 @@ namespace VerifiedXCore.Bitcoin.Services
                     .FirstOrDefault();
                 return last.Log == null ? null : new Sighting(last.Log.BlockNumber.Value, last.Log.LogIndex.Value, last.AdminNonce);
             }
+            async Task<Sighting> Timed(Sighting sighting) => sighting with { Time = await TimeOf(sighting.Block) };
             var pages = PagesPerAttempt;
 
             // The likely place: the block at eta less the delay now in force.
@@ -311,14 +318,14 @@ namespace VerifiedXCore.Bitcoin.Services
                     search.Span = Math.Max(1, search.Span / 4);
                     continue;
                 }
-                if (found != null) return found;
+                if (found != null) return await Timed(found);
                 search.ReadTo = search.ReadTo == null ? to : BigInteger.Max(search.ReadTo.Value, to);
                 search.ReadFrom = search.ReadFrom == null ? from : BigInteger.Min(search.ReadFrom.Value, from);
                 if (search.Span < MaxSpan && search.Span * 2 < search.Refused) search.Span = Math.Min(MaxSpan, search.Span * 2);
             }
 
             var readWhole = high < low || (search.ReadFrom <= low && search.ReadTo >= high);
-            if (readWhole && search.Candidate is { } candidate) return candidate;   // nothing later above it
+            if (readWhole && search.Candidate is { } candidate) return await Timed(candidate);   // nothing later above it
             if (readWhole && search.Top != null)
                 search.ReadWholeAt = Clock();                                 // no such event in the window, as this provider has it: read again later
             return null;

@@ -361,7 +361,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (parts.Where(p => p.State == VaultWithdrawalState.Waiting).Count(p => { VaultShortfall? figure = null; return ClaimRememberedPayment(p, vfxHeight, db, ref figure, evenIfSpent: triedInFull); }) > 0)
                 parts = BtcAttestStore.ExitParts(anyPart.RequestHash, anyPart.RequestVfxHeight, db).OrderBy(p => p.Ref, StringComparer.Ordinal).ToList();
             // A part refunded by rule (Globals.ExitPartRefundHeight) has paid too: the exit is paying.
-            var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p));
+            // So has one whose burn is consumed, its payment dropped by a rewind and its part reopened after a void (read only then).
+            var committed = parts.Any(p => p.State is VaultWithdrawalState.Pinned or VaultWithdrawalState.Settled || RefundedByRule(p))
+                || parts.Any(p => p.ReopenedAtBitcoinHeight > 0) && BurnConsumedFromRule(anyPart.ExitBurnHash, vfxHeight);
             if (!committed && OpenParts(parts, vfxHeight, db).Any(p => p.State != VaultWithdrawalState.Waiting)) return false;
             // From Globals.CoinsInValueOrderHeight an exit is held back once the block's budget is spent, as a withdrawal is, and tried
             // again at the next block's start: read outside the budget, the exits waiting on a vault cost every node its coins
@@ -618,6 +620,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (vfxHeight >= Globals.ExitPartUnpaidRefundHeight && allParts.Any(RefundedByRule)) return;
             var parts = OpenParts(allParts.OrderBy(p => p.Ref, StringComparer.Ordinal), vfxHeight, db);
             if (parts.Count == 0 || parts.Any(p => p.State != VaultWithdrawalState.Waiting)) return;
+            // An exit whose burn is consumed was paid for once on Bitcoin: failed, its burn could be neither exited again nor refunded.
+            // Its open parts are fixed again when their vaults have coins, or refunded by rule (RefundUnpaidExitParts); without a
+            // burner it keeps waiting.
+            if (BurnConsumedFromRule(anyPart.ExitBurnHash, vfxHeight)) return;
             if (vfxHeight >= Globals.ExitPartTakeoverHeight && parts.Any(p => p.ReopenedAtBitcoinHeight > 0))
             {
                 if (parts.Any(p => VoidingSpendNotBuried(p, db))) return;
@@ -688,6 +694,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static bool RefundedByRule(VaultWithdrawalRow part) => part.ExitRefundedAtVfxHeight > 0;
 
         /// <summary>
+        /// From Globals.ConsumedBurnExitRefundHeight: whether the exit's burn is consumed, so that Bitcoin has paid for it once (a
+        /// settlement a rewind took back). Such an exit is paying for good: its open parts are refunded by rule, never failed.
+        /// </summary>
+        private static bool BurnConsumedFromRule(string? burn, long vfxHeight) =>
+            vfxHeight >= Globals.ConsumedBurnExitRefundHeight && VBTCBridgeConsumedBurn.IsConsumed(burn);
+
+        /// <summary>
         /// Whether Bitcoin has paid for an exit once, though no part is settled now: its burn consumed (a settlement a rewind took back),
         /// a part refunded by rule, or a part fixed on a transaction still live. Such an exit is never cancelled as a whole (ResolveExitCancel).
         /// </summary>
@@ -731,7 +744,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (read?.StillHolds(stranded) != true || ReadExitForEachPartForTests) read = new UnpaidExit(stranded, vfxHeight, db);
                 var exit = read.Exit;
                 if (exit == null || exit.IsComplete || !IsPartOf(stranded, exit) || string.IsNullOrEmpty(exit.BaseBurner)) continue;
-                if (!read.Parts.Any(p => p.Ref != stranded.Ref && (p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p)))) continue;
+                if (!read.Parts.Any(p => p.Ref != stranded.Ref && (p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p)))
+                    && !BurnConsumedFromRule(stranded.ExitBurnHash ?? exit.BaseBurnTxHash, vfxHeight)) continue;
                 read.TryOnceMore(stranded); // its vault's free coins, once more
                 var part = read.Parts.FirstOrDefault(p => p.Ref == stranded.Ref);
                 if (part == null || part.State != VaultWithdrawalState.Waiting) continue;
@@ -1023,7 +1037,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // From ExitPartTakeoverHeight a part that had a transaction is reopened even when nothing else of its exit is
             // paying: its exit fails (ExpireExit) only once the voiding spend is buried, so that its signed transaction
             // cannot confirm after the exit was made again elsewhere. A rewind before then brings that transaction back.
-            var othersPaying = others.Any(p => p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p));
+            var othersPaying = others.Any(p => p.State is VaultWithdrawalState.Settled or VaultWithdrawalState.Pinned || RefundedByRule(p))
+                || BurnConsumedFromRule(row.ExitBurnHash, vfxHeight); // paid for once: reopened, so it is paid or refunded by rule, never left void unpaid
             if (row.State == VaultWithdrawalState.Void && !exit.IsComplete && !neverPayable
                 && (othersPaying || (vfxHeight >= Globals.ExitPartTakeoverHeight && row.Pins.Count > 0)))
             {
@@ -1079,7 +1094,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             GiveBackVoided(givenBack, vfxHeight, why, exit, new[] { row }, drawn);
             _closingWork += PinCoinWriteCharge * givenBack.Count;
             var anyOpen = parts.Any(p => p.State == VaultWithdrawalState.Pinned);
-            var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p));
+            var anyPaid = parts.Any(p => p.State == VaultWithdrawalState.Settled || RefundedByRule(p)) || BurnConsumedFromRule(row.ExitBurnHash, vfxHeight);
             // From Globals.BridgeBurnOutcomeHeight a part that pays its own vault is refunded, and its exit kept paying, also with
             // no fee booked while another part still holds a signed transaction waiting on its voiding spend's burial: failed
             // here, the burn was exitable again in full while that part's transaction could still be paid after a deep reorg.
