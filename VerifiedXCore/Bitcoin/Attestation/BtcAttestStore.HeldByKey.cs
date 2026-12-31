@@ -190,6 +190,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Interlocked.Increment(ref _heldKeyVersion);
         }
 
+        /// <summary>
+        /// The holders of those of these keys that coins lie under, free or pinned and however small. Coins without a script lie under the
+        /// first key of their vault as it is now. Read in one pass over the ids of the amounts kept per key, whatever the number of coins.
+        /// </summary>
+        internal static HashSet<string> HoldersWithCoins(IReadOnlyCollection<(string Holder, string Vault, string Script)> keys, LiteDatabase d)
+        {
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            if (keys.Count == 0) return found;
+            var all = keys.Select(k => k.Holder).Distinct(StringComparer.Ordinal).Count();
+            var byId = keys.ToLookup(k => HeldId(d, k.Vault, k.Script), k => k.Holder, StringComparer.Ordinal);
+            var vaults = keys.Select(k => k.Vault).ToHashSet(StringComparer.Ordinal);
+            var rows = d.GetCollection<HeldRow>(HeldByKey);
+            // The first letter is looked at too: a store's own order can put other ids in a range.
+            foreach (var early in rows.Find(DbQuery.Between("_id", "E", "F")).Where(r => r.Id[0] == 'E' && vaults.Contains(r.Vault!)).ToList())
+                if (FirstScriptRowForVault(early.Vault, d) is { } first) found.UnionWith(byId[HeldId(d, early.Vault!, first.ScriptHex)]);
+            foreach (var row in rows.Query().Where(DbQuery.Between("_id", "K", "L")).Select("_id").ToEnumerable())
+            {
+                if (found.Count == all) break;
+                found.UnionWith(byId[row["_id"].AsString]);
+            }
+            return found;
+        }
+
         internal static long StrandedAmount(string vault, bool unbacked, LiteDatabase? db)
         {
             var row = (db ?? Db).GetCollection<HeldRow>(HeldByKey).FindById(StrandedId(vault));

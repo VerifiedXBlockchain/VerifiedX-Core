@@ -865,19 +865,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Those of <paramref name="asked"/> that hold a share of a key not yet swept: a vault's current key, or a retired key with
         /// coins still held under it. A seat that asked to leave is served its exit point once it is in none of them
-        /// (Globals.MigrateFirstHeight). The keys come from the index; only the coins of the vaults whose retired keys list an
-        /// address that no current key does are read.
+        /// (Globals.MigrateFirstHeight). The keys come from the index, and which of the retired ones still have coins from the
+        /// amounts kept per key: no coin is read.
         /// </summary>
         public static HashSet<string> HoldersOfUnswept(IReadOnlyCollection<string> asked, LiteDatabase? db = null)
         {
-            var keys = KeyHolderIndex.Of(db ?? BtcAttestStore.Db).KeysOf(asked);
+            var store = db ?? BtcAttestStore.Db;
+            var keys = KeyHolderIndex.Of(store).KeysOf(asked);
             var holders = keys.Where(k => !k.Retired).Select(k => k.Holder).ToHashSet(StringComparer.Ordinal);
-            // A vault's coins are read once for all its retired keys.
-            foreach (var vault in keys.Where(k => k.Retired && !holders.Contains(k.Holder)).GroupBy(k => k.Vault).ToList())
-            {
-                var held = HeldByKey(vault.Key, vault.Select(k => new VaultDepositScriptRow { ScriptHex = k.Script }).ToList(), db);
-                holders.UnionWith(vault.Where(k => held.TryGetValue(k.Script, out var sats) && sats > 0).Select(k => k.Holder));
-            }
+            holders.UnionWith(BtcAttestStore.HoldersWithCoins(keys.Where(k => k.Retired && !holders.Contains(k.Holder)).Select(k => (k.Holder, k.Vault, k.Script)).ToList(), store));
             return holders;
         }
 
