@@ -42,7 +42,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private readonly LiteDatabase _db;
             private readonly List<(VaultCoinRow Coin, VaultCoinRow? Previous)> _written = new();
             private readonly CoinsTogether? _outer;
-            private bool _began;
+            private bool _began, _otherThanHolders;
 
             public CoinsTogether(LiteDatabase? db)
             {
@@ -63,7 +63,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _coinsTogether = _outer;
             }
 
-            internal void Wrote(VaultCoinRow coin, VaultCoinRow? previous) => _written.Add((coin, previous));
+            /// <summary><paramref name="holdersOfSpent"/>: only who holds it was written, and it was spent before.</summary>
+            internal void Wrote(VaultCoinRow coin, VaultCoinRow? previous, bool holdersOfSpent)
+            {
+                _written.Add((coin, previous));
+                _otherThanHolders |= !holdersOfSpent;
+            }
 
             private void End()
             {
@@ -72,8 +77,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Commit(_db);
                     _began = false;
                     foreach (var (coin, previous) in _written) GiveBackLocks.CoinWritten(coin, previous);
-                    NoteCommitted();
-                    NoteWritten();
+                    if (_otherThanHolders)
+                    {
+                        NoteCommitted();
+                        NoteWritten();
+                    }
+                    else NotePaymentWrite(); // noted as each of these writes was: what is kept of keys and open withdrawals still stands
                     // An admission can have kept the pre-commit figures at the same tip.
                     foreach (var (coin, previous) in _written)
                     {
@@ -84,6 +93,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                 }
                 _written.Clear();
+                _otherThanHolders = false;
             }
 
             public void Dispose()

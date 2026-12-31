@@ -2097,8 +2097,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 pin.Dead = false;
             row.State = VaultWithdrawalState.Pinned;
             BtcAttestStore.SaveWithdrawal(row, db);
+            using var together = new BtcAttestStore.CoinsTogether(db); // a payment can have spent thousands of coins
             foreach (var outpoint in inputs)
             {
+                together.Next();
                 var coin = BtcAttestStore.Coin(outpoint, db);
                 if (coin == null || RefsOn(coin).Contains(row.Ref, StringComparer.Ordinal)) continue;
                 var held = Copy(coin);
@@ -2106,6 +2108,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else held.AlsoPinnedTo = (held.AlsoPinnedTo ?? new List<string>()).Append(row.Ref).ToList();
                 BtcAttestStore.SaveCoin(held, coin, db);
             }
+            together.Done();
         }
 
         /// <summary>

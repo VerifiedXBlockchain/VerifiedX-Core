@@ -1486,7 +1486,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Interlocked.Increment(ref _placesToCloseWrites);
                 VaultFigureReads.PayoutRowsChanged(d, coin.SmartContractUID);
             }
-            _coinsTogether?.Wrote(coin, previous);
+            _coinsTogether?.Wrote(coin, previous, holdersOnly && coin.Status == VaultCoinStatus.Spent);
         }
 
         /// <summary>
