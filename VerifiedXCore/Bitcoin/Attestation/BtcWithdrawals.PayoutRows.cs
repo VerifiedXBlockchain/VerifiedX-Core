@@ -122,6 +122,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public readonly Dictionary<string, (AtAddress At, OpenRow Row)> ByRef = new(StringComparer.Ordinal);
                 /// <summary>The held ones of <see cref="Open"/> by the payment they are held for: it is read once for all of them.</summary>
                 public readonly Dictionary<string, HashSet<OpenRow>> ByPayment = new(StringComparer.Ordinal);
+                /// <summary>The key in <see cref="ByPayment"/> of each payment rows are held for.</summary>
+                public readonly Dictionary<(string Txid, string Vault), string> PaymentKeys = new();
                 /// <summary>What <see cref="Awaited"/> is worked out from (<see cref="HeldMatch"/>), for the <see cref="Held"/> there are.</summary>
                 public HeldMatch? Match;
                 public int Kept;
@@ -377,17 +379,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (_of != null)
                 {
                     if (kept.HeldNow != null) return kept.HeldNow;
-                    kept.HeldNow = HeldRows(vault, vfxHeight, db).Select(WithoutTransactions).OrderBy(r => r.Ref, StringComparer.Ordinal).ToArray();
+                    kept.HeldNow = HeldInShort(vault, db).OrderBy(r => r.Ref, StringComparer.Ordinal).ToArray();
                     Count(kept, kept.HeldNow.Length);
                     return kept.HeldNow;
                 }
                 if (kept.Held == null)
                 {
-                    var held = HeldRows(vault, vfxHeight, db);
+                    var held = HeldInShort(vault, db);
                     kept.Held = new SortedDictionary<string, VaultWithdrawalRow>(StringComparer.Ordinal);
-                    foreach (var row in held) TakeHeld(kept, kept.ByRef.TryGetValue(row.Ref, out var open) && open.Row.Row.State == VaultWithdrawalState.Held ? open.Row.Row : WithoutTransactions(row));
+                    foreach (var row in held) TakeHeld(kept, kept.ByRef.TryGetValue(row.Ref, out var open) && open.Row.Row.State == VaultWithdrawalState.Held ? open.Row.Row : row);
                 }
                 return kept.HeldNow ??= kept.Held.Values.ToArray();
+            }
+
+            // As HeldRows from the height on.
+            private static List<VaultWithdrawalRow> HeldInShort(string vault, LiteDatabase? db)
+            {
+                var rows = BtcAttestStore.HeldInShort(vault, db);
+                HeldLookupsForTests++;
+                AwaitedRowsReadForTests += rows.Count;
+                return rows;
             }
 
             private void TakeHeld(OfVault kept, VaultWithdrawalRow row)
@@ -508,6 +519,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// </summary>
             private VaultWithdrawalRow WithCoins(VaultWithdrawalRow row, Dictionary<string, string>? texts)
             {
+                if (row.Pins == null) return row; // read so (BtcAttestStore.InShort)
                 var kept = WithoutTransactions(row);
                 if (MayBeAsClosed(row, _height))
                     kept.Pins = row.Pins.Where(p => !p.Dead).Select(p => new VaultPin { Inputs = texts == null ? p.Inputs : p.Inputs.Select(One).ToList() }).ToList();
@@ -597,7 +609,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var open = new OpenRow { Row = row };
                 if (row.State == VaultWithdrawalState.Held)
                 {
-                    open.Payment = VaultKeyOf(_store!, VaultPaymentRow.IdOf(row.HeldForTxid ?? "", row.SmartContractUID));
+                    if (!kept.PaymentKeys.TryGetValue((row.HeldForTxid ?? "", row.SmartContractUID), out open.Payment)) // the same for thousands of them
+                        kept.PaymentKeys[(row.HeldForTxid ?? "", row.SmartContractUID)] = open.Payment = VaultKeyOf(_store!, VaultPaymentRow.IdOf(row.HeldForTxid ?? "", row.SmartContractUID));
                     if (!kept.ByPayment.TryGetValue(open.Payment, out var group)) kept.ByPayment[open.Payment] = group = new HashSet<OpenRow>();
                     group.Add(open);
                 }

@@ -247,5 +247,54 @@ namespace VerifiedXCore.Tests
             Assert.All(reads.Skip(2), n => Assert.InRange(n, 0, 10));
             Assert.InRange(VaultFigureReads.PayoutRows!.Units, 2 * held, 3 * held);
         }
+
+        /// <summary>A row read in short says of a waiting or held withdrawal what the whole row says, for all that judging a payment reads; any other is the whole row.</summary>
+        [Fact]
+        public async Task ARowInShort_IsAsTheWholeRow()
+        {
+            await Start();
+            var draw = new Random(20261231);
+            T One<T>(params T[] of) => of[draw.Next(of.Length)];
+            var db = BtcAttestStore.Db;
+            var documents = db.GetCollection(BtcAttestStore.Withdrawals);
+            for (var n = 0; n < 400; n++)
+            {
+                var row = new VaultWithdrawalRow
+                {
+                    Ref = $"{n:x8}|uid", SmartContractUID = One("uid", "UID:1", ""), RequestHash = One("hash", ""), Requester = One("who", ""), DestinationScriptHex = One("0014ab", "0014AB", ""),
+                    AmountSats = One(0L, 1L, 20_000L, 5_000_000_000L), FeeRate = 3, RequestVfxHeight = draw.Next(9), State = One(Enum.GetValues<VaultWithdrawalState>()), IsBridgeExit = One(true, false),
+                    IsSweep = One(true, false), ShortfallShareSats = One(0L, 7L), MinPayoutShareSats = One(0L, 9L, long.MaxValue), HeldForTxid = One(null, "", "txid"),
+                    ShareGivenBackOnLocks = One(null, new List<PoolUnlockAllocation>(), new() { new() { LockId = One("lock", ""), UnlockAmount = 0.00000123M, SmartContractUID = One("uid", "") }, new() }),
+                    Pins = One(new List<VaultPin>(), new() { new() { Txid = "t", Inputs = new() { "a:0", "b:1" }, Dead = One(true, false), DestinationSats = 5 } }),
+                };
+                db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).Upsert(row);
+                var document = documents.FindById(row.Ref);
+                // One written by a release that did not know a field yet.
+                if (draw.Next(3) == 0)
+                {
+                    foreach (var field in new[] { "ShortfallShareSats", "MinPayoutShareSats", "ShareGivenBackOnLocks", "HeldForTxid", "IsBridgeExit", "IsSweep" }.Where(_ => draw.Next(2) == 0)) document.Remove(field);
+                    documents.Update(document);
+                }
+                var whole = db.GetCollection<VaultWithdrawalRow>(BtcAttestStore.Withdrawals).FindById(row.Ref);
+                var inShort = BtcAttestStore.InShort(documents.FindById(row.Ref), db);
+                if (whole.State is not (VaultWithdrawalState.Waiting or VaultWithdrawalState.Held))
+                {
+                    Assert.Equal(Text(whole), Text(inShort));
+                    continue;
+                }
+                Assert.Null(inShort.Pins); // so it cannot be saved
+                foreach (var property in typeof(VaultWithdrawalRow).GetProperties().Where(p => p.CanWrite))
+                {
+                    var (is_, short_) = (Newtonsoft.Json.JsonConvert.SerializeObject(property.GetValue(whole)), Newtonsoft.Json.JsonConvert.SerializeObject(property.GetValue(inShort)));
+                    if (property.Name == nameof(row.ShareGivenBackOnLocks) && whole.ShareGivenBackOnLocks is not { Count: > 0 }) Assert.Null(inShort.ShareGivenBackOnLocks);
+                    else if (ReadInShort.Contains(property.Name)) Assert.True(is_ == short_, $"{property.Name}: {is_} whole, {short_} in short");
+                }
+            }
+        }
+
+        private static readonly HashSet<string> ReadInShort = new()
+        {
+            "Ref", "SmartContractUID", "DestinationScriptHex", "AmountSats", "ShortfallShareSats", "MinPayoutShareSats", "RequestVfxHeight", "IsBridgeExit", "IsSweep", "State", "HeldForTxid", "ShareGivenBackOnLocks",
+        };
     }
 }
