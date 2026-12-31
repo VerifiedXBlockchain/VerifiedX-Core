@@ -14,6 +14,21 @@ namespace VerifiedXCore.Bitcoin.FROST
         private readonly Dictionary<string, List<string>> _carrying = new(StringComparer.Ordinal);
         private readonly Func<string, bool> _onChain;
         private readonly Action _sameState;
+        private string? _nextRead;
+
+        // Only the name is carried over. A replacement of the directory discards it too.
+        internal void WaitForRead(string vault)
+        {
+            var header = SmartContractStateTrei.GetSmartContractHeader(vault);
+            _sameState();
+            // A held failure also answers without running code. Asking for it again after the hold
+            // expires on every step would keep all later shares waiting behind this one.
+            if (header != null && (VBTCChainView.AnswerKept(header) || VBTCService.VaultFailureHeld(header))) return;
+            Interlocked.CompareExchange(ref _nextRead, vault, null);
+            throw new VaultKeyDirectory.NotReadYetException("the share's vault is read in the next step");
+        }
+
+        internal string? TakeNextRead() => Interlocked.Exchange(ref _nextRead, null);
 
         /// <summary>
         /// <paramref name="onChain"/>: whether a contract looked at earlier is still there when it is asked for. <paramref name="sameState"/>
@@ -173,6 +188,13 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var one = false;
                 bool Another() => !one || ClockMs() - from < StepMs;
 
+                // Give the deferred read the first turn, even if new contracts or retries keep arriving.
+                // Only warm the ordinary vault view. The bind still asks the complete directory for all carriers.
+                if (_keys.TakeNextRead() is { } next)
+                {
+                    VBTCChainView.FromState(SmartContractStateTrei.GetSmartContractHeader(next)?.CodeOnly());
+                    one = true;
+                }
                 foreach (var contract in SmartContractStateTrei.HeadersAfter(_lookedAtThrough))
                 {
                     if (!Another()) return;

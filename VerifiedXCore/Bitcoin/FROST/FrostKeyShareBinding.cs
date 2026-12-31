@@ -84,7 +84,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// <summary>Session-id shares whose key more than one contract carries: left alone, used for none.</summary>
             public int Ambiguous { get; set; }
             public int Failed { get; set; }
-            /// <summary>Nothing was bound: this node has not looked at every contract on chain yet, so a share's one vault is not known.</summary>
+            /// <summary>The next step must finish reading the contracts or check a share against its vault.</summary>
             public bool ContractsNotReadYet { get; set; }
             public List<string> Notes { get; } = new();
         }
@@ -106,6 +106,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 result.Notes.Add($"chain state could not be read: {ex.Message}");
                 return result;
             }
+            var from = VaultKeyDirectory.ClockMs();
             try { if (records.Count > 0) vaults = OnChainVaultKeys(); }
             catch (Exception ex) { return NotRead(ex); }
 
@@ -122,6 +123,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                         continue;
                     }
                     carrying = vaults.Carrying(record.GroupPublicKey);
+                    // A watched vault supplied its key without running its code. The check at the bind
+                    // can still run it three times (VBTCChainView.ReadCode). Start a fresh read only
+                    // in the first third of the step, leaving the rest for those retries.
+                    if (carrying.Count == 1 && VaultKeyDirectory.ClockMs() - from >= VaultKeyDirectory.StepMs / 3)
+                        vaults.WaitForRead(carrying[0]);
                 }
                 catch (VaultKeyDirectory.NotReadYetException ex) { return NotRead(ex); } // taken back since the keys were read
                 if (carrying.Count == 0)

@@ -1268,6 +1268,118 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before + 2, Reads);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABindThatNeedsAnotherStep_ChecksTheCarriersAgain(bool anotherCarrier)
+        {
+            await Start();
+            var owner = Casters[0].Address;
+            var vault = StoredVault(owner, groupKey: Key('7'));
+            Watched(vault, Key('7'));
+            var share = Share(Key('7'));
+            // The directory already knows the watched vault's key. The last ordinary vault uses up the step.
+            Assert.NotNull(VBTCChainView.GetVault(Vault));
+            StoredVault(owner);
+            var (first, elapsed) = Timed(FrostKeyShareBinding.BindSessionShares);
+            Assert.InRange(elapsed, VaultKeyDirectory.StepMs, MostMsAStep);
+            Assert.True(first.ContractsNotReadYet);
+            Assert.Equal(0, first.Bound);
+            Assert.False(_reads.ContainsKey(BodyOf(vault)));
+            Assert.Equal(share.SmartContractUID, Assert.Single(FrostValidatorKeyStore.GetAllKeyPackages()).SmartContractUID);
+
+            if (anotherCarrier) StoredVault(owner, groupKey: Key('7'));
+            Interlocked.Add(ref _now, VaultKeyDirectory.RestFactor * MostMsAStep);
+            var (next, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+            Assert.InRange(ms, 0, MostMsAStep);
+            Assert.False(next.ContractsNotReadYet);
+            Assert.Equal(anotherCarrier ? (0, 1) : (1, 0), (next.Bound, next.Ambiguous));
+            Assert.Equal(anotherCarrier ? share.SmartContractUID : vault, Assert.Single(FrostValidatorKeyStore.GetAllKeyPackages()).SmartContractUID);
+        }
+
+        [Fact]
+        public async Task EvenWhenTheClockRunsOutBeforeTheFirstRead_TheBindGetsATurn()
+        {
+            await Start();
+            var vault = StoredVault(Casters[0].Address, groupKey: Key('7'));
+            Watched(vault, Key('7'));
+            Assert.NotNull(VBTCChainView.GetVault(Vault));
+            FrostKeyShareBinding.OnChainVaultKeys();
+            Share(Key('7'));
+            for (var step = 0; ; step++)
+            {
+                Assert.True(step < 3);
+                var ticks = 0;
+                VaultKeyDirectory.ClockMs = () => ++ticks == 2 ? Interlocked.Add(ref _now, VaultKeyDirectory.StepMs) : Interlocked.Read(ref _now);
+                var (answer, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+                Assert.InRange(ms, 0, MostMsAStep);
+                if (!answer.ContractsNotReadYet) break;
+                Interlocked.Add(ref _now, VaultKeyDirectory.RestFactor * MostMsAStep);
+            }
+            Assert.Equal(vault, Assert.Single(FrostValidatorKeyStore.GetAllKeyPackages()).SmartContractUID);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWatchedVaultWhoseCodeFails_DoesNotKeepTheNextShareWaiting(bool bindOneFirst)
+        {
+            await Start();
+            var owner = Casters[0].Address;
+            Assert.NotNull(VBTCChainView.GetVault(Vault));
+            if (bindOneFirst)
+            {
+                var first = StoredVault(owner, groupKey: Key('6'));
+                Watched(first, Key('6'));
+                Share(Key('6'));
+            }
+            var broken = StoredVault(owner, groupKey: Key('7'));
+            Watched(broken, Key('7'));
+            _failing.Add(BodyOf(broken));
+            Share(Key('7'));
+            var good = StoredVault(owner, groupKey: Key('8'));
+            Watched(good, Key('8'));
+            var share = Share(Key('8'));
+            StoredVault(owner);
+            for (var step = 0; ; step++)
+            {
+                Assert.True(step < 6);
+                var (answer, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+                Assert.InRange(ms, 0, MostMsAStep);
+                if (!answer.ContractsNotReadYet) break;
+                // Let the backup queued by a bind read the same held failure before advancing past its expiry.
+                Assert.True(SpinWait.SpinUntil(() => DbBackgroundWork.InsideForTests == 0, TimeSpan.FromSeconds(10)));
+                Interlocked.Add(ref _now, VBTCService.DecompileFailureHoldMs + 1);
+            }
+            Assert.Equal(good, FrostValidatorKeyStore.GetAllKeyPackages().Single(r => r.Id == share.Id).SmartContractUID);
+        }
+
+        [Fact]
+        public async Task EachMatchingShareGetsATurn_EvenWhenNewContractsKeepFailing()
+        {
+            await Start();
+            var owner = Casters[0].Address;
+            var expected = new Dictionary<long, string>();
+            foreach (var digit in "12345678")
+            {
+                var vault = StoredVault(owner, groupKey: Key(digit));
+                Watched(vault, Key(digit));
+                expected.Add(Share(Key(digit)).Id, vault);
+            }
+            for (var steps = 0; ; steps++)
+            {
+                Assert.True(steps < 30);
+                var (result, ms) = Timed(FrostKeyShareBinding.BindSessionShares);
+                Assert.InRange(ms, 0, MostMsAStep);
+                if (!result.ContractsNotReadYet) break;
+                StoredFailing(owner);
+                Interlocked.Add(ref _now, VaultKeyDirectory.RestFactor * MostMsAStep);
+            }
+            var shares = FrostValidatorKeyStore.GetAllKeyPackages();
+            Assert.Equal(expected.Count, shares.Count);
+            Assert.All(shares, share => Assert.Equal(expected[share.Id], share.SmartContractUID));
+        }
+
         [Fact]
         public async Task AVaultTheChainWatches_IsNotReadForItsKey_AndANodeWithNoShareReadsNothing()
         {
