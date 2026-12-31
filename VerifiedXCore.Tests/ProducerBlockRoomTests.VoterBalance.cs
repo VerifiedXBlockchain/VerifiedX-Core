@@ -107,7 +107,10 @@ namespace VerifiedXCore.Tests
                 });
         }
 
-        /// <summary>The balance is asked for with any function the Data names, as the vote counts with any; below the height as before.</summary>
+        /// <summary>
+        /// The balance is asked for with any function the Data names, as the vote counts with any below Globals.VoteIsTopicVoteHeight; below this rule's
+        /// own height as before. A pool takes only a TopicVote().
+        /// </summary>
         [Theory]
         [InlineData(null, "TopicVote")]
         [InlineData("blocks", "TopicVote")]
@@ -121,7 +124,7 @@ namespace VerifiedXCore.Tests
                     var (vote, taken, tip) = (AVoteLeaving(holdsEnough ? 0M : -0.00000001M, function), below || holdsEnough, Tip);
                     await WhileDownloading(download, async () =>
                     {
-                        Assert.Equal(taken, (await TransactionValidatorService.VerifyTX(vote)).Item1);
+                        Assert.Equal(TransactionValidatorService.VoteIsTopicVoteReason, (await TransactionValidatorService.VerifyTX(vote)).Item2);
                         Assert.Equal(taken, new ProposalPrecheck(Tip + 1).DeadReason(vote) == null);
                         Assert.Equal(taken, await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, vote)), false, blockDownloads: download != null));
                     });

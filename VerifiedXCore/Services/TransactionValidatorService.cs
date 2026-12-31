@@ -3011,6 +3011,9 @@ namespace VerifiedXCore.Services
                             {
                                 var function = (string)jobj["Function"];
                                 Vote vote = ClockRules.TopicVoteOf(jobj);
+                                // A mempool and a proposal ask for a TopicVote() at every height.
+                                if (!Vote.Counts(function, blockHeight ?? long.MaxValue))
+                                    return (txResult, VoteIsTopicVoteReason);
                                 if (function == "TopicVote()")
                                 {
                                     if (vote == null)
@@ -3042,7 +3045,7 @@ namespace VerifiedXCore.Services
                                     if (txRequest.FromAddress != vote.Address)
                                         return (txResult, "Vote address must match the transactions From Address.");
 
-                                    var voteExist = Vote.CheckSpecificAddressVoteOnTopic(vote.Address, vote.TopicUID);
+                                    var voteExist = Vote.CheckSpecificAddressVoteOnTopic(vote.Address, vote.TopicUID, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1));
 
                                     if(voteExist)
                                         return (txResult, "You have already voted on this topic and may not do so again.");
@@ -5279,6 +5282,7 @@ namespace VerifiedXCore.Services
             || (function == "TopicVote()" && Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0);
 
         internal const string VoteTopicIsTopicAddReason = "A voting topic transaction creates a topic: its Function is TopicAdd().";
+        internal const string VoteIsTopicVoteReason = "A vote transaction casts a vote on a topic: its Function is TopicVote().";
         internal const string TopicEndDateWithoutOffsetReason = "This topic's voting end date was written without a UTC offset; it cannot be voted on.";
 
         /// <summary>
