@@ -342,10 +342,16 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static async Task<string?> PullOwnAsync(string origin, string sessionId, string route, string op, string field, string? me, CancellationToken cancel)
         {
-            var ip = OriginIp(origin);
-            if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
-            FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
+            using var request = new HttpRequestMessage { Method = HttpMethod.Get };
+            // A shared read can outlive its caller. Only the validator lookup and signing need the stores.
+            using (var work = VerifiedXCore.Data.DbBackgroundWork.Enter())
+            {
+                if (!work.Entered) return null;
+                var ip = OriginIp(origin);
+                if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
+                request.RequestUri = new Uri($"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
+                FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
+            }
             using var response = await (PullHttpForTests ?? _client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return null;
             var text = await ReadAtMostAsync(response, MaxOriginAnswerChars, cancel);

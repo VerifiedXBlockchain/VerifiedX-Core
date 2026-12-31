@@ -14,6 +14,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.FROST.Models;
+using VerifiedXCore.Data;
 using VerifiedXCore.Utilities;
 using Xunit;
 using Xunit.Abstractions;
@@ -159,6 +160,54 @@ namespace VerifiedXCore.Tests
             private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _answer;
             public Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> answer) => _answer = answer;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => _answer(request, cancellationToken);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACloseProtectsOnlyTheLocalPartOfAnOriginRead(bool signing)
+        {
+            Globals.ValidatorAddress = "local";
+            Task<string?> Pull() => signing
+                ? FrostRound2Delivery.PullSigningNonceAsync("origin", "session", "local", CancellationToken.None)
+                : FrostRound2Delivery.PullDkgCommitmentAsync("origin", "session", CancellationToken.None);
+
+            var lookups = new List<int>();
+            FrostRound2Delivery.OriginIpForTests = _ =>
+            {
+                lookups.Add(DbBackgroundWork.InsideForTests);
+                return DbBackgroundWork.CloseRequested ? null : "origin";
+            };
+            var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler(async (_, cancel) =>
+            {
+                sent.TrySetResult();
+                await _stopStalling.Task.WaitAsync(cancel);
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }));
+            FrostRound2Delivery.PullHttpForTests = client;
+
+            using (DbBackgroundWork.BeginClose())
+            {
+                Assert.Null(await Pull());
+                Assert.Empty(lookups);
+                Assert.False(sent.Task.IsCompleted);
+            }
+
+            var pull = Pull();
+            try
+            {
+                await sent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, Assert.Single(lookups));
+                using var close = DbBackgroundWork.BeginClose(TimeSpan.Zero, out var left);
+                Assert.Equal(0, left);
+                Assert.False(pull.IsCompleted);
+            }
+            finally
+            {
+                _stopStalling.TrySetResult();
+            }
+            Assert.Null(await pull);
         }
 
         private sealed record Answer(HttpStatusCode Status, string Text, long SentAtMs, long Ms);
