@@ -33,7 +33,8 @@ namespace VerifiedXCore.Tests
 
             const string minimum = nameof(Globals.WithdrawalMinimumHeight);
             foreach (var (name, height) in heights)
-                if (heights[minimum] > height) yield return (minimum, name);
+                if (name != nameof(Globals.SpecialBlockHeight) && name != nameof(Globals.SeatAnchorHeight)
+                    && heights[minimum] > height) yield return (minimum, name);
 
             var pairs = new[]
             {
@@ -49,8 +50,8 @@ namespace VerifiedXCore.Tests
         private static Dictionary<string, long> MainnetHeights()
         {
             var heights = RuleHeights().ToDictionary(field => field.Name, field => (long)field.GetValue(null)!);
-            // Restore the two mainnet heights excluded only for the custom network.
-            // The other exclusions are named in NotRuleHeights.
+            // The supply block and the seat anchor are settings, not activations.
+            heights.Add(nameof(Globals.SeatAnchorHeight), Globals.SeatAnchorHeight);
             heights.Add(nameof(Globals.SpecialBlockHeight), Globals.SpecialBlockHeight);
             heights.Add(nameof(Globals.V3Height), Globals.V3Height);
             // This activation is a property. RuleHeights enumerates fields.
@@ -58,8 +59,25 @@ namespace VerifiedXCore.Tests
             return heights;
         }
 
-        private static IEnumerable<string> LateStarts(string genesis, IReadOnlyDictionary<string, long> heights) =>
-            heights.Where(h => !string.IsNullOrEmpty(genesis) && h.Value > 1).Select(h => h.Key);
+        private static IEnumerable<string> InvalidStarts(string genesis, IReadOnlyDictionary<string, long> heights)
+        {
+            if (string.IsNullOrEmpty(genesis)) yield break;
+            // ApplyNetworkHeights gives the bond two blocks before the burn rules can start.
+            var bond = heights[nameof(Globals.ValidatorBondHeight)];
+            foreach (var (name, height) in heights)
+            {
+                var invalid = name switch
+                {
+                    nameof(Globals.SpecialBlockHeight) => height != 0, // off
+                    nameof(Globals.SeatAnchorHeight) => height is 7_841_361 or long.MaxValue or < 0,
+                    nameof(Globals.SlashBurnHeight) or nameof(Globals.ElectionSlashBurnHeight)
+                        or nameof(Globals.FinalitySlashBurnHeight) or nameof(Globals.KeyShareHoldHeight)
+                        => height > (bond is 0 or 1 ? bond + 2 : 1),
+                    _ => height > 1
+                };
+                if (invalid) yield return name;
+            }
+        }
 
         [Fact]
         public void MainnetRulesStartInOrderOnceItsGenesisIsChosen()
@@ -67,8 +85,8 @@ namespace VerifiedXCore.Tests
             Globals.IsTestNet = Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
             var heights = MainnetHeights();
-            var late = LateStarts(Globals.MainnetGenesisHash, heights).Select(name => $"{name} = {heights[name]}").ToList();
-            Assert.True(late.Count == 0, "Mainnet settings after the first block" + Environment.NewLine + string.Join(Environment.NewLine, late));
+            var late = InvalidStarts(Globals.MainnetGenesisHash, heights).Select(name => $"{name} = {heights[name]}").ToList();
+            Assert.True(late.Count == 0, "Mainnet settings to choose before launch" + Environment.NewLine + string.Join(Environment.NewLine, late));
             Assert.Empty(LateRules(Globals.MainnetGenesisHash, heights));
         }
 
@@ -82,37 +100,85 @@ namespace VerifiedXCore.Tests
             Globals.ApplyNetworkHeights();
             var heights = MainnetHeights();
             Assert.Equal(Globals.MainnetGenesisValidator, Globals.GenesisValidator);
-            Assert.Equal(Globals.MainnetV4Height, heights[nameof(Globals.V4Height)]);
-            Assert.Equal(Globals.MainnetV2ValHeight, heights[nameof(Globals.V2ValHeight)]);
-            Assert.Equal(Globals.MainnetSpecialBlockHeight, heights[nameof(Globals.SpecialBlockHeight)]);
-            Assert.Equal(Globals.MainnetVbtcPrivacyDisableHeight, heights[nameof(Globals.VbtcPrivacyDisableHeight)]);
-            Assert.Equal(Globals.MainnetV2WithdrawalExpiryFixHeight, heights[nameof(Globals.V2WithdrawalExpiryFixHeight)]);
-            Assert.Equal(Globals.MainnetV2WithdrawalOwnerAddBackFixHeight, heights[nameof(Globals.V2WithdrawalOwnerAddBackFixHeight)]);
-            Assert.Equal(Globals.MainnetVbtcLegacyTransferBypassFixHeight, heights[nameof(Globals.VbtcLegacyTransferBypassFixHeight)]);
-            Assert.Equal(Globals.MainnetV2TransferMultiHeight, heights[nameof(Globals.V2TransferMultiHeight)]);
-            Assert.Equal(Globals.MainnetBridgeBurnBindingHeight, heights[nameof(Globals.BridgeBurnBindingHeight)]);
-            Assert.Equal(Globals.MainnetBridgeIntraBlockGuardHeight, heights[nameof(Globals.BridgeIntraBlockGuardHeight)]);
-            Assert.Equal(Globals.MainnetWithdrawalEscrowHeight, heights[nameof(Globals.WithdrawalEscrowHeight)]);
+            foreach (var (name, value) in ConfiguredMainnetHeights())
+                Assert.Equal(value, heights[name]);
+        }
+
+        private static Dictionary<string, long> ConfiguredMainnetHeights() => new()
+        {
+            [nameof(Globals.V4Height)] = Globals.MainnetV4Height,
+            [nameof(Globals.V2ValHeight)] = Globals.MainnetV2ValHeight,
+            [nameof(Globals.SpecialBlockHeight)] = Globals.MainnetSpecialBlockHeight,
+            [nameof(Globals.VbtcPrivacyDisableHeight)] = Globals.MainnetVbtcPrivacyDisableHeight,
+            [nameof(Globals.V2WithdrawalExpiryFixHeight)] = Globals.MainnetV2WithdrawalExpiryFixHeight,
+            [nameof(Globals.V2WithdrawalOwnerAddBackFixHeight)] = Globals.MainnetV2WithdrawalOwnerAddBackFixHeight,
+            [nameof(Globals.VbtcLegacyTransferBypassFixHeight)] = Globals.MainnetVbtcLegacyTransferBypassFixHeight,
+            [nameof(Globals.V2TransferMultiHeight)] = Globals.MainnetV2TransferMultiHeight,
+            [nameof(Globals.BridgeBurnBindingHeight)] = Globals.MainnetBridgeBurnBindingHeight,
+            [nameof(Globals.BridgeIntraBlockGuardHeight)] = Globals.MainnetBridgeIntraBlockGuardHeight,
+            [nameof(Globals.WithdrawalEscrowHeight)] = Globals.MainnetWithdrawalEscrowHeight,
+        };
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public void TheMainnetHeightsAfterApplyingTheLaunchSettingsAreAccepted(long start)
+        {
+            Globals.IsCustomTestNet = Globals.IsTestNet = false;
+            foreach (var field in RuleHeights()) field.SetValue(null, start);
+            Globals.V3Height = Globals.VbtcPrivacyDisableHeight = Globals.SeatAnchorHeight = start;
+            Globals.SpecialBlockHeight = 0;
+            Globals.ApplyNetworkHeights();
+
+            var heights = MainnetHeights();
+            // ApplyNetworkHeights reloads these eleven from compile-time constants. Model the release
+            // values only for those inputs. Keep every height adjusted by the node, including the burns.
+            foreach (var name in ConfiguredMainnetHeights().Keys)
+                heights[name] = name == nameof(Globals.SpecialBlockHeight) ? 0 : start;
+            var genesis = new string('a', 64);
+            Assert.Equal(start + 2, heights[nameof(Globals.SlashBurnHeight)]);
+            Assert.Empty(InvalidStarts(genesis, heights));
+            Assert.Empty(LateRules(genesis, heights));
         }
 
         [Fact]
-        public void ANewGenesisRequiresEveryMainnetRuleAtBlockZeroOrOne()
+        public void TheSupplyBlockIsOffAndTheSeatAnchorMustBeChosenForThisChain()
+        {
+            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 0L);
+            var genesis = new string('a', 64);
+            Assert.Contains(nameof(Globals.SeatAnchorHeight), heights.Keys);
+            heights[nameof(Globals.SpecialBlockHeight)] = 1;
+            Assert.Equal(nameof(Globals.SpecialBlockHeight), Assert.Single(InvalidStarts(genesis, heights)));
+            heights[nameof(Globals.SpecialBlockHeight)] = 0;
+            heights[nameof(Globals.SeatAnchorHeight)] = 7_841_361;
+            Assert.Equal(nameof(Globals.SeatAnchorHeight), Assert.Single(InvalidStarts(genesis, heights)));
+            Assert.Empty(InvalidStarts("", heights));
+        }
+
+        [Fact]
+        public void ANewGenesisRejectsLateAndUnsetRules()
         {
             var genesis = new string('a', 64);
             var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 1L);
+            heights[nameof(Globals.SpecialBlockHeight)] = 0;
             Assert.Contains(nameof(Globals.VaultLedgerHeight), heights.Keys);
             Assert.Contains(nameof(Globals.V3Height), heights.Keys);
-            Assert.Empty(LateStarts(genesis, heights));
+            Assert.Empty(InvalidStarts(genesis, heights));
             foreach (var name in heights.Keys.ToArray())
             {
-                heights[name] = 2;
-                Assert.Equal(name, Assert.Single(LateStarts(genesis, heights)));
+                var original = heights[name];
+                if (name != nameof(Globals.SeatAnchorHeight))
+                {
+                    heights[name] = name is nameof(Globals.SlashBurnHeight) or nameof(Globals.ElectionSlashBurnHeight)
+                        or nameof(Globals.FinalitySlashBurnHeight) or nameof(Globals.KeyShareHoldHeight) ? 4 : 2;
+                    Assert.Equal(name, Assert.Single(InvalidStarts(genesis, heights)));
+                }
                 heights[name] = long.MaxValue;
-                Assert.Equal(name, Assert.Single(LateStarts(genesis, heights)));
-                Assert.Empty(LateStarts("", heights));
-                heights[name] = 0;
+                Assert.Equal(name, Assert.Single(InvalidStarts(genesis, heights)));
+                Assert.Empty(InvalidStarts("", heights));
+                heights[name] = original;
             }
-            Assert.Empty(LateStarts(genesis, heights));
+            Assert.Empty(InvalidStarts(genesis, heights));
         }
 
         [Theory]
@@ -140,7 +206,8 @@ namespace VerifiedXCore.Tests
             heights[minimum]++;
             Assert.Empty(LateRules("", heights));
             var late = LateRules(new string('a', 64), heights).ToHashSet();
-            foreach (var name in heights.Keys.Where(name => name != minimum))
+            foreach (var name in heights.Keys.Where(name => name != minimum && name != nameof(Globals.SpecialBlockHeight)
+                && name != nameof(Globals.SeatAnchorHeight)))
                 Assert.Contains((minimum, name), late);
         }
     }
