@@ -47,7 +47,8 @@ namespace VerifiedXCore.Tests
             Assert.True(each.Reads >= transfers.Count, $"{each.Reads} reads without the memo");
             Assert.True(once.Reads <= 3, $"{once.Reads} reads with it");               // each figure of the vault once
 
-            // A write to the store in between: read again.
+            // A write to the store in between: read again. The young sats read above are shared with a block's next step, so they are let go first.
+            VaultFigureReads.ForgetJudgedForTests();
             using (VaultFigureReads.Open())
             {
                 var young = BtcDepositMaturity.YoungSats(vault.Uid);

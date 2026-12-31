@@ -102,6 +102,30 @@ namespace VerifiedXCore.Tests
             Assert.True(scripts.Count() > 40);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AKeySaveReadsJustTheSavedKey_WithOrWithoutItsOwnTransaction(bool ownTransaction)
+        {
+            using var counts = WithTheIndexBuilt();
+            var db = BtcAttestStore.Db;
+            var key = Key("0001", "v1", 10, 0, "newHolder");
+            var before = BtcVaultKeys.KeyHolderIndex.BeforeSave(db);
+            Assert.NotNull(before);
+            if (ownTransaction) Save(key);
+            else
+            {
+                // Exercise the single-write form directly. SaveScript normally opens a transaction.
+                Assert.True(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Update(key));
+                BtcVaultKeys.KeyHolderIndex.Saved(db, key.ScriptHex, before, ownTransaction: false);
+            }
+            Assert.Equal(before + (ownTransaction ? 2 : 1), BtcVaultKeys.KeyHolderIndex.BeforeSave(db));
+            counts.Reset();
+            Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("newHolder", 11, 60));
+            Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("holder1", 11, 60));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+        }
+
         [Fact]
         public void KeysSavedOneAtATime_AreReadAloneAgain_AndAnyOtherWriteReadsEveryKey()
         {

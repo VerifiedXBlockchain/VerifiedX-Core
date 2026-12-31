@@ -251,6 +251,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             string.IsNullOrEmpty(scUID) ? 0 : VaultFigureReads.Read("young", scUID, 0, db, () => ReadYoungSats(scUID, db), // once per vault in an operation,
                 ofCoins: true);                                            // a block's pins and transfers do not read it again
 
+        /// <summary>
+        /// The collections <see cref="ReadYoungSats"/> reads: Bitcoin's height, the coins, what each Bitcoin block credited, and the keys. Its
+        /// answer is made of their rows, <see cref="Globals.VaultMadeWithinInputsHeight"/>, <see cref="BtcAttestRules.Depth"/> and nothing else:
+        /// <see cref="VaultFigureReads"/> shares it by that.
+        /// </summary>
+        internal static readonly string[] ReadByYoungSats = { BtcAttestStore.Meta, BtcAttestStore.Coins, VaultFigures.BlockCredits, BtcAttestStore.Scripts };
+
         private static long ReadYoungSats(string scUID, LiteDatabase? db)
         {
             var meta = BtcAttestStore.GetMeta(db);
