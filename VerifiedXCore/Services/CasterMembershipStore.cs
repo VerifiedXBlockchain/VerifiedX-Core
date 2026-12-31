@@ -198,6 +198,25 @@ namespace VerifiedXCore.Services
             return Convert.ToHexString(sha256.ComputeHash(Encoding.UTF8.GetBytes("CASTER-ENTRIES-V1|" + joined))).ToLowerInvariant();
         }
 
+        /// <summary>
+        /// Identity of a record's SIGNATURES, which its hash leaves out: how many entries there are, then each signer and signature, every one
+        /// written with its length, so two entries and one that holds the text of both are not the same. A missing entry is not an empty one:
+        /// a seed reset with the first is refused, and the second is passed over.
+        /// </summary>
+        public static string ComputeSignaturesHash(CasterMembershipRecord r)
+        {
+            var signatures = r.Signatures ?? new List<RecordSignature>();
+            var text = new StringBuilder("RECORD-SIGNATURES-V1;");
+            Block.Field(text, signatures.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            foreach (var s in signatures)
+            {
+                if (s == null) { text.Append("none;"); continue; }
+                Block.Field(text, s.SignerAddress);
+                Block.Field(text, s.Signature);
+            }
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant();
+        }
+
         /// <summary>What this node signed for one rung of one election (Id = epoch hash | rung).</summary>
         public class ElectionSignMark
         {

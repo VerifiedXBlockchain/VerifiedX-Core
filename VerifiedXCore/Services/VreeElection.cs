@@ -1736,9 +1736,7 @@ namespace VerifiedXCore.Services
             // So is the record this node holds below it: a verdict against one predecessor says nothing about the sibling the
             // store may hold there next (a canonical sibling, a rung over a seed reset, a put-back), and the chain of hashes
             // below that one is bound through it.
-            using var sha = SHA256.Create();
-            var signatures = string.Join(",", (r.Signatures ?? new()).Select(s => $"{s?.SignerAddress}:{s?.Signature}"));
-            return $"{block.Hash}|{r.RecordHash}|{prev.RecordHash}|{Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(signatures)))}|{CasterMembershipStore.ComputeCasterEntriesHash(r)}";
+            return $"{block.Hash}|{r.RecordHash}|{prev.RecordHash}|{CasterMembershipStore.ComputeSignaturesHash(r)}|{CasterMembershipStore.ComputeCasterEntriesHash(r)}";
         }
 
         /// <summary>

@@ -577,10 +577,12 @@ namespace VerifiedXCore.Tests
         [InlineData(true, "election")]
         [InlineData(true, "election's signatures")]
         [InlineData(true, "certificate and election")]
+        [InlineData(true, "two signatures as one")]
         [InlineData(false, "certificate")]
         [InlineData(false, "election")]
         [InlineData(false, "election's signatures")]
         [InlineData(false, "certificate and election")]
+        [InlineData(false, "two signatures as one")]
         public async Task TheFirstBlockOfAnElection_TakesThePlaceOfAnotherCopyOfIt_OnANodeThatDoesNotHoldTheElection(bool namedCommittee, string another)
         {
             await StartAtAnElection(chain: true, namedCommittee, held: false);
@@ -588,18 +590,13 @@ namespace VerifiedXCore.Tests
             Globals.IsBlockCaster = false;
             try
             {
-                var block = Draft();
-                block.MembershipRecord = _elected;
-                block.ConsensusCertificate = new ConsensusCertificate
-                {
-                    BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
-                    Attestations = _elected.Casters.Select(c => ElectedSigns(_candidates.First(v => v.Address == c.Address), block)).ToList(),
-                };
+                var block = FirstBlockOfTheElection();
                 VfxBlock Copy() => JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
                 var copy = Copy();
                 if (another.StartsWith("certificate")) copy.ConsensusCertificate!.Attestations = copy.ConsensusCertificate.Attestations.Take(1).ToList();
                 if (another.EndsWith("election")) copy.MembershipRecord = null;
                 if (another == "election's signatures") copy.MembershipRecord!.Signatures[^1].Signature = copy.MembershipRecord.Signatures[0].Signature;
+                if (another == "two signatures as one") WriteTwoSignaturesAsOne(copy.MembershipRecord!);
                 Assert.Equal(block.Hash, copy.GetBlockHash());
 
                 Assert.True(BlockStaging.TryStageGossip(copy, "10.9.0.2"));
@@ -612,6 +609,78 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(_elected.RecordHash, Globals.LastBlock.MembershipRecord?.RecordHash);
             }
             finally { Globals.IsBlockCaster = caster; }
+        }
+
+        /// <summary>
+        /// The verdict on an election a block carries is remembered for that election as it is signed: a copy with two of its signatures written as
+        /// one entry is refused whichever of the two was judged first, and the block is committed after it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task TheVerdictOnACopysElection_IsNotTheOneOnItsBlocks(bool namedCommittee, bool blockFirst)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
+            {
+                var block = FirstBlockOfTheElection();
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                WriteTwoSignaturesAsOne(copy.MembershipRecord!);
+                VreeElection.ClearCachesForTests();
+                if (blockFirst) Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
+
+                Assert.True(BlockStaging.TryStageGossip(copy, "10.9.0.2"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal(block.Height - 1, Globals.LastBlock.Height);
+
+                Assert.True(BlockStaging.TryStageGossip(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.Signatures.Select(s => s.Signature),
+                    BlockchainData.GetBlockByHeight(block.Height)!.MembershipRecord!.Signatures.Select(s => s.Signature));
+            }
+            finally { Globals.IsBlockCaster = caster; }
+        }
+
+        /// <summary>The signatures of a record are told apart by entry: by where one ends, by how many there are, and a missing one from an empty one.</summary>
+        [Fact]
+        public void ARecordsSignatures_AreToldApartByEntry()
+        {
+            static RecordSignature Entry(string signer, string signature) => new() { SignerAddress = signer, Signature = signature };
+            static string Of(params RecordSignature?[] entries) =>
+                CasterMembershipStore.ComputeSignaturesHash(new CasterMembershipRecord { RecordHash = "r", Signatures = entries.ToList()! });
+            var lists = new[]
+            {
+                Of(), Of(Entry("a", "1"), Entry("b", "2")), Of(Entry("b", "2"), Entry("a", "1")), Of(Entry("a", "1,b:2")), Of(Entry("a:1,b", "2")), Of(Entry("a", "1")),
+                Of(Entry("a", "1"), Entry("", "")), Of(Entry("a", "1"), null),
+            };
+            Assert.Equal(lists.Length, lists.Distinct().Count());
+            Assert.Equal(Of(Entry("a", "1"), Entry("b", "2")), Of(Entry("a", "1"), Entry("b", "2")));
+            Assert.Equal(Of(), CasterMembershipStore.ComputeSignaturesHash(new CasterMembershipRecord { RecordHash = "r", Signatures = null! }));
+        }
+
+        /// <summary>The next block, carrying the election and certified by the committee it seats.</summary>
+        private VfxBlock FirstBlockOfTheElection()
+        {
+            var block = Draft();
+            block.MembershipRecord = _elected;
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = _elected.Casters.Select(c => ElectedSigns(_candidates.First(v => v.Address == c.Address), block)).ToList(),
+            };
+            return block;
+        }
+
+        private static void WriteTwoSignaturesAsOne(CasterMembershipRecord r)
+        {
+            var (one, two) = (r.Signatures[0], r.Signatures[1]);
+            one.Signature = $"{one.Signature},{two.SignerAddress}:{two.Signature}";
+            r.Signatures.RemoveAt(1);
         }
 
         /// <summary>What a member of the elected committee signs for the first block, which carries the election.</summary>
