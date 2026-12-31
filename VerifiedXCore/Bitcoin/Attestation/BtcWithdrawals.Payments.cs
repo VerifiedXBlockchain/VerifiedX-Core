@@ -1810,15 +1810,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The payment that settled the withdrawal <paramref name="txid"/> was fixed for, where that is another, one the chain never fixed: taken
         /// for it by what it pays, it may have been signed for an equal withdrawal, and <paramref name="txid"/> is then
         /// owed to that one. Followed on through a withdrawal that one was fixed for in turn. Null for any other transaction. An exit's
-        /// part is such a withdrawal from Globals.SignedExitPaymentSettlesHeight.
+        /// part is such a withdrawal from Globals.SignedExitPaymentSettlesHeight, and one <paramref name="told"/> says a payment was signed for counts as if it had been fixed for it.
         /// </summary>
-        private static VaultPin? SettledInstead(string vault, string txid, long vfxHeight, LiteDatabase? db)
+        private static VaultPin? SettledInstead(string vault, string txid, long vfxHeight, LiteDatabase? db, List<PaymentSignedFor>? told = null)
         {
             VaultPin? instead = null;
             for (var seen = new HashSet<string>(StringComparer.Ordinal); seen.Add(txid); txid = instead!.Txid)
             {
-                var by = RowsPinnedBy(vault, txid, db).Where(r => r.Fixed && r.State == VaultWithdrawalState.Settled && r.SettledTxid != txid)
-                    .Select(r => BtcAttestStore.Withdrawal(r.Ref, db)).Where(r => r is { IsSweep: false } && (!r.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)))
+                var by = RowsPinnedBy(vault, txid, db).Where(r => r.Fixed && r.State == VaultWithdrawalState.Settled && r.SettledTxid != txid).Select(r => r.Ref)
+                    .Concat(told?.Where(t => t.Txid == txid).Select(t => t.Ref) ?? Enumerable.Empty<string>())
+                    .Select(reference => BtcAttestStore.Withdrawal(reference, db))
+                    .Where(r => r is { IsSweep: false, State: VaultWithdrawalState.Settled } && r.SettledTxid != txid && (!r.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)))
                     .SelectMany(r => r!.Pins.Where(p => p.Txid == r.SettledTxid && p.ByUnfixedPayment == true)).FirstOrDefault();
                 if (by == null) break;
                 instead = by;
@@ -1845,11 +1847,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// A kept payment as the holders of its key can say what they signed it for: itself, or the payment that settled the withdrawal it was
-        /// fixed for (<see cref="SettledInstead"/>). Whoever that one was signed for is owed this one; its signers say so from their own record,
+        /// fixed for, or is written down as signed for (<see cref="SettledInstead"/>, <see cref="NoteSignedFor"/>). Whoever that one was signed for is owed this one; its signers say so from their own record,
         /// and its fee is the one that requester signed for.
         /// </summary>
         internal static VaultPaymentRow AsSigned(VaultPaymentRow payment, long vfxHeight, LiteDatabase? db = null) =>
-            vfxHeight < Globals.SignedPaymentSettlesHeight || SettledInstead(payment.SmartContractUID, payment.Txid, vfxHeight, db) is not { } by ? payment
+            vfxHeight < Globals.SignedPaymentSettlesHeight || SettledInstead(payment.SmartContractUID, payment.Txid, vfxHeight, db, payment.SignedFor) is not { } by ? payment
             : new VaultPaymentRow
             {
                 Txid = by.Txid, SmartContractUID = payment.SmartContractUID, Inputs = by.Inputs, InputSats = by.DestinationSats + by.ChangeSats + by.FeeSats,

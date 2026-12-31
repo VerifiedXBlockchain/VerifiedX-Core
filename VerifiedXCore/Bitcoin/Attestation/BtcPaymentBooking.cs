@@ -31,6 +31,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// fee its requester signed for, so neither its age nor its nonce matters. A request that was refunded is debited again first,
     /// under the same condition as above; one still open was never refunded, and nobody is debited.
     /// From <see cref="Globals.SignedExitPaymentSettlesHeight"/> version 3 settles a bridge exit's part the same way (BtcPaymentBooking.Exits.cs).
+    /// From there on, where another's payment settled the request or part and nothing equal to it is open, its booking writes down on the
+    /// payment whom it was signed for: whoever the other payment was signed for can then be booked with this one, on the chain or not
+    /// (<see cref="BtcWithdrawals.NoteSignedFor"/>).
     /// </summary>
     public sealed partial class BtcPaymentBooking
     {
@@ -134,6 +137,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool OnChain { get; init; }
             /// <summary>What is debited of the requester again first: the amount a request on this chain was refunded. 0 when it was not.</summary>
             public decimal DebitAgain { get; init; }
+            /// <summary>Not null: nothing is settled, it is written down that this payment was signed for <see cref="Draft"/>, which another's settled (<see cref="BtcWithdrawals.NoteSignedFor"/>).</summary>
+            public string? NotedTxid { get; init; }
         }
 
         public static bool Active(long vfxHeight) => vfxHeight >= Globals.OrphanedPaymentBookingHeight;
@@ -333,7 +338,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.State == VaultWithdrawalState.Settled)
             {
                 if (BtcWithdrawals.OwedInstead(row, payment, vfxHeight, db) is not { } instead)
+                {
+                    if (BtcWithdrawals.MayBeNotedFor(row, payment, signed, vfxHeight, db))
+                    {
+                        plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = row, OnChain = true, NotedTxid = signed.Txid };
+                        return null;
+                    }
                     return $"withdrawal request {request.Hash} on vault {booking.ContractUID} is already closed ({row.State}), and nothing equal to it is open";
+                }
                 plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = instead, OnChain = true };
                 return null;
             }
@@ -398,6 +410,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (refusal != null || plan == null)
             {
                 SCLogUtility.Log($"Payment booking {tx.Hash} not applied: {refusal}", "BtcPaymentBooking.Apply()");
+                return;
+            }
+            if (plan.NotedTxid is { } signedTxid)
+            {
+                BtcWithdrawals.NoteSignedFor(plan.Payment, signedTxid, plan.Draft);
+                SCLogUtility.Log($"Vault {booking.ContractUID}: payment {signedTxid} was signed for {plan.Draft.Ref}, which {plan.Draft.SettledTxid} settled; whoever that one was signed for is owed payment {booking.Txid}.", "BtcPaymentBooking.Apply()");
                 return;
             }
             if (plan.Request == null)

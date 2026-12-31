@@ -639,6 +639,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public bool Covered { get; set; }
     }
 
+    /// <summary>A Bitcoin payment, and the reference of the withdrawal or exit part its key holders say they signed it for.</summary>
+    public sealed class PaymentSignedFor
+    {
+        public string Txid { get; set; } = "";
+        public string Ref { get; set; } = "";
+    }
+
     public sealed class VaultPaymentRow
     {
         [BsonId] public string Id { get; set; } = "";
@@ -657,6 +664,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? ClaimedByRef { get; set; }
         /// <summary>Bitcoin dropped the block it confirmed in (a rewind): not claimable until it confirms again.</summary>
         public bool Dropped { get; set; }
+        /// <summary>
+        /// From Globals.SignedExitPaymentSettlesHeight, by the word of its key holders: which withdrawal or exit part, settled by another's payment, this one was signed for,
+        /// and then which one that other payment was, and so on (BtcWithdrawals.NoteSignedFor). Null while none is written down.
+        /// </summary>
+        public List<PaymentSignedFor>? SignedFor { get; set; }
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, on every payment written from then on: its place among the vault's payments written in
         /// one block (<see cref="BtcAttestStore.OrderTagOf"/> of its id). Null on one last written below the height.

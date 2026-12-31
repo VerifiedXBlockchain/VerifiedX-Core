@@ -1100,7 +1100,8 @@ namespace VerifiedXCore.Utilities
 
                 // The block itself, fetched as the block fetch fetches it: a candidate passes only by serving it.
                 // Every refusal is logged there (BlockFetch reason), so a split vote stays explainable from the log.
-                return await VerifyValAvailability(cleanIP, winningProof.Address, nextBlock, ct);
+                var served = await VerifyValAvailability(cleanIP, winningProof.Address, nextBlock, ct);
+                return served.Item2 is { } draft && PassedOverForAnExit(winningProof.Address, draft) ? (false, null) : served;
             }
             catch (Exception ex)
             {
@@ -1120,15 +1121,33 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         internal const int MaxPassedOverOnProbation = 2;
 
-        /// <summary>The candidates this round passed over for their probation, and whether they are taken now that no other is left.</summary>
+        /// <summary>
+        /// How many candidates a round passes over for a bridge exit in their draft (<see cref="Bitcoin.FROST.SignedRequestCarry.DraftRefusal"/>), beside those on
+        /// probation. Each costs the round one check, and all its checks share one window: where more nodes know nothing of the exit held here, the next draft is taken.
+        /// </summary>
+        internal const int MaxPassedOverForAnExit = 4;
+
+        /// <summary>
+        /// In how many rounds of a height candidates are passed over for an exit. Casters hold different exits: where as many vote for such a producer as for another, no round of
+        /// theirs agrees, and each takes seconds. After this many the ones that hold it go along.
+        /// </summary>
+        internal const int RoundsPassingOverForAnExit = 2;
+
+        /// <summary>The candidates this round passed over for their probation or for an exit in their draft, those of them for an exit, and whether they are taken now that no other is left.</summary>
         private static readonly HashSet<string> _passedOver = new(StringComparer.Ordinal);
+        private static readonly HashSet<string> _passedOverForAnExit = new(StringComparer.Ordinal);
         private static bool _passedOverAreTaken;
+        /// <summary>The tip the last search was made on, and how many there were on it.</summary>
+        private static (string? Tip, int Searches) _searched;
 
         /// <summary>A round starts to look for a producer: nothing is passed over yet. Rounds do not add up, so casters that saw different candidates in one agree again in the next.</summary>
         internal static void StartOfSearch()
         {
             _passedOver.Clear();
+            _passedOverForAnExit.Clear();
             _passedOverAreTaken = false;
+            var tip = Globals.LastBlock?.Hash;
+            _searched = (tip, _searched.Tip == tip ? _searched.Searches + 1 : 1);
         }
 
         /// <summary>
@@ -1137,15 +1156,39 @@ namespace VerifiedXCore.Utilities
         /// </summary>
         private static bool PassedOverOnProbation(string producer)
         {
-            var passedOver = !_passedOverAreTaken && _passedOver.Count < MaxPassedOverOnProbation && _passedOver.Add(producer);
+            var passedOver = !_passedOverAreTaken && _passedOver.Count - _passedOverForAnExit.Count < MaxPassedOverOnProbation && _passedOver.Add(producer);
             CasterLogUtility.Log($"ProducerReadyGate: {producer} is on state probation: {(passedOver ? "passed over this round" : "taken, too many are to leave them all out")}.", "PRODUCER-READY");
             return passedOver;
         }
 
-        /// <summary>Whether this round passed <paramref name="producer"/> over for its probation. It answered, so that is no failure to count against it.</summary>
-        internal static bool WasPassedOverOnProbation(string? producer) => producer != null && !_passedOverAreTaken && _passedOver.Contains(producer);
+        /// <summary>
+        /// Whether a candidate is passed over for a bridge exit its draft carries, which this node takes into no block of its own. The first
+        /// <see cref="MaxPassedOverForAnExit"/> of a round are, in a height's first <see cref="RoundsPassingOverForAnExit"/> rounds; the next one is taken.
+        /// </summary>
+        private static bool PassedOverForAnExit(string producer, Block draft)
+        {
+            if (_passedOverAreTaken || _passedOverForAnExit.Count >= MaxPassedOverForAnExit || _searched.Searches > RoundsPassingOverForAnExit
+                || Bitcoin.FROST.SignedRequestCarry.DraftRefusal(draft) is not { } why || !_passedOver.Add(producer)) return false;
+            _passedOverForAnExit.Add(producer);
+            CasterLogUtility.Log($"BlockFetch reason: {producer} is passed over this round for its draft: {why}", "BLOCKFETCH");
+            return true;
+        }
 
-        /// <summary>No other candidate is left: the ones passed over for their probation, which are taken from now on. Empty when there are none, or when they were taken already.</summary>
+        /// <summary>Whether this round passed <paramref name="producer"/> over for its probation or for an exit in its draft. It answered, so that is no failure to count against it.</summary>
+        internal static bool WasPassedOver(string? producer) => producer != null && !_passedOverAreTaken && _passedOver.Contains(producer);
+
+        /// <summary>
+        /// The other casters' candidates this one may vote for: not a producer it passed over this round for an exit in its draft. They name that producer until their own search is over,
+        /// and those that know nothing of the exit after it, so by their count this caster would vote for it after all. All of them when no other is left.
+        /// </summary>
+        internal static List<Proof> WithoutPassedOverForAnExit(List<Proof> candidates)
+        {
+            if (_passedOverAreTaken || _passedOverForAnExit.Count == 0) return candidates;
+            var others = candidates.Where(p => p?.Address == null || !_passedOverForAnExit.Contains(p.Address)).ToList();
+            return others.Count > 0 ? others : candidates;
+        }
+
+        /// <summary>No other candidate is left: the ones passed over, which are taken from now on. Empty when there are none, or when they were taken already.</summary>
         internal static IReadOnlyCollection<string> TakeThePassedOver()
         {
             if (_passedOverAreTaken) return Array.Empty<string>();
