@@ -219,7 +219,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Failed = exit.IsFailedRecord,
                 BitcoinTransactions = exit.IsComplete && !exit.IsFailedRecord ? exit.BtcTxHash : null,
                 FailureRecord = exit.IsFailedRecord ? exit.BtcTxHash : null,
-                Parts = parts.Select(Describe).ToList(),
+                Parts = parts.Select(p => Describe(p, FixedFigures.Of(p), parts)).ToList(),
             };
         }
 
@@ -227,8 +227,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <param name="row">Whole, or without its transactions (<see cref="WithdrawalsInShort"/>), which are then not listed.</param>
         /// <param name="says">What they say in short.</param>
-        private static object Describe(VaultWithdrawalRow row, FixedFigures says)
+        /// <param name="exitParts">All parts of the exit it is a part of, whole, if they are read already.</param>
+        private static object Describe(VaultWithdrawalRow row, FixedFigures says, List<VaultWithdrawalRow>? exitParts = null)
         {
+            var exitWait = row.State == VaultWithdrawalState.Waiting && row.IsBridgeExit ? BtcWithdrawals.EndOfWait(row, exitParts) : default;
             var held = row.State == VaultWithdrawalState.Held;
             var open = row.State == VaultWithdrawalState.Waiting || row.State == VaultWithdrawalState.Pinned || held;
             var pinned = row.State == VaultWithdrawalState.Pinned && !row.IsBridgeExit && !row.IsSweep;
@@ -240,14 +242,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 BaseBurnTxHash = row.ExitBurnHash,
                 Requester = string.IsNullOrEmpty(row.Requester) ? null : row.Requester,
                 State = row.State.ToString(),
-                Summary = Summary(row, says),
+                Summary = Summary(row, says, exitWait),
                 Amount = Btc(row.AmountSats),
                 row.AmountSats,
                 FeeRate = says.Pays ?? row.FeeRate,
                 row.RequestVfxHeight,
-                // For a withdrawal: later than its 360 blocks while it waits for a withdrawal that pays less to stop moving.
+                // For a withdrawal: later than its 360 blocks while it waits for a withdrawal that pays less to stop moving. For an exit's part: when its
+                // exit is failed or the part refunded (BtcWithdrawals.EndOfWait); null where that goes by Bitcoin's blocks, or does not come.
                 ExpiresAtVfxHeight = row.State != VaultWithdrawalState.Waiting ? (long?)null
-                    : BtcWithdrawals.ExpiresAtVfxHeight(row),
+                    : row.IsBridgeExit ? exitWait.AtVfxHeight : BtcWithdrawals.ExpiresAtVfxHeight(row),
                 WaitingFor = row.State == VaultWithdrawalState.Waiting || held ? row.WaitingReason : null,
                 // For one whose coins a payment took that was signed before the chain was rewound: refunded after this block unless a payment settles it.
                 RefundedAfterVfxHeight = row.HeldUntilVfxHeight,
@@ -286,7 +289,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             };
         }
 
-        private static string Summary(VaultWithdrawalRow row, FixedFigures says)
+        /// <summary>What becomes of an exit's waiting part that its vault cannot pay (<see cref="BtcWithdrawals.EndOfWait"/>).</summary>
+        private static string UnlessFixed((bool Paying, long? AtVfxHeight, long? AtBitcoinHeight, bool AwaitsItsOwn) wait) => wait switch
+        {
+            { Paying: false, AtVfxHeight: { } at } => $"If the exit cannot be fixed by block {at} it is failed, its locks are restored and it is made again.",
+            { Paying: false } => $"A transaction of the exit was voided. If the exit cannot be fixed again by Bitcoin block {wait.AtBitcoinHeight} it is failed, its locks are restored and it is made again.",
+            { AwaitsItsOwn: true } => $"The rest of the exit was paid by a payment signed before the chain was rewound, and this part's own may still confirm. If nothing pays it by block {wait.AtVfxHeight} it is refunded to the exit's burner on Base.",
+            { AtVfxHeight: { } at } => $"The exit is being paid. If this part's vault cannot pay it by block {at} it is refunded to the exit's burner on Base.",
+            { AtBitcoinHeight: { } at } => $"The exit is being paid, and a transaction of this part was voided. If its vault cannot pay it by Bitcoin block {at} it is refunded to the exit's burner on Base.",
+            _ => "The exit is being paid, so it is not failed: this part waits until its vault can pay it.",
+        };
+
+        private static string Summary(VaultWithdrawalRow row, FixedFigures says, (bool Paying, long? AtVfxHeight, long? AtBitcoinHeight, bool AwaitsItsOwn) exitWait)
         {
             var what = row.IsBridgeExit ? "This part of the bridge exit" : row.IsSweep ? "This move of the vault's coins to its new key" : "This withdrawal";
             switch (row.State)
@@ -297,8 +311,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return $"{what} is waiting for its Bitcoin transaction to be fixed ({row.WaitingReason ?? "the vault's coins"}). That happens by itself as soon as the vault's coins allow. "
                         + (row.IsBridgeExit
                             ? row.CancelRequestedAtVfxHeight != null
-                                ? "Its holder has cancelled the exit while a part of it was held back: the exit is closed at its turn, each part matched first to the payments Bitcoin shows. With none paid the exit is cancelled and the burn refunded. A part paid is settled, and the exit is paying: the parts not paid are refunded part by part to the exit's burner on Base (one whose own payment may still confirm, about a day after the exit), or, with no burner recorded, fixed and paid as any exit's. A part Bitcoin pays before that turn spends the cancel too: the other parts are then fixed and paid as any exit's, and one its vault cannot pay is refunded by rule."
-                                : $"If the exit cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} and no part of it is paid, it is failed, its locks are restored and it is made again. With another part paid, this one is refunded to the exit's burner on Base if its vault still cannot pay it then, or about a day after the exit where its own payment may still confirm."
+                                ? "Its holder has cancelled the exit while a part of it was held back: the exit is closed at its turn, each part matched first to the payments Bitcoin shows. With none paid the exit is cancelled and the burn refunded. A part paid is settled, and the exit is paying: the parts not paid are refunded part by part to the exit's burner on Base, or, with no burner recorded, fixed and paid as any exit's. A part Bitcoin pays before that turn spends the cancel too: the other parts are then fixed and paid as any exit's, and one its vault cannot pay is refunded by rule."
+                                    + (BtcWithdrawals.ExitsSettleBySignedPayment(NextHeight) ? " So are they where the part paid was paid by a payment signed before the chain was rewound: theirs may confirm too." : "")
+                                : UnlessFixed(exitWait)
                             : $"If it cannot be fixed by block {BtcWithdrawals.ExpiresAtVfxHeight(row)} it is closed and the vBTC returned. "
                               + (row.CancelRequestedAtVfxHeight != null
                                   ? "Its requester has cancelled it: it is closed at its vault's turn among the withdrawals its block's budget held back, paid if Bitcoin already shows a payment of it and refunded in full otherwise."
@@ -336,7 +351,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row == null)
                 return (false, "", "", $"{NotMinedYetMarker} Withdrawal request {requestHash} is not recorded on vault {scUID}. If it was just sent, it has not been mined yet: ask again in a moment.");
             var says = FixedFigures.Of(row);
-            var summary = Summary(row, says);
+            var summary = Summary(row, says, row.State == VaultWithdrawalState.Waiting && row.IsBridgeExit ? BtcWithdrawals.EndOfWait(row) : default);
             switch (row.State)
             {
                 case VaultWithdrawalState.Settled:
