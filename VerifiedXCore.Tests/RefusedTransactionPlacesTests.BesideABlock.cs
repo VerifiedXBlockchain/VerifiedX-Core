@@ -73,11 +73,22 @@ namespace VerifiedXCore.Tests
             await Until(() => (Globals.PeerRequestBytes, Globals.GlobalConnectionCount) == before, 5);
         }
 
-        /// <summary>What waits for a place or a turn is judged without a pause, as when the node closes.</summary>
+        /// <summary>What waits for a place or a turn is judged without a pause, as when the node closes. That may take minutes, since some are judged
+        /// again and again: it goes on for as long as the bytes that wait get fewer, and ends when they are exactly what they were before.</summary>
         internal static async Task EndWhatWaits(long bytesBefore = 0)
         {
             ExitBegins();
-            try { await Until(() => Globals.PeerRequestBytes == bytesBefore, 60); }
+            try
+            {
+                var (sinceStart, sinceFewer, fewest) = (Stopwatch.StartNew(), Stopwatch.StartNew(), long.MaxValue);
+                for (var left = Globals.PeerRequestBytes; left != bytesBefore; left = Globals.PeerRequestBytes)
+                {
+                    if (left < fewest) { fewest = left; sinceFewer.Restart(); }
+                    Assert.True(sinceFewer.Elapsed.TotalSeconds < 60 && sinceStart.Elapsed.TotalMinutes < 5,
+                        $"{left} bytes wait, {bytesBefore} before: none fewer for {sinceFewer.Elapsed.TotalSeconds:F0} s, {sinceStart.Elapsed.TotalSeconds:F0} s in all");
+                    await Task.Delay(50);
+                }
+            }
             finally
             {
                 NodeShutdown.ResetForTests();

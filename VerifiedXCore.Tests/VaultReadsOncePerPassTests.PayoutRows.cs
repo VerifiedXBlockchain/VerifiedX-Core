@@ -20,14 +20,14 @@ namespace VerifiedXCore.Tests
         {
             private readonly (long, long, long, long, long) _prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight);
-            private readonly (int, int) _rows = (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole);
+            private readonly (int, int, int) _rows = (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.AdmissionRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole);
             public BookingHeights() => (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1, 1, 1, 1);
             public void Dispose()
             {
                 (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                     Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = _prior;
-                (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = _rows;
+                (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.AdmissionRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = _rows;
                 VaultFigureReads.OffForTests = false;
             }
         }
@@ -66,7 +66,7 @@ namespace VerifiedXCore.Tests
         /// The search for what each kept payment pays, written out plainly: the first at an address walks its rows, and so does each while no
         /// more than four are left; from then on every amount is one step. A report is charged for these steps, so every node must count the same.
         /// </summary>
-        private static (string Assigned, long Work, long Steps, int ByAmount) MatchedPlainly(string uid, long height)
+        private static (string Assigned, long Work, long Steps, int ByAmount) MatchedPlainly(string uid, long height, long limit = long.MaxValue, List<string>? winners = null)
         {
             var own = BtcAttestStore.ScriptRowsForVault(uid).Select(k => k.ScriptHex).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var held = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal)
@@ -90,27 +90,30 @@ namespace VerifiedXCore.Tests
                     var tried = found < 0 ? before.Count : found + 1;
                     if (!byAmount.ContainsKey(script) && walked.Contains(script) && left.Count > 4) byAmount[script] = left[0].Ref;
                     walked.Add(script);
-                    if (!byAmount.ContainsKey(script)) steps += tried;
+                    if (!byAmount.ContainsKey(script)) steps += Math.Min(tried, limit - work);
                     else if (payment.InputSats >= payment.Outputs.Sum(o => o.Sats) && !(own.Contains(script) && height >= Globals.WithdrawalOwnScriptAttributionHeight))
                         steps += paid.Count(o => string.Equals(o.ScriptHex, script, StringComparison.OrdinalIgnoreCase));
+                    if (tried > limit - work) return (string.Join(",", assigned), limit + 1, steps, byAmount.Count);
                     work += tried;
                     if (found >= 0) chosen = (before[found].Ref, script);
                 }
                 if (chosen is not { } taken) continue;
                 held[taken.Script].RemoveAll(r => r.Ref == taken.Ref);
+                winners?.Add(payment.Txid);
                 assigned.Add($"{payment.Txid[^4..]}={taken.Ref}");
             }
             return (string.Join(",", assigned), work, steps, byAmount.Count);
         }
 
-        private static string Matched(string uid, long height)
+        private static string Matched(string uid, long height, long limit = long.MaxValue)
         {
             var assigned = new List<string>();
             BtcWithdrawals.BookingChosenForTests = (reference, txid) => assigned.Add($"{txid[^4..]}={reference}");
             try
             {
                 var read = new BtcWithdrawals.AwaitedRead(height, null);
-                Assert.True(read.Read(uid, null, long.MaxValue, long.MaxValue, long.MaxValue));
+                var complete = read.Read(uid, null, long.MaxValue, long.MaxValue, limit);
+                Assert.Equal(read.Work <= limit, complete);
                 return $"{read.Work} {read.AssignmentSteps} {string.Join(",", assigned)}";
             }
             finally { BtcWithdrawals.BookingChosenForTests = null; }
@@ -184,7 +187,11 @@ namespace VerifiedXCore.Tests
         [InlineData(4, 50_000, false, 1)]
         [InlineData(5, 4, false, 1)]
         [InlineData(6, 4, true, 16)]
-        public async Task PayoutRows_AreAsReadNowAfterEveryWrite(int seed, int mostKept, bool applying, int lookUpsBeforeWhole)
+        [InlineData(7, 50_000, false, 16, true)]
+        [InlineData(8, 50_000, false, 1, true)]
+        [InlineData(9, 50_000, false, 16, true)]
+        [InlineData(10, 4, false, 1, true)]
+        public async Task PayoutRows_AreAsReadNowAfterEveryWrite(int seed, int mostKept, bool applying, int lookUpsBeforeWhole, bool fromChecks = false)
         {
             using var heights = new BookingHeights();
             var limits = BudgetHeights();
@@ -258,10 +265,10 @@ namespace VerifiedXCore.Tests
                 BtcAttestStore.SavePayment(payment);
             }
 
-            // At an address held withdrawals wait at.
-            void SaveKey()
+            // At an address held withdrawals wait at, or any.
+            void SaveKey(string? at = null)
             {
-                var held = BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Held).GroupBy(r => r.DestinationScriptHex).OrderByDescending(g => g.Count()).First().Key;
+                var held = at ?? BtcAttestStore.WithdrawalsOf(vault.Uid, VaultWithdrawalState.Held).GroupBy(r => r.DestinationScriptHex).OrderByDescending(g => g.Count()).First().Key;
                 BtcAttestStore.SaveScript(new VaultDepositScriptRow { ScriptHex = held, SmartContractUID = vault.Uid, CreatedAtVfxHeight = height });
             }
 
@@ -343,12 +350,31 @@ namespace VerifiedXCore.Tests
                 }
             }
 
+            // A block's check and then its apply, over and over at one height: what the check read is what the apply goes on with, if nothing was written since.
+            int taken = 0, readAgain = 0;
+            void CheckThenApply()
+            {
+                using var check = VaultFigureReads.Open();
+                Compare();
+                var between = draw.Next(4);
+                if (between == 0) ByAnother(SaveRow);
+                else if (between == 1) SavePayment();
+                BtcWithdrawals.OnBlockStart(height);
+                Assert.Equal(0, VaultFigureReads.PayoutRows!.Units); // nothing is left behind for whatever the check still has running
+                using var pins = new BtcWithdrawals.ApplyingPins(height, null);
+                if (BtcWithdrawals.PayoutRows.OfBlockForTests!.Units > 0) taken++; else readAgain++;
+                Compare();
+                for (var writes = draw.Next(4); writes > 0; writes--) { if (draw.Next(2) == 0) SaveRow(); else SavePayment(); Compare(); }
+            }
+
             if (applying) BtcWithdrawals.OnBlockStart(height);
             using (applying ? new BtcWithdrawals.ApplyingPins(height, null) : VaultFigureReads.Open())
             {
                 for (var step = 0; step < 200; step++)
                 {
                     if (step == 150) SaveKey(); // a payment to it is the vault's own from here on
+                    else if (fromChecks && step % 5 == 4) CheckThenApply();
+                    else if (fromChecks && step is 60 or 110) SaveKey(addresses[step == 60 ? 1 : 3]);
                     // Several writes may follow one another before anything is asked for.
                     else for (var writes = 1 + draw.Next(3); writes > 0; writes--)
                         switch (draw.Next(24))
@@ -364,6 +390,7 @@ namespace VerifiedXCore.Tests
                 }
             }
             RestoreBudgetHeights(limits);
+            if (fromChecks) Assert.True(taken > 10, $"only {taken} applies began with the rows of their check, {readAgain} with none");
             Assert.True(found > 60, $"only {found} payments were owed to a row");
             Assert.True(afterItsOwn > 5, $"only {afterItsOwn} were owed to one held for a payment of its own");
             Assert.True(shared > 20, $"only {shared} left a share unpaid");

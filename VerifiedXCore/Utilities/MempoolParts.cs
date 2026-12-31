@@ -24,7 +24,7 @@ namespace VerifiedXCore.Utilities
             /// <summary>Its type, and for a reserve's call that a deadline ends which one it is.</summary>
             public (TransactionType Type, string Call) Kind { get; init; }
             public TransactionRating Rating { get; init; }
-            /// <summary>Whose it is; null for one of a type whose sender is a name that others share, which stands for itself.</summary>
+            /// <summary>Whose it is, a payment booking its vault's; null for one of another type whose sender is a name that others share, which stands for itself.</summary>
             public string? Sender { get; init; }
             public DateTime ArrivedAt { get; init; }
             /// <summary>The places and the bytes it takes.</summary>
@@ -219,7 +219,8 @@ namespace VerifiedXCore.Utilities
             Part = PartOf(tx, facts),
             Kind = (tx.TransactionType, tx.TransactionType != TransactionType.RESERVE ? "" : MempoolSizeUtility.IsRecover(tx) ? "Recover()" : MempoolEvictionUtility.IsDeadlineBound(tx) ? "CallBack()" : ""),
             Rating = tx.TransactionRating ?? TransactionRating.F,
-            Sender = LedgerIntegrityRules.ProposalCutSender(tx),
+            // A block takes a few bookings only (BlockWithdrawalCap.MaxBookingsPerBlock): one vault's do not keep another's out while they wait.
+            Sender = tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED ? BlockWithdrawalCap.VaultOfBooking(tx) : LedgerIntegrityRules.ProposalCutSender(tx),
             ArrivedAt = arrivedAt,
             Takes = new[] { places, bytes },
         };

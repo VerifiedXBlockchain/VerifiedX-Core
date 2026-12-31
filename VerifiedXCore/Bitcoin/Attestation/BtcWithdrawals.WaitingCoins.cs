@@ -27,6 +27,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             public WaitingCoins(LiteDatabase? db) => _db = db;
 
+            /// <summary>How many coins it has looked at: those that wait and those that do not.</summary>
+            public int Known => _known.Count;
+
             /// <summary>Whether all that wait are known: most often after the first page. Then nothing more is read.</summary>
             public bool AllKnown
             {

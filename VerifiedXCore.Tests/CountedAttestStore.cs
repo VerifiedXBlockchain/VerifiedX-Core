@@ -28,6 +28,8 @@ namespace VerifiedXCore.Tests
         public long AllScriptReads => Interlocked.Read(ref _allScripts);
         private long _keyLinksWritten;
         internal Action? CoinRead, BeforeCommit;
+        /// <summary>The withdrawal rows read on this thread, by whatever store is counted.</summary>
+        [ThreadStatic] internal static long WithdrawalsReadHere;
         public long KeyLinksWritten => Interlocked.Read(ref _keyLinksWritten);
         private int _openReaders;
         private int _overlaps;
@@ -177,6 +179,7 @@ namespace VerifiedXCore.Tests
                 if (method.Name == nameof(IBsonDataReader.Read) && result is true)
                 {
                     _counts._documents.AddOrUpdate(_collection, 1, (_, n) => n + 1);
+                    if (_collection == BtcAttestStore.Withdrawals) WithdrawalsReadHere++;
                     if (_collection == BtcAttestStore.Withdrawals && _inner.Current is BsonDocument row && row.ContainsKey(nameof(VaultWithdrawalRow.Pins)))
                         Interlocked.Increment(ref _counts._withTransactions);
                 }

@@ -14,7 +14,7 @@ namespace VerifiedXCore.Tests
     /// takes every sender's in turn. Block validation itself is driven in BtcAttest12_BridgeExitTests (NewExitsCounted).
     /// </summary>
     [Collection("DbContextSequential")]
-    public class BlockWithdrawalCapTests : IDisposable
+    public partial class BlockWithdrawalCapTests : IDisposable
     {
         private const long Gate = 5_000;
         private const int Most = BlockWithdrawalCap.MaxWithdrawalsPerBlock;
