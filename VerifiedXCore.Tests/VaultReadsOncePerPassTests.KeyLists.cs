@@ -245,6 +245,199 @@ namespace VerifiedXCore.Tests
             finally { BtcAttestStore.MostKeptKeysForTests = null; }
         }
 
+        /// <summary>
+        /// A vault behind those whose keys took the room is read whole at every booking of a block. That adds nothing to a block only as long as the room is
+        /// for more keys than can be read once in its time: with fewer, a block of bookings gets slow with keys it could have read once.
+        /// </summary>
+        [Fact]
+        public void AnOperationHasRoom_ForMoreKeysThanABlockCanReadOnce()
+        {
+            const double secondsAKey = 8e-6, secondsABlock = 12;
+            Assert.True(BtcAttestStore.MostKeptKeys * secondsAKey >= secondsABlock, $"{BtcAttestStore.MostKeptKeys} keys are read once in {BtcAttestStore.MostKeptKeys * secondsAKey:F1} s");
+        }
+
+        /// <summary>This many keys with a coin each, for each vault. The rows of one vault as text.</summary>
+        private static string KeysWithCoins(string vault, int count, int from)
+        {
+            for (var i = 1; i <= count; i++)
+            {
+                var script = "5120" + (from + i).ToString("x64");
+                BtcAttestStore.SaveScript(new VaultDepositScriptRow { SmartContractUID = vault, ScriptHex = script, Generation = i, RetiredAtVfxHeight = i < count ? 1 : 0 });
+                BtcAttestStore.SaveCoin(new VaultCoinRow { SmartContractUID = vault, ScriptHex = script, Outpoint = $"{from + i:x64}:0", ValueSats = 1_000 + i, CreatedInHeight = 1, Status = VaultCoinStatus.Unspent }, null);
+            }
+            return KeptKeyListsWatch.Text(BtcAttestStore.ReadCoinsByKey(vault));
+        }
+
+        /// <summary>What an operation leaves running still has its scope. The lists do not wait for it: they go with the operation, and what comes after has its own.</summary>
+        [Fact]
+        public async Task AnOperationsLists_GoWhenItEnds_AlsoWithWorkLeftRunning()
+        {
+            await Start();
+            using var write = StateWriteContext.WritingAt(Tip);
+            var rows = KeysWithCoins("left", 40, 0);
+            using var goOn = new SemaphoreSlim(0);
+            Task<(int Kept, string First, int AfterIt, string Second, int InItsOwn, int AfterItsOwn)> left;
+            BtcAttestStore.KeyLists lists;
+            using (VaultFigureReads.Open())
+            {
+                lists = VaultFigureReads.KeyLists!;
+                Assert.Equal(rows, KeptKeyListsWatch.Text(BtcAttestStore.CoinsByKey("left")));
+                Assert.Equal(40, lists.KeysForTests);
+                using (VaultFigureReads.Open(settling: true)) Assert.Same(lists, VaultFigureReads.KeyLists); // a batch of the same operation
+                Assert.Equal(40, lists.KeysForTests);
+                left = Task.Run(async () =>
+                {
+                    Assert.True(await goOn.WaitAsync(TimeSpan.FromSeconds(30)));
+                    var kept = VaultFigureReads.KeyLists!.KeysForTests;
+                    var first = KeptKeyListsWatch.Text(BtcAttestStore.CoinsByKey("left"));
+                    var afterIt = VaultFigureReads.KeyLists!.KeysForTests;
+                    BtcAttestStore.KeyLists own;
+                    string second;
+                    int inItsOwn;
+                    using (VaultFigureReads.Open()) // a block it judges
+                    {
+                        own = VaultFigureReads.KeyLists!;
+                        second = KeptKeyListsWatch.Text(BtcAttestStore.CoinsByKey("left"));
+                        inItsOwn = own.KeysForTests;
+                    }
+                    return (kept, first, afterIt, second, inItsOwn, own.KeysForTests);
+                });
+            }
+            Assert.Equal(0, lists.KeysForTests);
+            // Written after the operation, and by nobody who has its lists: what goes on has to read it.
+            BtcAttestStore.SaveCoin(new VaultCoinRow { SmartContractUID = "left", ScriptHex = "5120" + 7.ToString("x64"), Outpoint = $"{900:x64}:0", ValueSats = 5_000, CreatedInHeight = 1, Status = VaultCoinStatus.Unspent }, null);
+            var before = rows;
+            rows = KeptKeyListsWatch.Text(BtcAttestStore.ReadCoinsByKey("left"));
+            Assert.NotEqual(before, rows);
+            goOn.Release();
+            Assert.Equal((0, rows, 0, rows, 40, 0), await left.WaitAsync(TimeSpan.FromSeconds(30)));
+        }
+
+        /// <summary>
+        /// However many transactions of peers are under way at once, each with a figure of a vault it read itself since the vault was written before it: the
+        /// keys kept are those of the block that is judged and of the choice for the next one.
+        /// </summary>
+        [Fact]
+        public async Task ManyAdmissionsAtOnce_KeepNoKeys_BesideABlockAndTheChoiceForTheNext()
+        {
+            const int keys = 200, admissions = 24;
+            await Start();
+            using var heights = new KeyListHeights(this);
+            using (StateWriteContext.WritingAt(Tip)) KeysWithCoins("asked", keys, 0);
+            var standing = BtcAttestStore.KeyLists.KeysOfAllForTests;
+            using var end = new SemaphoreSlim(0);
+            async Task<long> Admission(TaskCompletionSource<long> has)
+            {
+                using (VaultFigureReads.Open(admission: true))
+                {
+                    var fees = BtcWithdrawals.SweepFeesAhead("asked", null, Tip + 1);
+                    has.SetResult(BtcAttestStore.KeyLists.KeysOfAllForTests - standing);
+                    Assert.True(await end.WaitAsync(TimeSpan.FromSeconds(60))); // its turn, or an answer from another node
+                    return fees;
+                }
+            }
+            async Task Operation(TaskCompletionSource<long> has)
+            {
+                using (VaultFigureReads.Open())
+                {
+                    Assert.Equal(keys, BtcAttestStore.CoinsByKey("asked").Count);
+                    has.SetResult(0);
+                    Assert.True(await end.WaitAsync(TimeSpan.FromSeconds(60)));
+                    Assert.Equal(KeptKeyListsWatch.Text(BtcAttestStore.ReadCoinsByKey("asked")), KeptKeyListsWatch.Text(BtcAttestStore.CoinsByKey("asked")));
+                }
+            }
+            var running = new List<Task>();
+            var asked = new List<Task<long>>();
+            var expected = new List<long>();
+            try
+            {
+                for (var i = 0; i < 2; i++)
+                {
+                    var has = new TaskCompletionSource<long>();
+                    running.Add(Task.Run(() => Operation(has)));
+                    await has.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                Assert.Equal(2 * keys, BtcAttestStore.KeyLists.KeysOfAllForTests - standing);
+                var reads = VaultFigureReads.ReadsForTests;
+                for (var i = 0; i < admissions; i++)
+                {
+                    using (StateWriteContext.WritingAt(Tip))
+                        BtcAttestStore.SaveCoin(new VaultCoinRow { SmartContractUID = "asked", ScriptHex = "5120" + (1 + i).ToString("x64"), Outpoint = $"{5_000 + i:x64}:0", ValueSats = 50_000, CreatedInHeight = 1, Status = VaultCoinStatus.Unspent }, null);
+                    expected.Add(BtcWithdrawals.ReadSweepFeesAhead("asked", null, Tip + 1));
+                    var has = new TaskCompletionSource<long>();
+                    asked.Add(Task.Run(() => Admission(has)));
+                    Assert.Equal(2 * keys, await has.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+                }
+                Assert.True(VaultFigureReads.ReadsForTests - reads >= admissions); // each read the vault's keys itself
+                Assert.Equal(2 * keys, BtcAttestStore.KeyLists.KeysOfAllForTests - standing);
+            }
+            finally { end.Release(admissions + 2); }
+            Assert.Equal(expected, await Task.WhenAll(asked));
+            Assert.True(expected.Distinct().Count() > 1);
+            await Task.WhenAll(running);
+            Assert.Equal(standing, BtcAttestStore.KeyLists.KeysOfAllForTests);
+        }
+
+        /// <summary>
+        /// What a node reads of a vault's keys to admit one transaction: the list once for the vault, whatever the transaction asks, and for the next ones at the
+        /// same tip not at all. A transfer from several vaults, a request and the booking of a payment, each the first after the vaults were written.
+        /// </summary>
+        [Fact]
+        public async Task OneAdmission_ReadsTheListOfAVaultsKeysOnce_AndTheNextOnesNot()
+        {
+            const int keys = 60, of = 25;
+            await Start();
+            using var heights = new KeyListHeights(this);
+            var multi = Globals.V2TransferMultiHeight;
+            Globals.V2TransferMultiHeight = 1;
+            try
+            {
+                var vaults = new List<(string Uid, Script Script)>();
+                for (var i = 0; i < of; i++) vaults.Add(await VaultOfKeys(1));
+                await MineAndReport(Pay(null, vaults.Select(v => (v.Script, 50_000_000L)).ToArray()));
+                var (_, bookings) = await BookingsWithTheirRequests(vaults[0].Uid, vaults[0].Script, 2);
+                var uids = vaults.Select(v => v.Uid).ToArray();
+                ReplacedKeysSeed.Keys(uids, keys, _pool.Select(v => v.Address).ToList(), Tip);
+                ReplacedKeysSeed.FreeCoins(uids, keys, 1_500);
+                VfxTx FromAll()
+                {
+                    var to = NewKey().Address;
+                    var tx = new VfxTx
+                    {
+                        Timestamp = VerifiedXCore.Utilities.TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = to, Amount = 0.0M, Fee = 0, Nonce = 0, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                        Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Function = VBTCService.MultiTransferFunction, FromAddress = Minter.Address, ToAddress = to, TotalAmount = 0.0001M * of, Inputs = uids.Select(u => new { SCUID = u, Amount = 0.0001M }).ToArray() }),
+                    };
+                    tx.Fee = VerifiedXCore.Services.FeeCalcService.CalculateTXFee(tx);
+                    tx.Build();
+                    tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+                    return tx;
+                }
+                var store = BridgeStoreReads.OpenAttestation();
+                async Task<int> Lists(string what, VfxTx tx)
+                {
+                    var reads = await store.DuringAsync(async () =>
+                    {
+                        var (ok, why) = await VerifiedXCore.Services.TransactionValidatorService.VerifyTX(tx);
+                        Assert.True(ok, why);
+                    });
+                    var whole = reads.Count(r => r.Collection == BtcAttestStore.KeyCoins && r.Records >= keys);
+                    Console.WriteLine($"admission of {what}: {whole} whole lists of keys");
+                    return whole;
+                }
+                foreach (var (what, vaultsAsked, make) in new (string, int, Func<int, VfxTx>)[]
+                {
+                    ("a transfer", 1, _ => OwnersTransfer(uids[0])), ("a request", 1, _ => Request(uids[0], 15_000, 10)),
+                    ("a booking", 1, i => bookings[i]), ($"a transfer from {of} vaults", of, _ => FromAll()),
+                })
+                {
+                    VaultFigureReads.TransferInputsChanged(BtcAttestStore.Db, replaced: true); // none has a figure of an earlier one
+                    Assert.Equal(vaultsAsked, await Lists(what, make(0)));
+                    Assert.Equal(0, await Lists(what + ", the next one", make(1)));
+                }
+            }
+            finally { Globals.V2TransferMultiHeight = multi; }
+        }
+
         // ── Through blocks ─────────────────────────────────────────────────────────────────────────────────────────────────
 
         private sealed class KeyListHeights : IDisposable
