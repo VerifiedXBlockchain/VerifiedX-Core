@@ -296,5 +296,45 @@ namespace VerifiedXCore.Tests
         {
             "Ref", "SmartContractUID", "DestinationScriptHex", "AmountSats", "ShortfallShareSats", "MinPayoutShareSats", "RequestVfxHeight", "IsBridgeExit", "IsSweep", "State", "HeldForTxid", "ShareGivenBackOnLocks",
         };
+
+        /// <summary>
+        /// Withdrawals at an address that has become the vault's own key are paid by nothing, however well a payment's change fits their amounts. One of them says so for all of them, and the
+        /// one a payment is owed to is as when each is asked.
+        /// </summary>
+        [Fact]
+        public async Task WithdrawalsAtTheVaultsOwnKey_AreNotAskedOneByOne()
+        {
+            const int waiting = 300;
+            using var heights = new BookingHeights();
+            var own = Globals.WithdrawalOwnScriptAttributionHeight;
+            Globals.WithdrawalOwnScriptAttributionHeight = 1;
+            try
+            {
+                await Start();
+                var vault = await CreateVault(Tip + 1, keyHolders: Signers);
+                var (uid, change) = (vault.Uid, vault.Script.ToHex());
+                await MineAndReport(Pay(vault.Script, 200_000_000));
+                using (StateWriteContext.WritingAt(Tip))
+                    for (var n = 0; n <= waiting; n++)
+                    {
+                        var row = HeldRequest(uid, n, n < waiting ? change : DestinationHex, n < waiting ? 10_600 : 15_000, "");
+                        (row.State, row.HeldForTxid, row.HeldUntilVfxHeight, row.Pins, row.RequestVfxHeight) = (VaultWithdrawalState.Waiting, null, null, new(), n < waiting ? 4 : 5);
+                        BtcAttestStore.SaveWithdrawal(row);
+                    }
+                var payment = BookingPayment(uid, 9, 100, Tip, (DestinationHex, 14_000), (change, 9_500));
+                BtcAttestStore.SavePayment(payment);
+                var settled = new VaultWithdrawalRow { Ref = "settled|" + uid, SmartContractUID = uid, State = VaultWithdrawalState.Settled };
+                using var operation = VaultFigureReads.Open();
+                for (var again = 0; again < 3; again++)
+                {
+                    var before = BtcWithdrawals.PayoutRows.OwedRowsForTests;
+                    var owed = BtcWithdrawals.OwedInstead(settled, payment, Tip + 1, null);
+                    Assert.Equal($"{waiting:x8}|{uid}", owed?.Ref);
+                    Assert.Equal(Text(OwedByReadingAll(uid, payment, Tip + 1)), Text(owed));
+                    Assert.InRange(BtcWithdrawals.PayoutRows.OwedRowsForTests - before, 1, 5);
+                }
+            }
+            finally { Globals.WithdrawalOwnScriptAttributionHeight = own; }
+        }
     }
 }

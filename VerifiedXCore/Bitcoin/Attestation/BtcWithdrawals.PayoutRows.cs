@@ -470,6 +470,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         // Whether an address is the vault's own is the same for every row there.
                         if (asked.Add(row.Row.DestinationScriptHex) && PaysOwnVault(row.Row, row.Row.DestinationScriptHex, vfxHeight, db))
                             (own ??= new(StringComparer.OrdinalIgnoreCase)).Add(row.Row.DestinationScriptHex);
+                        if (own?.Contains(row.Row.DestinationScriptHex) == true && terms() is ({ }, { }))
+                        {
+                            // Nothing pays a row there, and pays has read the vault's figures. In a bucket of one address no other row is left.
+                            if (address.Key != "|long") break;
+                            continue;
+                        }
                         if (!pays(WithoutTransactions(row.Row), own ?? NoScripts)) continue;
                         if (row.AsClosed ??= IsAsClosedOf(row.Row, db)) continue;
                         if (!ItsPaymentIsKeptOf(kept, row, vfxHeight, db)) { other = row; break; }
