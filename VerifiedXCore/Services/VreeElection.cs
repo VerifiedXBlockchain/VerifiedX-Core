@@ -1725,7 +1725,8 @@ namespace VerifiedXCore.Services
 
         public enum CarriedVerdict { None, Valid, Invalid, CannotJudge }
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CarriedVerdict> _carriedVerdicts = new(StringComparer.Ordinal);
+        private sealed record KeptVerdict(CarriedVerdict Value, long TakenBack);
+        private static readonly PerTipCache<KeptVerdict> _carriedVerdicts = new();
         private const int CarriedVerdictCacheSize = 64;
 
         private static string CarriedKey(Block block, CasterMembershipRecord r, CasterMembershipRecord prev)
@@ -1756,17 +1757,27 @@ namespace VerifiedXCore.Services
             if (!Active(block.Height) || !(IsElectionRecord(r) || reset) || r.EffectiveFromHeight != block.Height || r.Casters == null) return CarriedVerdict.Invalid;
             // Before the cache: the key names the record by its claimed hash, so the fields must be shown to be what it hashes.
             if (CasterMembershipStore.FieldHoldingTheSeparator(r) != null || CasterMembershipStore.ComputeRecordHash(r) != r.RecordHash) return CarriedVerdict.Invalid;
+            // The parent can already be the tip while its state is still being written. A restore
+            // can also put the same tip back. In either case judge as usual, but share no answer.
+            var tip = CacheTip.Current();
+            var takenBack = StateData.TimesTakenBack;
+            bool Whole() => tip.Height >= block.Height - 1 && StateData.StateAppliedThrough >= tip.Height
+                && !BlockRollbackUtility.IsResetTreisRunning && !SnapshotRestoreUtility.IsRestoreRunning
+                && !SnapshotRestoreUtility.StateDestroyedByFailedRestore && !VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.IsReadingAside
+                && takenBack == StateData.TimesTakenBack;
+            var complete = Whole();
             var prev = onChain ? MembershipChain.ChainBefore(block.Height)?.LastOrDefault() : CasterMembershipStore.GetBySeq(r.RecordSeq - 1);
             if (prev == null) return CarriedVerdict.CannotJudge; // the record chain below it is not here yet
             if (onChain && r.RecordSeq != prev.RecordSeq + 1) return CarriedVerdict.Invalid;
             var key = CarriedKey(block, r, prev);
-            if (_carriedVerdicts.TryGetValue(key, out var known)) return known;
+            if (complete && _carriedVerdicts.Get(key, out var now) is { } known
+                && known.TakenBack == takenBack && now.Same(tip) && Whole()) return known.Value;
 
             var verdict = JudgeCarriedUncached(block, r, prev, onChain ? MembershipChain.BySeqAt(block.Height) : CasterMembershipStore.GetBySeq);
-            if (verdict != CarriedVerdict.CannotJudge)
+            if (complete && verdict != CarriedVerdict.CannotJudge && Whole())
             {
                 if (_carriedVerdicts.Count >= CarriedVerdictCacheSize) _carriedVerdicts.Clear();
-                _carriedVerdicts[key] = verdict;
+                _carriedVerdicts.Put(key, new KeptVerdict(verdict, takenBack), tip);
             }
             return verdict;
         }
