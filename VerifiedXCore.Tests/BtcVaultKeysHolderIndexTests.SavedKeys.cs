@@ -196,7 +196,7 @@ namespace VerifiedXCore.Tests
                 }
                 for (var i = 1; i <= 5; i++) Assert.Equal((height, 0L), (ValidatorBond.Row("holder" + i)!.BondedAtHeight, ValidatorBond.Row("holder" + i)!.ExitHeight));
                 Assert.Equal(20, ValidatorBond.Row("holder6")!.BondedAtHeight);
-                Assert.Equal(5 + 5, counts.Documents(BtcAttestStore.Scripts)); // the keys saved, and the rows their saves replaced
+                Assert.Equal(5 + 2 * 5, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced, and the keys saved: once to compare (retired in an earlier block, they differ), once for the index
             }
             finally { (Globals.ValidatorBondHeight, Globals.KeyShareHoldHeight) = prior; }
         }
