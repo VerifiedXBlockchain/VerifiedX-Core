@@ -81,11 +81,16 @@ namespace VerifiedXCore
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large                    
                     });
-                    endpoints.MapHub<P2PBeaconServer>("/beacon", options => {
-                        HubTransports.WebSocketsOnly(options);
-                        options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
-                        options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
-                    });
+                    // Only where a beacon runs: no other node has an upload registered, so none has an answer for a beacon's
+                    // clients. Read as the node starts, as StartupService.StartBeacon reads it for the beacon's file server.
+                    if (Globals.SelfBeacon?.SelfBeaconActive == true)
+                    {
+                        endpoints.MapHub<P2PBeaconServer>("/beacon", options => {
+                            HubTransports.WebSocketsOnly(options);
+                            options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
+                            options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
+                        });
+                    }
                 }
                 
                 if(Globals.AdjudicateAccount != null)
