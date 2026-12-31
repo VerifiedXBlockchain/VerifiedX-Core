@@ -1571,19 +1571,27 @@ namespace VerifiedXCore.Bitcoin.FROST
                                         (member, cancel) => session.Round2Reads.ReadAsync(member, manifest.Hashes[member],
                                             read => FrostRound2Delivery.PullDkgCommitmentAsync(member, sessionId, read), FrostRound2Delivery.PerOriginWait, cancel),
                                         context.RequestAborted);
+                                if (context.RequestAborted.IsCancellationRequested) return;
                                 if (need.Count > 0)
                                 {
-                                    if (!string.IsNullOrEmpty(session.Round2Secret) && !string.IsNullOrEmpty(session.GeneratedSharesJson))
+                                    // The ceremony can finish while its origins are being read.
+                                    if (session.IsCompleted)
+                                    {
+                                        context.Response.StatusCode = StatusCodes.Status409Conflict;
+                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostCeremonyPostAuth.Settled }));
+                                        return;
+                                    }
+                                    if (session.GeneratedSharesJson is { Length: > 0 } madeDuringRead && !string.IsNullOrEmpty(session.Round2Secret))
                                     {
                                         // Made meanwhile from another request: answered as every request after it is.
                                         context.Response.StatusCode = StatusCodes.Status200OK;
-                                        await context.Response.WriteAsync(JsonConvert.SerializeObject(new
+                                        await WriteCeremonyAnswerAsync(context, JsonConvert.SerializeObject(new
                                         {
                                             Success = true,
                                             Message = "Round 2 shares were generated before",
                                             SessionId = sessionId,
                                             SharesGenerated = true,
-                                            GeneratedShares = session.GeneratedSharesJson
+                                            GeneratedShares = madeDuringRead
                                         }, Formatting.Indented));
                                         return;
                                     }

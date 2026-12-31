@@ -184,6 +184,38 @@ namespace VerifiedXCore.Tests
             return server;
         }
 
+        [Fact]
+        public async Task AManifestStillBeingAssembledWhenTheCeremonyFinishes_GetsTheSettledAnswer()
+        {
+            var c = NewCeremony();
+            var session = Open(c);
+            var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = new Origins(c.Addresses, async (_, _) =>
+            {
+                reading.TrySetResult();
+                await _stopStalling.Task;
+                return null;
+            });
+            using var server = Server(out var client);
+            var clock = Stopwatch.StartNew();
+            var manifest = FrostRound2Delivery.Build(c.Set, Array.Empty<string>());
+            var pending = Post(client, clock, session, manifest, Sign(c, session, FrostRound2Delivery.ManifestTag, manifest), manifest: true);
+            try
+            {
+                await reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var whole = JsonConvert.SerializeObject(c.Set);
+                var made = await Post(client, clock, session, whole, Sign(c, session, "ROUND2", whole), manifest: false);
+                Assert.Equal(HttpStatusCode.OK, made.Status);
+                Assert.True(FrostSessionStorage.FinishDkg(session));
+            }
+            finally { _stopStalling.TrySetResult(); }
+
+            var answer = await pending;
+            Assert.Equal(HttpStatusCode.Conflict, answer.Status);
+            Assert.Equal(FrostCeremonyPostAuth.Settled, (string?)JObject.Parse(answer.Text)["Message"]);
+            Assert.Equal(0, session.Round2Reads.HeldForTests);
+        }
+
         /// <summary>
         /// Copies of the leader's shared manifest (no commitment carried) being assembled while one origin does not answer.
         /// Production timings: 10 s an origin, 12 s in all, the route's 30 s for the gate. The leader's whole set, sent while
