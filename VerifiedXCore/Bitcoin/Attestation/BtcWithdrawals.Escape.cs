@@ -458,7 +458,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>The same from all the vault's fixed rows, only those opened that can be the one.</summary>
         private static long LowestRateWaitedFor(string scUID, VaultFixedRows fixedOnTheVault, long vfxHeight) =>
             UnderCurrentKey(scUID, PinsWaitedFor(fixedOnTheVault.MovingFrom(
-                vfxHeight - BtcAttestRules.StuckPinBlocks - BtcAttestRules.TakeRetryBlocks, vfxHeight >= Globals.ExitFeeWorkHeight), vfxHeight))
+                vfxHeight - BtcAttestRules.StuckPinBlocks - BtcAttestRules.TakeRetryBlocks, vfxHeight >= Globals.ExitFeeWorkHeight), vfxHeight)
+                .Where(p => p.Until >= vfxHeight))
                 .Select(p => p.Pays).DefaultIfEmpty(long.MaxValue).First();
 
         /// <summary>Whether a waiting withdrawal may take another's coins at all, and so waits for them.</summary>
@@ -477,8 +478,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // raise) or can be raised no further and is taken.
                 var from = pinned.IsBridgeExit ? pinned.Says.NewestAt : pinned.Says.MovingSince;
                 var until = from + BtcAttestRules.StuckPinBlocks + BtcAttestRules.TakeRetryBlocks;
-                // Expiry runs before this block's raises. A part may still be waiting for its turn.
-                if (until < vfxHeight && vfxHeight >= Globals.ExitFeeWorkHeight && pinned.IsBridgeExit && RuleMayRaise(pinned))
+                // Expiry runs before this block's raises. Wait for a late turn only if its replacement
+                // can still be built with the coins on hand and the change they require.
+                if (until < vfxHeight && vfxHeight >= Globals.ExitFeeWorkHeight && pinned.IsBridgeExit && NextExitRaise(pinned, null) != null)
                     until = vfxHeight;
                 yield return (pinned, pays, until);
             }

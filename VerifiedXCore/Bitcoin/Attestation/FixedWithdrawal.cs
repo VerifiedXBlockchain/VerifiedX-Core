@@ -211,14 +211,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 vault => !string.IsNullOrEmpty(vault) && collation.Compare(vault, scUID) == 0);
         }
 
-        // As in RaiseExitTo, only pinned parts with a lower rate and room for another payment
-        // try their coins. Read them by the exit transaction, with the same fallback as OfVault.
+        // Count the parts whose coins RaiseExitTo will try. The fee alone can already rule out
+        // the holder's minimum payout, before reading the coins to work out the change.
         internal static int PartsToRaise(string hash, long height, long rate) =>
             NodeStateFaultException.OnRead("the parts of a bridge exit", () =>
             {
                 var exit = BsonExpression.Create("RequestHash = @0 AND RequestVfxHeight = @1", hash, height);
                 return Read(BtcAttestStore.Db, new[] { exit }, _ => true)
-                    .Count(r => r.IsBridgeExit && BtcWithdrawals.HasRoomForPayment(r.Says) && r.Pays < rate);
+                    .Count(r => r.IsBridgeExit && BtcWithdrawals.HasRoomForPayment(r.Says) && r.Pays < rate
+                        && BtcCanonicalWithdrawal.CanPayAtLeast(r.PayableSats, rate, r.NewestCoins.Count, r.MinPayoutShareSats));
             });
 
         /// <summary>One of them by its reference, read as <see cref="OfVault"/> reads it; null when it is not fixed on coins.</summary>
