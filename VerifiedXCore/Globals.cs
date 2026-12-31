@@ -2051,6 +2051,13 @@ namespace VerifiedXCore
         public static long SignedReserveWaitHeight = long.MaxValue;
         public const long SignedReserveWaitTestnetHeight = long.MaxValue;
         /// <summary>
+        /// From this height the sender of a VOTE holds the validator balance after paying in every block, a downloaded one included, whatever the node
+        /// that judges it is doing (TransactionValidatorService.AsksForTheVotersBalance). A mempool and a proposal are judged for the next block.
+        /// Below it a vote is judged as the previous releases did. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long VoterBalanceAlwaysHeight = long.MaxValue;
+        public const long VoterBalanceAlwaysTestnetHeight = long.MaxValue;
+        /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
         /// transaction under one also proved at a later position the block does not have. And no seat is suspended for a Bitcoin
