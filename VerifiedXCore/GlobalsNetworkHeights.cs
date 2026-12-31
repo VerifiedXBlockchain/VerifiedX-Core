@@ -9,19 +9,19 @@ namespace VerifiedXCore
         public static void ApplyNetworkHeights()
         {
             //Globals.IsCustomTestNet = true;
-            Globals.V4Height = Globals.IsTestNet ? 1 : 3_074_181;//change for mainnet.
-            Globals.V2ValHeight = Globals.IsTestNet ? 0 : 3_074_180;//change for mainnet.
-            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : 3_074_185;//change for mainnet.
+            Globals.V4Height = Globals.IsTestNet ? 1 : MainnetV4Height;
+            Globals.V2ValHeight = Globals.IsTestNet ? 0 : MainnetV2ValHeight;
+            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : MainnetSpecialBlockHeight;
             Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH";
             Globals.TXHeightRule5 = Globals.IsTestNet ? 1 : Globals.TXHeightRule5;
-            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : 7_296_200L;
-            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : 7_296_200L;
+            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : MainnetVbtcPrivacyDisableHeight;
+            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalExpiryFixHeight;
+            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalOwnerAddBackFixHeight;
+            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : MainnetVbtcLegacyTransferBypassFixHeight;
+            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : MainnetV2TransferMultiHeight;
+            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : MainnetBridgeBurnBindingHeight;
+            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : MainnetBridgeIntraBlockGuardHeight;
+            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : MainnetWithdrawalEscrowHeight;
             // Testnet restarted from genesis on 2026-10-22 (the move to the VFX signet): the rules that were active on the
             // old chain start at block 1. The bonds and the Bitcoin attestation are staged at 300/400 (Globals.FundLossAuditTestnetHeight).
             Globals.VbtcWithdrawalConcurrencyHeight = Globals.IsTestNet ? 1 : Globals.VbtcWithdrawalConcurrencyHeight;

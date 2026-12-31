@@ -49,17 +49,68 @@ namespace VerifiedXCore.Tests
         private static Dictionary<string, long> MainnetHeights()
         {
             var heights = RuleHeights().ToDictionary(field => field.Name, field => (long)field.GetValue(null)!);
+            // Restore the two mainnet heights excluded only for the custom network.
+            // The other exclusions are named in NotRuleHeights.
+            heights.Add(nameof(Globals.SpecialBlockHeight), Globals.SpecialBlockHeight);
+            heights.Add(nameof(Globals.V3Height), Globals.V3Height);
             // This activation is a property. RuleHeights enumerates fields.
             heights.Add(nameof(Globals.VbtcPrivacyDisableHeight), Globals.VbtcPrivacyDisableHeight);
             return heights;
         }
+
+        private static IEnumerable<string> LateStarts(string genesis, IReadOnlyDictionary<string, long> heights) =>
+            heights.Where(h => !string.IsNullOrEmpty(genesis) && h.Value > 1).Select(h => h.Key);
 
         [Fact]
         public void MainnetRulesStartInOrderOnceItsGenesisIsChosen()
         {
             Globals.IsTestNet = Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
-            Assert.Empty(LateRules(Globals.MainnetGenesisHash, MainnetHeights()));
+            var heights = MainnetHeights();
+            Assert.Empty(LateStarts(Globals.MainnetGenesisHash, heights));
+            Assert.Empty(LateRules(Globals.MainnetGenesisHash, heights));
+        }
+
+        [Fact]
+        public void MainnetReadsItsConfiguredValuesAfterAChangeOfNetwork()
+        {
+            Globals.IsCustomTestNet = false;
+            Globals.IsTestNet = true;
+            Globals.ApplyNetworkHeights();
+            Globals.IsTestNet = false;
+            Globals.ApplyNetworkHeights();
+            var heights = MainnetHeights();
+            Assert.Equal(Globals.MainnetV4Height, heights[nameof(Globals.V4Height)]);
+            Assert.Equal(Globals.MainnetV2ValHeight, heights[nameof(Globals.V2ValHeight)]);
+            Assert.Equal(Globals.MainnetSpecialBlockHeight, heights[nameof(Globals.SpecialBlockHeight)]);
+            Assert.Equal(Globals.MainnetVbtcPrivacyDisableHeight, heights[nameof(Globals.VbtcPrivacyDisableHeight)]);
+            Assert.Equal(Globals.MainnetV2WithdrawalExpiryFixHeight, heights[nameof(Globals.V2WithdrawalExpiryFixHeight)]);
+            Assert.Equal(Globals.MainnetV2WithdrawalOwnerAddBackFixHeight, heights[nameof(Globals.V2WithdrawalOwnerAddBackFixHeight)]);
+            Assert.Equal(Globals.MainnetVbtcLegacyTransferBypassFixHeight, heights[nameof(Globals.VbtcLegacyTransferBypassFixHeight)]);
+            Assert.Equal(Globals.MainnetV2TransferMultiHeight, heights[nameof(Globals.V2TransferMultiHeight)]);
+            Assert.Equal(Globals.MainnetBridgeBurnBindingHeight, heights[nameof(Globals.BridgeBurnBindingHeight)]);
+            Assert.Equal(Globals.MainnetBridgeIntraBlockGuardHeight, heights[nameof(Globals.BridgeIntraBlockGuardHeight)]);
+            Assert.Equal(Globals.MainnetWithdrawalEscrowHeight, heights[nameof(Globals.WithdrawalEscrowHeight)]);
+        }
+
+        [Fact]
+        public void ANewGenesisRequiresEveryMainnetRuleAtBlockZeroOrOne()
+        {
+            var genesis = new string('a', 64);
+            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 1L);
+            Assert.Contains(nameof(Globals.VaultLedgerHeight), heights.Keys);
+            Assert.Contains(nameof(Globals.V3Height), heights.Keys);
+            Assert.Empty(LateStarts(genesis, heights));
+            foreach (var name in heights.Keys.ToArray())
+            {
+                heights[name] = 2;
+                Assert.Equal(name, Assert.Single(LateStarts(genesis, heights)));
+                heights[name] = long.MaxValue;
+                Assert.Equal(name, Assert.Single(LateStarts(genesis, heights)));
+                Assert.Empty(LateStarts("", heights));
+                heights[name] = 0;
+            }
+            Assert.Empty(LateStarts(genesis, heights));
         }
 
         [Theory]

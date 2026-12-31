@@ -129,6 +129,20 @@ namespace VerifiedXCore
 
         public const int ADNRLimit = 65;
         public static int BlockLock = 1079488;
+
+        // Both startup paths select these mainnet values in ApplyNetworkHeights.
+        internal const long MainnetV4Height = 3_074_181;
+        internal const long MainnetV2ValHeight = 3_074_180;
+        internal const long MainnetSpecialBlockHeight = 3_074_185;
+        internal const long MainnetVbtcPrivacyDisableHeight = 7_281_000L;
+        internal const long MainnetV2WithdrawalExpiryFixHeight = 7_281_000L;
+        internal const long MainnetV2WithdrawalOwnerAddBackFixHeight = 7_281_000L;
+        internal const long MainnetVbtcLegacyTransferBypassFixHeight = 7_281_000L;
+        internal const long MainnetV2TransferMultiHeight = 7_281_000L;
+        internal const long MainnetBridgeBurnBindingHeight = 7_281_000L;
+        internal const long MainnetBridgeIntraBlockGuardHeight = 7_296_200L;
+        internal const long MainnetWithdrawalEscrowHeight = 7_296_200L;
+
         public static long V3Height = 579015;
         public static long V4Height = 0;
         public static long V1ValHeight = 832000;
@@ -148,7 +162,7 @@ namespace VerifiedXCore
         /// (c) a per-requestor repeat-offense cooldown applies after an expired-incomplete request.
         /// Inert (rule never active) until set. Testnet/mainnet values assigned in Program/WardenService.
         /// </summary>
-        public static long V2WithdrawalExpiryFixHeight = 7_281_000L;
+        public static long V2WithdrawalExpiryFixHeight = MainnetV2WithdrawalExpiryFixHeight;
         /// <summary>
         /// vBTC owner add-back consensus fix activation height. At/after this height the owner
         /// balance add-back (VBTCWithdrawalRequest.GetCompletedWithdrawalAmount) counts ALL
@@ -161,7 +175,7 @@ namespace VerifiedXCore
         /// bypass). Inert (legacy owner-only behavior) until set. Testnet/mainnet values assigned
         /// in Program/WardenService.
         /// </summary>
-        public static long V2WithdrawalOwnerAddBackFixHeight = 7_281_000L;
+        public static long V2WithdrawalOwnerAddBackFixHeight = MainnetV2WithdrawalOwnerAddBackFixHeight;
         /// <summary>
         /// Activation height for the legacy TransferVBTCV2() dispatcher's blockVerify bypass.
         /// At/after this height an owner-balance shortfall in that path is bypassed during block
@@ -172,7 +186,7 @@ namespace VerifiedXCore
         /// otherwise-valid blocks. Permissive-only. Inert until set; values assigned in
         /// Program/WardenService.
         /// </summary>
-        public static long VbtcLegacyTransferBypassFixHeight = 7_281_000L;
+        public static long VbtcLegacyTransferBypassFixHeight = MainnetVbtcLegacyTransferBypassFixHeight;
         /// <summary>
         /// vBTC V2 multi-contract transfer activation height. At/after this height a
         /// VBTC_V2_TRANSFER whose Data.Function == "TransferVBTCMultiV2()" is validated and
@@ -185,7 +199,7 @@ namespace VerifiedXCore
         /// during the mixed-fleet window. Inert until set. Testnet/mainnet values assigned in
         /// Program/WardenService.
         /// </summary>
-        public static long V2TransferMultiHeight = 7_281_000L;
+        public static long V2TransferMultiHeight = MainnetV2TransferMultiHeight;
 
         /// <summary>
         /// Bridge burn-binding hardening (security fix): at/after this height, bridge unlock /
@@ -195,7 +209,7 @@ namespace VerifiedXCore
         /// are validated against lock state. Before it, legacy (unbound) verification applies so
         /// historical blocks stay valid.
         /// </summary>
-        public static long BridgeBurnBindingHeight = 7_281_000L;
+        public static long BridgeBurnBindingHeight = MainnetBridgeBurnBindingHeight;
 
         /// <summary>
         /// Bridge intra-block guard (security fix): at/after this height, a block may not contain two
@@ -203,7 +217,7 @@ namespace VerifiedXCore
         /// pool-unlock apply consumes the burn and debits each lock BEFORE crediting. Before it, the
         /// legacy behaviour applies so historical blocks stay valid.
         /// </summary>
-        public static long BridgeIntraBlockGuardHeight = 7_296_200L;
+        public static long BridgeIntraBlockGuardHeight = MainnetBridgeIntraBlockGuardHeight;
 
         /// <summary>
         /// NEW-26: vBTC V2 deposit-address binding. At/after this height a contract creation carrying a TokenizationV2
@@ -227,7 +241,7 @@ namespace VerifiedXCore
         /// escrow a holder could receive the BTC, never complete, keep the vBTC and repeat after the
         /// request expired — draining a shared contract's vault.
         /// </summary>
-        public static long WithdrawalEscrowHeight = 7_296_200L;
+        public static long WithdrawalEscrowHeight = MainnetWithdrawalEscrowHeight;
 
         /// <summary>
         /// vBTC withdrawal concurrency (S3C §0 revision). At/after this height:
