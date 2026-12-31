@@ -87,7 +87,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A copy that does not have its block's root is not taken from the producer that serves it: two casters are without the block,
-        /// and the height passes all the same, on one block for all.
+        /// and the height passes all the same, on one block, for as many casters as a certificate needs. The fourth can have named another
+        /// winner in the round that passed: it is then without that round's block until it downloads it, which these casters don't.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -99,9 +100,15 @@ namespace VerifiedXCore.Tests
             if (!asWritten) copy.Transactions.Last().Hash = new string('a', 64);
             Assert.False(copy.HasItsRoot());
             using var cluster = await CasterCluster.Start(setup, 0, 1, 2, 3);
-            Assert.True(await Reach(cluster, caster => caster < 2 ? _sound : JsonConvert.SerializeObject(copy), 60, 0, 1, 2, 3), "the height is held");
-            _out.WriteLine($"the first producer's block is {_block.Hash[..8]}");
-            Assert.Single(new[] { 0, 1, 2, 3 }.Select(i => cluster.At(i).Hash).Distinct());
+            var other = JsonConvert.SerializeObject(copy);
+            cluster.Serves = (producer, caster) => producer > 0 ? _others[producer - 1] : caster < 2 ? _sound : other;
+            cluster.Cast();
+            List<string> Taken() => cluster.Up.Select(i => cluster.At(i)).Where(at => at.Height >= NextHeight).Select(at => at.Hash).ToList();
+            for (var i = 0; i < 600 && Taken().Count < 3; i++) await Task.Delay(100);
+            ClusterLogs.Write(cluster);
+            var taken = Taken();
+            Assert.True(taken.Count >= 3, "the height is held");
+            Assert.Single(taken.Distinct());
         }
 
         /// <summary>
