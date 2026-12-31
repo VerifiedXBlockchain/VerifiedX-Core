@@ -67,9 +67,8 @@ namespace VerifiedXCore.Services
             }
         }
 
-        // The files with keys. Some hold rows of the chain too, which a state rebuild clears and nothing else: with blocks beside them they are taken.
-        internal static readonly string[] KeyFiles = { DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_DB_HD_WALLET_NAME, DbContext.RSRV_DB_KEYSTORE,
-            DbContext.RSRV_DB_BITCOIN, DbContext.RSRV_DB_VBTC, DbContext.RSRV_DB_SHARES, DbContext.RSRV_DB_PRIVACY };
+        /// <summary>What a node that was stopped short had not yet written into its block store.</summary>
+        internal static readonly string BlockLog = System.IO.Path.GetFileNameWithoutExtension(DbContext.RSRV_DB_NAME) + "-log.db";
 
         private static bool NoBlocks() => IsEmpty(DbContext.DB, DbContext.RSRV_BLOCKS);
 
@@ -79,6 +78,8 @@ namespace VerifiedXCore.Services
         // What the blocks made of the state outlives the block store the same way. Block 0 adds its payments to what is there, so on
         // it the node would count another chain's balances, contracts and bonds as this one's, and judge by its names, votes and burned
         // contracts. Every block is stored before its state is. Asked is every collection the blocks make, as the snapshots list them.
+        // The blocks go to the keys, not the keys to the blocks: a log that another node left beside a key file would be written into it. The
+        // rebuild clears what the old chain's blocks made and leaves the keys, and what this node signed stays noted beside them.
         internal static string? StateRefusal()
         {
             if (!Selected) return null;
@@ -91,7 +92,8 @@ namespace VerifiedXCore.Services
                     file = DbContext.FileNameOf(db()!);
                     if (!IsEmpty(db()!, collection))
                         return $"{file} holds the state of a chain ({collection}) and there are no blocks it comes from. Expected block 0 {Globals.ExpectedGenesisHash}. "
-                            + $"Start with a new, empty database folder. Keep this folder: its keys are in it. To use them, let the new node sync and stop it, copy {string.Join(", ", KeyFiles)} there and start it once with rebuildstate.";
+                            + "Start with a new, empty database folder. Keep this folder: its keys are in it. To go on with them, make a copy of it, "
+                            + $"put the block store of a stopped node of this chain in it ({DbContext.RSRV_DB_NAME}, with {BlockLog} where there is one) and start it once with rebuildstate.";
                 }
                 return null;
             }

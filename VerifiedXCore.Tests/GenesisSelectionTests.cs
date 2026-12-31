@@ -423,55 +423,64 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A file with keys may hold rows of the chain too. Alone in a new folder it stops the start, and what the message says to do brings the
-        /// keys over: beside the new node's blocks it is taken, and a rebuild clears those rows and leaves the keys.
+        /// A folder with keys and old state, and no blocks, stops the start. What the message says to do lets the node go on with its keys: with the block
+        /// store of another node in it, one that was stopped short too, the folder is taken, and a rebuild clears the old state and leaves the keys
+        /// and what the node signed.
         /// </summary>
         [Theory]
-        [InlineData("rsrvwaldata.db", "tokenvote")]
-        [InlineData("rsrvvbtc.db", "vbtcv2x")]
-        [InlineData("rsrvvbtc.db", "vbtcv2c")]
-        [InlineData("DB_Privacy.db", "privpool")]
-        public async Task KeysInAFileWithStateInIt_AreBroughtOverAsTheMessageSays(string file, string tag)
+        [InlineData("tokenvote", false)]
+        [InlineData("vbtcv2x", false)]
+        [InlineData("vbtcv2c", true)]
+        [InlineData("privpool", true)]
+        [InlineData("astate", true)]
+        public async Task KeysBesideOldState_AreUsedAgainAsTheMessageSays(string tag, bool stoppedShort)
         {
             var block = Genesis();
-            LiteDB.ILiteCollection<LiteDB.BsonDocument> Keys() => file switch
-            {
-                "rsrvwaldata.db" => DbContext.DB_Wallet.GetCollection(DbContext.RSRV_ACCOUNTS),
-                "rsrvvbtc.db" => DbContext.DB_vBTC.GetCollection("rsrv_frost_validator_keys"),
-                _ => DbContext.DB_Privacy.GetCollection(Privacy.PrivacyDbContext.PRIV_WALLETS),
-            };
             var (_, db, collection) = StateSnapshotService.Sources.Single(s => s.Tag == tag);
-            if (file == "rsrvwaldata.db") AccountData.GetAccounts().Insert(new Account { Address = "first account", PublicKey = "public", PrivateKey = "the key" });
-            else Keys().Insert(new LiteDB.BsonDocument { ["_id"] = 7, ["Key"] = "the key" });
-            var key = Keys().FindAll().Single().ToString();
+            Func<LiteDB.ILiteCollection<LiteDB.BsonDocument>>[] keys =
+            {
+                () => DbContext.DB_vBTC.GetCollection("rsrv_frost_validator_keys"), () => DbContext.DB_Privacy.GetCollection(Privacy.PrivacyDbContext.PRIV_WALLETS),
+                () => DbContext.DB_HD_Wallet.GetCollection(DbContext.RSRV_HD_WALLET), () => DbContext.DB_Bitcoin.GetCollection(DbContext.RSRV_BITCOIN),
+                () => DbContext.DB_Shares.GetCollection(DbContext.RSRV_SHARES), () => DbContext.DB_Keystore.GetCollection(DbContext.RSRV_KEYSTORE),
+            };
+            Globals.ExpectedGenesisHash = block.Hash;
+            Assert.Null(GenesisRules.ConfigRefusal()); // a node of this chain, which signed on it
+            Assert.True(CasterMembershipStore.TryMarkSigned(1, "a record", "its casters", 40));
+            AccountData.GetAccounts().Insert(new Account { Address = "first account", PublicKey = "public", PrivateKey = "the key" });
+            foreach (var key in keys) key().Insert(new LiteDB.BsonDocument { ["_id"] = 7, ["Key"] = "the key" });
             db()!.GetCollection(collection).Insert(new LiteDB.BsonDocument { ["_id"] = 7_000_000 });
             Close();
-            var old = Path.Combine(GetPathUtility.GetDatabasePath(), file);
-            Globals.ExpectedGenesisHash = block.Hash;
-
-            string NewFolder(string name)
-            {
-                Globals.CustomPath = Directory.CreateDirectory(Path.Combine(_root, name)).FullName + Path.DirectorySeparatorChar;
-                return GetPathUtility.GetDatabasePath();
-            }
-            File.Copy(old, Path.Combine(NewFolder("alone"), file));
             var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
-            foreach (var text in GenesisRules.KeyFiles.Append(collection).Append("rebuildstate")) Assert.Contains(text, error.Message);
-            Assert.Contains(file, GenesisRules.KeyFiles);
+            foreach (var text in new[] { collection, "rsrvblkdata.db", "rsrvblkdata-log.db", "rebuildstate" }) Assert.Contains(text, error.Message);
 
-            var folder = NewFolder("new");
+            var (home, folder) = (Globals.CustomPath, GetPathUtility.GetDatabasePath());
+            Globals.CustomPath = Path.Combine(_root, "other") + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(Globals.CustomPath);
             Open();
             Assert.True(await BlockValidatorService.ValidateBlock(block, false, blockDownloads: true));
+            DbContext.DB.WaitForLog();
+            if (!stoppedShort) Close();
+            foreach (var file in new[] { DbContext.RSRV_DB_NAME, GenesisRules.BlockLog })
+            {
+                var from = Path.Combine(GetPathUtility.GetDatabasePath(), file);
+                if (!File.Exists(from)) continue;
+                using var read = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (stoppedShort && file == GenesisRules.BlockLog) Assert.NotEqual(0, read.Length); // the block is in the log only
+                using var written = new FileStream(Path.Combine(folder, file), FileMode.Create);
+                read.CopyTo(written);
+            }
             Close();
-            File.Copy(old, Path.Combine(folder, file), overwrite: true);
+
+            Globals.CustomPath = home;
             Open();
-            Assert.Equal(1, db()!.GetCollection(collection).Count());
+            Assert.Equal(block.Hash, BlockchainData.GetBlockByHeight(0)?.Hash);
             Assert.True(await BlockRollbackUtility.ResetTreis()); // rebuildstate
-            Assert.Equal(0, db()!.GetCollection(collection).Count(LiteDB.Query.EQ("_id", 7_000_000)));
-            Assert.Contains("the key", Keys().FindAll().Single().ToString());
-            if (file != "rsrvwaldata.db") Assert.Equal(key, Keys().FindAll().Single().ToString());
-            else Assert.Equal(10M, AccountData.GetSingleAccount("first account")!.Balance);
+            Assert.Null(db()!.GetCollection(collection).FindById(7_000_000));
             Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
+            var account = AccountData.GetSingleAccount("first account")!;
+            Assert.Equal(("the key", 10M), (account.PrivateKey, account.Balance));
+            Assert.All(keys, key => Assert.Equal("the key", key().FindById(7)["Key"].AsString));
+            Assert.Equal(1, Config(CasterMembershipStore.SIGNED_MARKER_COLLECTION).Count());
         }
 
         /// <summary>A table that a state rebuild wipes is one the start asks: a new one can't be left out. (Nothing writes the old validator table any more.)</summary>
