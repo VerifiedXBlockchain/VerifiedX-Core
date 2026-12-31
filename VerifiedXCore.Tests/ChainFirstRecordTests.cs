@@ -69,10 +69,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The node before the block that starts the chain, holding what <paramref name="held"/> says.</summary>
-        private async Task BeforeTheFirstBlock(string held, bool shipped = true)
+        private async Task BeforeTheFirstBlock(string held, bool shipped = true, long? effective = null)
         {
             await Start();
-            _first = FirstRecord(32, Committee);
+            _first = FirstRecord(effective ?? 32, Committee);
             Globals.MembershipChainHeight = Globals.MembershipChainStartRequiredHeight = Globals.ReportV3RemainderRulesHeight = Globals.MembershipRunFormHeight = Tip + 1;
             Globals.VreeActivationHeight = 1;
             Globals.MembershipAnchorRecordHash = _first.RecordHash;
@@ -251,15 +251,36 @@ namespace VerifiedXCore.Tests
             Assert.True(CasterMembershipStore.ClearAllForOperatorReset() > 0);
             if (how != "cleared") foreach (var r in AnothersHistory(7_000_000)) Hold(r);
 
-            ValidatorMembershipPull.TakeFirstRecord();
+            ValidatorMembershipPull.TakeChainRecords();
 
             HoldsTheChainsFirstRecordAlone();
             Assert.Equal(4, Globals.BlockCasters.Count);
             TheCommitteeCanBeReplaced();
             var after = Held();
-            ValidatorMembershipPull.TakeFirstRecord(); // the first record is there: nothing above it is touched
+            ValidatorMembershipPull.TakeChainRecords(); // the first record is there: nothing above it is touched
             Assert.Equal(2, after.Count);
             Assert.Equal(after, Held());
+        }
+
+        /// <summary>The same for a record a later block brought: without it a node cannot store the reset that ends the stall, nor take it from a block.</summary>
+        [Fact]
+        public async Task WithoutANextBlock_ALaterRecordThatIsMissing_IsTakenAgain()
+        {
+            await BeforeTheFirstBlock("the chain's, signed");
+            Assert.True(await TakeTheFirstBlock());
+            var promotion = Next(_first, Casters, "Promotion", Casters[4].Address, Tip + 1);
+            Assert.True(CasterMembershipStore.TryAppend(promotion, out var refused), refused);
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(Committee, new List<CasterMembershipRecord> { promotion })), false));
+            Assert.Equal(new[] { _first.RecordHash, promotion.RecordHash }, Held());
+            DbContext.DB_Config!.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Delete(1L); // its write failed
+            CasterMembershipStore.InvalidateCache();
+
+            ValidatorMembershipPull.TakeChainRecords();
+
+            Assert.Equal(new[] { _first.RecordHash, promotion.RecordHash }, Held());
+            var reset = StallAndReset();
+            Assert.Equal(2, reset.RecordSeq);
+            Assert.True(CasterMembershipStore.TryAppend(reset, out refused), refused);
         }
 
         /// <summary>
@@ -277,7 +298,7 @@ namespace VerifiedXCore.Tests
             Globals.IsChainSynced = false; // a node that starts
             var before = Held();
 
-            ValidatorMembershipPull.TakeFirstRecord();
+            ValidatorMembershipPull.TakeChainRecords();
 
             if (!replaced) { Assert.Equal(before, Held()); return; }
             HoldsTheChainsFirstRecordAlone();
@@ -354,11 +375,11 @@ namespace VerifiedXCore.Tests
             MembershipChain.ResetForTests();
             var before = Held();
 
-            ValidatorMembershipPull.TakeFirstRecord();
+            ValidatorMembershipPull.TakeChainRecords();
             Assert.Equal(before, Held());
             Assert.True(await TakeTheFirstBlock());
             Assert.Equal(before, Held());
-            ValidatorMembershipPull.TakeFirstRecord();
+            ValidatorMembershipPull.TakeChainRecords();
             Assert.Equal(before, Held());
         }
     }
