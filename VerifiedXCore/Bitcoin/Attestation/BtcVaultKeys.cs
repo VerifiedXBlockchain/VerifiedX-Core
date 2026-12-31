@@ -863,20 +863,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 && (height - b.ExitHeight == UnsweptResponseBlocks || height - b.ExitHeight == UnsweptPublishBlocks));
 
         /// <summary>
-        /// Every address that holds a share of a key not yet swept: a vault's current key, or a retired key with coins still
-        /// held under it. A seat that asked to leave is served its exit point once it is in none of them (Globals.MigrateFirstHeight).
+        /// Those of <paramref name="asked"/> that hold a share of a key not yet swept: a vault's current key, or a retired key with
+        /// coins still held under it. A seat that asked to leave is served its exit point once it is in none of them
+        /// (Globals.MigrateFirstHeight). The keys come from the index; only the coins of the vaults whose retired keys list an
+        /// address that no current key does are read.
         /// </summary>
-        public static HashSet<string> HoldersOfUnswept(LiteDatabase? db = null)
+        public static HashSet<string> HoldersOfUnswept(IReadOnlyCollection<string> asked, LiteDatabase? db = null)
         {
-            var holders = new HashSet<string>(StringComparer.Ordinal);
+            var keys = KeyHolderIndex.Of(db ?? BtcAttestStore.Db).KeysOf(asked);
+            var holders = keys.Where(k => !k.Retired).Select(k => k.Holder).ToHashSet(StringComparer.Ordinal);
             // A vault's coins are read once for all its retired keys.
-            foreach (var vault in (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().GroupBy(k => k.SmartContractUID))
+            foreach (var vault in keys.Where(k => k.Retired && !holders.Contains(k.Holder)).GroupBy(k => k.Vault).ToList())
             {
-                var retired = vault.Where(k => k.RetiredAtVfxHeight > 0).ToList();
-                var held = retired.Count == 0 ? new Dictionary<string, long>() : HeldByKey(vault.Key, retired, db);
-                foreach (var key in vault)
-                    if (key.RetiredAtVfxHeight == 0 || (held.TryGetValue(key.ScriptHex, out var sats) && sats > 0))
-                        holders.UnionWith(Holders(key));
+                var held = HeldByKey(vault.Key, vault.Select(k => new VaultDepositScriptRow { ScriptHex = k.Script }).ToList(), db);
+                holders.UnionWith(vault.Where(k => held.TryGetValue(k.Script, out var sats) && sats > 0).Select(k => k.Holder));
             }
             return holders;
         }
@@ -899,7 +899,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
         /// database and kept until the store reports a key change, so <see cref="FirstBlockNotListing"/> does not read every key for every exited
-        /// bond. Node-local: it answers exactly as reading the rows does.
+        /// bond. After keys saved one at a time (<see cref="BtcAttestStore.SaveScript"/>) only their rows are read again; after any
+        /// other change every row is. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
         {
@@ -1023,6 +1024,51 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private (long Writes, long ReplacedHeight) _version;
             private Dictionary<string, string> _due = new(StringComparer.Ordinal);
 
+            /// <summary>
+            /// What is kept of a key's row. <see cref="Last"/> is long.MaxValue for a key not retired, and below <see cref="First"/>
+            /// for one made on another branch, recorded retired: current for no block. <see cref="Names"/> are those
+            /// <see cref="HoldersToKeep"/> gives, null for a first key recorded without holders (its contract is asked each time).
+            /// </summary>
+            private sealed record Kept(string Script, string Vault, long First, long Last, string? DueHex, string[]? Names)
+            {
+                public IEnumerable<string> HoldersNow => Names ?? HoldersToKeep(Holders(new VaultDepositScriptRow { SmartContractUID = Vault }));
+            }
+
+            // Every key, in the order the rows are read, and one copy of each name in them (only a build touches the names).
+            private Kept[] _keys = Array.Empty<Kept>();
+            private HashSet<string> _names = new(StringComparer.Ordinal);
+
+            private static Kept Keep(VaultDepositScriptRow key, HashSet<string> names)
+            {
+                string One(string name)
+                {
+                    if (names.TryGetValue(name, out var kept)) return kept;
+                    names.Add(name);
+                    return name;
+                }
+                return new Kept(key.ScriptHex, key.SmartContractUID, key.CreatedAtVfxHeight + 1,
+                    key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight,
+                    key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0 ? NextKeyHex(key) : null,
+                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(One).ToArray() : null);
+            }
+
+            /// <summary>The keys, current or retired, that list one of <paramref name="addresses"/>, once for each address they list.</summary>
+            internal List<(string Holder, string Vault, string Script, bool Retired)> KeysOf(IReadOnlyCollection<string> addresses)
+            {
+                var asked = addresses.ToHashSet(StringComparer.Ordinal);
+                return _keys.SelectMany(k => k.HoldersNow.Where(asked.Contains).Distinct(StringComparer.Ordinal)
+                    .Select(h => (h, k.Vault, k.Script, k.Last != long.MaxValue))).ToList();
+            }
+
+            /// <summary>The holders of every key, current or retired, also of one that was current for no block.</summary>
+            internal HashSet<string> Everyone()
+            {
+                var all = new HashSet<string>(Listing.Keys, StringComparer.Ordinal);
+                foreach (var key in _keys)
+                    if (key.Names == null || key.First > key.Last) all.UnionWith(key.HoldersNow);
+                return all;
+            }
+
             internal static string? DueVault(string hex, LiteDatabase db)
             {
                 if (Shared(db) is { } index) return index._due.GetValueOrDefault(hex);
@@ -1038,13 +1084,60 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public KeyHolderIndex? Index;
                 public bool Building;
                 public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
+
+                // The keys saved one at a time from one revision of the rows to another, with no other write between, and the
+                // revision each was last saved at.
+                private readonly Dictionary<string, long> _saved = new(StringComparer.Ordinal);
+                private long _from, _to;
+
+                /// <summary>A key was saved, which moved the rows on from <paramref name="before"/> by one.</summary>
+                public void Save(string script, long before)
+                {
+                    lock (_saved)
+                    {
+                        if (_to != before || _saved.Count >= MostSavedApart)
+                        {
+                            _saved.Clear();
+                            _from = before;
+                        }
+                        _saved[script] = _to = before + 1;
+                    }
+                }
+
+                /// <summary>The keys saved since the index of revision <paramref name="from"/>; null when something else may have written them too.</summary>
+                public string[]? SavedBetween(long from, long to)
+                {
+                    lock (_saved)
+                    {
+                        if (_from > from || _to != to) return null;
+                        foreach (var (script, at) in _saved)
+                            if (at <= from) _saved.Remove(script); // that index has them
+                        _from = from;
+                        return _saved.Keys.ToArray();
+                    }
+                }
             }
+
+            /// <summary>The most keys saved one at a time whose rows are read again by themselves; after more every row is.</summary>
+            internal const int MostSavedApart = 4_096;
+
+            /// <summary>The revision of the key rows before a key is saved; null when a save there is not followed (<see cref="Saved"/>).</summary>
+            internal static long? BeforeSave(LiteDatabase? db) =>
+                db != null && Slots.TryGetValue(db, out var slot) && slot.Writes is { } writes && !writes.TransactionWrite.Value.HasValue
+                    ? writes.Version : null;
+
+            /// <summary>Notes a key saved, unless any other write moved the rows on meanwhile.</summary>
+            internal static void Saved(LiteDatabase db, string script, long? before)
+            {
+                if (before is { } from && Slots.TryGetValue(db, out var slot) && slot.Writes?.Version == from + 1) slot.Save(script, from);
+            }
+
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
 
             internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision writes) =>
                 Slots.GetValue(db, _ => new Slot()).Writes = writes;
 
-            /// <summary>The index of this database's key rows as they stand, built again when they have changed since the last.</summary>
+            /// <summary>The index of this database's key rows as they stand, brought up to date when they have changed since the last.</summary>
             internal static KeyHolderIndex Of(LiteDatabase db) =>
                 Shared(db) ?? Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
 
@@ -1079,9 +1172,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 try
                 {
-                    index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
-                    if (!writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight))
-                        Volatile.Write(ref slot.Index, index);
+                    bool Unchanged() => !writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight);
+                    index = index != null && index._version.ReplacedHeight == version.Item2
+                        && slot.SavedBetween(index._version.Writes, version.Item1) is { } saved ? index.With(saved, db, version) : null;
+                    // Rows read one by one while another write came are not all of one moment: read every row then.
+                    if (index == null || !Unchanged())
+                        index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                    if (Unchanged()) Volatile.Write(ref slot.Index, index);
                     return index;
                 }
                 finally
@@ -1094,49 +1191,79 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> keys, (long Writes, long ReplacedHeight) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> rows, (long Writes, long ReplacedHeight) version)
             {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                return From(rows.Select(r => Keep(r, names)).ToArray(), names, version);
+            }
+
+            /// <summary>This index with the rows of the keys <paramref name="saved"/> read again; null when one of them is gone.</summary>
+            private KeyHolderIndex? With(string[] saved, LiteDatabase db, (long Writes, long ReplacedHeight) version)
+            {
+                var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
+                var keys = _keys.ToList();
+                var order = Comparer<Kept>.Create((a, b) => db.Collation.Compare(a.Script, b.Script)); // as the rows are read
+                var changed = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var script in saved)
+                {
+                    if (rows.FindById(script) is not { } row) return null;
+                    var now = Keep(row, _names);
+                    var at = keys.BinarySearch(now, order);
+                    var was = at < 0 ? null : keys[at];
+                    if (was == null) keys.InsertRange(~at, new[] { now });
+                    else keys[at] = now;
+                    if (was != null && was.First == now.First && was.Last == now.Last
+                        && (was.Names ?? Array.Empty<string>()).SequenceEqual(now.Names ?? Array.Empty<string>())) continue;
+                    changed.UnionWith(was?.Names ?? Array.Empty<string>());
+                    changed.UnionWith(now.Names ?? Array.Empty<string>());
+                }
+                return From(keys.ToArray(), _names, version, this, changed);
+            }
+
+            /// <summary>The index of these keys. With <paramref name="before"/>: only the listings of the names <paramref name="changed"/> differ from its.</summary>
+            private static KeyHolderIndex From(Kept[] keys, HashSet<string> names, (long Writes, long ReplacedHeight) version,
+                KeyHolderIndex? before = null, HashSet<string>? changed = null)
+            {
+                // With a contract to ask, a listing keeps the place of each of its keys, which a new key moves: work all out again.
+                if (before?._fromContract.Length > 0 || keys.Any(k => k.Names == null)) before = null;
                 var due = new Dictionary<string, string>(StringComparer.Ordinal);
                 var listing = new Dictionary<string, List<Span>>(StringComparer.Ordinal);
                 var fromContract = new List<(VaultDepositScriptRow Key, Span Span)>();
-                // Sort each recorded key once, regardless of how many holders it lists. Keep
-                // references to their lists so the script rows can be released as they are read.
-                var recorded = new List<(Span Span, int Start, int End)>();
-                var holders = new List<List<Span>>();
-                var order = 0;
-                foreach (var key in keys)
+                // Sort each recorded key once, regardless of how many holders it lists.
+                var recorded = new List<(Span Span, string[] Names)>();
+                for (var order = 0; order < keys.Length; order++)
                 {
-                    if (key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0)
-                        due.TryAdd(NextKeyHex(key), key.SmartContractUID);
-                    var span = new Span(key.CreatedAtVfxHeight + 1, key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight, order++);
+                    var key = keys[order];
+                    if (key.DueHex != null) due.TryAdd(key.DueHex, key.Vault);
+                    var span = new Span(key.First, key.Last, order);
                     if (span.First > span.Last) continue; // a key made on another branch, recorded retired: current for no block
-                    if (key.Holders is not { Count: > 0 })
-                    {
-                        fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.SmartContractUID }, span));
-                        continue;
-                    }
-                    var start = holders.Count;
-                    foreach (var holder in HoldersToKeep(key.Holders))
-                    {
-                        if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
-                        holders.Add(spans);
-                    }
-                    recorded.Add((span, start, holders.Count));
+                    if (key.Names == null) fromContract.Add((new VaultDepositScriptRow { SmartContractUID = key.Vault }, span));
+                    else if (before == null || (changed!.Count > 0 && key.Names.Any(changed.Contains))) recorded.Add((span, key.Names));
                 }
 
                 recorded.Sort(static (a, b) => Span.ByFirst(a.Span, b.Span));
-                foreach (var (span, start, end) in recorded)
+                foreach (var (span, holders) in recorded)
                 {
-                    for (var i = start; i < end; i++)
+                    foreach (var holder in holders)
                     {
-                        var spans = holders[i];
+                        if (before != null && !changed!.Contains(holder)) continue;
+                        if (!listing.TryGetValue(holder, out var spans)) listing[holder] = spans = new List<Span>();
                         // A repeated holder in this key already has this row at the end.
                         if (spans.Count == 0 || spans[^1].Order != span.Order) spans.Add(span);
                     }
                 }
+                var ranges = before?.Listing ?? new Dictionary<string, ListingRange[]>(listing.Count, StringComparer.Ordinal);
+                if (before != null && changed!.Count > 0)
+                {
+                    ranges = new Dictionary<string, ListingRange[]>(ranges, StringComparer.Ordinal); // readers may still hold the one before
+                    foreach (var name in changed) ranges.Remove(name);
+                }
+                foreach (var (name, spans) in listing) ranges[name] = Merge(spans, fromContract.Count != 0);
                 return new KeyHolderIndex
                 {
-                    Listing = listing.ToDictionary(e => e.Key, e => Merge(e.Value, fromContract.Count != 0), StringComparer.Ordinal),
+                    Listing = ranges,
+                    _keys = keys,
+                    _names = names,
                     _prefix = fromContract.Count == 0 ? null : listing,
                     _fromContract = fromContract.ToArray(),
                     _contractOrder = Enumerable.Range(0, fromContract.Count)
