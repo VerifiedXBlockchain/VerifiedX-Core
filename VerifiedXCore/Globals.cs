@@ -3381,6 +3381,10 @@ namespace VerifiedXCore
         /// handshake failures over a week on testnet, invisible because rejections logged nothing.</summary>
         public static ConcurrentDictionary<string, HubCallerContext> P2PCasterDict = new ConcurrentDictionary<string, HubCallerContext>();
         public static ConcurrentDictionary<string, HubCallerContext> BeaconPeerDict = new ConcurrentDictionary<string, HubCallerContext>();        
+        /// <summary>
+        /// What each source of calls has at the hubs (<see cref="Utilities.RemoteIp.Source(string)"/>): an IPv4 address or an IPv6 /64. An unban takes away
+        /// an IPv4 address's; that of a /64 stays, as its other addresses go on with it, and its pace is back to none after four quiet seconds.
+        /// </summary>
         public static ConcurrentDictionary<string, MessageLock> MessageLocks = new ConcurrentDictionary<string, MessageLock>();
         public static ConcurrentDictionary<string, int> TxRebroadcastDict = new ConcurrentDictionary<string, int>();
 
@@ -3398,6 +3402,8 @@ namespace VerifiedXCore
         /// 2.1 MB and the largest transaction about 0.5 MB.
         /// </summary>
         public const int MaxPeerRequestBytesPerIP = 2 * MaxBufferCostPerIP;
+        /// <summary>Up to where a node this one has dialled may fill that with transactions it pushes: they wait here after it has gone too, and leave the others' requests room.</summary>
+        public const int MaxPushedBytesPerIP = MaxPeerRequestBytesPerIP / 8;
         /// <summary>What the requests to the peer hubs hold at this moment, from every IP together, in the same bytes of memory.</summary>
         public static long PeerRequestBytes = 0;
         /// <summary>
@@ -3407,6 +3413,8 @@ namespace VerifiedXCore
         /// hub's traffic takes the other's room.
         /// </summary>
         public const long MaxPeerRequestBytesAllIPs = 20L * MaxPeerRequestBytesPerIP;
+        /// <summary>The part of <see cref="MaxPeerRequestBytesAllIPs"/> only blocks may use, so that waiting transactions and queries never leave a block no room: about twenty of the largest.</summary>
+        public const long PeerRequestBytesForBlocks = 4L * MaxPeerRequestBytesPerIP;
 
         #endregion
 
