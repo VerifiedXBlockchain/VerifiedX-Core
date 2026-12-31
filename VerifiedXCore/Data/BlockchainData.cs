@@ -936,6 +936,7 @@ namespace VerifiedXCore.Data
                 stored = true;
 
                 // Stored: only now does the tip move to it.
+                StagedBlockArrival.Taken(block);
                 Globals.LastBlock = block;
                 Globals.LastBlockProducedTick = Environment.TickCount64;
                 var currentTime = TimeUtil.GetTime();
