@@ -60,6 +60,7 @@ namespace VerifiedXCore.Tests
             ["Services/APICallURLService.cs"] = 1,
             ["Services/AssetSendService.cs"] = 2,
             ["Services/BlockDownloadService.cs"] = 1,
+            ["Services/BlockProcessingDelay.cs"] = 1, // Signals the delay awaited by both hubs. The alarm itself uses no store.
             ["Services/BlockTransactionValidatorService.cs"] = 15,
             ["Services/BlockValidatorService.cs"] = 5,
             ["Services/BootstrapCoordinationService.cs"] = 1,

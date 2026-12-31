@@ -112,6 +112,93 @@ namespace VerifiedXCore.Tests
             return b;
         }
 
+        [Fact]
+        public async Task TheHubsWithADelay_ReachTheBlockLockWithoutAPoolWorker()
+        {
+            var caller = HubCaller("172.28.1.22");
+            var hub = new P2PBlockcasterServer { Context = caller.Context, Clients = caller.Clients };
+            var block = Genuine(1);
+            bool? onPool = null;
+            try
+            {
+                BlockValidatorService.BlockLockTakenForTests = () => onPool = Thread.CurrentThread.IsThreadPoolThread;
+                var received = hub.ReceiveBlockVal(block);
+                Assert.True(BlockStaging.IsStaged(block));
+                Assert.True(BlockValidatorService.BlockUnderWay);
+                await received.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.False(onPool);
+                Assert.False(BlockValidatorService.BlockUnderWay);
+            }
+            finally { BlockValidatorService.BlockLockTakenForTests = null; }
+        }
+
+        [Fact]
+        public async Task WithEveryPeerTurnTaken_ABlockReachesTheLockOnTheHubThread()
+        {
+            var turns = new List<PeerTransactionTurns.Turn>();
+            try
+            {
+                for (var i = 0; i < PeerTransactionTurns.AtOnce; i++)
+                    turns.Add(await PeerTransactionTurns.TakeAsync());
+                var peer = HubCaller("172.28.1.21");
+                var next = Genuine(1);
+                var here = Environment.CurrentManagedThreadId;
+                var taken = 0;
+                BlockValidatorService.BlockLockTakenForTests = () => taken = Environment.CurrentManagedThreadId;
+                var received = peer.ReceiveBlock(next);
+                var onArrival = taken;
+                await received.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(here, onArrival);
+            }
+            finally
+            {
+                BlockValidatorService.BlockLockTakenForTests = null;
+                foreach (var turn in turns) turn.Dispose();
+            }
+        }
+
+        [Fact]
+        public void PriorityEndsFromArrivalAndCannotBeRenewedByTheSameBlockOrHeldTwiceByOneSource()
+        {
+            var first = Genuine(1);
+            var other = Genuine(1, 2);
+            var now = Environment.TickCount64;
+            Assert.Null(StagedBlockArrival.Count(other, "172.28.1.20", now - StagedBlockArrival.ForMs));
+            using (var pending = StagedBlockArrival.Count(first, "172.28.1.20", now))
+            {
+                Assert.NotNull(pending);
+                Assert.True(BlockValidatorService.BlockUnderWay);
+                Assert.Null(StagedBlockArrival.Count(other, "::ffff:172.28.1.20", now));
+            }
+            Assert.Null(StagedBlockArrival.Count(first, "172.28.1.22", Environment.TickCount64));
+            Assert.False(BlockValidatorService.BlockUnderWay);
+        }
+
+        [Fact]
+        public async Task AStagedBlockCountsWhileWaitingForValidation_ThenLetsGo()
+        {
+            var peer = HubCaller("172.28.1.20");
+            var next = Genuine(1);
+            Task<bool>? received = null;
+            await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
+            try
+            {
+                Assert.False(BlockValidatorService.BlockUnderWay);
+                received = peer.ReceiveBlock(next);
+                Assert.True(BlockStaging.IsStaged(next));
+                Assert.Equal(1, BlockValidatorService.ValidateBlockSemaphore.CurrentCount);
+                Assert.True(BlockValidatorService.BlockUnderWay);
+                await Task.Delay(StagedBlockArrival.ForMs + 50);
+                Assert.False(BlockValidatorService.BlockUnderWay);
+            }
+            finally
+            {
+                BlockValidatorService.ValidateBlocksSemaphore.Release();
+                if (received != null) await received.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            Assert.False(BlockValidatorService.BlockUnderWay);
+        }
+
         private static int Staged(long height) => BlockDownloadService.BlockDict.TryGetValue(height, out var l) ? l.Count : 0;
 
         // ── Audit PoC ──────────────────────────────────────────────────────────────────────
