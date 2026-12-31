@@ -121,8 +121,9 @@ namespace VerifiedXCore.Services
     }
 
     /// <summary>
-    /// The seats (trust model of 3 December 2026, section 4.1). A seat is a public address with an aged validator
-    /// bond that has not left. From <see cref="Globals.SeatAnchorAgeHeight"/> funding by the anchor suffices for bond age. P is the set of seats.
+    /// The seats (trust model of 3 December 2026, section 4.1). A seat is an address whose validator bond has been funded
+    /// for <see cref="Globals.SeatAgeBlocks"/>, that is public (not S3C), and that has not left. P is the set of seats. From
+    /// <see cref="Globals.SeatAnchorAgeHeight"/> a bond funded by the anchor, a block before the first seats, is aged at once.
     ///
     /// <list type="bullet">
     /// <item><b>Change points.</b> P changes only at fixed blocks: <see cref="Globals.SeatPopulationHeight"/> and every
@@ -1020,8 +1021,10 @@ namespace VerifiedXCore.Services
         /// <summary>The block from which a bond's stake is aged for a seat, counting from a return to public if that is later.</summary>
         private static long AgedAt(ValidatorBondRow bond, long height, ValidatorSeatRow? row = null)
         {
-            // The anchor credits only the current bond. A return from S3C still needs the full public wait.
-            var byAnchor = height >= Globals.SeatAnchorAgeHeight && bond.FundedSinceHeight <= Globals.SeatAnchorHeight;
+            // The anchor credits only the current bond. A return from S3C still needs the full public wait. An anchor that is not
+            // before the first seats credits nobody: every bond funded up to it would have a seat without waiting.
+            var byAnchor = height >= Globals.SeatAnchorAgeHeight && Globals.SeatAnchorHeight < Globals.SeatPopulationHeight
+                && bond.FundedSinceHeight <= Globals.SeatAnchorHeight;
             var aged = byAnchor ? bond.FundedSinceHeight : bond.FundedSinceHeight + Globals.SeatAgeBlocks;
             if (row is { PublicSinceHeight: > 0 }) return Math.Max(aged, row.PublicSinceHeight + Globals.SeatAgeBlocks);
 

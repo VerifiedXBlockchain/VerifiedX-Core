@@ -1285,8 +1285,13 @@ namespace VerifiedXCore
         /// <summary>The same block on testnet (GlobalsNetworkHeights): set on the release day, from a block already mined.</summary>
         public const long SeatAnchorTestnetHeight = 357_115L;
 
-        /// <summary>From this change point a bond funded by the seat anchor has served the seat age.</summary>
-        public static long SeatAnchorAgeHeight = long.MaxValue;
+        /// <summary>
+        /// From this height a bond funded by <see cref="SeatAnchorHeight"/> is aged for a seat at once, where that anchor is before
+        /// <see cref="SeatPopulationHeight"/>; every bond funded later waits <see cref="SeatAgeBlocks"/>. Without it a chain that starts
+        /// with the seats has none before it is that long. 0 on mainnet: it acts only once a release starts the seats there.
+        /// </summary>
+        public static long SeatAnchorAgeHeight = 0;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights): unset, as the seats started there without it.</summary>
         public const long SeatAnchorAgeTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks a bond's stake must have been funded before it can be a seat: 30 days at the measured 12.7 seconds a block.</summary>

@@ -739,6 +739,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Bonds funded by the seat anchor are aged at once from the start on mainnet, where no seats have started yet; not on testnet, where they
+        /// started without it; and from a change point after the first seats on Marigold. On all three the anchor is before the first seats.
+        /// </summary>
+        [Fact]
+        public void SeatAnchorAge_IsOnFromTheStartOnMainnet_UnsetOnTestnet_AndStartsAtALaterChangePointOnMarigold()
+        {
+            Globals.IsTestNet = Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(0, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(259_300, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorAgeHeight > Globals.SeatPopulationHeight);
+            Assert.True(Services.ValidatorSeats.IsChangePoint(Globals.SeatAnchorAgeHeight));
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
+        }
+
+        /// <summary>
         /// The report-v4 rules: unset on mainnet and testnet until a release sets them, but the count of the text read, which
         /// testnet has from 462,800, and together on Marigold from a height of their own above the report-v3 follow-up rules'.
         /// </summary>

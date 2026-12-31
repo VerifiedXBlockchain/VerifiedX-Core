@@ -549,7 +549,11 @@ namespace VerifiedXCore
         /// the first drawn term would have lapsed with no seats to elect its successor.
         /// </summary>
         public const long CustomTestNetSeatAnchorHeight = 106_536;
-        /// <summary>Marigold change point after the first seats. Check the tip again before rollout.</summary>
+        /// <summary>
+        /// Marigold's height for bonds funded by its seat anchor counting as aged (Globals.SeatAnchorAgeHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, a seat change point after its first seats, for the same reason. Move it with
+        /// the tip on the day the build rolls out.
+        /// </summary>
         public const long CustomTestNetSeatAnchorAgeHeight = 259_300;
         /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
