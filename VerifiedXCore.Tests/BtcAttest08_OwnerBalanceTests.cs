@@ -424,12 +424,10 @@ namespace VerifiedXCore.Tests
                 SpentByTxid = "s", SpentInHeight = 11, PinnedToRef = "p", AlsoPinnedTo = new List<string> { "q" }, FreeOf = "f", ScriptHex = "h",
                 LastModifiedHeight = 13, CreditedAtVfxHeight = 15, VaultMade = true,
             };
-            foreach (var (type, name) in new[] { (typeof(BtcAttestApply), "Clone"), (typeof(BtcWithdrawals), "Copy") })
-            {
-                var copy = (VaultCoinRow)type.GetMethod(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, new[] { typeof(VaultCoinRow) })!.Invoke(null, new object[] { original })!;
-                foreach (var property in typeof(VaultCoinRow).GetProperties().Where(p => p.Name != nameof(VaultCoinRow.FreeOf))) // FreeOf is set from the status on save
-                    Assert.True(JsonConvert.SerializeObject(property.GetValue(original)) == JsonConvert.SerializeObject(property.GetValue(copy)), $"{type.Name}.{name} leaves out {property.Name}");
-            }
+            var copy = original.Copy();
+            foreach (var property in typeof(VaultCoinRow).GetProperties())
+                Assert.True(JsonConvert.SerializeObject(property.GetValue(original)) == JsonConvert.SerializeObject(property.GetValue(copy)), $"The copy leaves out {property.Name}.");
+            Assert.NotSame(original.AlsoPinnedTo, copy.AlsoPinnedTo);
         }
 
         [Fact]
