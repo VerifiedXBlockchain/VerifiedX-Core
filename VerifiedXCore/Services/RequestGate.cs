@@ -148,6 +148,7 @@ namespace VerifiedXCore.Services
         {
             public async ValueTask<object?> InvokeMethodAsync(HubInvocationContext call, Func<HubInvocationContext, ValueTask<object?>> next)
             {
+                if (P2P.HubTransports.GaveItsPlaceUp(call.Context)) return null; // nobody hears its answer
                 var request = Enter(Side.Peers, call.Context.Abort) ?? throw new HubException(ClosingMessage);
                 try { return await next(call); }
                 finally

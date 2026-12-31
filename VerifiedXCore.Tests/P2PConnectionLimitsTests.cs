@@ -55,7 +55,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The P2P host as the node builds it, without its background services, on <paramref name="port"/>.</summary>
-        private static IHost Host(int port, P2PConnectionLimits limits, TimeSpan? disconnectTimeout = null) =>
+        private static IHost Host(int port, P2PConnectionLimits limits) =>
             new HostBuilder()
                 .ConfigureWebHost(web => web
                     .UseKestrel(options => P2PConnectionLimits.ConfigureKestrel(options, port, limits))
@@ -64,17 +64,15 @@ namespace VerifiedXCore.Tests
                     {
                         foreach (var hosted in services.Where(d => d.ServiceType == typeof(IHostedService)).ToList())
                             services.Remove(hosted);
-                        if (disconnectTimeout is { } forgotten)
-                            services.Configure<ConnectionOptions>(o => o.DisconnectTimeout = forgotten);
                     }))
                 .Build();
 
-        private static async Task<(IHost Host, int Port)> StartAsync(P2PConnectionLimits limits, TimeSpan? disconnectTimeout = null)
+        private static async Task<(IHost Host, int Port)> StartAsync(P2PConnectionLimits limits)
         {
             for (var attempt = 1; ; attempt++)
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                var host = Host(port, limits, disconnectTimeout);
+                var host = Host(port, limits);
                 try { await host.StartAsync(); return (host, port); }
                 catch (IOException) when (attempt < 5) { host.Dispose(); }
             }
@@ -105,8 +103,9 @@ namespace VerifiedXCore.Tests
             var options = new KestrelServerOptions();
             P2PConnectionLimits.ConfigureKestrel(options, 0, P2PConnectionLimits.Server);
             Assert.Equal(P2PConnectionLimits.ServerTotal, options.Limits.MaxConcurrentConnections);
-            Assert.Equal(P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
-            Assert.True(P2PConnectionLimits.ServerTotal > P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal);
+            // Hubs that gave their place up and are still closing leave the known validators' places alone.
+            Assert.Equal(P2PConnectionLimits.Total + P2PConnectionLimits.Closing + P2PConnectionLimits.KnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
+            Assert.True(P2PConnectionLimits.ServerTotal > P2PConnectionLimits.Total + P2PConnectionLimits.KnownTotal + 2 * P2PConnectionLimits.Closing);
         }
 
         [Fact]
@@ -489,7 +488,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The validator port as the node builds it (ValidatorService), without its background services.</summary>
-        private static async Task<(IHost Host, int Port)> StartValidatorPortAsync(TimeSpan? disconnectTimeout = null, P2PConnectionLimits? limits = null)
+        internal static async Task<(IHost Host, int Port)> StartValidatorPortAsync(P2PConnectionLimits? limits = null)
         {
             for (var attempt = 1; ; attempt++)
             {
@@ -502,8 +501,6 @@ namespace VerifiedXCore.Tests
                         {
                             foreach (var hosted in services.Where(d => d.ServiceType == typeof(IHostedService)).ToList())
                                 services.Remove(hosted);
-                            if (disconnectTimeout is { } forgotten)
-                                services.Configure<ConnectionOptions>(o => o.DisconnectTimeout = forgotten);
                         }))
                     .Build();
                 try { await host.StartAsync(); return (host, port); }
@@ -532,39 +529,92 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>
-        /// Negotiates <paramref name="hub"/> over one kept-alive connection until the port cuts it off; returns how many
-        /// were answered.
-        /// </summary>
-        private static async Task<int> NegotiateUntilRefusedAsync(int port, string hub, int tries = 64)
+        /// <summary>Hub connections <paramref name="host"/>'s server holds, opened or waiting for their socket.</summary>
+        private static int HubConnectionsHeldBy(IHost host)
         {
-            using var http = new HttpClient(new SocketsHttpHandler { MaxConnectionsPerServer = 1 });
-            for (var answered = 0; answered < tries; answered++)
-            {
-                try { await NegotiateAsync(http, port, hub); }
-                catch (HttpRequestException) { return answered; }
-            }
-            return tries;
+            var type = typeof(HttpConnectionDispatcherOptions).Assembly.GetType("Microsoft.AspNetCore.Http.Connections.Internal.HttpConnectionManager", throwOnError: true)!;
+            var held = type.GetField("_connections", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .GetValue(host.Services.GetRequiredService(type));
+            return ((System.Collections.ICollection)held!).Count;
         }
 
-        [Fact]
-        public async Task Hub_connections_negotiated_and_never_opened_take_the_sources_places_until_the_server_forgets_them()
+        /// <summary>
+        /// Negotiating holds nothing: thousands of hub connections negotiated and never opened, by one source with a few
+        /// connections at a time, are all answered, and the server keeps no hub connection and no place for any of them.
+        /// </summary>
+        [Theory]
+        [InlineData("/blockchain", 1)]
+        [InlineData("/blockchain", 0)]
+        [InlineData("/consensus", 1)]
+        public async Task Hub_connections_negotiated_and_never_opened_leave_nothing_on_the_server(string hub, int version)
         {
-            var limits = new P2PConnectionLimits(perSource: 4, perIPv6Site: 32, total: 100, knownTotal: 100);
-            var (host, port) = await StartAsync(limits, disconnectTimeout: TimeSpan.FromSeconds(1));
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 100, knownTotal: 100);
+            var (host, port) = hub == "/consensus" ? await StartValidatorPortAsync(limits: limits) : await StartAsync(limits);
             try
             {
-                // One kept-alive connection holds one of the four places; three negotiated connections take the rest.
-                Assert.Equal(3, await NegotiateUntilRefusedAsync(port, "/blockchain"));
-                Assert.Equal(3, HubTransports.NegotiatedCount(limits));
-                // The cut-off connection gave its own place back; the three negotiated ones still hold theirs.
-                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount(IPAddress.Loopback) == 3, TimeSpan.FromSeconds(2)));
-
-                // Once the server has forgotten them (1 s here, checked each second, and a second more), the places are free.
-                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount(IPAddress.Loopback) == 0, TimeSpan.FromSeconds(10)));
-                Assert.Equal(0, HubTransports.NegotiatedCount(limits));
                 using var http = new HttpClient();
-                await NegotiateAsync(http, port, "/beacon");
+                await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+                {
+                    for (var i = 0; i < 750; i++)
+                    {
+                        using var answer = await http.PostAsync($"http://127.0.0.1:{port}{hub}/negotiate?negotiateVersion={version}", null);
+                        Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                        Assert.True(answer.Headers.ConnectionClose);
+                    }
+                })));
+
+                Assert.Equal(0, HubConnectionsHeldBy(host));
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 0, TimeSpan.FromSeconds(5)));
+
+                // A socket that names what a negotiate handed out opens one hub connection, and gives it back as it closes.
+                var (token, _) = await NegotiateAsync(http, port, hub);
+                using (var socket = await OpenSocketAsync("127.0.0.1", port, $"{hub}?id={token}"))
+                {
+                    Assert.Equal(System.Net.WebSockets.WebSocketState.Open, socket!.State);
+                    Assert.Equal(1, HubConnectionsHeldBy(host));
+                }
+                Assert.True(SpinWait.SpinUntil(() => HubConnectionsHeldBy(host) == 0 && limits.HeldCount() == 0, TimeSpan.FromSeconds(10)));
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>What a negotiate is answered: the shape a client of either version reads, and an error for one that is not understood.</summary>
+        [Fact]
+        public async Task A_negotiate_is_answered_in_the_version_asked_for_and_only_to_a_post()
+        {
+            var (host, port) = await StartAsync(new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 100, knownTotal: 100));
+            try
+            {
+                using var http = new HttpClient();
+                async Task<NegotiationResponse> AskAsync(string query)
+                {
+                    using var answer = await http.PostAsync($"http://127.0.0.1:{port}/blockchain/negotiate{query}", null);
+                    Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+                    Assert.Equal("application/json", answer.Content.Headers.ContentType!.MediaType);
+                    return NegotiateProtocol.ParseResponse(await answer.Content.ReadAsByteArrayAsync());
+                }
+
+                foreach (var (query, version) in new[] { ("", 0), ("?negotiateVersion=0", 0), ("?negotiateVersion=1", 1), ("?negotiateVersion=7", 1) })
+                {
+                    var answer = await AskAsync(query);
+                    Assert.Null(answer.Error);
+                    Assert.Equal(version, answer.Version);
+                    Assert.False(string.IsNullOrEmpty(answer.ConnectionId));
+                    Assert.Equal(version == 0, string.IsNullOrEmpty(answer.ConnectionToken)); // the first version has no token
+                    var transport = Assert.Single(answer.AvailableTransports!);
+                    Assert.Equal("WebSockets", transport.Transport);
+                    Assert.Equal(new[] { "Text", "Binary" }, transport.TransferFormats);
+                }
+                Assert.NotEqual((await AskAsync("")).ConnectionId, (await AskAsync("")).ConnectionId);
+                foreach (var query in new[] { "?negotiateVersion=x", "?negotiateVersion=-1" })
+                    Assert.False(string.IsNullOrEmpty(await http.PostAsync($"http://127.0.0.1:{port}/blockchain/negotiate{query}", null)
+                        .ContinueWith(t => System.Text.Json.JsonDocument.Parse(t.Result.Content.ReadAsStringAsync().Result).RootElement.GetProperty("error").GetString())));
+                using var got = await http.GetAsync($"http://127.0.0.1:{port}/blockchain/negotiate");
+                Assert.Equal(HttpStatusCode.MethodNotAllowed, got.StatusCode);
+                Assert.Equal(0, HubConnectionsHeldBy(host));
             }
             finally
             {
@@ -573,7 +623,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task A_previous_builds_client_negotiates_opens_its_socket_and_gives_the_negotiated_place_back()
+        public async Task A_previous_builds_client_negotiates_opens_its_socket_and_holds_one_place()
         {
             var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 100, knownTotal: 100);
             var (host, port) = await StartAsync(limits);
@@ -584,10 +634,10 @@ namespace VerifiedXCore.Tests
                 await previous.StartAsync();
 
                 Assert.Equal(HubConnectionState.Connected, previous.State);
-                Assert.Equal(0, HubTransports.NegotiatedCount(limits));
-                // Its socket and, at most, the kept-alive connection it negotiated over.
-                Assert.InRange(limits.HeldCount(IPAddress.Loopback), 1, 2);
+                Assert.False(string.IsNullOrEmpty(previous.ConnectionId)); // the node's clients give up on a connection without one
                 Assert.Equal("HelloBackPeer", await previous.InvokeAsync<string>("PingBackPeer"));
+                Assert.Equal(1, HubConnectionsHeldBy(host));
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount(IPAddress.Loopback) == 1, TimeSpan.FromSeconds(5)));
             }
             finally
             {
@@ -605,33 +655,14 @@ namespace VerifiedXCore.Tests
         {
             var options = new KestrelServerOptions();
             ValidatorService.ConfigureValidatorPort(options, 0, P2PConnectionLimits.ValidatorPort);
-            Assert.Equal(P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal, options.Limits.MaxConcurrentUpgradedConnections);
-            Assert.True(options.Limits.MaxConcurrentConnections > P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal);
-        }
-
-        [Fact]
-        public async Task On_the_validator_port_hub_connections_negotiated_and_never_opened_are_held_to_the_sources_limit()
-        {
-            var limits = ValidatorPortLimits(_ => false);
-            var (host, port) = await StartValidatorPortAsync(disconnectTimeout: TimeSpan.FromSeconds(1), limits: limits);
-            try
-            {
-                // The kept-alive connection holds one of the source's places; negotiated connections take the rest.
-                Assert.Equal(P2PConnectionLimits.PerSource - 1, await NegotiateUntilRefusedAsync(port, "/consensus"));
-                Assert.Equal(P2PConnectionLimits.PerSource - 1, HubTransports.NegotiatedCount(limits));
-
-                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount(IPAddress.Loopback) == 0, TimeSpan.FromSeconds(10)));
-                using var http = new HttpClient();
-                await NegotiateAsync(http, port, "/blockcaster");
-            }
-            finally
-            {
-                await host.StopAsync(TimeSpan.FromSeconds(2));
-            }
+            Assert.Equal(P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortClosing + P2PConnectionLimits.ValidatorPortKnownTotal,
+                options.Limits.MaxConcurrentUpgradedConnections);
+            Assert.True(options.Limits.MaxConcurrentConnections
+                        > P2PConnectionLimits.ValidatorPortTotal + P2PConnectionLimits.ValidatorPortKnownTotal + 2 * P2PConnectionLimits.ValidatorPortClosing);
         }
 
         /// <summary>Opens a socket on <paramref name="hub"/> without negotiating, as a client that skips negotiation does.</summary>
-        private static async Task<System.Net.WebSockets.ClientWebSocket?> OpenSocketAsync(string host, int port, string hub)
+        internal static async Task<System.Net.WebSockets.ClientWebSocket?> OpenSocketAsync(string host, int port, string hub)
         {
             var socket = new System.Net.WebSockets.ClientWebSocket();
             try
@@ -664,7 +695,12 @@ namespace VerifiedXCore.Tests
                 // Other outsiders take every place left in the outsiders' total.
                 for (var i = 1; limits.HeldCount() < P2PConnectionLimits.ValidatorPortTotal; i++)
                     fillers.Add(limits.TryAdmit(IPAddress.Parse($"198.51.100.{i}"))!);
-                Assert.Null(limits.TryAdmit(IPAddress.Parse("203.0.113.9")));
+                // The full total: a newcomer from the network holding the most is refused; one from a network holding
+                // fewer takes a place of that network, not of the loopback source's sockets.
+                Assert.Null(limits.TryAdmit(IPAddress.Parse("198.51.100.250")));
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse("203.0.113.9")));
+                Assert.Equal(P2PConnectionLimits.PerSource, limits.HeldCount(IPAddress.Loopback));
+                Assert.All(sockets, s => Assert.Equal(System.Net.WebSockets.WebSocketState.Open, s.State));
 
                 // A known validator still opens its sockets, apart from them.
                 using var validator = await OpenSocketAsync("[::1]", port, "/consensus");
@@ -722,25 +758,25 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Two nodes behind one address reconnect at the same moment: each needs its negotiate's connection, its
-        /// negotiated place and its socket (three of the address's eight), and both are let through the port (the hub
-        /// itself then keeps one connection per address, as before).
+        /// Nodes behind one address reconnect at the same moment, as many as the address has places: each negotiates over
+        /// one connection and opens its socket on another, and all are let through the port (the hub itself then keeps one
+        /// connection per address, as before).
         /// </summary>
         [Fact]
-        public async Task Two_nodes_behind_one_address_reconnect_together()
+        public async Task Nodes_behind_one_address_reconnect_together()
         {
             var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 100, knownTotal: 100);
             var (host, port) = await StartAsync(limits);
             Globals.Port = port;
-            var nodes = Enumerable.Range(0, 2).Select(_ => new HubConnectionBuilder()
+            var nodes = Enumerable.Range(0, P2PConnectionLimits.PerSource).Select(_ => new HubConnectionBuilder()
                 .WithUrl($"http://127.0.0.1:{port}/beacon", o => o.StayAtItsHost()).Build()).ToList();
             try
             {
                 await Task.WhenAll(nodes.Select(n => n.StartAsync()));
                 await Task.WhenAll(nodes.Select(n => n.StopAsync()));
-                // Both are admitted, negotiated and opened: neither start is refused.
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 0, TimeSpan.FromSeconds(10)));
+                // Each is admitted, negotiated and opened: no start is refused.
                 await Task.WhenAll(nodes.Select(n => n.StartAsync())).WaitAsync(TimeSpan.FromSeconds(15));
-                Assert.Equal(0, HubTransports.NegotiatedCount(limits));
             }
             finally
             {
