@@ -119,6 +119,68 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// What a block's root takes as one is one before a node measures or judges anything, by every way a block can come in. A copy with other zeros in
+        /// every amount and fee, empty texts where the block has none and a text in the field a reward has no signature in, is the
+        /// producer's block: as large as a block may be, it is no larger for them, and it is stored without them.
+        /// </summary>
+        [Theory]
+        [InlineData("hub")]
+        [InlineData("validators' hub")]
+        [InlineData("casters' hub")]
+        [InlineData("message 7")]
+        [InlineData("message 7 to a caster")]
+        [InlineData("pushed to a caster")]
+        [InlineData("download")]
+        [InlineData("the casters' own store")]
+        [InlineData("a check on the side")]
+        [InlineData("fork recovery")]
+        public async Task ACopyThatDiffersInWhatTheRootTakesAsOne_IsTheBlock_ByEveryWay(string route)
+        {
+            await StartTheChain();
+            typeof(Nodes.BlockcasterNode).GetField("_acceptedHeight", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, -1L); // another test's chain was longer
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs) = (Tip + 1, Tip + 1, Tip + 1, new(), 0);
+                Globals.DownloadCertificateHeight = Tip + 1;
+                var good = NextBlock(Committee.Take(3), null, PaymentFrom(Minter));
+                var form = Relayed(good);
+                Block.SetFieldsOutsideTheRoot(form.Height, form.Transactions[0]);
+                Block.SetFieldsOutsideTheRoot(form.Height, form.Transactions[1]);
+                var copy = Relayed(good);
+                foreach (var tx in copy.Transactions)
+                {
+                    static decimal WithMorePlaces(decimal value) => value == 0M ? new decimal(0, 0, 0, false, 28) : value * 1.0000000000000000000000000000M;
+                    (tx.Amount, tx.Fee, tx.Data) = (WithMorePlaces(tx.Amount), WithMorePlaces(tx.Fee), "");
+                }
+                copy.Transactions[0].Signature = new string('t', 200);
+                Assert.Equal((good.Hash, true), (copy.GetBlockHash(), copy.HasItsRoot()));
+                form.Size = BlockStaging.LocalSize(form);
+                Globals.MaxBlockSizeBytes = route == "the casters' own store" ? 10_485_760 : (int)BlockStaging.LocalSize(form); // a caster leaves room for what the casters add
+                Assert.True(BlockStaging.LocalSize(copy) > Globals.MaxBlockSizeBytes || route == "the casters' own store");
+
+                if (route == "a check on the side") Assert.True(await BlockValidatorService.ValidateBlockForTask(Relayed(copy), false));
+                else if (route == "fork recovery") Assert.Null(ForkCorrectionService.TransactionIntegrityError(Relayed(copy)));
+                else await Send(route, copy, Peer);
+                if (route is "a check on the side" or "fork recovery")
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(copy), false));
+
+                Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
+                Assert.Empty(Globals.BannedIPs);
+                foreach (var kept in new[] { Globals.LastBlock, BlockchainData.GetBlockByHeight(good.Height)! })
+                {
+                    Assert.Equal(Newtonsoft.Json.JsonConvert.SerializeObject(form.Transactions), Newtonsoft.Json.JsonConvert.SerializeObject(kept.Transactions));
+                    Assert.Null(ForkCorrectionService.TransactionIntegrityError(Relayed(kept)));
+                }
+            }
+            finally
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs, Globals.MaxBlockSizeBytes) = prior;
+                Globals.NetworkValidators.TryRemove(Producer.Address, out _);
+            }
+        }
+
         /// <summary>A block by the way it comes in; the copy given is the one that is judged.</summary>
         private async Task Send(string route, Block sent, string from)
         {

@@ -3083,7 +3083,7 @@ namespace VerifiedXCore.Services
         /// check). Validation and apply therefore use the block's own height for every transaction. The field is
         /// overwritten rather than checked: mainnet history contains non-coinbase transactions with Height 0 (blocks
         /// 2,684,414-2,750,422), and refusing them stopped a sync from genesis (fifth review). From
-        /// Globals.TransactionsAsWrittenHeight the other fields a node writes itself are set with it.
+        /// Globals.TransactionsAsWrittenHeight the rest of what the block's root leaves open is set with it.
         /// </summary>
         public static void NormalizeTransactionHeights(Block block)
         {

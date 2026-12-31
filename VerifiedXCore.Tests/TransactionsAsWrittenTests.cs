@@ -243,10 +243,60 @@ namespace VerifiedXCore.Tests
             Assert.Equal(payments.Select(p => p.Hash), block.Transactions.Skip(1).Select(t => t.Hash));
             Assert.True(block.HasItsRoot());
             Assert.All(block.Transactions, tx => Assert.Equal((height, null, null, null), (tx.Height, tx.Id, tx.TransactionRating, tx.TransactionStatus)));
+            Assert.Null(ForkCorrectionService.TransactionIntegrityError(Relayed(block)));
             Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), BlockDiagnostics.MostRecentRollbackTag());
             var kept = BlockchainData.GetBlockByHeight(height)!;
+            Assert.Null(ForkCorrectionService.TransactionIntegrityError(Relayed(kept)));
             Assert.Equal(block.MerkleRoot, kept.MerkleRootOf());
             Assert.Equal(block.Hash, kept.GetBlockHash());
+        }
+
+        /// <summary>
+        /// A transaction set to the form the root has it in is refused or taken as the spelling its sender signed is, at the height and above it: its own
+        /// hash and the rule on amounts take one spelling there (Globals.CanonicalInputHeight is never higher), and that one is the root's, digit
+        /// for digit. For every type, with amounts of any length.
+        /// </summary>
+        [Theory]
+        [InlineData(1_000)]
+        [InlineData(400)]
+        public void TheFormInTheRoot_IsTakenWhereTheSpellingThatWasSignedIs(long oneSpellingFrom)
+        {
+            var prior = (Globals.CanonicalInputHeight, Globals.PathAuditRulesHeight);
+            var random = new Random(463);
+            var (taken, refused) = (0, 0);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.PathAuditRulesHeight) = (1_000, oneSpellingFrom, 1);
+                decimal Any(int i) => (i % 8) switch
+                {
+                    0 => decimal.Parse(new[] { "1.50", "1.5", "2.0", "2", "0", "0.0", "0.00", "-0.0", "100", "100.0", "0.0000060", "0.000006" }[random.Next(12)], CultureInfo.InvariantCulture),
+                    1 => new decimal(random.Next(), random.Next(), random.Next(), false, (byte)random.Next(29)), // up to 29 digits
+                    2 => new decimal(-1, -1, -1, false, (byte)random.Next(1, 29)) - new decimal(random.Next(), 0, 0, false, (byte)28),
+                    3 => LedgerIntegrityRules.CanonicalDecimal(new decimal(random.Next(), random.Next(), random.Next(), random.Next(9) == 0, (byte)random.Next(29))),
+                    _ => LedgerIntegrityRules.CanonicalDecimal(new decimal(random.Next(), random.Next(4) == 0 ? random.Next() : 0, 0, false, (byte)random.Next(19))),
+                };
+                foreach (var type in Enum.GetValues<TransactionType>())
+                    for (var i = 0; i < 2_000; i++)
+                        foreach (var height in new[] { 1_000L, 1_001L, 5_000_000L })
+                        {
+                            var tx = new Transaction { Timestamp = 1_790_000_000, FromAddress = "xFrom", ToAddress = "xTo", Amount = Any(i), Fee = Any(i / 8), Nonce = i, TransactionType = type, Data = i % 3 == 0 ? "" : "{}", UnlockTime = i % 5 == 0 ? 7 : null };
+                            var isPrivate = VerifiedXCore.Privacy.PrivateTransactionTypes.IsPrivateTransaction(type);
+                            if (isPrivate) tx.BuildPrivate(height); else tx.Build();
+                            bool Passes() => LedgerIntegrityRules.CanonicalAmountAndFee(tx, height) == null
+                                && (isPrivate ? VerifiedXCore.Privacy.PrivateTransactionValidatorService.VerifyPrivateHash(tx, height) : TransactionValidatorService.StandardHashMatches(tx, height));
+                            var (signed, amounts, text) = (Passes(), (tx.Amount, tx.Fee), Block.TransactionText(tx));
+
+                            Block.SetFieldsOutsideTheRoot(height, tx);
+
+                            Assert.True(signed == Passes(), $"{type} at {height}: {amounts} was {(signed ? "taken" : "refused")}, and is not as {(tx.Amount, tx.Fee)}");
+                            Assert.Equal((amounts, text), ((tx.Amount, tx.Fee), Block.TransactionText(tx)));
+                            if (signed && !isPrivate) // the digits its sender signed; no sign on a zero is in a hash
+                                Assert.Equal(new[] { amounts.Item1, amounts.Item2 }.SelectMany(a => decimal.GetBits(a == 0M ? 0.0M : a)), new[] { tx.Amount, tx.Fee }.SelectMany(decimal.GetBits));
+                            if (signed) taken++; else refused++;
+                        }
+                Assert.True(taken > 40_000 && refused > 40_000, $"{taken} taken, {refused} refused");
+            }
+            finally { (Globals.CanonicalInputHeight, Globals.PathAuditRulesHeight) = prior; }
         }
 
         /// <summary>

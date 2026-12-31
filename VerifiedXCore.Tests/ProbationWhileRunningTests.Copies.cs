@@ -83,7 +83,7 @@ namespace VerifiedXCore.Tests
 
         private static readonly string[] RulesOfTheseTests =
         {
-            nameof(Globals.TransactionsAsWrittenHeight), nameof(Globals.TXHeightRule2), nameof(Globals.TXHeightRule4), nameof(Globals.CanonicalReadsHeight), nameof(Globals.FeeBelowOneVfxHeight),
+            nameof(Globals.TransactionsAsWrittenHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.TXHeightRule2), nameof(Globals.TXHeightRule4), nameof(Globals.CanonicalReadsHeight), nameof(Globals.FeeBelowOneVfxHeight),
             nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.RecipientNetworkByteHeight), nameof(Globals.VbtcVaultTxSizeHeight),
         };
 
@@ -96,7 +96,7 @@ namespace VerifiedXCore.Tests
             {
                 await Start();
                 await TakeBlocks(1);
-                Globals.TransactionsAsWrittenHeight = Globals.LastBlock.Height + 1;
+                Globals.TransactionsAsWrittenHeight = Globals.CanonicalInputHeight = Globals.LastBlock.Height + 1; // the first is never below the second
                 foreach (var rule in rules) typeof(Globals).GetField(rule)!.SetValue(null, 0L);
                 await test();
             }

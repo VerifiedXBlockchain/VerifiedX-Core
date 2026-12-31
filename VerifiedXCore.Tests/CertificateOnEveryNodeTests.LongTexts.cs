@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
         /// A block pushed or downloaded has its certificate made again from the entries that count, whatever block it names. A refusal
         /// is said of the copy and of its sender only: nothing is kept against the block's hash or its height, the block is taken from the
         /// next sender, and it is stored without the text whichever copy was taken. So it is on both sides of
-        /// Globals.TransactionsAsWrittenHeight.
+        /// Globals.TransactionsAsWrittenHeight; from it, a text where a reward has no signature is gone once the block is read.
         /// </summary>
         [Theory]
         [InlineData("hub", true)]
@@ -69,7 +69,7 @@ namespace VerifiedXCore.Tests
 
                         const string next = "172.28.11.2";
                         await Send(route, copy, Peer);
-                        var trimmed = route == "hub" && name.EndsWith("of the certificate"); // before it is measured
+                        var trimmed = route == "hub" && name.EndsWith("of the certificate") || asWritten && name == "a reward's signature"; // before it is measured
                         var madeAgain = name.StartsWith("the certificate's") && route != "pushed to a caster";
                         Assert.True((measured ? trimmed : !read || madeAgain) == (Tip == good.Height), $"{name}: tip {Tip}, block {good.Height}");
                         Assert.False(BlockValidatorService.WasRefusedForItsContents(good.Height, good.Hash), name);

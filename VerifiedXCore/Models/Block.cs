@@ -5,7 +5,7 @@ using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Models
 {
-    public class Block
+    public class Block : System.Text.Json.Serialization.IJsonOnDeserialized
     {
 		public long Height { get; set; }
 		public string ChainRefId { get; set; }
@@ -309,8 +309,8 @@ namespace VerifiedXCore.Models
 		/// A transaction as a block commits to it: a tag, then its hash and each field written with its length (<see cref="Field"/>),
 		/// so no two transactions whose fields differ have the same text. It covers what the block store and every relay give
 		/// back: none and empty text are one, and an amount has one spelling, as the places of a decimal are not kept everywhere.
-		/// Left out are the fields a node writes itself (<see cref="SetFieldsOutsideTheRoot"/>) and the signature of a
-		/// transaction nobody signs (<see cref="SetTextsOutsideTheHash"/> clears it).
+		/// Left out are the fields a node writes itself and the signature of a transaction nobody signs. Transactions with one text
+		/// are made one before a node judges them (<see cref="SetFieldsOutsideTheRoot(long, Transaction)"/>).
 		/// </summary>
 		internal static string TransactionText(Transaction tx)
 		{
@@ -320,8 +320,8 @@ namespace VerifiedXCore.Models
 			Field(sb, tx.Timestamp.ToString(invariant));
 			Field(sb, tx.FromAddress);
 			Field(sb, tx.ToAddress);
-			Field(sb, AmountText(tx.Amount));
-			Field(sb, AmountText(tx.Fee));
+			Field(sb, InTheRoot(tx.Amount).ToString(invariant));
+			Field(sb, InTheRoot(tx.Fee).ToString(invariant));
 			Field(sb, tx.Nonce.ToString(invariant));
 			Field(sb, ((int)tx.TransactionType).ToString(invariant));
 			Field(sb, tx.Data);
@@ -331,14 +331,18 @@ namespace VerifiedXCore.Models
 		}
 
 		/// <summary>An amount as a transaction's text has it: one spelling for each value, all its places kept.</summary>
-		private static string AmountText(decimal value) =>
-			value == 0M ? "0.0" : LedgerIntegrityRules.CanonicalDecimal(value).ToString(System.Globalization.CultureInfo.InvariantCulture);
+		private static decimal InTheRoot(decimal value) => value == 0M ? 0.0M : LedgerIntegrityRules.CanonicalDecimal(value);
 
 		/// <summary>
-		/// From Globals.TransactionsAsWrittenHeight: sets each field of a transaction in a block that a node writes itself, and
-		/// the root leaves out, to its plain value: the block's height, and no id, rating or status. A relayed copy can carry any,
-		/// and the size a transaction is judged by is measured with them. Done before a block's transactions are judged or
-		/// applied (LedgerIntegrityRules.NormalizeTransactionHeights), as a producer builds a block and as one is stored.
+		/// From Globals.TransactionsAsWrittenHeight: sets a transaction in a block to the one form the root stands for, so whatever
+		/// <see cref="TransactionText"/> takes as one is one. The fields a node writes itself get their plain value: the block's height,
+		/// and no id, rating or status. An empty text is none, as the block store gives it back, and so is the signature of a
+		/// transaction nobody signs. An amount and a fee have the root's spelling. A relayed copy can carry any of them otherwise,
+		/// and the size a transaction is judged by is measured with them. The spelling its sender signed is the root's in every
+		/// block that is valid (LedgerIntegrityRules.CanonicalAmountAndFee, from a height that is never above this one), or its hash
+		/// does not cover it; a genesis payment keeps its own, which is compared with its hash. Done as a block is read from
+		/// JSON, before its transactions are judged or applied (LedgerIntegrityRules.NormalizeTransactionHeights), as a
+		/// producer builds a block and as one is stored.
 		/// </summary>
 		internal static void SetFieldsOutsideTheRoot(long height, Transaction tx)
 		{
@@ -347,6 +351,26 @@ namespace VerifiedXCore.Models
 			tx.Id = null!;
 			tx.TransactionRating = null;
 			tx.TransactionStatus = null;
+			if (tx.FromAddress == "") tx.FromAddress = null!;
+			if (tx.ToAddress == "") tx.ToAddress = null!;
+			if (tx.DataLength == 0) tx.Data = null;
+			if (tx.Signature == "" || IsUnsigned(tx)) tx.Signature = null!;
+			if (tx.FromAddress != "rbx_genesis_transaction") (tx.Amount, tx.Fee) = (InTheRoot(tx.Amount), InTheRoot(tx.Fee));
 		}
+
+		/// <summary>
+		/// A block read from JSON, a peer's by whatever way it comes, has its transactions in the form its root stands for before
+		/// anything measures or judges it. Both readers of JSON call this.
+		/// </summary>
+		private void SetFieldsOutsideTheRoot()
+		{
+			foreach (var tx in Transactions ?? Array.Empty<Transaction>())
+				if (tx != null) SetFieldsOutsideTheRoot(Height, tx);
+		}
+
+		[System.Runtime.Serialization.OnDeserialized]
+		private void OnRead(System.Runtime.Serialization.StreamingContext context) => SetFieldsOutsideTheRoot();
+
+		void System.Text.Json.Serialization.IJsonOnDeserialized.OnDeserialized() => SetFieldsOutsideTheRoot();
 	}
 }

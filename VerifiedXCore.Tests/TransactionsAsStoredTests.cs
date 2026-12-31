@@ -197,6 +197,59 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Transactions that one leaf stands for are one transaction wherever a block is read, built, judged or stored: the same text and the
+        /// same digits in every field, so nothing measured or judged tells two copies of a block apart. For every type, a reward among
+        /// them, and every field. A genesis payment keeps its amounts as they were hashed: another spelling is refused there.
+        /// </summary>
+        [Theory]
+        [InlineData("JSON")]
+        [InlineData("JSON as a peer's block is read")]
+        [InlineData("the hub")]
+        [InlineData("a producer's block")]
+        [InlineData("judged or applied")]
+        [InlineData("AddBlock and the store")]
+        public async Task WhatOneLeafStandsFor_IsOneTransaction(string way)
+        {
+            await Start();
+            var (seen, compared) = (0, 0);
+            foreach (var type in Enum.GetValues<TransactionType>())
+                foreach (var from in type == TransactionType.TX ? new[] { "xFrom", "Coinbase_BlkRwd", "rbx_genesis_transaction" } : new[] { "xFrom" })
+                {
+                    var transactions = Every(type);
+                    foreach (var tx in transactions.Where(tx => tx.FromAddress == "xFrom")) tx.FromAddress = from;
+                    var block = NextBlock(null, null, transactions);
+                    var leaves = block.Transactions.Select(Block.TransactionText).ToList();
+                    var got = way switch
+                    {
+                        "JSON" => ByJson(block, null),
+                        "JSON as a peer's block is read" => ByJson(block, JsonSecurityHelper.PeerObjectSettings),
+                        "the hub" => ByTheHub(block),
+                        "a producer's block" => new Block { Height = block.Height, Transactions = BlockchainData.GiveOtherInfos(block.Transactions.ToList(), block.Height) },
+                        "judged or applied" => Judged(block),
+                        _ => await ByAddBlock(block),
+                    };
+                    var one = new Dictionary<string, string>(StringComparer.Ordinal);
+                    for (var i = 0; i < leaves.Count; i++, seen++)
+                    {
+                        var tx = got.Transactions[i];
+                        if (tx.FromAddress == "rbx_genesis_transaction") (tx.Amount, tx.Fee) = (0M, 0M);
+                        Assert.False(new[] { tx.FromAddress, tx.ToAddress, tx.Data, tx.Signature }.Contains("")); // none, as the store gives it back
+                        tx.Id = null!; // the store's own
+                        var form = JsonConvert.SerializeObject(tx) + string.Join(",", new[] { tx.Amount, tx.Fee }.SelectMany(decimal.GetBits));
+                        if (one.TryGetValue(leaves[i], out var other)) { compared++; Assert.Equal(other, form); }
+                        else one[leaves[i]] = form;
+                    }
+                }
+            Assert.True(compared > 1_000, $"{compared} of {seen}");
+
+            static Block Judged(Block block)
+            {
+                LedgerIntegrityRules.NormalizeTransactionHeights(block);
+                return block;
+            }
+        }
+
+        /// <summary>
         /// A block of each kind of transaction, taken by one node, read from its store, sent by its hub, taken by a second node and read
         /// from that one's store: it has the root its producer made at every step.
         /// </summary>

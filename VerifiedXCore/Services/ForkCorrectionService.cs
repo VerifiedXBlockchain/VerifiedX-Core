@@ -199,10 +199,11 @@ namespace VerifiedXCore.Services
                     && LedgerIntegrityRules.CanonicalAmountAndFee(tx, block.Height) is { } spellingError)
                     return $"transaction {tx.Hash}: {spellingError}";
 
-                // Sender-less, and no signature covers a reward's amount: the hash only, with its own values.
+                // Sender-less, and no signature covers a reward's amount: the hash only, with its own values. From
+                // TransactionsAsWrittenHeight the root covers them too (the callers check it), in its own spelling and not in the hash's.
                 if (tx.FromAddress == "Coinbase_BlkRwd" || tx.FromAddress == "Coinbase_TrxFees")
                 {
-                    if (!RewardHashMatches(tx))
+                    if (block.Height < Globals.TransactionsAsWrittenHeight && !RewardHashMatches(tx))
                         return $"transaction {tx.Hash} does not hash to its carried hash.";
                     // The recipient and amount are joined in the hash: digits could move between them unless the recipient
                     // is a whole address, and between amount and fee unless the fee is written as validation requires.
