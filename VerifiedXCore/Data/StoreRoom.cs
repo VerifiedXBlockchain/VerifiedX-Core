@@ -170,9 +170,12 @@ namespace VerifiedXCore.Data
             private long _version;
             private int _pending;
             // With byId: the version each document was last written at, whole from the version _from on.
-            private readonly Dictionary<BsonValue, long>? _written;
-            private long _from;
-            /// <summary>The most documents whose writes are told apart; after more, and after a write that names none, any may have changed.</summary>
+            // Kept in two parts: when the later one is full it takes the place of the earlier one, so the last MostWritten are always told.
+            private Dictionary<BsonValue, long>? _written;
+            private Dictionary<BsonValue, long> _earlier = new();
+            private long _from, _writtenFrom;
+            private readonly object _byIdLock = new();
+            /// <summary>The documents whose writes are told apart at the least, twice as many at the most; after more, and after a write that names none, any may have changed.</summary>
             internal const int MostWritten = 10_000;
 
             public CollectionRevision(params string[] names) : this(names, false) { }
@@ -194,15 +197,23 @@ namespace VerifiedXCore.Data
                     Interlocked.Increment(ref _version);
                     return;
                 }
-                lock (_written)
+                lock (_byIdLock)
                 {
                     var version = Interlocked.Increment(ref _version);
-                    if (ids == null || _written.Count + ids.Count > MostWritten || ids.Any(id => id.IsNull)) // without an id: the store gives it one
+                    if (ids == null || ids.Count > MostWritten || ids.Any(id => id.IsNull)) // without an id: the store gives it one
                     {
                         _written.Clear();
-                        _from = version;
+                        _earlier.Clear();
+                        _from = _writtenFrom = version;
+                        return;
                     }
-                    else foreach (var id in ids) _written[id] = version;
+                    if (_written.Count + ids.Count > MostWritten)
+                    {
+                        (_earlier, _written) = (_written, _earlier);
+                        _written.Clear();
+                        (_from, _writtenFrom) = (_writtenFrom, version);
+                    }
+                    foreach (var id in ids) _written[id] = version;
                 }
             }
 
@@ -210,11 +221,36 @@ namespace VerifiedXCore.Data
             public (long Version, BsonValue[]? Ids) Since(long version)
             {
                 if (_written == null) return (Version, null);
-                lock (_written)
-                    return (Version, version < _from ? null : _written.Where(w => w.Value > version).Select(w => w.Key).ToArray());
+                lock (_byIdLock)
+                    return (Version, version < _from ? null : _earlier.Where(w => w.Value > version && !_written.ContainsKey(w.Key)).Concat(_written.Where(w => w.Value > version)).Select(w => w.Key).ToArray());
             }
 
-            public void BeginWrite() => Interlocked.Increment(ref _pending);
+            // A different reader still sees the committed collection while one explicit writer
+            // is editing it. Stop offering that version *before* entering the engine to commit.
+            // A standalone write commits inside the write call, so has no such interval.
+            private long? _beforeWrite;
+            internal long? CommittedVersion
+            {
+                get
+                {
+                    if (_written == null || TransactionWrite.Value.HasValue) return null;
+                    lock (_byIdLock) return Pending ? _beforeWrite : Version;
+                }
+            }
+
+            public void BeginWrite()
+            {
+                if (_written == null) { Interlocked.Increment(ref _pending); return; }
+                lock (_byIdLock)
+                    _beforeWrite = Interlocked.Increment(ref _pending) == 1 && TransactionWrite.Value == false ? Version : null;
+            }
+
+            internal void EndingTransaction()
+            {
+                if (_written != null && TransactionWrite.Value == true)
+                    lock (_byIdLock) _beforeWrite = null;
+            }
+
             public void EndWrite()
             {
                 // A standalone write already moved the version after committing. Only an
@@ -705,6 +741,7 @@ namespace VerifiedXCore.Data
                 bool ended;
                 try
                 {
+                    foreach (var revision in _watched) revision.EndingTransaction();
                     ended = transaction();
                     TransactionEndedForTests?.Invoke();
                 }

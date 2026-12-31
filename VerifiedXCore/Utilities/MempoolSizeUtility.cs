@@ -618,6 +618,8 @@ namespace VerifiedXCore.Utilities
             {
                 var next = (Globals.LastBlock?.Height ?? 0) + 1;
                 var eligible = mempoolTxs.Where(x => x.TransactionRating != null && x.TransactionRating != TransactionRating.F).ToList();
+                // A check of a booking can cost much more than one of another candidate: those this block cannot carry are not checked for it.
+                eligible = BlockWithdrawalCap.WithBookingsInTurn(eligible, next);
                 if (assumeApproved)
                 {
                     eligible = BlockWithdrawalCap.WithinPool(eligible, next);

@@ -33,6 +33,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public long Reads;
             public bool Admission;
             public bool Settling;
+            public bool Ended;
             public Booking? Booking;
             public long BookedPayments;
             public long BookedRequests;
@@ -107,30 +108,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// waiting payments and restores the caller's scope when the batch ends.
         /// <paramref name="admission"/>: one transaction's admission, which may take what earlier admissions read (above); it
         /// counts only for a scope this call opens, never for one nested in a block's or a pool pass's.
+        /// Work that an operation left running can open one once that operation has ended: it is an operation of its own then.
         /// </summary>
         public static IDisposable Open(bool admission = false, bool settling = false)
         {
             var outer = _scope.Value;
-            if (!settling && outer != null) return NoScope.Instance;
+            var within = outer is { Ended: false };
+            if (!settling && within) return NoScope.Instance;
             var scope = new Scope { Admission = admission && !settling, Settling = settling };
-            if (outer != null) scope.KeyLists = outer.KeyLists; // these follow every write by themselves
+            if (within) scope.KeyLists = outer!.KeyLists; // these follow every write by themselves
             _scope.Value = scope;
-            return new Closer(outer);
+            return new Closer(scope, outer, ownLists: !within);
         }
 
-        private static volatile BtcWithdrawals.PayoutRows _admissionRows = new();
-
         /// <summary>
-        /// The withdrawal rows this flow's scope keeps for judging payments (<see cref="BtcWithdrawals.PayoutRows"/>); null outside one. An
-        /// admission's are those of the admissions before it, as long as nothing was written: they are never a block's.
+        /// The withdrawal rows this flow's scope keeps for judging payments (<see cref="BtcWithdrawals.PayoutRows"/>); null outside one, and for an
+        /// admission, which shares those of the admissions before it (<see cref="BtcWithdrawals.AdmissionRows"/>).
         /// </summary>
-        internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value is not { } scope ? null : scope.Admission ? _admissionRows : scope.PayoutRows;
+        internal static BtcWithdrawals.PayoutRows? PayoutRows => _scope.Value is { Admission: false } scope ? scope.PayoutRows : null;
 
         /// <summary>The lists of the vaults' keys and their coins that this flow's scope keeps; null outside one.</summary>
         internal static BtcAttestStore.KeyLists? KeyLists => OffForTests ? null : _scope.Value?.KeyLists;
-
-        /// <summary>What admissions keep between them is let go; one that is at them now ends with what it has.</summary>
-        internal static void ForgetAdmissionRows() => _admissionRows = new();
 
         /// <summary>Whether this flow's scope is one transaction's admission alone, which other threads may write beside.</summary>
         internal static bool InAdmission => _scope.Value?.Admission == true;
@@ -159,12 +157,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (written == _writtenAtCommit) return;
             if (written.CoinWritesOnThisThread != _writtenAtCommit.OfCoins) Interlocked.Increment(ref _coinCommits);
             _writtenAtCommit = written;
-            TransferInputsChanged(BtcAttestStore.Db, replaced: true);
+            EveryVaultChanged(BtcAttestStore.Db);
         }
 
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
+            // Many admissions can be under way, each until its turn or an answer from elsewhere comes: none holds a vault's keys meanwhile.
+            if (scope?.Admission == true && !OffForTests)
+            {
+                var figureOf = read;
+                read = () => { try { return figureOf(); } finally { scope.KeyLists.LetGo(); } };
+            }
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
             if (scope.Admission && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
             {
@@ -253,6 +257,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Drop(db, vault);
         }
 
+        /// <summary>Rows of every vault may have changed (a wipe, a restore, writes taken back): nothing that admissions keep stands.</summary>
+        internal static void EveryVaultChanged(LiteDatabase? db)
+        {
+            TransferInputsChanged(db, replaced: true);
+            BtcWithdrawals.AdmissionRows.Drop(db, null);
+        }
+
+        /// <summary>
+        /// Withdrawal rows, payments or a key of the vault were written, or places of its coins: what admissions keep of its rows
+        /// (<see cref="BtcWithdrawals.AdmissionRows"/>) ends here, or with the block whose apply wrote them, as for <see cref="TransferInputsChanged"/>.
+        /// </summary>
+        internal static void PayoutRowsChanged(LiteDatabase db, string? vault)
+        {
+            if (string.IsNullOrEmpty(vault) || _blockWrites.Value is { } block && block.NoteRows(db, vault)) return;
+            BtcWithdrawals.AdmissionRows.Drop(db, vault);
+        }
+
         private static void Drop(LiteDatabase db, string? vault)
         {
             if (!_transfers.TryGetValue(db, out var figures)) return;
@@ -291,6 +312,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private sealed class BlockWrites : IDisposable
         {
             private readonly HashSet<(LiteDatabase Db, string? Vault)> _written = new();
+            private readonly HashSet<(LiteDatabase Db, string Vault)> _rows = new();
             public bool Closed { get; private set; }
 
             /// <summary>False once closed: the write ends what is kept by itself.</summary>
@@ -305,12 +327,25 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return true;
             }
 
+            /// <summary>The same for the vault's rows (<see cref="PayoutRowsChanged"/>).</summary>
+            public bool NoteRows(LiteDatabase db, string vault)
+            {
+                lock (_written)
+                {
+                    if (Closed) return false;
+                    if (_rows.Add((db, vault))) BtcWithdrawals.AdmissionRows.WrittenByABlock(db, vault);
+                    return true;
+                }
+            }
+
             public void Dispose()
             {
                 lock (_written) Closed = true; // a write noted before this is let go below, one after it by itself
                 if (ReferenceEquals(_blockWrites.Value, this)) _blockWrites.Value = null;
                 foreach (var (db, vault) in _written) Drop(db, vault);
+                foreach (var (db, vault) in _rows) BtcWithdrawals.AdmissionRows.Drop(db, vault);
                 _written.Clear();
+                _rows.Clear();
             }
         }
 
@@ -376,11 +411,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private sealed class Closer : IDisposable
         {
+            private readonly Scope _of;
             private readonly Scope? _outer;
+            private readonly bool _ownLists;
 
-            public Closer(Scope? outer) => _outer = outer;
+            public Closer(Scope of, Scope? outer, bool ownLists) => (_of, _outer, _ownLists) = (of, outer, ownLists);
 
-            public void Dispose() => _scope.Value = _outer;
+            public void Dispose()
+            {
+                _scope.Value = _outer;
+                _of.Ended = true;
+                if (_ownLists) _of.KeyLists.LetGo(ended: true); // what it left running still has the scope
+            }
         }
 
         private sealed class NoScope : IDisposable

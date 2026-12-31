@@ -84,9 +84,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (!MayBeOwedInstead(settled, vfxHeight)) return null;
             VaultShortfall? figure = null;
             long? leftTheVault = null;
+            PayoutRows? lookedIn = null;
             for (var again = false; ; again = true)
             {
-                var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own), again);
+                var owed = PayoutRows.OwedTo(settled.SmartContractUID, payment, vfxHeight, db, (row, own) => PaidWhateverItsFee(row, payment, vfxHeight, db, ref figure, ref leftTheVault, own),
+                    () => (figure, leftTheVault), ref lookedIn);
                 if (owed == null) return null;
                 if (BtcAttestStore.Withdrawal(owed, db) is { } whole && BtcAttestStore.IsOpenPayout(whole.State, vfxHeight >= Globals.SignedPaymentSettlesHeight)
                     && PaidWhateverItsFee(whole, payment, vfxHeight, db, ref figure, ref leftTheVault) && !IsAsClosed(whole, vfxHeight, db)) return whole;
@@ -97,11 +99,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Whether it is written down that key holders signed <paramref name="payment"/>, or the one it stands for (<paramref name="signed"/>, <see cref="AsSigned"/>), for a settled row
-        /// (<see cref="NoteSignedFor"/>): the payment pays the row, and another that the chain never fixed settled it, which then was signed for an equal withdrawal. Each once.
+        /// (<see cref="NoteSignedFor"/>): the payment pays the row, and another that the chain never fixed settled it, which then was signed for an equal withdrawal. Each once,
+        /// and from Globals.PaymentNamedExactlyHeight no more than <see cref="MostSignedFor"/> on one payment.
         /// </summary>
         internal static bool MayBeNotedFor(VaultWithdrawalRow settled, VaultPaymentRow payment, VaultPaymentRow signed, long vfxHeight, LiteDatabase? db) =>
             MayBeOwedInstead(settled, vfxHeight) && settled.SettledTxid != signed.Txid && settled.Pins.Any(p => p.Txid == settled.SettledTxid && p.ByUnfixedPayment == true)
-                && (payment.SignedFor == null || payment.SignedFor.All(s => s.Txid != signed.Txid)) && PaidWhateverItsFee(settled, payment, vfxHeight, db);
+                && (payment.SignedFor == null || payment.SignedFor.All(s => s.Txid != signed.Txid) && (payment.SignedFor.Count < MostSignedFor || vfxHeight < Globals.PaymentNamedExactlyHeight))
+                && PaidWhateverItsFee(settled, payment, vfxHeight, db);
+
+        /// <summary>
+        /// The most withdrawals written down on one payment: every booking of it follows them all. Each is one more of its equal withdrawals that was settled by the payment
+        /// of the next. One past that is not written down, and nothing else changes; the withdrawal the payment is owed to in the end can then not be booked either.
+        /// The payment settles it when its request is mined again, or another request it pays. Until then it is a payment made for nothing.
+        /// </summary>
+        internal const int MostSignedFor = 100;
 
         /// <summary>
         /// Writes down on a kept payment that <paramref name="signedTxid"/> was signed for a settled row: <see cref="AsSigned"/> then reads the payment as the one that settled the

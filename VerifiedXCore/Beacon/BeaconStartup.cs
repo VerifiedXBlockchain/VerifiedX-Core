@@ -51,8 +51,7 @@ namespace VerifiedXCore.Beacon
                         var ipAddress = VerifiedXCore.Utilities.RemoteIp.Text(context.Connection.RemoteIpAddress);
                         // NEW-03 (follow-up): refuse before reading the body (up to 152 MB, spilled to disk) or creating
                         // folders unless this caller registered an upload for this contract.
-                        var registrations = BeaconData.GetBeaconData();
-                        if (registrations == null || !registrations.Exists(x => x.IPAdress == ipAddress && x.SmartContractUID == scUID))
+                        if (scUID == null || BeaconData.AnnouncedFrom(ipAddress, scUID).Count == 0)
                         {
                             context.Response.StatusCode = StatusCodes.Status403Forbidden;
                             await context.Response.WriteAsync("No upload is registered for this contract from this address.");
@@ -96,7 +95,7 @@ namespace VerifiedXCore.Beacon
                                 Directory.CreateDirectory(contractFolder);
 
 
-                            var beaconData = BeaconData.GetBeaconData();
+                            var beaconData = BeaconData.AnnouncedFrom(ipAddress, scUID);
                             if (beaconData != null)
                             {
                                 // NEW-03 (follow-up): the registration must be for THIS contract (the route's UID); an asset
@@ -151,6 +150,8 @@ namespace VerifiedXCore.Beacon
                     catch(Exception ex)
                     {
                         Console.WriteLine($"Error: {ex.ToString()}");
+                        if (!context.Response.HasStarted)
+                            context.Response.StatusCode = StatusCodes.Status500InternalServerError; // or the sender reads it as taken
                     }
                     
                 });

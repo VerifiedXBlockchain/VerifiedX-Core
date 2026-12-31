@@ -26,7 +26,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var version = BtcAttestStore.ScriptsVersion;
                     if (_paidToOwn is not { } known || known.Version != version)
-                        _paidToOwn = known = (version, new KeptPaymentsCache.PaidToOwn(scripts => OutputScripts(_vault, scripts, _db)));
+                        _paidToOwn = known = (version, new KeptPaymentsCache.PaidToOwn(outputs => SatsToOwn(_vault, outputs, _db)));
                     return known.Paid;
                 }
             }

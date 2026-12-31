@@ -163,6 +163,49 @@ namespace VerifiedXCore.Tests
 
         // ── A delayed vBTC transfer and a change of the vault's owner ───────────────────────────────────────
 
+        [Fact]
+        public async Task ArrivingReserveTransfers_ShareTheReadWhileABlockWritesThenReadAgain()
+        {
+            await Mine(0, SendVbtc(_recipient.Address, 1.0M, 30));
+            var rows = ReserveTransactions.GetReserveTransactionsDb()!;
+            ReserveTransactions Payment(int i) => new()
+            {
+                Id = Guid.NewGuid(), Hash = $"waiting-{i}", FromAddress = _reserve.Address,
+                ReserveTransactionStatus = ReserveTransactionStatus.Pending, TransactionType = TransactionType.VBTC_V2_TRANSFER,
+                Data = JsonConvert.SerializeObject(new { ContractUID = "another-" + i, Amount = 1.25m })
+            };
+            rows.Insert(Enumerable.Range(1, 4_999).Select(Payment));
+            var asked = 0;
+            async Task Check(int i)
+            {
+                var send = SendVbtc(_recipient.Address, 0.1m + i / 1000m, 72);
+                using var request = StoreRoom.ForARequest("transfer");
+                var (ok, why) = await TransactionValidatorService.VerifyTX(send);
+                Assert.False(ok);
+                Assert.Contains("already pending", why);
+            }
+
+            var prior = StoreRoom.OpenForTests;
+            StoreRoom.OpenForTests = name => { if (name == DbContext.RSRV_RESERVE_TRANSACTIONS) asked++; };
+            try
+            {
+                await Check(0);
+                Assert.Equal(1, asked);
+                using (ReserveTransactions.ForABlocksWrites())
+                {
+                    for (var i = 1; i <= 100; i++)
+                    {
+                        rows.Insert(Payment(5_000 + i));
+                        await Check(i);
+                    }
+                    Assert.Equal(1, asked);
+                }
+                await Check(101);
+                Assert.Equal(2, asked);
+            }
+            finally { StoreRoom.OpenForTests = prior; }
+        }
+
         /// <summary>
         /// A reserve has one vBTC transfer of a vault on its way at a time. A second that waited in the pool when the first was mined leaves
         /// it by the producer's quick check, as the full check refuses it; once the first has settled one is taken again.

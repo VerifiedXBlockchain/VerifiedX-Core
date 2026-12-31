@@ -493,7 +493,7 @@ namespace VerifiedXCore.Tests
                 counts.Reset();
                 Assert.Equal(first + 1, ValidatorBond.UnlockAt("holder1", exit, out latest));
                 Assert.False(latest);
-                Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts)); // the key saved
+                Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts)); // the key is taken over from the save
                 counts.Reset();
                 Assert.Equal(last, ValidatorBond.UnlockAt("holder2", exit, out latest));
                 Assert.True(latest);
@@ -573,7 +573,7 @@ namespace VerifiedXCore.Tests
             Retire("1101", 41);
             counts.Reset();
             Assert.Equal(42, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
-            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts)); // taken over from the save
         }
 
         [Fact]
@@ -630,7 +630,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(21, BtcVaultKeys.FirstBlockNotListing("xA", 11, 100));
             var due = Key("2201", "vB", 20, 0, "xA");
             due.RekeyDueSinceVfxHeight = 30;
-            Save(due);
+            Assert.True(BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Upsert(due)); // not by a save, which would leave nothing to read
             var uid = BtcVaultKeys.NextKeyHex(due) + ":1";
             counts.Reset();
             using var opened = new ManualResetEventSlim();
@@ -671,7 +671,7 @@ namespace VerifiedXCore.Tests
             }
             Assert.All(errors, e => Assert.Null(e));
             Assert.Equal(1, counts.Queries(BtcAttestStore.Scripts));
-            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
             CheckBothLookups(uid);
         }
 

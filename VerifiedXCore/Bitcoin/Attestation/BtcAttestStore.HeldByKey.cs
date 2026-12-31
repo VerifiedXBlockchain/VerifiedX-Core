@@ -218,6 +218,44 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return found;
         }
 
+        /// <summary>Up to so many keys have their amounts looked up one by one (<see cref="HeldSats"/>). Tests set it lower.</summary>
+        internal static int MostAmountsById = 1_024;
+
+        /// <summary>
+        /// The sats held under each of these keys, free or pinned, from the amounts kept per key: a key without any is left out. Coins
+        /// without a script lie under the first key of their vault as it is now. For many keys the ids of all the amounts are read once,
+        /// so a key without coins costs no row.
+        /// </summary>
+        internal static Dictionary<(string Vault, string Script), long> HeldSats(IReadOnlyCollection<(string Vault, string Script)> keys, LiteDatabase d)
+        {
+            var found = new Dictionary<(string Vault, string Script), long>();
+            var rows = d.GetCollection<HeldRow>(HeldByKey);
+            void Add((string Vault, string Script) key, long? sats)
+            {
+                if (sats > 0) found[key] = found.GetValueOrDefault(key) + sats.Value;
+            }
+            var asked = keys.ToHashSet();
+            var vaults = keys.Select(k => k.Vault).Where(v => !string.IsNullOrEmpty(v)).ToHashSet(StringComparer.Ordinal);
+            List<HeldRow> early;
+            if (keys.Count <= MostAmountsById)
+            {
+                foreach (var key in asked.Where(k => !string.IsNullOrEmpty(k.Vault))) Add(key, rows.FindById(HeldId(d, key.Vault, key.Script))?.Sats);
+                early = vaults.Select(v => rows.FindById(HeldId(d, v, null))).Where(r => r != null).ToList();
+            }
+            else
+            {
+                var byId = asked.Where(k => !string.IsNullOrEmpty(k.Vault)).ToLookup(k => HeldId(d, k.Vault, k.Script), StringComparer.Ordinal);
+                var ids = rows.Query().Where(DbQuery.Between("_id", "K", "L")).Select("_id").ToEnumerable().Select(r => r["_id"].AsString).Where(byId.Contains).ToList();
+                foreach (var id in ids)
+                    foreach (var key in byId[id]) Add(key, rows.FindById(id)?.Sats);
+                // The first letter is looked at too: a store's own order can put other ids in a range.
+                early = rows.Find(DbQuery.Between("_id", "E", "F")).Where(r => r.Id[0] == 'E' && vaults.Contains(r.Vault!)).ToList();
+            }
+            foreach (var row in early)
+                if (FirstScriptRowForVault(row.Vault, d) is { } first && asked.Contains((row.Vault!, first.ScriptHex))) Add((row.Vault!, first.ScriptHex), row.Sats);
+            return found;
+        }
+
         internal static long StrandedAmount(string vault, bool unbacked, LiteDatabase? db)
         {
             var row = (db ?? Db).GetCollection<HeldRow>(HeldByKey).FindById(StrandedId(vault));

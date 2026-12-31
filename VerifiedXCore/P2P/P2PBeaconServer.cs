@@ -14,6 +14,21 @@ namespace VerifiedXCore.P2P
         // Maximum allowed JSON payload size to prevent memory exhaustion attacks
         private const int MAX_JSON_PAYLOAD_SIZE = 10000; // ~10KB for array of 2 strings
 
+        /// <summary>
+        /// Every call of a beacon's clients waits for a turn, one of those the peers' transactions take (<see cref="PeerTransactionTurns"/>):
+        /// few run at once, of all clients together, and beside a block fewer begin.
+        /// </summary>
+        public sealed class InTurn : IHubFilter
+        {
+            public async ValueTask<object?> InvokeMethodAsync(HubInvocationContext call, Func<HubInvocationContext, ValueTask<object?>> next)
+            {
+                // Not counted among the running calls of all peers (Globals.GlobalConnectionCount), so none is taken off while it waits.
+                PeerTransactionTurns.Serving.Value = new(GetIP(call.Context), call.Context.ConnectionAborted, Pushed: true);
+                using var turn = await PeerTransactionTurns.TakeAsync();
+                return turn.SenderLeft ? null : await next(call);
+            }
+        }
+
         #region Connect/Disconnect methods
         public override async Task OnConnectedAsync()
         {
@@ -56,71 +71,14 @@ namespace VerifiedXCore.P2P
                 await Task.Delay(10);
 
                 // NEW-15: the reference becomes a pool key; an oversized one only grows memory.
-                if (!string.IsNullOrWhiteSpace(beaconRef) && beaconRef.Length <= 256 && walletVersionVerify)
+                if (!string.IsNullOrWhiteSpace(beaconRef) && beaconRef.Length <= BeaconData.LongestText && walletVersionVerify)
                 {
                     SCLogUtility.Log($"Wal Version Good and Beacon Ref Good.", "CustomLogging");
-                    var beaconData = BeaconData.GetBeaconData();
                     var beacon = BeaconData.GetBeacon();
-                    
-                    if(uplReq == "n")
-                    {
-                        if (beaconData != null)
-                        {
-                            var beaconSendData = beaconData.Where(x => x.Reference == beaconRef).ToList();
-                            if (beaconSendData.Count() > 0)
-                            {
-                                var removeList = beaconSendData.Where(x => x.AssetExpireDate <= TimeUtil.GetTime());
-                                //remove record and remove any data sent
-                                if (beacon != null)
-                                {
-                                    beacon.DeleteManySafe(x => removeList.Contains(x));
-                                }
-                                beaconData = BeaconData.GetBeaconData();
-                                if(beaconData != null)
-                                {
-                                    beaconSendData = beaconData.Where(x => x.Reference == beaconRef).ToList();
-                                    if (beaconSendData.Count() > 0)
-                                    {
-                                        pendingSends = true;
-                                    }
-                                }    
-                            }
-                        }
-                    }
-                    else
-                    {
-                        pendingSends = true;
-                    }
-
-                    if(dwnlReq == "n")
-                    {
-                        if (beaconData != null)
-                        {
-                            var beaconRecData = beaconData.Where(x => x.NextOwnerReference == beaconRef).ToList();
-                            if (beaconRecData.Count() > 0)
-                            {
-                                var removeList = beaconRecData.Where(x => x.AssetExpireDate <= TimeUtil.GetTime());
-                                //remove record and remove any data sent
-                                if (beacon != null)
-                                {
-                                    beacon.DeleteManySafe(x => removeList.Contains(x));
-                                }
-                                beaconData = BeaconData.GetBeaconData();
-                                if (beaconData != null)
-                                {
-                                    beaconRecData = beaconData.Where(x => x.NextOwnerReference == beaconRef).ToList();
-                                    if (beaconRecData.Count() > 0)
-                                    {
-                                        pendingReceives = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        pendingReceives = true;
-                    }
+                    var now = TimeUtil.GetTime();
+                    // What has expired is taken off by the beacon's own round (BeaconService.BeaconRunService).
+                    pendingSends = uplReq != "n" || beacon?.FindOne(x => x.Reference == beaconRef && x.AssetExpireDate > now) != null;
+                    pendingReceives = dwnlReq != "n" || beacon?.FindOne(x => x.NextOwnerReference == beaconRef && x.AssetExpireDate > now) != null;
 
                     if(pendingSends == true || pendingReceives == true)
                     {
@@ -221,7 +179,7 @@ namespace VerifiedXCore.P2P
                 var beaconPool = Globals.BeaconPool.Values.ToList();
                 try
                 {
-                    if (bdd != null)
+                    if (bdd != null && BeaconData.IsWithinLimits(bdd.Assets, null, bdd.SmartContractUID, bdd.Reference))
                     {
                         var scState = SmartContractStateTrei.GetSmartContractState(bdd.SmartContractUID);
                         if (scState == null)
@@ -244,55 +202,33 @@ namespace VerifiedXCore.P2P
                         }
 
                         var beaconDatas = BeaconData.GetBeacon();
-                        var beaconData = BeaconData.GetBeaconData();
-                        foreach (var fileName in bdd.Assets)
-                        {
-                            if (beaconData != null)
-                            {
-                                var bdCheck = beaconData.Where(x => x.SmartContractUID == bdd.SmartContractUID && x.AssetName == fileName && (x.NextAssetOwnerAddress == scState.OwnerAddress || x.NextAssetOwnerAddress == scState.NextOwner)).FirstOrDefault();
-                                if (bdCheck != null)
-                                {
-                                    if (beaconDatas != null)
-                                    {
-                                        bdCheck.DownloadIPAddress = peerIP;
-                                        bdCheck.NextOwnerReference = bdd.Reference;
-                                        beaconDatas.UpdateSafe(bdCheck);
-                                    }
-                                    else
-                                    {
-                                        return result;//fail
-                                    }
-                                }
-                                else
-                                {
-                                    return result; //fail
-                                }
-                            }
-                            else
-                            {
-                                return result; //fail
-                            }
+                        if (beaconDatas == null)
+                            return result; //fail
 
-                            result = true; //success
-                            //need to then call out to origin to process download
-                            var beaconDataRec = beaconData.Where(x => x.SmartContractUID == bdd.SmartContractUID && x.AssetName == fileName && (x.NextAssetOwnerAddress == scState.OwnerAddress || x.NextAssetOwnerAddress == scState.NextOwner)).FirstOrDefault();
-                            if(beaconDataRec != null)
-                            {
-                                // Use composite key lookup (IP + Reference) to prevent message hijacking
-                                var remoteUser = beaconPool.Where(x => x.Reference == beaconDataRec.Reference && x.IpAddress == beaconDataRec.IPAdress).FirstOrDefault();
-                                string[] senddata = { beaconDataRec.SmartContractUID, beaconDataRec.AssetName };
-                                var sendJson = JsonConvert.SerializeObject(senddata);
-                                if(remoteUser != null)
-                                {
-                                    if(beaconDataRec.IsReady != true)
-                                    {
-                                        await SendMessageClient(remoteUser.ConnectionId, "send", sendJson);
-                                    }
-                                }
-                            }
-                            
+                        // The first row of each file, of those meant for the owner or the next one.
+                        var rows = new Dictionary<string, BeaconData>(StringComparer.Ordinal);
+                        foreach (var row in BeaconData.OfContract(beaconDatas, bdd.SmartContractUID))
+                            if (row.NextAssetOwnerAddress == scState.OwnerAddress || row.NextAssetOwnerAddress == scState.NextOwner)
+                                rows.TryAdd(row.AssetName, row);
+
+                        var asked = bdd.Assets.Distinct().TakeWhile(rows.ContainsKey).Select(fileName => rows[fileName]).ToList();
+                        var changed = asked.Where(row => row.DownloadIPAddress != peerIP || row.NextOwnerReference != bdd.Reference).ToList();
+                        foreach (var row in changed)
+                            (row.DownloadIPAddress, row.NextOwnerReference) = (peerIP, bdd.Reference);
+                        if (changed.Count > 0)
+                            beaconDatas.UpdateSafe(changed);
+
+                        //need to then call out to origin to process download
+                        foreach (var row in asked.Where(row => !row.IsReady))
+                        {
+                            // Use composite key lookup (IP + Reference) to prevent message hijacking
+                            var remoteUser = beaconPool.Where(x => x.Reference == row.Reference && x.IpAddress == row.IPAdress).FirstOrDefault();
+                            if (remoteUser != null)
+                                await SendMessageClient(remoteUser.ConnectionId, "send", JsonConvert.SerializeObject(new[] { row.SmartContractUID, row.AssetName }));
                         }
 
+                        // Only when every file is known here.
+                        result = asked.Count > 0 && asked.Count == bdd.Assets.Distinct().Count();
                     }
                 }
                 catch (Exception ex)
@@ -317,6 +253,12 @@ namespace VerifiedXCore.P2P
             SCLogUtility.Log($"Receive Upload IP : {peerIP}", "CustomLogging-2-ReceiveUploadRequest");
             try
             {
+                if (bsd == null || !BeaconData.IsWithinLimits(bsd.Assets, bsd.MD5List, bsd.SmartContractUID, bsd.CurrentOwnerAddress, bsd.NextAssetOwnerAddress, bsd.Reference))
+                {
+                    SCLogUtility.Log($"No files, more than {BeaconData.MostNamesInACall}, or too long a text in upload request from {peerIP}", "P2PBeaconServer.ReceiveUploadRequest");
+                    return result;
+                }
+
                 SCLogUtility.Log($"Wal Version Good and Beacon Ref Good.", "CustomLogging-2-ReceiveUploadRequest");
                 var beaconAuth = await BeaconService.BeaconAuthorization(bsd.CurrentOwnerAddress);
                 if (!beaconAuth.Item1)
@@ -349,72 +291,64 @@ namespace VerifiedXCore.P2P
                     }
 
                     // NEW-03: asset names become file names on this beacon; only plain names are registered.
-                    if (bsd.Assets == null || bsd.Assets.Any(a => !NFTAssetFileUtility.IsSafeAssetFileName(a)))
+                    if (bsd.Assets.Any(a => !NFTAssetFileUtility.IsSafeAssetFileName(a)))
                     {
                         SCLogUtility.Log($"Unsafe asset name in upload request for {bsd.SmartContractUID}", "P2PBeaconServer.ReceiveUploadRequest");
                         return result;
                     }
 
-                    var beaconData = BeaconData.GetBeaconData();
-                    foreach (var fileName in bsd.Assets)
+                    var beacon = BeaconData.GetBeacon();
+                    if (beacon == null)
+                        return result;
+
+                    string? again = null;
+                    lock (BeaconData.Announcing(scState.SmartContractUID)) // the contract's own spelling: the caller's can differ and find the same rows
                     {
-                        if (beaconData == null)
+                        var firstOfAll = beacon.FindOne(LiteDB.Query.All()) == null;
+                        var rows = BeaconData.OfContract(beacon, bsd.SmartContractUID);
+                        // What this address has announced of the contract, and of it what the same receiver still waits for.
+                        var announced = new HashSet<string>(rows.Where(x => x.IPAdress == peerIP).Select(x => x.AssetName), StringComparer.OrdinalIgnoreCase);
+                        var waiting = new HashSet<string>(rows.Where(x => x.IPAdress == peerIP && !x.IsReady && x.NextAssetOwnerAddress == bsd.NextAssetOwnerAddress).Select(x => x.AssetName), StringComparer.Ordinal);
+                        var (expires, now) = (TimeUtil.GetTimeForBeaconRelease(), TimeUtil.GetTime());
+                        var added = new List<BeaconData>();
+                        foreach (var fileName in bsd.Assets)
                         {
-                            SCLogUtility.Log($"Beacon data was  not null", "CustomLogging-2-ReceiveUploadRequest");
-                            var bd = new BeaconData
+                            if (waiting.Contains(fileName))
                             {
-                                CurrentAssetOwnerAddress = bsd.CurrentOwnerAddress,
-                                AssetExpireDate = TimeUtil.GetTimeForBeaconRelease(),
-                                AssetReceiveDate = TimeUtil.GetTime(),
-                                AssetName = fileName,
-                                IPAdress = peerIP,
-                                NextAssetOwnerAddress = bsd.NextAssetOwnerAddress,
-                                SmartContractUID = bsd.SmartContractUID,
-                                IsReady = false,
-                                MD5List = bsd.MD5List,
-                                Reference = bsd.Reference,
-                                DeleteAfterDownload = beaconAuth.Item2
-                            };
-
-                            var beaconResult = BeaconData.SaveBeaconData(bd);
-                            result = true;
-                        }
-                        else
-                        {
-                            SCLogUtility.Log($"Beacon data was null", "CustomLogging-2-ReceiveUploadRequest");
-                            var bdCheck = beaconData.Where(x => x.SmartContractUID == bsd.SmartContractUID && 
-                            x.AssetName == fileName && 
-                            x.IPAdress == peerIP && 
-                            x.IsReady != true && 
-                            x.NextAssetOwnerAddress == bsd.NextAssetOwnerAddress).FirstOrDefault();
-
-                            if (bdCheck == null)
-                            {
-                                SCLogUtility.Log($"BDcheck was not null", "CustomLogging-2-ReceiveUploadRequest");
-                                var bd = new BeaconData
+                                again = fileName;
+                                break;
+                            }
+                            if (announced.Add(fileName))
+                                added.Add(new BeaconData
                                 {
                                     CurrentAssetOwnerAddress = bsd.CurrentOwnerAddress,
-                                    AssetExpireDate = TimeUtil.GetTimeForBeaconRelease(),
-                                    AssetReceiveDate = TimeUtil.GetTime(),
+                                    AssetExpireDate = expires,
+                                    AssetReceiveDate = now,
                                     AssetName = fileName,
                                     IPAdress = peerIP,
                                     NextAssetOwnerAddress = bsd.NextAssetOwnerAddress,
                                     SmartContractUID = bsd.SmartContractUID,
                                     IsReady = false,
-                                    MD5List = bsd.MD5List,
-                                    Reference = bsd.Reference
-                                };
-
-                                var beaconResult = BeaconData.SaveBeaconData(bd);
-                                result = true;
-                            }
-                            else
-                            {
-                                SCLogUtility.Log($"Beacon request failed to insert for: {bsd.SmartContractUID}. From: {bsd.CurrentOwnerAddress}. To: {bsd.NextAssetOwnerAddress}. PeerIP: {peerIP}", "CustomLogging-2-ReceiveUploadRequest");
-                                ErrorLogUtility.LogError($"Beacon request failed to insert for: {bsd.SmartContractUID}. From: {bsd.CurrentOwnerAddress}. To: {bsd.NextAssetOwnerAddress}. PeerIP: {peerIP}", "P2PBeaconService.ReceiveUploadRequest()");
-                                return false;
-                            }
+                                    Reference = bsd.Reference,
+                                    DeleteAfterDownload = firstOfAll && beaconAuth.Item2
+                                });
+                            result = true;
                         }
+
+                        if (rows.Count + added.Count > BeaconData.MostRowsOfAContract)
+                        {
+                            SCLogUtility.Log($"More than {BeaconData.MostRowsOfAContract} files are open for {bsd.SmartContractUID}", "P2PBeaconServer.ReceiveUploadRequest");
+                            return false;
+                        }
+                        if (added.Count > 0)
+                            beacon.InsertBulkSafe(added);
+                    }
+                    if (again != null)
+                    {
+                        var said = $"Beacon request failed to insert for: {bsd.SmartContractUID}. From: {bsd.CurrentOwnerAddress}. To: {bsd.NextAssetOwnerAddress}. PeerIP: {peerIP}";
+                        SCLogUtility.Log(said, "CustomLogging-2-ReceiveUploadRequest");
+                        ErrorLogUtility.LogError(said, "P2PBeaconServer.ReceiveUploadRequest()");
+                        return false;
                     }
                 }
             }
@@ -559,14 +493,11 @@ namespace VerifiedXCore.P2P
                     var beaconData = beacon.FindOne(x => x.SmartContractUID == scUID && x.AssetName == assetName && x.DownloadIPAddress == peerIP);
                     if (beaconData != null)
                     {
-                        beaconData.IsDownloaded = true;
-                        beacon.UpdateSafe(beaconData);
+                        //remove the completed beacon request
+                        beacon.DeleteSafe(beaconData.Id);
                         if(beaconData.DeleteAfterDownload)
                             BeaconService.DeleteFile(beaconData.AssetName);
                     }
-
-                    //remove all completed beacon request
-                    beacon.DeleteManySafe(x => x.IsDownloaded == true);
                 }
             }
 

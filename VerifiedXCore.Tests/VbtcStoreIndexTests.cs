@@ -18,7 +18,7 @@ namespace VerifiedXCore.Tests
     /// does not read every row ever stored; readers keep the order rows were read in before (fifth review, round 33).
     /// </summary>
     [Collection("DbContextSequential")]
-    public class VbtcStoreIndexTests : IDisposable
+    public partial class VbtcStoreIndexTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
