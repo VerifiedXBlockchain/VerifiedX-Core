@@ -37,11 +37,11 @@ namespace VerifiedXCore.Tests
         private readonly string _priorValidator = Globals.ValidatorAddress;
         private readonly long _priorAdded = Globals.LastBlockAddedTimestamp;
         private readonly long _priorCertEnforce = Globals.CertEnforceHeight;
-        private readonly long _priorSeedHeight = Globals.VrfSeedHeight;
+        private readonly long _priorSeedHeight = Globals.VrfSeedHeight, _priorMixHeight = Globals.VrfMixHeight;
         private readonly long _priorActivation = Globals.VreeActivationHeight;
         private readonly long _priorRungReplace = Globals.VreeRungReplaceHeight;
         private readonly string _priorChainRef = BlockchainData.ChainRef;
-        private readonly Func<long, string?> _priorHashAt = VrfSeed.BlockHashAt;
+        private readonly Func<long, string?> _priorHashAt = VrfSeed.BlockHashAt, _priorMixAt = VrfSeed.MixAt;
         private readonly Func<long, List<VBTCValidator>> _priorActiveAt = VrfSeed.ActiveAt;
         private readonly Func<string, long, bool> _priorEligible = VreeElection.ElectorEligible;
         private readonly Func<long, Block?> _priorBlockAt = VreeElection.BlockAt;
@@ -110,12 +110,12 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = _priorValidator;
             Globals.LastBlockAddedTimestamp = _priorAdded;
             Globals.CertEnforceHeight = _priorCertEnforce;
-            Globals.VrfSeedHeight = _priorSeedHeight;
+            (Globals.VrfSeedHeight, Globals.VrfMixHeight) = (_priorSeedHeight, _priorMixHeight);
             Globals.VreeActivationHeight = _priorActivation;
             Globals.VreeRungReplaceHeight = _priorRungReplace;
             Globals.BlockCasters = _priorBag;
             BlockchainData.ChainRef = _priorChainRef;
-            VrfSeed.BlockHashAt = _priorHashAt;
+            (VrfSeed.BlockHashAt, VrfSeed.MixAt) = (_priorHashAt, _priorMixAt);
             VrfSeed.ActiveAt = _priorActiveAt;
             VreeElection.ElectorEligible = _priorEligible;
             VreeElection.BlockAt = _priorBlockAt;
@@ -2064,9 +2064,40 @@ namespace VerifiedXCore.Tests
                 return Task.FromResult<string?>(JsonConvert.SerializeObject(VreeService.AnswerSignature(long.Parse(parts[1]), int.Parse(parts[2]))));
             };
 
-        [Fact]
-        public async Task test_dead_majority_rung_0_ratifies_and_the_chain_moves()
+        /// <summary>
+        /// From here the seed and the mix rule are on, from the heights a new chain has them, and every block has a mix. The electors are
+        /// ranked by the mix of their epoch's anchor, whatever that block's hash is, and without it there is no election.
+        /// </summary>
+        private void RankByTheAnchorsMix()
         {
+            Globals.VrfSeedHeight = CustomTestNetHeightsTests.LaunchExample[nameof(Globals.VrfSeedHeight)];
+            Globals.VrfMixHeight = CustomTestNetHeightsTests.LaunchExample[nameof(Globals.VrfMixHeight)];
+            var anchor = VrfSeed.AnchorHeight(H);
+            Assert.True(anchor >= Globals.VrfMixHeight, "the anchor of a chain's first seeded blocks has no mix yet");
+            string? mix = null;
+            VrfSeed.MixAt = h => h == anchor ? mix : $"mix-{h}";
+            VreeElection.ElectionView? Drawn(string? mixOfTheAnchor, string? hashOfTheAnchor = null)
+            {
+                mix = mixOfTheAnchor;
+                if (hashOfTheAnchor == null) _hashes.Remove(anchor); else _hashes[anchor] = hashOfTheAnchor;
+                VreeElection.ClearCachesForTests();
+                return View();
+            }
+            Assert.Null(Drawn(null));
+            var other = Drawn("another mix")!.Epoch.Ranked;
+            var otherHash = Drawn("the mix", "another hash")!.Epoch.Ranked;
+            var ranked = Drawn("the mix")!.Epoch.Ranked;
+            Assert.Equal(_electors.Count, ranked.Count);
+            Assert.Equal(ranked, otherHash);
+            Assert.NotEqual(ranked, other);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task test_dead_majority_rung_0_ratifies_and_the_chain_moves(bool rankedByAMix)
+        {
+            if (rankedByAMix) RankByTheAnchorsMix();
             VreeService.NoteSurveyForTests(Globals.LastBlock.Hash, committeeUnreachable: true);
             RouteSignatureRequests();
             var announced = new System.Collections.Concurrent.ConcurrentBag<string>();
