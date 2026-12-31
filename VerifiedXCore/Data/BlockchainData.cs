@@ -28,31 +28,16 @@ namespace VerifiedXCore.Data
         static SemaphoreSlim BlockAddLock = new SemaphoreSlim(1, 1);
 
         #region Initialize Chain
-        internal static async Task InitializeChain()
+        internal static async Task InitializeChain(IReadOnlyDictionary<string, decimal>? balances = null)
         {
-            var blocks = BlockData.GetBlocks();
-            
-            if (blocks.FindOne(x => true) == null)
-            {
-                var trxPool = TransactionData.GetPool();
-                Block? block = null;
-                if (GenesisRules.Selected)
-                {
-                    // Decide before even clearing the pool. Keep this very block, including its timestamp.
-                    var payments = TransactionData.GenesisTransactionsCreated ? trxPool.FindAll() : TransactionData.GenesisPayments();
-                    block = BlockData.CreateGenesisBlock(payments.ToList());
-                    GenesisRules.RequireMatch(block);
-                }
+            if (BlockData.GetBlocks().FindOne(x => true) != null) return;
 
-                if (block == null)
-                {
-                    await TransactionData.CreateGenesisTransction();
-                    block = BlockData.CreateGenesisBlock(trxPool.FindAll().ToList());
-                }
-
-                await StoreBlock(block, notifyCLI: false, createGenesis: true);
-                await trxPool.DeleteAllSafeAsync();
-            }
+            // The balance sheet is the whole first block. Pool admission and sender limits apply only to later transactions.
+            balances ??= GenesisBalanceUtility.GenesisBalances();
+            var block = BlockData.CreateGenesisBlock(TransactionData.GenesisPayments(balances).ToList());
+            GenesisRules.RequireBalances(block, balances);
+            await StoreBlock(block, notifyCLI: false, createGenesis: true);
+            await TransactionData.GetPool().DeleteAllSafeAsync();
         }
 
         #endregion

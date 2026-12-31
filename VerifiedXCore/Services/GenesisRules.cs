@@ -30,6 +30,13 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // Only the creator has a local sheet. A peer checks the selected block's hash instead.
+        internal static void RequireBalances(Block block, IReadOnlyDictionary<string, decimal> balances)
+        {
+            if (block.Transactions.Count != balances.Count || block.Transactions.Sum(t => t.Amount) != balances.Values.Sum())
+                throw new BlockchainData.BlockNotStoredException(0, "Genesis payments do not match the count and total of the balance sheet.");
+        }
+
         internal static void RequireMatch(Block block)
         {
             if (Refusal(block) is { } why)

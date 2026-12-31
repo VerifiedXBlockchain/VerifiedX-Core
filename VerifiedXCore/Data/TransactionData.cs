@@ -18,23 +18,9 @@ namespace VerifiedXCore.Data
 {
     internal class TransactionData
     {
-        public static bool GenesisTransactionsCreated = false;
-        public static async Task CreateGenesisTransction()
-        {
-            if (GenesisTransactionsCreated != true)
-            {
-                var trxPool = TransactionData.GetPool();
-                await trxPool.DeleteAllSafeAsync();
-                foreach (var payment in GenesisPayments())
-                    await AddToPool(payment);
-            }
-        }
-
-        internal static IEnumerable<Transaction> GenesisPayments()
+        internal static IEnumerable<Transaction> GenesisPayments(IReadOnlyDictionary<string, decimal> balanceSheet)
         {
             var timeStamp = TimeUtil.GetTime();
-
-            var balanceSheet = GenesisBalanceUtility.GenesisBalances();
             foreach (var item in balanceSheet)
             {
                 var addr = item.Key;

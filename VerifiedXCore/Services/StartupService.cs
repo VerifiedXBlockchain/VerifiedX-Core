@@ -1860,9 +1860,7 @@ namespace VerifiedXCore.Services
                 //put the old chain reference id here to reset chain for ALL nodes
                 if (genesisBlock.ChainRefId == "t_Gi9RNxviAq1TmvuPZsZBzdAa8AWVJtNa7cm1dFaT4dWDbdqSNSTh")
                 {
-                    TransactionData.CreateGenesisTransction();
-
-                    TransactionData.GenesisTransactionsCreated = true;
+                    TransactionData.ClearMempool().GetAwaiter().GetResult();
 
                     var accounts = AccountData.GetAccounts();
                     var transactions = TransactionData.GetAll();

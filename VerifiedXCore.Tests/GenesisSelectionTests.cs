@@ -131,7 +131,7 @@ namespace VerifiedXCore.Tests
         [InlineData(true)]
         public async Task CreatingGenesis_CommitsBlockAndBalancesEvenWhenAStateWriteWaits(bool wait)
         {
-            var payments = TransactionData.GenesisPayments().ToList();
+            var payments = TransactionData.GenesisPayments(GenesisBalanceUtility.GenesisBalances()).ToList();
             Assert.NotEmpty(payments);
             using var held = new ManualResetEventSlim();
             using var release = new ManualResetEventSlim();
@@ -145,10 +145,8 @@ namespace VerifiedXCore.Tests
             })) : Task.CompletedTask;
             if (wait) Assert.True(held.Wait(TimeSpan.FromSeconds(10)));
 
-            var before = TransactionData.GenesisTransactionsCreated;
             try
             {
-                TransactionData.GenesisTransactionsCreated = false;
                 await Task.Factory.StartNew(() =>
                 {
                     try
@@ -169,7 +167,6 @@ namespace VerifiedXCore.Tests
             {
                 release.Set();
                 await hold;
-                TransactionData.GenesisTransactionsCreated = before;
             }
 
             var first = Globals.LastBlock;
@@ -182,6 +179,45 @@ namespace VerifiedXCore.Tests
             foreach (var payment in payments)
                 Assert.Equal(payment.Amount, StateData.GetSpecificAccountStateTrei(payment.ToAddress)?.Balance);
             Assert.Empty(TransactionData.GetPool().FindAll());
+        }
+
+        [Fact]
+        public async Task CreatingGenesis_WritesEveryBalanceAndItsAmountOnReopen()
+        {
+            var sheet = Enumerable.Range(1, 3_000).ToDictionary(i => $"RHolder{i:D6}xxxxxxxxxxxxxxxxxxxxx", i => i + 0.125M);
+            TransactionData.GetPool().Insert(Genesis().Transactions.Single());
+            await BlockchainData.InitializeChain(sheet);
+            var hash = Globals.LastBlock.Hash;
+            Close();
+            Globals.ExpectedGenesisHash = hash;
+            Open();
+
+            var first = BlockchainData.GetBlockByHeight(0);
+            Assert.Equal(hash, first.Hash);
+            Assert.Equal(sheet.Count, first.Transactions.Count);
+            Assert.Equal(sheet.Values.Sum(), first.Transactions.Sum(t => t.Amount));
+            var balances = StateData.GetAccountStateTrei().FindAll().ToDictionary(a => a.Key, a => a.Balance);
+            Assert.Equal(sheet.Count, balances.Count);
+            foreach (var (address, balance) in sheet) Assert.Equal(balance, balances[address]);
+            Assert.Empty(TransactionData.GetPool().FindAll());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AChangedCountOrTotalStopsLocalCreation(bool differentCount)
+        {
+            var first = Genesis();
+            var payment = first.Transactions.Single();
+            var sheet = first.Transactions.ToDictionary(t => t.ToAddress, t => t.Amount);
+            GenesisRules.RequireBalances(first, sheet);
+            if (differentCount)
+            {
+                sheet[payment.ToAddress] -= 1;
+                sheet.Add("another account", 1);
+            }
+            else sheet[payment.ToAddress] += 1;
+            Assert.Throws<BlockchainData.BlockNotStoredException>(() => GenesisRules.RequireBalances(first, sheet));
         }
 
         [Fact]
