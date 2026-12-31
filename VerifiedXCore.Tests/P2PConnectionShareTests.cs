@@ -14,8 +14,9 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// How the P2P port shares its places when the sources that are not known validators or casters together hold all of
-    /// theirs: with the total full, a newcomer from a network (an IPv4 /24, an IPv6 /48) holding fewer places than the
-    /// network holding the most always gets in, and the place given up always belongs to a network holding the most.
+    /// theirs: first by provider (an IPv4 /16, an IPv6 /32), then by network inside it (an IPv4 /24, an IPv6 /48). With the
+    /// total full, a newcomer whose provider holds fewer places than the provider holding the most always gets in, by a place
+    /// of a provider holding the most. One whose own provider holds the most can only take a place inside it.
     /// </summary>
     [Collection("DbContextSequential")]
     public class P2PConnectionShareTests : IDisposable
@@ -52,26 +53,44 @@ namespace VerifiedXCore.Tests
             new(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, P2PConnectionLimits.Total, P2PConnectionLimits.KnownTotal,
                 isKnown: a => a == KnownValidator);
 
-        private static int Most(Dictionary<string, int> byNetwork) => byNetwork.Count == 0 ? 0 : byNetwork.Values.Max();
+        /// <summary>The provider of a network as <see cref="P2PConnectionLimits.OthersByNetwork"/> names it.</summary>
+        private static string ProviderOf(string network) => P2PConnectionLimits.ProviderOf(IPAddress.Parse(network[..network.IndexOf('/')]))!;
 
         /// <summary>
-        /// Admits a newcomer into a full total and checks the rule: it gets in, and exactly one place was given up, by a
-        /// network that held the most.
+        /// The rule, stated apart from the code: the networks a newcomer may take a place from with the total full. Those
+        /// holding the most in the providers that hold the most; if its own is one of them, in its own alone and only if they
+        /// hold more than its own network. Empty: it is refused.
         /// </summary>
-        private static void AdmittedByTakingFromTheLargest(P2PConnectionLimits limits, string address)
+        private static HashSet<string> MayTakeFrom(Dictionary<string, int> byNetwork, string address)
+        {
+            var remote = IPAddress.Parse(address);
+            var byProvider = byNetwork.GroupBy(n => ProviderOf(n.Key)).ToDictionary(g => g.Key, g => g.Sum(n => n.Value));
+            var largest = byProvider.Where(p => p.Value == byProvider.Values.Max()).Select(p => p.Key).ToHashSet();
+            var own = P2PConnectionLimits.ProviderOf(remote)!;
+            var from = byNetwork.Where(n => largest.Contains(own) ? ProviderOf(n.Key) == own : largest.Contains(ProviderOf(n.Key))).ToList();
+            var most = from.Max(n => n.Value);
+            if (largest.Contains(own) && byNetwork.GetValueOrDefault(P2PConnectionLimits.NetworkOf(remote)!) >= most) return new();
+            return from.Where(n => n.Value == most).Select(n => n.Key).ToHashSet();
+        }
+
+        /// <summary>
+        /// Admits a newcomer into a full total and checks the rule (<see cref="MayTakeFrom"/>): it gets in, and exactly one
+        /// place was given up, by a network it may take one from. Returns that network.
+        /// </summary>
+        private static string AdmittedByTakingFromTheLargest(P2PConnectionLimits limits, string address)
         {
             var before = limits.OthersByNetwork();
-            var most = Most(before);
+            var from = MayTakeFrom(before, address);
+            Assert.NotEmpty(from);
             var network = P2PConnectionLimits.NetworkOf(IPAddress.Parse(address))!;
-            Assert.True(before.GetValueOrDefault(network) < most);
             Assert.NotNull(limits.TryAdmit(IPAddress.Parse(address)));
             var after = limits.OthersByNetwork();
-            var lost = before.Where(e => after.GetValueOrDefault(e.Key) < e.Value).ToList();
-            Assert.Single(lost);
-            Assert.Equal(1, lost[0].Value - after.GetValueOrDefault(lost[0].Key));
-            Assert.Equal(most, lost[0].Value);
+            var lost = Assert.Single(before.Where(e => after.GetValueOrDefault(e.Key) < e.Value));
+            Assert.Contains(lost.Key, from);
+            Assert.Equal(lost.Value - 1, after.GetValueOrDefault(lost.Key));
             Assert.Equal(before.GetValueOrDefault(network) + 1, after[network]);
             Assert.Equal(before.Values.Sum(), after.Values.Sum());
+            return lost.Key;
         }
 
         [Fact]
@@ -114,25 +133,27 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The rule, over many random admissions and departures from IPv4 and IPv6 networks: with the total full, a
-        /// newcomer from a network holding fewer places than the network holding the most, with room under its own
-        /// source's and IPv6 site's limits, always gets in, and the place given up always belongs to a network holding the
-        /// most. A newcomer from a network holding as many as any is refused and nothing is given up.
+        /// The rule, over many random admissions and departures from IPv4 and IPv6 networks of several providers: with the
+        /// total full, a newcomer with room under its own source's and IPv6 site's limits gets in whenever there is a network
+        /// it may take a place from (<see cref="MayTakeFrom"/>), and takes it from there. Otherwise it is refused and nothing
+        /// is given up.
         /// </summary>
         [Fact]
-        public void With_the_total_full_a_newcomer_from_a_network_holding_fewer_than_the_largest_always_gets_in_and_the_largest_gives_up_the_place()
+        public void With_the_total_full_a_newcomer_takes_a_place_of_the_largest_provider_and_from_the_largest_one_only_inside_it()
         {
             const int perSource = 3, perSite = 6, total = 24;
             var limits = new P2PConnectionLimits(perSource, perSite, total, knownTotal: 4);
             var random = new Random(4242);
             var addresses = new List<string>();
-            for (var n = 0; n < 8; n++)
-                for (var h = 1; h <= 3; h++) addresses.Add($"198.51.{n}.{h}");
-            for (var s = 0; s < 4; s++)
-                for (var sub = 0; sub < 3; sub++) addresses.Add($"2001:db8:{s:x}:{sub:x}::1");
+            foreach (var provider in new[] { "198.51", "203.0", "100.64" })
+                for (var n = 0; n < 4; n++)
+                    for (var h = 1; h <= 3; h++) addresses.Add($"{provider}.{n}.{h}");
+            foreach (var provider in new[] { "2001:db8", "2a00:1450" })
+                for (var site = 0; site < 3; site++)
+                    for (var net = 0; net < 3; net++) addresses.Add($"{provider}:{site:x}:{net:x}::1");
             var held = new List<P2PConnectionLimits.Held>();
-            var checkedFull = 0;
-            for (var step = 0; step < 4000; step++)
+            int inside = 0, elsewhere = 0, refused = 0;
+            for (var step = 0; step < 6000; step++)
             {
                 if (held.Count > 0 && random.Next(4) == 0)
                 {
@@ -141,66 +162,91 @@ namespace VerifiedXCore.Tests
                     limits.Release(leaving);
                     continue;
                 }
-                var address = addresses[random.Next(addresses.Count)];
+                // Now and then one provider's sources all come at once, so that it holds the most.
+                var address = step / 200 % 3 == 0 ? addresses[random.Next(12)] : addresses[random.Next(addresses.Count)];
                 var remote = IPAddress.Parse(address);
                 var before = limits.OthersByNetwork();
-                var full = before.Values.Sum() >= total;
                 var network = P2PConnectionLimits.NetworkOf(remote)!;
-                var own = before.GetValueOrDefault(network);
-                var sourceRoom = limits.HeldCount(remote) < perSource;
-                var siteRoom = remote.AddressFamily == AddressFamily.InterNetwork || own < perSite; // an IPv6 network is its /48 site
+                var room = limits.HeldCount(remote) < perSource
+                           && (remote.AddressFamily == AddressFamily.InterNetwork || before.GetValueOrDefault(network) < perSite); // an IPv6 network is its /48 site
+                if (room && before.Values.Sum() >= total && MayTakeFrom(before, address).Count > 0)
+                {
+                    var from = AdmittedByTakingFromTheLargest(limits, address);
+                    if (ProviderOf(from) == P2PConnectionLimits.ProviderOf(remote)) inside++; else elsewhere++;
+                    held.RemoveAll(h => !limits.IsHeld(h));     // given up: no longer the test's to release
+                    held.Add(limits.PlacesOf(remote).Last());
+                    continue;
+                }
                 var place = limits.TryAdmit(remote);
-                var after = limits.OthersByNetwork();
-                if (!full)
-                {
-                    Assert.Equal(sourceRoom && siteRoom, place != null);
-                }
-                else
-                {
-                    checkedFull++;
-                    var most = Most(before);
-                    if (own < most && sourceRoom && siteRoom)
-                    {
-                        Assert.NotNull(place);
-                        var lost = before.Where(e => after.GetValueOrDefault(e.Key) < e.Value).ToList();
-                        Assert.Single(lost);
-                        Assert.Equal(most, lost[0].Value);
-                        Assert.Equal(lost[0].Value - 1, after.GetValueOrDefault(lost[0].Key));
-                        // The given-up place is no longer held: forget it so the test does not release it again.
-                        held.RemoveAll(h => !limits.IsHeld(h));
-                    }
-                    else
-                    {
-                        Assert.Null(place);
-                        Assert.Equal(before, after);
-                    }
-                }
+                Assert.Equal(room && before.Values.Sum() < total, place != null);
                 if (place != null) held.Add(place);
-                Assert.True(after.Values.Sum() <= total);
+                else { Assert.Equal(before, limits.OthersByNetwork()); refused++; }
             }
-            Assert.True(checkedFull > 500, $"only {checkedFull} admissions met a full total");
+            Assert.True(inside > 100 && elsewhere > 100 && refused > 100, $"{inside} inside their provider, {elsewhere} elsewhere, {refused} refused");
         }
 
         /// <summary>
-        /// What the rule leaves open: sources in as many networks as the total has places, one place each, then reconnecting
-        /// from a network that lost its place, take the oldest place each time. An honest newcomer still gets in, and keeps
+        /// One IPv6 provider hands out more /48s than the port has places: a /39 holds 512. With them it takes every place
+        /// that is free and, from then on, only its own: a client from elsewhere keeps its place however many of them come,
+        /// and others still get in. The same for the /24s of one IPv4 /16.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void One_providers_many_networks_take_places_only_from_each_other(bool ipv6)
+        {
+            var limits = ProductionLimits();
+            // 2a0e:b107::/39: the low nine bits of the third group.
+            string Many(int i) => ipv6 ? $"2a0e:b107:{i % 512:x}::1" : $"100.64.{i % 256}.{1 + i / 256 % 2}";
+            var client = IPAddress.Parse("198.51.100.7");
+            var clients = limits.TryAdmit(client)!;                // the oldest place on the port
+            for (var i = 0; i < P2PConnectionLimits.Total - 1; i++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse(Many(i))));
+            Assert.Equal(P2PConnectionLimits.Total, limits.HeldCount());
+
+            for (var i = 0; i < 2_000; i++) limits.TryAdmit(IPAddress.Parse(Many(P2PConnectionLimits.Total - 1 + i)));
+            Assert.True(limits.IsHeld(clients));
+            Assert.Equal(P2PConnectionLimits.Total, limits.HeldCount());
+
+            // Others get in as before, each by a place of that provider's.
+            foreach (var other in new[] { "203.0.113.200", "2a00:1450:4001::1", "198.51.100.8" })
+                Assert.Equal(P2PConnectionLimits.ProviderOf(IPAddress.Parse(Many(0))), ProviderOf(AdmittedByTakingFromTheLargest(limits, other)));
+            Assert.True(limits.IsHeld(clients));
+        }
+
+        /// <summary>Inside the provider holding the most, a second network still gets its share of the provider's places.</summary>
+        [Fact]
+        public void A_second_network_of_the_largest_provider_gets_its_share_of_that_providers_places()
+        {
+            var limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 12, knownTotal: 8);
+            for (var i = 0; i < 8; i++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse("100.64.0.1")));
+            for (var i = 0; i < 4; i++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse("198.51.100.7")));
+            var second = IPAddress.Parse("100.64.1.1");
+            for (var i = 0; i < 4; i++) Assert.Equal("100.64.0.0/24", AdmittedByTakingFromTheLargest(limits, "100.64.1.1"));
+            Assert.Null(limits.TryAdmit(second));                       // the two networks hold four each
+            Assert.Equal(4, limits.HeldCount(second));
+            Assert.Equal(4, limits.HeldCount(IPAddress.Parse("198.51.100.7")));
+        }
+
+        /// <summary>
+        /// What the rule leaves open: sources at as many providers as the total has places, one place each, then reconnecting
+        /// from one that lost its place, take the oldest place each time. An honest newcomer still gets in, and keeps
         /// its place for as many such reconnects as there are other places (511), then gives it up and must connect again.
         /// </summary>
         [Fact]
-        public void Sources_in_as_many_networks_as_there_are_places_can_only_rotate_an_honest_place_out_after_every_other()
+        public void Sources_at_as_many_providers_as_there_are_places_can_only_rotate_an_honest_place_out_after_every_other()
         {
             var limits = ProductionLimits();
-            string Attacker(int i) => $"10.{i / 256}.{i % 256}.1";
+            string Attacker(int i) => $"{10 + i / 256}.{i % 256}.0.1";
             for (var i = 0; i < P2PConnectionLimits.Total; i++)
                 Assert.NotNull(limits.TryAdmit(IPAddress.Parse(Attacker(i))));
 
             var honest = IPAddress.Parse("198.51.100.7");
-            AdmittedByTakingFromTheLargest(limits, honest.ToString());   // takes the oldest place, network 0's
+            AdmittedByTakingFromTheLargest(limits, honest.ToString());   // takes the oldest place, provider 0's
             Assert.Equal(1, limits.HeldCount(honest));
 
             for (var i = 0; i < P2PConnectionLimits.Total - 1; i++)
             {
-                AdmittedByTakingFromTheLargest(limits, Attacker(i));      // network i reconnects and takes network i+1's place
+                AdmittedByTakingFromTheLargest(limits, Attacker(i));      // provider i's reconnects and takes provider i+1's place
                 Assert.Equal(1, limits.HeldCount(honest));
             }
             // The next reconnect takes the honest place, now the oldest; the honest node connects again the same way.
@@ -235,7 +281,7 @@ namespace VerifiedXCore.Tests
                 Assert.NotNull(limits.TryAdmit(IPAddress.Parse("198.51.100.1")));
                 Assert.NotNull(limits.TryAdmit(IPAddress.Parse("198.51.100.2")));
             }
-            var others = new[] { "203.0.113.1", "198.18.0.1", "198.18.1.1", "198.18.2.1" };
+            var others = new[] { "203.0.113.1", "100.64.0.1", "100.65.0.1", "100.66.0.1" };
 
             // With room left, newcomers take it and the cluster keeps every place.
             foreach (var other in others) Assert.NotNull(limits.TryAdmit(IPAddress.Parse(other)));
@@ -289,9 +335,9 @@ namespace VerifiedXCore.Tests
             var client = IPAddress.Parse("198.51.100.7");
             var neighbour = IPAddress.Parse("198.51.100.8"); // same network, another source
 
-            // The total full with one place a network, the client's own first connection among them.
+            // The total full with one place a provider, the client's own first connection among them.
             var limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 4, knownTotal: 8, isKnown: a => a == KnownValidator);
-            for (var n = 0; n < 3; n++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"198.18.{n}.1")));
+            for (var n = 0; n < 3; n++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"100.{64 + n}.0.1")));
             var first = limits.TryAdmit(client)!;
             Assert.Null(limits.TryAdmit(client));            // nothing answered yet: no place to take
             limits.NegotiatedOn(first);
@@ -423,23 +469,23 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// With the port full and every network holding one place, a client that negotiates first, as every node and wallet
+        /// With the port full and every provider holding one place, a client that negotiates first, as every node and wallet
         /// does, connects and stays connected.
         /// </summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task With_the_port_full_and_one_place_a_network_a_client_that_negotiates_connects_and_stays(bool ipv6)
+        public async Task With_the_port_full_and_one_place_a_provider_a_client_that_negotiates_connects_and_stays(bool ipv6)
         {
             var limits = ProductionLimits();
             for (var i = 0; i < P2PConnectionLimits.Total; i++)
-                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"10.{i / 256}.{i % 256}.1")));
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"{10 + i / 256}.{i % 256}.0.1")));
             var (host, port) = await StartAsync(limits);
             try
             {
                 for (var i = 0; i < 5; i++) // each time: whether the first connection is closed before the second arrives varies
                 {
-                    limits.TryAdmit(IPAddress.Parse($"10.200.{i}.1")); // the port full again after the last round
+                    limits.TryAdmit(IPAddress.Parse($"12.{i}.0.1")); // the port full again after the last round
                     Assert.Equal(P2PConnectionLimits.Total, limits.HeldCount());
                     await using var client = Hub(port, ipv6, skipNegotiation: false);
                     await StartHubAsync(client);
@@ -455,16 +501,16 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        /// <summary>The same on the validator port, whose outsiders share 32 places: 16 networks holding two each, and 32 holding one each.</summary>
+        /// <summary>The same on the validator port, whose outsiders share 32 places: 16 providers holding two each, and 32 holding one each.</summary>
         [Theory]
         [InlineData(16, 2)]
         [InlineData(32, 1)]
-        public async Task With_the_validator_port_full_a_client_that_negotiates_opens_its_socket_and_keeps_it(int networks, int each)
+        public async Task With_the_validator_port_full_a_client_that_negotiates_opens_its_socket_and_keeps_it(int providers, int each)
         {
             var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site,
                 P2PConnectionLimits.ValidatorPortTotal, P2PConnectionLimits.ValidatorPortKnownTotal);
-            for (var i = 0; i < networks * each; i++)
-                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"10.{i % networks}.0.1")));
+            for (var i = 0; i < providers * each; i++)
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"10.{i % providers}.0.1")));
             Assert.Equal(P2PConnectionLimits.ValidatorPortTotal, limits.HeldCount());
             var (host, port) = await P2PConnectionLimitsTests.StartValidatorPortAsync(limits: limits);
             try

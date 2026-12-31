@@ -12,8 +12,9 @@ namespace VerifiedXCore.P2P
     /// hub connection may hold a message of up to the hub's receive limit (about 1.2 MB) before the message is complete.
     /// Nothing after the connection counts such a message, so the number of connections is what bounds that memory.
     /// When every source that is not a known validator or caster together holds the whole of their total, the places are
-    /// shared by network (<see cref="TryAdmit"/>): a newcomer from a network holding fewer places than the network holding
-    /// the most takes one of that network's places, so a few networks holding every place do not keep the rest out.
+    /// shared by provider and then by network (<see cref="TryAdmit"/>): a newcomer whose provider's networks hold fewer
+    /// places than another's takes one of that provider's places, and one whose provider holds the most can only take a place
+    /// inside it. So neither a few networks nor one provider's many networks, holding every place, keep the rest out.
     /// </summary>
     public sealed class P2PConnectionLimits
     {
@@ -49,6 +50,11 @@ namespace VerifiedXCore.P2P
         public static readonly TimeSpan WaitingConnectionTimeout = TimeSpan.FromSeconds(10);
         /// <summary>The prefix lengths of the networks that share the total when it is full: an IPv4 /24, an IPv6 /48.</summary>
         private const int ShareV4Bits = 24, ShareV6Bits = 48;
+        /// <summary>
+        /// The prefix lengths taken as one provider, between which the total is shared first: an IPv4 /16, and an IPv6 /32,
+        /// the smallest a provider is handed, which holds 65,536 /48s.
+        /// </summary>
+        private const int ProviderV4Bits = 16, ProviderV6Bits = 32;
 
         /// <summary>The limits the running P2P port enforces.</summary>
         public static readonly P2PConnectionLimits Server = new(PerSource, PerIPv6Site, Total, KnownTotal, IsKnownValidatorOrCaster);
@@ -104,6 +110,8 @@ namespace VerifiedXCore.P2P
             public object? Budget;
             /// <summary>The network this place is shared by when the total is full; null for a known address's place.</summary>
             public string? Network;
+            /// <summary>The provider <see cref="Network"/> is in; null with it.</summary>
+            public string? Provider;
             /// <summary>The order places were admitted in: a lower number is older.</summary>
             public long Order;
             /// <summary>When it was admitted (<see cref="NowMs"/>).</summary>
@@ -179,10 +187,13 @@ namespace VerifiedXCore.P2P
         /// <summary>
         /// A place for a connection from <paramref name="remote"/>, or null when there is none for it. The source is the
         /// host for IPv4 and the /64 network for IPv6 (one IPv6 host is handed a /64 and can use every address in it).
-        /// When the total of sources that are not known is full, a newcomer from a network (an IPv4 /24, an IPv6 /48)
-        /// holding fewer places than the network holding the most takes one of that network's places: one whose connection
-        /// has had <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest. That connection is closed. A known validator's or caster's place
-        /// is never taken, and a newcomer still needs room under its own source's and IPv6 site's limits.
+        /// When the total of sources that are not known is full, it is shared by provider (an IPv4 /16, an IPv6 /32) and then
+        /// by network (an IPv4 /24, an IPv6 /48): a newcomer whose provider holds fewer places than the provider holding the
+        /// most takes a place there, from the network holding the most in it. One whose own provider holds the most takes a
+        /// place only inside it, from the network holding the most, if that holds more than its own. The place taken is one
+        /// whose connection has had <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest, and its
+        /// connection is closed. A known validator's or caster's place is never taken, and a newcomer still needs room under
+        /// its own source's and IPv6 site's limits.
         /// Where there is no room under any of these limits, a newcomer first takes the place of a connection of its own
         /// source that has had its negotiate answered. A client opens its socket on a second connection while the port may
         /// still be closing the first, so connecting takes one place, not two.
@@ -194,7 +205,8 @@ namespace VerifiedXCore.P2P
             var source = RemoteIp.Source(remote)!;
             var site = RemoteIp.Site(remote);
             var budget = _isKnown(address) ? _known : _others;
-            var network = budget == _others ? RemoteIp.Group(remote, v4Bits: ShareV4Bits, v6Bits: ShareV6Bits) : null;
+            var network = budget == _others ? NetworkOf(remote) : null;
+            var provider = budget == _others ? ProviderOf(remote) : null;
             Held? givenUp = null;
             Held held;
             lock (_gate)
@@ -208,12 +220,12 @@ namespace VerifiedXCore.P2P
                 if (!roomOfItsOwn || budget.Held >= budget.Total)
                 {
                     givenUp = places?.Find(p => p.Negotiated && p.Budget == budget);
-                    if (givenUp == null && roomOfItsOwn && network != null) givenUp = PlaceToGiveUp(network);
+                    if (givenUp == null && roomOfItsOwn && network != null) givenUp = PlaceToGiveUp(provider!, network);
                     if (givenUp == null) return null;
                     ReleaseLocked(givenUp);
                 }
                 if (!_bySource.TryGetValue(source, out places)) _bySource[source] = places = new List<Held>();
-                held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Order = ++_admitted, Since = NowMs() };
+                held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Provider = provider, Order = ++_admitted, Since = NowMs() };
                 places.Add(held);
                 if (site != null) _bySite[site] = _bySite.TryGetValue(site, out var n) ? n + 1 : 1;
                 if (network != null)
@@ -229,20 +241,27 @@ namespace VerifiedXCore.P2P
         }
 
         /// <summary>
-        /// The place a newcomer from <paramref name="newcomerNetwork"/> takes when the total is full: of the networks holding
-        /// the most places, and only if they hold more than the newcomer's, the one whose connection has had
-        /// <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest. A connection still within that time
-        /// is not taken ahead of an open hub: it may be a client that is just connecting. Null when no network holds more than
-        /// the newcomer's.
+        /// The place a newcomer from <paramref name="itsNetwork"/>, a network of <paramref name="itsProvider"/>, takes when the
+        /// total is full. Of the providers holding the most places, or of its own if that is one of them, it is a place of the
+        /// network holding the most: the one whose connection has had <see cref="WaitingConnectionTimeout"/> and opened no hub
+        /// first, then the oldest. A connection still within that time is not taken ahead of an open hub: it may be a client
+        /// that is just connecting. Null when its own provider holds the most and no network there more than its own.
         /// </summary>
-        private Held? PlaceToGiveUp(string newcomerNetwork)
+        private Held? PlaceToGiveUp(string itsProvider, string itsNetwork)
         {
-            var newcomerHolds = _othersByNetwork.TryGetValue(newcomerNetwork, out var own) ? own.Count : 0;
-            var most = _othersByNetwork.Count == 0 ? 0 : _othersByNetwork.Values.Max(p => p.Count);
-            if (most <= newcomerHolds) return null;
+            var held = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var network in _othersByNetwork.Values)
+                held[network[0].Provider!] = held.GetValueOrDefault(network[0].Provider!) + network.Count;
+            if (held.Count == 0) return null;
+            var mostOfAProvider = held.Values.Max();
+            var insideItsOwn = held.GetValueOrDefault(itsProvider) == mostOfAProvider;
+            var networks = _othersByNetwork.Values
+                .Where(n => insideItsOwn ? n[0].Provider == itsProvider : held[n[0].Provider!] == mostOfAProvider).ToList();
+            var most = networks.Max(n => n.Count);
+            if (insideItsOwn && _othersByNetwork.TryGetValue(itsNetwork, out var own) && own.Count >= most) return null;
             var now = NowMs();
             bool OpenedNone(Held place) => !place.HubOpened && now - place.Since >= WaitingConnectionTimeout.TotalMilliseconds;
-            return _othersByNetwork.Values.Where(p => p.Count == most).SelectMany(p => p)
+            return networks.Where(n => n.Count == most).SelectMany(n => n)
                 .OrderBy(p => OpenedNone(p) ? 0 : 1).ThenBy(p => p.Order).First();
         }
 
@@ -290,8 +309,17 @@ namespace VerifiedXCore.P2P
             lock (_gate) return _bySource.TryGetValue(place.Source, out var places) && places.Contains(place);
         }
 
+        /// <summary>Tests only: the places <paramref name="remote"/>'s source holds, the oldest first.</summary>
+        internal IReadOnlyList<Held> PlacesOf(IPAddress remote)
+        {
+            lock (_gate) return _bySource.TryGetValue(RemoteIp.Source(remote)!, out var places) ? places.ToList() : new List<Held>();
+        }
+
         /// <summary>The network a source that is not known shares the total by: an IPv4 /24, an IPv6 /48.</summary>
         internal static string? NetworkOf(IPAddress? remote) => RemoteIp.Group(remote, v4Bits: ShareV4Bits, v6Bits: ShareV6Bits);
+
+        /// <summary>The provider a source that is not known shares the total by first: an IPv4 /16, an IPv6 /32.</summary>
+        internal static string? ProviderOf(IPAddress? remote) => RemoteIp.Group(remote, v4Bits: ProviderV4Bits, v6Bits: ProviderV6Bits);
 
         /// <summary>Connections held now: from every source, or from the one <paramref name="remote"/> counts against.</summary>
         internal int HeldCount(IPAddress? remote = null)
