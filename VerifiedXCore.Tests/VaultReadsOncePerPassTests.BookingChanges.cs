@@ -186,6 +186,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal($"{fresh.Work} {fresh.Steps} {fresh.Assigned}", Matched(vault, height));
         }
 
+        // The payment pays two addresses. While the first address comes first the second is not asked, and its next row
+        // the payment fits may be too far on to be followed. It must still be found once the first address has none.
+        [Theory]
+        [InlineData(3)]
+        [InlineData(8)]
+        [InlineData(9)]
+        [InlineData(40)]
+        public async Task AnAddressNotAskedForAWhile_StillGivesItsNextRow_HoweverFarOn(int between)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "vault";
+            const long height = 1_000;
+            var (first, second) = (BookingAddress(1), BookingAddress(2));
+            using var write = StateWriteContext.WritingAt(height);
+            var (atFirst, atSecond) = (HeldForBooking(vault, "b", first, 20_000), HeldForBooking(vault, "a", second, 20_000));
+            foreach (var row in Enumerable.Range(0, between).Select(n => HeldForBooking(vault, $"c{n:D3}", second, 5_000)) // too small for the payment
+                         .Append(HeldForBooking(vault, "z", second, 20_000)).Append(atFirst).Append(atSecond)) BtcAttestStore.SaveWithdrawal(row);
+            BtcAttestStore.SavePayment(BookingPayment(vault, 0, 1, height, (first, 19_000), (second, 19_000)));
+            using var operation = VaultFigureReads.Open();
+            void Gives(string reference)
+            {
+                var fresh = MatchedPlainly(vault, height);
+                Assert.Equal("0000=" + reference, fresh.Assigned);
+                Assert.Equal($"{fresh.Work} {fresh.Steps} {fresh.Assigned}", Matched(vault, height));
+            }
+            Gives("a");
+            foreach (var (row, next) in new[] { (atSecond, "b"), (atFirst, "z") })
+            {
+                row.State = VaultWithdrawalState.Settled;
+                BtcAttestStore.SaveWithdrawal(row);
+                Gives(next);
+            }
+        }
+
         // A payment can win at one address and so leave a row for another payment at a
         // different address. Change which payments take part, including putting them back.
         [Theory]
