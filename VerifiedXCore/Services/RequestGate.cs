@@ -19,6 +19,7 @@ namespace VerifiedXCore.Services
         {
             public Action? CutOff;
             public bool Ended;
+            public SemaphoreSlim? Answer;
         }
 
         private static readonly object Gate = new();
@@ -59,6 +60,9 @@ namespace VerifiedXCore.Services
         /// or a stream that runs until its reader leaves and saves nothing.
         /// </summary>
         internal static void NotWaitedFor() => End(OfThisFlow.Value);
+
+        /// <summary>The hub call this is called from is answered once its method has ended and what this returns is released (<see cref="HubCalls"/>). Null outside a call.</summary>
+        internal static SemaphoreSlim? HoldAnswer() => OfThisFlow.Value is { } request ? request.Answer ??= new SemaphoreSlim(0, 1) : null;
 
         /// <summary>
         /// The request this is called from is not waited for until the scope ends, and is again after it: for a step an exit waits
@@ -146,7 +150,16 @@ namespace VerifiedXCore.Services
             {
                 var request = Enter(Side.Peers, call.Context.Abort) ?? throw new HubException(ClosingMessage);
                 try { return await next(call); }
-                finally { End(request); }
+                finally
+                {
+                    End(request);
+                    if (request.Answer != null)
+                    {
+                        // The method has ended, so nothing of the call is needed any more: what it was sent with is let go before the wait.
+                        if (call.HubMethodArguments is object?[] sent) Array.Clear(sent);
+                        await Task.WhenAny(request.Answer.WaitAsync(call.Context.ConnectionAborted)); // ends without a throw when the caller leaves
+                    }
+                }
             }
 
             public async Task OnConnectedAsync(HubLifetimeContext context, Func<HubLifetimeContext, Task> next)

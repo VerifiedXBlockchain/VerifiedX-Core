@@ -2,11 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using VerifiedXCore.Bitcoin.Attestation;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
+using VerifiedXCore.Models;
 using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using Xunit;
+using VfxTx = VerifiedXCore.Models.Transaction;
 
 namespace VerifiedXCore.Tests
 {
@@ -76,6 +80,80 @@ namespace VerifiedXCore.Tests
             Assert.All(AllKeys(), k => Assert.Equal(counted[k.ScriptHex], k.HealthCheckedAtVfxHeight));
             var pass = BtcAttestStore.GetMeta()!.Health!;
             Assert.Equal((0L, (string?)null, since + 7), (pass.Since, pass.After, pass.At));
+        }
+
+        /// <summary>
+        /// A holder of every key leaves, so the count saves each key it comes to, far more than are kept beside the index of the keys. A mint in a
+        /// block behind five such blocks, and one a node takes into its mempool beside five more, have no key row read for them.
+        /// </summary>
+        [Fact]
+        public async Task AMint_BehindTheCountOfManyKeys_OrBesideIt_HasNoKeyReadAgain()
+        {
+            await Start();
+            while (Tip < H1 + 16) await Apply(Tip + 1);
+            PoolAnnouncesItself();
+            const int rows = 20;
+            using var settings = new SliceSettings(rows);
+            var most = BtcVaultKeys.KeyHolderIndex.MostSavedApart;
+            VfxTx Mint()
+            {
+                var uid = $"{Guid.NewGuid():N}:{TimeUtil.GetTime()}";
+                var tx = new VfxTx
+                {
+                    Timestamp = TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Minter.Address, Amount = 0M, Nonce = 0, TransactionType = TransactionType.NFT_MINT,
+                    Data = JsonConvert.SerializeObject(new[] { new { Function = "Mint()", ContractUID = uid, Data = VbtcTestContracts.BuildContractData(uid, Minter.Address, null), MD5List = "NA" } }),
+                };
+                tx.Fee = FeeCalcService.CalculateTXFee(tx);
+                tx.Build();
+                tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+                return tx;
+            }
+            async Task Minted(string when)
+            {
+                var (taken, why) = await InPeerBlock(NewKey(), Mint());
+                Assert.True(taken, $"{when}: {why}");
+            }
+            try
+            {
+                BtcVaultKeys.KeyHolderIndex.MostSavedApart = 5;
+                var holders = Signers.Select(s => s.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+                for (var v = 0; v < 10; v++)
+                {
+                    var uid = FrostDkgAttestation.NewContractUid();
+                    for (var g = 0; g < 30; g++)
+                    {
+                        var address = NewTaprootAddress();
+                        BtcAttestStore.SaveScript(new VaultDepositScriptRow
+                        {
+                            ScriptHex = ScriptOf(address).ToHex(), SmartContractUID = uid, DepositAddress = address, CreatedAtVfxHeight = Tip, Generation = g,
+                            KeyUID = g == 0 ? uid : uid + ":" + g, Holders = holders.ToList(), MinSigners = 3, HealthyHolders = 4, RetiredAtVfxHeight = g < 29 ? Tip : 0,
+                        });
+                    }
+                }
+                ValidatorExitAt(Tip + 2, Signers[3]);
+                while ((Tip + 1) % BtcVaultKeys.HealthCheckBlocks != 0) await Apply(Tip + 1);
+                await Minted("before the count");                                  // the first question reads every key
+                int Counted() => AllKeys().Count(k => k.HealthyHolders == 3);
+                var (before, whole) = (Counted(), BtcVaultKeys.KeyHolderIndex.WholeForTests);
+
+                for (var b = 0; b < 5; b++) await Apply(Tip + 1);
+                await Minted("behind five blocks of the count");
+                Assert.Equal(whole, BtcVaultKeys.KeyHolderIndex.WholeForTests);
+                var behind = Counted();
+                Assert.InRange(behind - before, 5 * rows - 5, 7 * rows);
+
+                var admitted = Task.Run(async () =>
+                {
+                    var said = new List<(bool, string)>();
+                    for (var i = 0; i < 10; i++) said.Add(await TransactionValidatorService.VerifyTX(Mint()));
+                    return said;
+                });
+                for (var b = 0; b < 5; b++) await Apply(Tip + 1);
+                Assert.All(await admitted, a => Assert.True(a.Item1, a.Item2));
+                Assert.Equal(whole, BtcVaultKeys.KeyHolderIndex.WholeForTests);
+                Assert.InRange(Counted() - behind, 5 * rows - 5, 7 * rows);
+            }
+            finally { BtcVaultKeys.KeyHolderIndex.MostSavedApart = most; }
         }
 
         [Fact]

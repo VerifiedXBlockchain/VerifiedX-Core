@@ -29,19 +29,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static Scope? Current => _scope.Value is { Closed: false } open ? open : null;
 
-        /// <summary>Opens a check (one inside another shares the outer one's); disposed, what it kept is dropped.</summary>
-        public static IDisposable Open()
+        /// <summary>
+        /// Opens a check (one inside another shares the outer one's, unless it is to read all of its own: <paramref name="apart"/>);
+        /// disposed, what it kept is dropped.
+        /// </summary>
+        public static IDisposable Open(bool apart = false)
         {
-            if (Current != null) return new Close(null);
+            var outer = Current;
+            if (outer != null && !apart) return new Close(null, null);
             var scope = new Scope();
             _scope.Value = scope;
-            return new Close(scope);
+            return new Close(scope, outer);
         }
 
         private sealed class Close : IDisposable
         {
-            private readonly Scope? _owned;
-            public Close(Scope? owned) => _owned = owned;
+            private readonly Scope? _owned, _outer;
+            public Close(Scope? owned, Scope? outer) => (_owned, _outer) = (owned, outer);
             public void Dispose()
             {
                 if (_owned == null) return;
@@ -51,7 +55,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _owned.Watched.Clear();
                 _owned.Outputs.Clear();
                 _owned.Scripts.Clear();
-                if (ReferenceEquals(_scope.Value, _owned)) _scope.Value = null;
+                if (ReferenceEquals(_scope.Value, _owned)) _scope.Value = _outer;
             }
         }
 

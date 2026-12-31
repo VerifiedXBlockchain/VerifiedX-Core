@@ -288,6 +288,37 @@ namespace VerifiedXCore.Tests
             Assert.Null(Goes(pool, Row(TransactionType.RESERVE, "xNew", function: "CallBack()")));
         }
 
+        /// <summary>
+        /// A block takes a few payment bookings, so one vault's may wait by the thousand. Each stands for its vault, which has no other sender: another
+        /// vault's gets in for the latest of theirs, by places and by bytes, and theirs come back for none of it.
+        /// </summary>
+        [Theory]
+        [InlineData(6_000L)]
+        [InlineData(28_000L)]
+        public void APriorityPartFullOfOneVaultsBookings_TakesAnotherVaults(long bytes)
+        {
+            MempoolParts.Row Books(string vault, int at)
+            {
+                var n = ++_made;
+                return MempoolParts.RowOf(new Transaction
+                {
+                    Id = new LiteDB.ObjectId(n, 0, 0, 0), Hash = $"t{n}", FromAddress = "Btc_Attestation", ToAddress = "Btc_Attestation", TransactionType = TransactionType.VBTC_V2_PAYMENT_BOOKED,
+                    TransactionRating = TransactionRating.A, Data = JsonConvert.SerializeObject(new { V = 2, ContractUID = vault, Txid = $"p{n}" }),
+                }, bytes, Start.AddSeconds(at));
+            }
+            var pool = Enumerable.Range(0, 10_000).Select(i => i % 4 == 0 ? Books("many", i) : i % 4 < 3 ? Row(TransactionType.TX, $"xP{i}", bytes: bytes, at: i) : Row(TransactionType.SC_TX, $"xC{i}", bytes: bytes, at: i))
+                .TakeWhile((x, i) => (i + 1L) * bytes <= Most.Bytes).ToList();
+            var gone = Of(pool, Goes(pool, Books("other", 20_000)) ?? new List<string>());
+            Assert.Equal(pool.Last(x => x.Sender == "many").Tx.Hash, Assert.Single(gone).Tx.Hash);
+            pool.Remove(gone[0]);
+            pool.Add(Books("other", 20_001));
+            Assert.Null(Goes(pool, Books("many", 20_002)));
+            // And past another vault's few, one that has none waiting.
+            pool.Remove(pool.Last(x => x.Sender == "many"));
+            pool.Add(Books("other", 20_003));
+            Assert.Equal("many", Assert.Single(Of(pool, Goes(pool, Books("third", 20_004)) ?? new List<string>())).Sender);
+        }
+
         /// <summary>The same by bytes: what is larger than an ordinary transaction (a report, a vault's new key) gets in past many small ones.</summary>
         [Fact]
         public void APriorityPartFullByBytes_TakesLargeAttestations()

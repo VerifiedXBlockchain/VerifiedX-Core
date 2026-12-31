@@ -127,7 +127,7 @@ namespace VerifiedXCore.Tests
             Assert.InRange(kept, 10, 390); // both: the index of before used on, and brought up to date
         }
 
-        /// <summary>A block of re-keys and validators that come back, one of each in turn: one index at most, and each saved key read once for it.</summary>
+        /// <summary>A block of re-keys and validators that come back, one of each in turn: one index at most, and no saved key read again for it.</summary>
         [Fact]
         public void ValidatorsThatComeBackBetweenReKeys_HaveNoIndexMadeForEach()
         {
@@ -156,7 +156,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(20, ValidatorBond.Row("holder" + i)!.BondedAtHeight);
                 }
                 Assert.Equal(made, BtcVaultKeys.KeyHolderIndex.MadeForTests);
-                Assert.Equal(pairs + 2 * pairs, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced, and the keys saved
+                Assert.Equal(pairs, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced
                 Assert.False(ValidatorBond.Holds(new ValidatorBondRow { Address = "holder1", BondedAtHeight = 20, ExitHeight = exit }, height + 1)); // the block after
                 Assert.True(ValidatorBond.Holds(new ValidatorBondRow { Address = "back1", BondedAtHeight = 20, ExitHeight = height - ValidatorBond.LeastWaitAfter(exit) + 1 }, height + 1));
                 Assert.Equal(made + 1, BtcVaultKeys.KeyHolderIndex.MadeForTests);

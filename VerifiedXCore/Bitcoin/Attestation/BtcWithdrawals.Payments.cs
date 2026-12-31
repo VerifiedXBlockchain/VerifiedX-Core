@@ -549,7 +549,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// bounds and its oldest live row), not by trying every fixed row at the address: a report's payments were each tried on all
         /// of them, and rows alike only in part (amounts a sat apart, other fee rates) all overlapped.
         /// </summary>
-        internal sealed class FixedByAmount
+        internal sealed partial class FixedByAmount
         {
             private sealed class Point
             {
@@ -1036,7 +1036,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The same for every spelling the store takes for one vault (its collation: equal sort keys, equal UIDs).</summary>
         private static string VaultKeyOf(LiteDatabase store, string uid) =>
-            Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
+            store.Collation.SortOptions == System.Globalization.CompareOptions.Ordinal ? uid // each spelling a vault of its own; there is no sort key for that order
+                : Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
 
         /// <summary><see cref="_reportOpenRows"/> by <see cref="VaultKeyOf"/>.</summary>
         [ThreadStatic] private static Dictionary<string, List<ReportOpenRows>>? _reportOpenRowsByVault;
@@ -1313,8 +1314,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (outputs == null || outputs.Count == 0) return Math.Max(0, inputSats);
             if (outputs.Count == 1 && ownScripts == null)
                 return Math.Max(0, inputSats - (OwnOutput(vault, outputs[0].ScriptHex, db ?? BtcAttestStore.Db) ? outputs[0].Sats : 0));
-            var scripts = ownScripts ?? OutputScripts(vault, outputs, db);
-            return Math.Max(0, inputSats - outputs.Where(o => scripts.Contains(o.ScriptHex ?? "")).Sum(o => o.Sats));
+            return Math.Max(0, inputSats - (ownScripts != null ? SatsTo(ownScripts, outputs) : SatsToOwn(vault, outputs, db)));
         }
 
         /// <summary>
@@ -1838,21 +1838,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// owed to that one. Followed on through a withdrawal that one was fixed for in turn. Null for any other transaction. An exit's
         /// part is such a withdrawal from Globals.SignedExitPaymentSettlesHeight, and one <paramref name="told"/> says a payment was signed for counts as if it had been fixed for it.
         /// </summary>
-        private static VaultPin? SettledInstead(string vault, string txid, long vfxHeight, LiteDatabase? db, List<PaymentSignedFor>? told = null)
-        {
-            VaultPin? instead = null;
-            for (var seen = new HashSet<string>(StringComparer.Ordinal); seen.Add(txid); txid = instead!.Txid)
-            {
-                var by = RowsPinnedBy(vault, txid, db).Where(r => r.Fixed && r.State == VaultWithdrawalState.Settled && r.SettledTxid != txid).Select(r => r.Ref)
-                    .Concat(told?.Where(t => t.Txid == txid).Select(t => t.Ref) ?? Enumerable.Empty<string>())
-                    .Select(reference => BtcAttestStore.Withdrawal(reference, db))
-                    .Where(r => r is { IsSweep: false, State: VaultWithdrawalState.Settled } && r.SettledTxid != txid && (!r.IsBridgeExit || ExitsSettleBySignedPayment(vfxHeight)))
-                    .SelectMany(r => r!.Pins.Where(p => p.Txid == r.SettledTxid && p.ByUnfixedPayment == true)).FirstOrDefault();
-                if (by == null) break;
-                instead = by;
-            }
-            return instead;
-        }
+        private static VaultPin? SettledInstead(string vault, string txid, long vfxHeight, LiteDatabase? db, List<PaymentSignedFor>? told = null) =>
+            SignedWalk.End(db ?? BtcAttestStore.Db, vault, txid, ExitsSettleBySignedPayment(vfxHeight), told);
+
+        internal static long SignedLinksReadForTests;
 
         // The first link of SettledInstead is enough to match a payment. PaidAlready read these pins.
         private static bool ReplacesPayment(string vault, string txid, long vfxHeight, LiteDatabase? db) =>
@@ -1880,7 +1869,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             vfxHeight < Globals.SignedPaymentSettlesHeight || SettledInstead(payment.SmartContractUID, payment.Txid, vfxHeight, db, payment.SignedFor) is not { } by ? payment
             : new VaultPaymentRow
             {
-                Txid = by.Txid, SmartContractUID = payment.SmartContractUID, Inputs = by.Inputs, InputSats = by.DestinationSats + by.ChangeSats + by.FeeSats,
+                Txid = by.Txid, SmartContractUID = payment.SmartContractUID, Inputs = new(by.Inputs), InputSats = by.DestinationSats + by.ChangeSats + by.FeeSats,
                 Outputs = new List<BtcTxOutput> { new() { Sats = by.DestinationSats }, new() { Sats = by.ChangeSats } },
             };
 
@@ -2099,8 +2088,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 pin.Dead = false;
             row.State = VaultWithdrawalState.Pinned;
             BtcAttestStore.SaveWithdrawal(row, db);
+            using var together = new BtcAttestStore.CoinsTogether(db); // a payment can have spent thousands of coins
             foreach (var outpoint in inputs)
             {
+                together.Next();
                 var coin = BtcAttestStore.Coin(outpoint, db);
                 if (coin == null || RefsOn(coin).Contains(row.Ref, StringComparer.Ordinal)) continue;
                 var held = Copy(coin);
@@ -2108,6 +2099,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 else held.AlsoPinnedTo = (held.AlsoPinnedTo ?? new List<string>()).Append(row.Ref).ToList();
                 BtcAttestStore.SaveCoin(held, coin, db);
             }
+            together.Done();
         }
 
         /// <summary>

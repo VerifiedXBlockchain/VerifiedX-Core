@@ -35,7 +35,7 @@ namespace VerifiedXCore.Tests
             ["Models/DST/Bid.cs"] = 3,
             ["Models/SmartContractStateTrei.cs"] = 1,
             ["Models/SmartContracts/SmartContractMain.cs"] = 1,
-            ["P2P/P2PBeaconServer.cs"] = 3,
+            ["P2P/P2PBeaconServer.cs"] = 1,
             ["Privacy/PrivateTransactionValidatorService.cs"] = 1,
             ["Services/BlockTransactionValidatorService.cs"] = 1,
             ["Services/BlockValidatorService.cs"] = 3,

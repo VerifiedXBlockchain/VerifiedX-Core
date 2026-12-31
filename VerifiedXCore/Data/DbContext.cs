@@ -304,7 +304,9 @@ namespace VerifiedXCore.Data
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
             var headers = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers, byId: true);
             var young = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.ReadByYoungSats);
-            var db = new LiteDatabase(new StoreRoom(engine, writes, headers, young), mapper);
+            var withdrawals = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Withdrawals, byId: true);
+            var db = new LiteDatabase(new StoreRoom(engine, writes, headers, young, withdrawals), mapper);
+            VerifiedXCore.Bitcoin.Attestation.BtcWithdrawals.SignedWalk.Watch(db, withdrawals);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
             VerifiedXCore.Bitcoin.Attestation.AttestedHeaderTimes.Watch(db, headers);
             VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Watch(db, young);
@@ -631,8 +633,9 @@ namespace VerifiedXCore.Data
             //DB_Settings.Rollback();
             DB_Reserve.Rollback();
             DB_Privacy.Rollback();
-            if (DB_BtcAttest.Rollback()) VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.RolledBack();
-            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(); // vault key rows written in the rolled-back writes are gone
+            var takenBack = DB_BtcAttest.Rollback();
+            if (takenBack) VerifiedXCore.Bitcoin.Attestation.KeptFixedRows.RolledBack();
+            VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.NoteScriptsWritten(nothingTakenBack: !takenBack); // vault key rows written in the rolled-back writes are gone
             VerifiedXCore.Bitcoin.Attestation.GiveBackLocks.Forget(); // and locks, exits and their parts
             VerifiedXCore.Bitcoin.Attestation.BtcReportSignatures.ForgetSignerSets(); // so is a signer set written in them
         }

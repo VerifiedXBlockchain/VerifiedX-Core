@@ -152,5 +152,47 @@ namespace VerifiedXCore.Tests
             }
             Assert.Null(headers.Since(2).Ids);
         }
+
+        /// <summary>Whatever was written, a reader who has seen all but the last MostWritten writes is told each document written since, and never fewer.</summary>
+        [Theory]
+        [InlineData(3)]
+        [InlineData(4)]
+        public void TheLastWritesAreAlwaysTold(int seed)
+        {
+            var random = new System.Random(seed);
+            var rows = new StoreRoom.CollectionRevision(BtcAttestStore.Withdrawals, byId: true);
+            var written = new Dictionary<int, long>(); // everything, told apart without an end
+            var ends = new List<long> { 0 }; // the version after each write, and the documents written by then
+            var sums = new List<int> { 0 };
+            var known = 0;
+            for (var write = 0; write < 400; write++)
+            {
+                if (random.Next(150) == 0)
+                {
+                    rows.Changed(); // names none
+                    known = ends.Count;
+                }
+                else
+                {
+                    var ids = Enumerable.Range(0, random.Next(1, 700)).Select(_ => random.Next(60_000)).Distinct().ToArray();
+                    rows.Changed(ids.Select(id => new BsonValue(id)).ToArray());
+                    foreach (var id in ids) written[id] = rows.Version;
+                    sums.Add(sums[^1] + ids.Length);
+                    ends.Add(rows.Version);
+                }
+                if (known >= ends.Count) continue;
+                foreach (var from in new[] { ends.Count - 1, random.Next(known, ends.Count), known })
+                {
+                    var (version, told) = rows.Since(ends[from]);
+                    Assert.Equal(rows.Version, version);
+                    if (told == null)
+                    {
+                        Assert.True(sums[^1] - sums[from] >= StoreRoom.CollectionRevision.MostWritten, $"write {write} from {from}");
+                        continue;
+                    }
+                    Assert.Equal(written.Where(w => w.Value > ends[from]).Select(w => w.Key).OrderBy(id => id), told.Select(id => id.AsInt32).OrderBy(id => id));
+                }
+            }
+        }
     }
 }

@@ -52,6 +52,17 @@ namespace VerifiedXCore.Tests
             finally { RestoreBudgetHeights(limits); }
         }
 
+        /// <summary>
+        /// What is kept for one block has room for every request that can wait on the chain at one time, one a row: as many blocks of them as a request
+        /// waits for, and those that close late. So no vault is let go for another's requests and read again for its next booking.
+        /// </summary>
+        [Fact]
+        public void EveryRequestThatCanWait_HasRoomAmongTheKeptRows()
+        {
+            var most = (long)BlockWithdrawalCap.MaxWithdrawalsPerBlock * (VerifiedXCore.Bitcoin.Models.VBTCWithdrawalRequest.EXPIRY_BLOCKS + BtcAttestRules.TakeRetryBlocks);
+            Assert.True(BtcWithdrawals.PayoutRows.MostKept >= most, $"{BtcWithdrawals.PayoutRows.MostKept} kept, {most} can wait");
+        }
+
         /// <summary>Over the limit, the vault not asked for the longest goes, and only as many as it takes.</summary>
         [Fact]
         public async Task OverTheLimit_TheVaultLeastRecentlyAskedForIsReadAgainAndNoOther()
@@ -374,11 +385,11 @@ namespace VerifiedXCore.Tests
                         BtcAttestStore.SavePayment(BookingPayment(uid, 5_000 + n, 100, Tip, (BookingAddress(77), 14_000)));
                     }
                 var kept = 0;
-                BtcWithdrawals.BookingChosenForTests = (_, _) => kept = Math.Max(kept, BtcWithdrawals.PayoutRows.OfBlockForTests?.KeptForTests ?? 0);
+                BtcWithdrawals.BookingChosenForTests = (_, _) => kept = Math.Max(kept, BtcWithdrawals.PayoutRows.OfBlockForTests?.Units ?? 0);
                 try { await ValidThenApply(Next(retry: false), books); }
                 finally { BtcWithdrawals.BookingChosenForTests = null; }
                 Assert.InRange(kept, 20, int.MaxValue);
-                Assert.Equal(0, BtcWithdrawals.PayoutRows.OfBlockForTests!.KeptForTests);
+                Assert.Equal(0, BtcWithdrawals.PayoutRows.OfBlockForTests!.Units);
             }
             finally { RestoreBudgetHeights(limits); }
         }

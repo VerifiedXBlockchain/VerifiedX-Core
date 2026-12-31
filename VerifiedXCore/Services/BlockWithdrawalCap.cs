@@ -29,6 +29,14 @@ namespace VerifiedXCore.Services
         public const int CoinsReadAgainCount = 10;
 
         /// <summary>
+        /// The most payment bookings a block carries from Globals.PaymentBookingsPerBlockHeight, beside what each counts among the
+        /// withdrawals. A booking needs its verdict at once, on what its vault holds and is owed as the one before it left that, and only a
+        /// rewind makes a payment need one: five a block are more than 30,000 in the day a withdrawal is held for its booking
+        /// (BtcAttestRules.HeldForBookingBlocks).
+        /// </summary>
+        public const int MaxBookingsPerBlock = 5;
+
+        /// <summary>
         /// The count from the text alone: a request one for each vault it draws on, a cancellation one, a raise, a release,
         /// a holder's control of its exit and a booked payment <see cref="CoinsReadAgainCount"/>, a bridge exit as many or one for
         /// each of its locks when they are more; 0 for any other transaction. Read as the block's application reads Data: only a
@@ -83,15 +91,19 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether a block at <paramref name="height"/> with these transactions carries more withdrawals than a block may. One
+        /// Whether a block at <paramref name="height"/> with these transactions carries more withdrawals than a block may, or more
+        /// payment bookings (<see cref="MaxBookingsPerBlock"/>). One
         /// transaction alone is never too many: whatever it asks for, its own rules allow, and it would otherwise fit no block.
         /// </summary>
         public static bool Over(IEnumerable<Transaction> transactions, long height)
         {
-            if (height < Globals.CoinsInValueOrderHeight) return false;
-            long withdrawals = 0, carriers = 0;
+            var bookingsCounted = height >= Globals.PaymentBookingsPerBlockHeight;
+            if (height < Globals.CoinsInValueOrderHeight && !bookingsCounted) return false;
+            long withdrawals = 0, carriers = 0, bookings = 0;
             foreach (var tx in transactions)
             {
+                if (bookingsCounted && IsBooking(tx) && ++bookings > MaxBookingsPerBlock) return true;
+                if (height < Globals.CoinsInValueOrderHeight) continue;
                 var count = InBlock(tx, height);
                 if (count == 0) continue;
                 withdrawals += count;
@@ -103,6 +115,33 @@ namespace VerifiedXCore.Services
         /// <summary>Known to this process alone: drawn with it, whose turn it is in a block built here is nobody's to foresee or to arrange.</summary>
         private static readonly string Drawn = Guid.NewGuid().ToString("N");
 
+        private static bool IsBooking(Transaction tx) => tx.TransactionType == TransactionType.VBTC_V2_PAYMENT_BOOKED;
+
+        /// <summary>
+        /// <paramref name="transactions"/> with no more payment bookings than a block carries, in the order given: one of every vault's
+        /// in turn, the vaults in an order drawn for the height (<see cref="Drawn"/>), and so are a vault's own. A booking has no
+        /// sender, so drawn one by one a vault with many would come before the others in most blocks; and one a block built here cannot take
+        /// (its requester's balance goes elsewhere in the same block) is not the first of its vault again in the next. The same ones each
+        /// time it is asked for a height, so a producer leaves the others out before it checks any. They stay in the pool.
+        /// </summary>
+        public static List<Transaction> WithBookingsInTurn(List<Transaction> transactions, long height)
+        {
+            if (height < Globals.PaymentBookingsPerBlockHeight || transactions.Count(IsBooking) <= MaxBookingsPerBlock) return transactions;
+            string Turn(string? of) => BtcWithdrawals.TurnOf($"{Drawn}|{height}|{of}");
+            var taken = transactions.Where(IsBooking).GroupBy(VaultOfBooking, StringComparer.Ordinal)
+                .Select(ofVault => (Turn: Turn(ofVault.Key), Bookings: ofVault.OrderBy(tx => Turn(tx.Hash), StringComparer.Ordinal)))
+                .SelectMany(vault => vault.Bookings.Select((tx, round) => (Tx: tx, Round: round, vault.Turn)))
+                .OrderBy(b => b.Round).ThenBy(b => b.Turn, StringComparer.Ordinal).Take(MaxBookingsPerBlock).Select(b => b.Tx)
+                .ToHashSet<Transaction>(ReferenceEqualityComparer.Instance);
+            return transactions.Where(tx => !IsBooking(tx) || taken.Contains(tx)).ToList();
+        }
+
+        /// <summary>
+        /// The vault a payment booking names, read from its text (a valid one names it exactly as the chain does), which stands for the
+        /// sender it does not have. One that names none stands for itself.
+        /// </summary>
+        internal static string VaultOfBooking(Transaction booking) => MempoolSizeUtility.GroupsOf(booking, 0)[0];
+
         /// <summary>
         /// What a producer takes of <paramref name="chosen"/>, in the order given: everything that asks for no withdrawal, and of
         /// the rest as many as <see cref="Over"/> allows. Those of the priority lane first (a burn on Base waits on each exit), up to
@@ -111,10 +150,13 @@ namespace VerifiedXCore.Services
         /// sender's in turn, the senders in an order drawn for the height (<see cref="Drawn"/>): neither exits, nor an address that
         /// sorts first, nor one made to come first, nor one with many requests keeps the others out of block after block. A sender
         /// with a transaction left out has its later ones left out too, so none is left with a gap (each sender's are given in
-        /// nonce order). What is left out stays in the pool.
+        /// nonce order). What is left out stays in the pool. Of payment bookings no more than a block carries are among those the turns
+        /// are drawn for (<see cref="WithBookingsInTurn"/>).
         /// </summary>
         public static List<Transaction> Within(List<Transaction> chosen, long height)
         {
+            if (!Over(chosen, height)) return chosen;
+            chosen = WithBookingsInTurn(chosen, height);
             if (!Over(chosen, height)) return chosen;
             var asking = InTurn(chosen, height).Select(a => (a.Tx, a.Tier, a.Sender, a.Turn, Count: InBlock(a.Tx, height))).ToList();
             // An exit rate that needs the whole block cannot follow even one priority withdrawal.
@@ -150,6 +192,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static List<Transaction> WithinPool(List<Transaction> pool, long height)
         {
+            pool = WithBookingsInTurn(pool, height);
             if (height < Globals.CoinsInValueOrderHeight || !pool.Any(t => LeastOf(t) > 0)) return pool;
             var byNonce = pool.OrderBy(t => t.Nonce).ToList();
             var taken = new HashSet<Transaction>(ReferenceEqualityComparer.Instance);

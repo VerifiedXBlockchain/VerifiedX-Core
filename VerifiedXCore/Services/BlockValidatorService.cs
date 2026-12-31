@@ -815,6 +815,7 @@ namespace VerifiedXCore.Services
         {
             // What this node's checks of arriving transactions keep of a vault ends once for all the block writes of it, not at each write.
             using var vaultWrites = Bitcoin.Attestation.VaultFigureReads.ForABlocksWrites();
+            using var reserveWrites = ReserveTransactions.ForABlocksWrites();
             var stateApplied = await ApplyStateAsync(block);
             if (!stateApplied)
             {

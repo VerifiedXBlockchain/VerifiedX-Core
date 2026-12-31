@@ -35,7 +35,10 @@ namespace VerifiedXCore
                 options.StreamBufferCapacity = 25; //was 1024
                 options.EnableDetailedErrors = false; // VX-23 (follow-up): no exception detail to remote peers
                 options.MaximumParallelInvocationsPerClient = 200; // HAL-054 Fix: Limit concurrent invocations per client
-            }).WithBoundedRequests();
+            }).WithBoundedRequests().AddHubOptions<P2PBeaconServer>(options => {
+                options.AddFilter<P2PBeaconServer.InTurn>();
+                options.MaximumParallelInvocationsPerClient = 1; // the next is read once the last is answered: those that wait for a turn don't pile up
+            });
             services.AddHostedService<ClientCallService>();
         }
 
@@ -81,11 +84,16 @@ namespace VerifiedXCore
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large                    
                     });
-                    endpoints.MapHub<P2PBeaconServer>("/beacon", options => {
-                        HubTransports.WebSocketsOnly(options);
-                        options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
-                        options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
-                    });
+                    // Only where a beacon runs: no other node has an upload registered, so none has an answer for a beacon's
+                    // clients. Read as the node starts, as StartupService.StartBeacon reads it for the beacon's file server.
+                    if (Globals.SelfBeacon?.SelfBeaconActive == true)
+                    {
+                        endpoints.MapHub<P2PBeaconServer>("/beacon", options => {
+                            HubTransports.WebSocketsOnly(options);
+                            options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
+                            options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
+                        });
+                    }
                 }
                 
                 if(Globals.AdjudicateAccount != null)

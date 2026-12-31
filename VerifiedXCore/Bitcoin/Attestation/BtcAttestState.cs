@@ -1047,10 +1047,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var changedStranding = false;
             try
             {
+                VaultDepositScriptRow? prior = null;
                 var ownTransaction = WithKeyCoins(store, () =>
                 {
                     var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
-                    var prior = scripts.FindById(row.ScriptHex);
+                    prior = scripts.FindById(row.ScriptHex);
                     changedStranding = (prior?.StrandedSinceVfxHeight > 0) != (row.StrandedSinceVfxHeight > 0);
                     scripts.Upsert(row);
                     SaveRekeyTarget(store, prior, row);
@@ -1063,10 +1064,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
-                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before, ownTransaction);
+                BtcVaultKeys.KeyHolderIndex.Saved(store, prior, row, before, ownTransaction);
             }
             finally
             {
+                BtcVaultKeys.KeyHolderIndex.SaveEnded(store, before);
                 if (changedStranding)
                 {
                     Interlocked.Increment(ref _strandedKeysVersion);
@@ -1106,8 +1108,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The vault key rows may have changed: read after the write, so a reader that saw the old number reads the rows again.
         /// <paramref name="vault"/>: the one vault whose key was written (<see cref="KeysVersionOf"/>); none for every vault's (a
         /// wipe, a restore, a rollback: <see cref="AllKeysVersion"/>).
+        /// <paramref name="nothingTakenBack"/>: a rollback that found nothing written, as when a block is refused. What admissions keep of vaults
+        /// stands then: it was read from committed rows, and those are the same.
         /// </summary>
-        internal static void NoteScriptsWritten(string? vault = null, LiteDatabase? db = null)
+        internal static void NoteScriptsWritten(string? vault = null, LiteDatabase? db = null, bool nothingTakenBack = false)
         {
             if (vault == null || (db ?? Db) == null)
             {
@@ -1116,10 +1120,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keysVersionOf.Clear();
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
-            VaultFigureReads.TransferInputsChanged(db ?? Db, vault, replaced: vault == null);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
             var written = Interlocked.Increment(ref _payoutWrites);
+            // After the counts: whoever asks once this is let go takes nothing that went by the old ones.
+            if (vault != null) VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
+            else if (!nothingTakenBack) VaultFigureReads.EveryVaultChanged(db ?? Db);
             if (vault != null && (db ?? Db) is { } store) BtcWithdrawals.PayoutRows.NoteKeySaved(written, store, vault);
             NoteWritten(keepsHeldCoins: false, ofCoins: vault == null);
         }
@@ -1479,8 +1485,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 NoteWritten(pinsOnly); // and after: a figure read meanwhile by another flow is read again
                 VaultFigureReads.TransferInputsChanged(d, coin.SmartContractUID);
             }
-            if (coin.HoldersToClose != previous?.HoldersToClose) Interlocked.Increment(ref _placesToCloseWrites);
-            _coinsTogether?.Wrote(coin, previous);
+            if (coin.HoldersToClose != previous?.HoldersToClose)
+            {
+                Interlocked.Increment(ref _placesToCloseWrites);
+                VaultFigureReads.PayoutRowsChanged(d, coin.SmartContractUID);
+            }
+            _coinsTogether?.Wrote(coin, previous, holdersOnly && coin.Status == VaultCoinStatus.Spent);
         }
 
         /// <summary>
@@ -1578,6 +1588,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             NoteWritten(keepsHeldCoins: true);
             d.GetCollection<VaultCoinRow>(Coins).Update(coins);
             Interlocked.Increment(ref _placesToCloseWrites);
+            foreach (var vault in coins.Select(c => c.SmartContractUID).Distinct()) VaultFigureReads.PayoutRowsChanged(d, vault);
             NoteWritten(keepsHeldCoins: true); // and after, as for a coin
         }
 
@@ -2423,10 +2434,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void AfterPaymentWritten(VaultPaymentRow row, LiteDatabase? db, bool added, long began, bool sameWindow)
         {
             BtcWithdrawals.NoteReportPaymentWritten(row, db);
-            var ended = Interlocked.Increment(ref _payoutWrites);
-            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, row, sameWindow);
             KeptPaymentsCache.NoteWritten(row, db, added); // and after: a read between the two is not kept, and what is kept of it changes
             Interlocked.Increment(ref _paymentSizesVersion); // the sums too were committed only now
+            // Only then is what was worked out from them let go: whoever asks from here on reads the payment as it is written.
+            var ended = Interlocked.Increment(ref _payoutWrites);
+            BtcWithdrawals.PayoutRows.NoteSaved((began, ended), db ?? Db, row, sameWindow);
             NotePaymentWrite(); // and after, as for a coin
         }
 

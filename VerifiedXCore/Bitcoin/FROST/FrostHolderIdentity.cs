@@ -114,50 +114,59 @@ namespace VerifiedXCore.Bitcoin.FROST
             catch { return new List<string>(); }
         };
 
-        private sealed record Recorded(BtcVaultKeys.KeyHolderIndex Keys, HashSet<string> Holders, DateTime At);
-        private static volatile Recorded? _recorded;
+        /// <summary>Addresses worked out from the index <paramref name="Keys"/>, when (Stopwatch) that was begun and at what time.</summary>
+        private sealed record Known(LiteDatabase Store, BtcVaultKeys.KeyHolderIndex Keys, HashSet<string> Holders, long Began, DateTime At);
+        private static Known? _recorded, _live;
+        private static readonly object _recordedGate = new(), _liveGate = new();
         private static readonly TimeSpan RecordedFor = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan LiveFor = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// What is known in <paramref name="known"/>, for as long as no key changes and at most <paramref name="for"/>, or worked out now. Whoever
+        /// asks while it is worked out waits for it, and all who wait take the next one that is begun after they asked: anybody can have
+        /// these asked for, so a second question never starts a second reading beside the first.
+        /// </summary>
+        private static HashSet<string> Shared(ref Known? known, object gate, TimeSpan @for, Func<BtcVaultKeys.KeyHolderIndex, LiteDatabase, HashSet<string>> of)
+        {
+            if (BtcAttestStore.Db is not { } db) return new HashSet<string>(StringComparer.Ordinal);
+            var asked = System.Diagnostics.Stopwatch.GetTimestamp();
+            lock (gate)
+            {
+                if (known != null && ReferenceEquals(known.Store, db) && known.Began > asked) return known.Holders;
+                var (began, at) = (System.Diagnostics.Stopwatch.GetTimestamp(), DateTime.UtcNow);
+                var keys = BtcVaultKeys.KeyHolderIndex.Of(db);
+                if (known != null && ReferenceEquals(known.Keys, keys) && at - known.At < @for) return known.Holders;
+                var holders = of(keys, db);
+                known = new Known(db, keys, holders, began, at);
+                return holders;
+            }
+        }
 
         /// <summary>
         /// The holders of every recorded vault key, current or retired, from the index of the keys (BtcVaultKeys.KeyHolderIndex):
         /// worked out again once a key has changed, or every ten minutes (a first key can take its holders from its contract).
         /// </summary>
-        public static HashSet<string> RecordedHolders()
-        {
-            if (BtcAttestStore.Db is not { } db) return new HashSet<string>(StringComparer.Ordinal);
-            var keys = BtcVaultKeys.KeyHolderIndex.Of(db);
-            var cached = _recorded;
-            if (cached != null && ReferenceEquals(cached.Keys, keys) && DateTime.UtcNow - cached.At < RecordedFor) return cached.Holders;
-            var holders = keys.Everyone();
-            _recorded = new Recorded(keys, holders, DateTime.UtcNow);
-            return holders;
-        }
+        public static HashSet<string> RecordedHolders() => Recorded(RecordedFor);
 
-        private static (HashSet<string> Holders, DateTime At)? _live;
-        private static readonly TimeSpan LiveFor = TimeSpan.FromSeconds(60);
+        private static HashSet<string> Recorded(TimeSpan @for) => Shared(ref _recorded, _recordedGate, @for, (keys, _) => keys.Everyone());
 
         /// <summary>
         /// The holders of every recorded vault key (current or retired) that still holds coins; worked out at most once a
-        /// minute, or now when <paramref name="fresh"/>: coins that arrive do not renew the held answer.
+        /// minute and once a key has changed, or now when <paramref name="fresh"/>: coins that arrive do not renew the held answer.
+        /// Which keys have coins comes from the amounts kept per key: no coin is read, and no key's row.
         /// </summary>
-        public static HashSet<string> LiveHolders(bool fresh = false)
+        public static HashSet<string> LiveHolders(bool fresh = false) => Shared(ref _live, _liveGate, fresh ? TimeSpan.Zero : LiveFor, (keys, db) =>
         {
-            var cached = _live;
-            if (!fresh && cached != null && DateTime.UtcNow - cached.Value.At < LiveFor) return cached.Value.Holders;
-            var holders = new HashSet<string>(StringComparer.Ordinal);
-            if (BtcAttestStore.Db != null)
-                foreach (var key in BtcAttestStore.Db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll())
-                    if (BtcVaultKeys.HeldUnder(key) > 0)
-                        holders.UnionWith(BtcVaultKeys.HoldersToKeep(BtcVaultKeys.Holders(key)));
-            _live = (holders, DateTime.UtcNow);
-            return holders;
-        }
+            var everyone = keys.Everyone();
+            return BtcAttestStore.HoldersWithCoins(everyone, keys.KeysOf(everyone), db);
+        });
 
         /// <summary>
         /// Whether <paramref name="address"/> holds a share of a recorded vault key that still holds coins: what peers keep
-        /// and return backups for, beyond the active validators.
+        /// and return backups for, beyond the active validators. Asked for whatever address a peer names, before it has proven anything:
+        /// one that holds no share of any key is told so from memory.
         /// </summary>
-        public static bool HoldsLiveKey(string? address) => !string.IsNullOrEmpty(address) && LiveHolders().Contains(address);
+        public static bool HoldsLiveKey(string? address) => !string.IsNullOrEmpty(address) && Recorded(LiveFor).Contains(address) && LiveHolders().Contains(address);
 
         /// <summary>
         /// Whether this node holds a share it can be asked to sign with as a key holder: one filed under the address it is

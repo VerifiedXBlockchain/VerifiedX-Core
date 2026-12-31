@@ -44,6 +44,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath;
         private readonly string? _priorValidatorAddress = Globals.ValidatorAddress;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VerifiedXCore.Models.Peers>? _priorBanned = Globals.BannedIPs;
+        private readonly VerifiedXCore.Models.Beacons? _priorBeacon = Globals.SelfBeacon;
         private int _caller;
 
         public NetworkHubSurfaceTests(ITestOutputHelper output)
@@ -56,12 +57,14 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             Globals.ValidatorAddress ??= "xHubSurfaceValidator"; // the validator host maps its hubs only on a validator
             Globals.BannedIPs ??= new(); // as startup leaves it: the ban list, empty
+            Globals.SelfBeacon = new() { SelfBeaconActive = true }; // the beacon hub is mapped only where a beacon runs
         }
 
         public void Dispose()
         {
             Globals.ValidatorAddress = _priorValidatorAddress;
             Globals.BannedIPs = _priorBanned!;
+            Globals.SelfBeacon = _priorBeacon;
             DbContext.CloseDB();
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
