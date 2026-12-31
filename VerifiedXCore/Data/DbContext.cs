@@ -373,12 +373,9 @@ namespace VerifiedXCore.Data
             DB_Snapshot = Open(path + RSRV_DB_SNAPSHOT, mapper);
 
             // Every store the state lies in is open. The state first: the other check notes the chain in the config database.
+            if (ConfigExistedAtOpen) DB_Config = Open(path + RSRV_DB_CONFIG);
             StopIf(Services.GenesisRules.StateRefusal(), Stores().Select(s => s.Db).ToArray());
-            if (ConfigExistedAtOpen)
-            {
-                DB_Config = Open(path + RSRV_DB_CONFIG);
-                StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
-            }
+            if (ConfigExistedAtOpen) StopIf(Services.GenesisRules.ConfigRefusal(), Stores().Select(s => s.Db).ToArray());
 
             Services.StateSnapshotService.EnsureDeletionIndexes(DB_Snapshot);
 

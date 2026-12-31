@@ -79,7 +79,8 @@ namespace VerifiedXCore.Services
         // it the node would count another chain's balances, contracts and bonds as this one's, and judge by its names, votes and burned
         // contracts. Every block is stored before its state is. Asked is every collection the blocks make, as the snapshots list them.
         // The blocks go to the keys, not the keys to the blocks: a log that another node left beside a key file would be written into it. The
-        // rebuild clears what the old chain's blocks made and leaves the keys, and what this node signed stays noted beside them.
+        // rebuild clears what the old chain's blocks made and leaves the keys, and what this node signed stays noted beside them. Signed on
+        // another chain it has to go: with blocks there the config database is taken at their word, and the node would keep silent.
         internal static string? StateRefusal()
         {
             if (!Selected) return null;
@@ -93,7 +94,9 @@ namespace VerifiedXCore.Services
                     if (!IsEmpty(db()!, collection))
                         return $"{file} holds the state of a chain ({collection}) and there are no blocks it comes from. Expected block 0 {Globals.ExpectedGenesisHash}. "
                             + "Start with a new, empty database folder. Keep this folder: its keys are in it. To go on with them, make a copy of it, "
-                            + $"put the block store of a stopped node of this chain in it ({DbContext.RSRV_DB_NAME}, with {BlockLog} where there is one) and start it once with rebuildstate.";
+                            + $"put the block store of a stopped node of this chain in the copy ({DbContext.RSRV_DB_NAME}, with {BlockLog} where there is one) and start the copy once with rebuildstate, "
+                            + "which clears the old state. Run only one of the two folders."
+                            + (DbContext.ConfigExistedAtOpen && WhyNotThisConfig(out _) is { } config ? $" {config}" : "");
                 }
                 return null;
             }
@@ -119,25 +122,34 @@ namespace VerifiedXCore.Services
         internal static string? ConfigRefusal()
         {
             if (!Selected) return null;
+            if (WhyNotThisConfig(out var rows) is { } why) return why;
+            if (rows == null) return null;
+            try { rows.Upsert(new ConfigChain { GenesisHash = Globals.ExpectedGenesisHash }); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Could not note the chain in {DbContext.FileNameOf(DbContext.DB_Config)}; tried again at the next start. {ex.Message}", "GenesisRules.ConfigRefusal()"); }
+            return null;
+        }
+
+        /// <summary>Why the config database can't be used on the selected chain. It changes nothing in it. <paramref name="toNote"/>: where to note the chain, null when it is noted.</summary>
+        private static string? WhyNotThisConfig(out LiteDB.ILiteCollection<ConfigChain>? toNote)
+        {
+            toNote = null;
             var file = DbContext.FileNameOf(DbContext.DB_Config);
             var move = $"Move {file} out of the database folder.";
-            LiteDB.ILiteCollection<ConfigChain> rows;
             try
             {
-                rows = DbContext.DB_Config.GetCollection<ConfigChain>(ConfigChainCollection);
+                var rows = DbContext.DB_Config.GetCollection<ConfigChain>(ConfigChainCollection);
                 if (rows.FindById(1)?.GenesisHash is { Length: > 0 } noted)
                     return noted == Globals.ExpectedGenesisHash ? null
                         : $"{file} is of the chain with block 0 {noted}. Expected block 0 {Globals.ExpectedGenesisHash}. {move}";
                 if (NoBlocks() && SigningRecord.SignedIn(DbContext.DB_Config) is { } signed)
                     return $"{file} says what this node signed or may not sign ({signed}), and there are no blocks to say on which chain. It could keep the node from signing on the one with block 0 {Globals.ExpectedGenesisHash}. {move}";
+                toNote = rows;
+                return null;
             }
             catch (Exception ex)
             {
                 return $"Cannot read which chain {file} is of. {ex.Message}";
             }
-            try { rows.Upsert(new ConfigChain { GenesisHash = Globals.ExpectedGenesisHash }); }
-            catch (Exception ex) { ErrorLogUtility.LogError($"Could not note the chain in {file}; tried again at the next start. {ex.Message}", "GenesisRules.ConfigRefusal()"); }
-            return null;
         }
 
         internal static bool MayReplay()

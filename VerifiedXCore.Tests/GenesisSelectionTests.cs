@@ -452,6 +452,7 @@ namespace VerifiedXCore.Tests
             Close();
             var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
             foreach (var text in new[] { collection, "rsrvblkdata.db", "rsrvblkdata-log.db", "rebuildstate" }) Assert.Contains(text, error.Message);
+            Assert.DoesNotContain(ConfigFile, error.Message); // it is of this chain: what the node signed goes with its keys
 
             var (home, folder) = (Globals.CustomPath, GetPathUtility.GetDatabasePath());
             Globals.CustomPath = Path.Combine(_root, "other") + Path.DirectorySeparatorChar;
@@ -481,6 +482,26 @@ namespace VerifiedXCore.Tests
             Assert.Equal(("the key", 10M), (account.PrivateKey, account.Balance));
             Assert.All(keys, key => Assert.Equal("the key", key().FindById(7)["Key"].AsString));
             Assert.Equal(1, Config(CasterMembershipStore.SIGNED_MARKER_COLLECTION).Count());
+        }
+
+        /// <summary>
+        /// Where what the node signed in such a folder is of another chain, or nothing says of which, the message says to move the config database out
+        /// too: beside the new blocks it would be taken for one of this chain and keep the node silent. Nothing is noted in it.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OldStateBesideSignaturesOfAnotherChain_IsToldToLeaveThemOut(bool noted)
+        {
+            StateData.GetAccountStateTrei().Insert(new AccountStateTrei { Key = "first account", Balance = 999M });
+            if (noted) DbContext.DB_Config.GetCollection<GenesisRules.ConfigChain>(GenesisRules.ConfigChainCollection).Insert(new GenesisRules.ConfigChain { GenesisHash = Elsewhere });
+            else DbContext.DB_Config.GetCollection<SigningRecord.SilenceRow>(SigningRecord.COLLECTION_NAME).Upsert(new SigningRecord.SilenceRow { SilencedThrough = 7_500_000 });
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+            for (var i = 0; i < 2; i++) StopsAt("rsrvastatetrei.db", "rebuildstate", $"Move {ConfigFile} out of the database folder");
+            Globals.ExpectedGenesisHash = "";
+            Open();
+            Assert.Equal(noted ? Elsewhere : null, Noted());
         }
 
         /// <summary>A table that a state rebuild wipes is one the start asks: a new one can't be left out. (Nothing writes the old validator table any more.)</summary>
