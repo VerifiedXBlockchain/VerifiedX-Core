@@ -234,7 +234,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return reused;
             }
 
-            if (PaymentRefusal(booking, vfxHeight, out var payment, db) is { } notKept) return notKept;
+            if (PaymentRefusal(booking, vfxHeight, exactly: admission || vfxHeight >= Globals.PaymentNamedExactlyHeight, out var payment, db) is { } notKept) return notKept;
             // The request was made before Bitcoin showed the payment: it is what the payment was signed for, not a request
             // written afterwards to match a payment someone saw.
             if (request.Timestamp > payment!.ReportTimestamp)
@@ -276,11 +276,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             string.IsNullOrEmpty(scUID) || BtcAttestStore.ScriptRowForVault(scUID, db) is not { } key || !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
                 ? $"no vault {scUID} is watched (a booking names the vault's UID exactly)" : null;
 
-        /// <summary>The payment a booking names: kept by the chain as made for nothing open, not taken since, still within its window. Why there is none, or null.</summary>
-        private static string? PaymentRefusal(BtcPaymentBooking booking, long vfxHeight, out VaultPaymentRow? payment, LiteDatabase? db)
+        /// <summary>
+        /// The payment a booking names: kept by the chain as made for nothing open, not taken since, still within its window. Why there is none, or null.
+        /// The look-up finds an id written in other letters as well. With <paramref name="exactly"/> a booking has to spell its payment's id
+        /// as the chain does: spelled one way only, it has no copies beside it in a mempool.
+        /// </summary>
+        private static string? PaymentRefusal(BtcPaymentBooking booking, long vfxHeight, bool exactly, out VaultPaymentRow? payment, LiteDatabase? db)
         {
             payment = BtcAttestStore.Payment(booking.Txid, booking.ContractUID, db);
             if (payment == null) return $"vault {booking.ContractUID} has no payment {booking.Txid} made for nothing open";
+            if (exactly && !string.Equals(payment.Txid, booking.Txid, StringComparison.Ordinal)) return $"a booking names its payment as the chain does ({payment.Txid})";
             if (payment.ClaimedByRef != null) return $"payment {booking.Txid} already settled {payment.ClaimedByRef}";
             if (payment.Dropped) return $"payment {booking.Txid} is no longer on Bitcoin's chain";
             return payment.SeenAtVfxHeight < vfxHeight - BtcAttestRules.RememberedPaymentBlocks ? $"payment {booking.Txid} was kept longer ago than a payment is booked" : null;

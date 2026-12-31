@@ -723,6 +723,15 @@ namespace VerifiedXCore
         public const long StrictBookingAttestationsTestnetHeight = 420_700L;
 
         /// <summary>
+        /// From this height a payment booking of a withdrawal request (versions 1 and 2) spells the id of its payment exactly as
+        /// the chain does, as one of a bridge exit (version 3) always does (BtcPaymentBooking.PaymentRefusal). A mempool and a
+        /// proposal apply the rule at every height; below this one a block is judged as before. On mainnet it starts no later than
+        /// bookings do (OrphanedPaymentBookingHeight). Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// </summary>
+        public static long PaymentNamedExactlyHeight = long.MaxValue;
+        public const long PaymentNamedExactlyTestnetHeight = long.MaxValue;
+
+        /// <summary>
         /// From this height a token icon (TokenFeature.TokenImageBase) in any contract body a transaction carries is empty or
         /// a PNG or JPEG image of at most Utilities.TokenIconFormat.MaxBytes bytes, checked by its signature and structure
         /// (TokenIconFormat). Wallets draw the icon of every token their addresses hold. A tightening rule: a node without it
@@ -1963,8 +1972,9 @@ namespace VerifiedXCore
         /// checkpoint is justified, or a node found to have diverged, only by votes of at least a third of the seats, rounded up
         /// (Finality.QuorumFor): suspended seats do not vote, so the voters left can be few. While fewer than that can vote finality
         /// waits. From the first change point at this height a node also counts a seat that has no vote yet as heard, by its
-        /// heartbeats, before it names those it did not hear from (SeatRollCallService). No earlier than FinalityEnforceHeight, from
-        /// which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
+        /// heartbeats, before it names those it did not hear from (SeatRollCallService). And a block carries no vote for a checkpoint
+        /// above its own epoch (Finality.Refusal); a node takes none into its pool or a block it makes at any height. No earlier than
+        /// FinalityEnforceHeight, from which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long FinalityLeastVotesHeight = long.MaxValue;
         public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
@@ -2052,6 +2062,13 @@ namespace VerifiedXCore
         /// </summary>
         public static long SignedReserveWaitHeight = long.MaxValue;
         public const long SignedReserveWaitTestnetHeight = long.MaxValue;
+        /// <summary>
+        /// From this height the sender of a VOTE holds the validator balance after paying in every block, a downloaded one included, whatever the node
+        /// that judges it is doing (TransactionValidatorService.AsksForTheVotersBalance). A mempool and a proposal are judged for the next block.
+        /// Below it a vote is judged as the previous releases did. Unset (long.MaxValue) on mainnet and testnet.
+        /// </summary>
+        public static long VoterBalanceAlwaysHeight = long.MaxValue;
+        public const long VoterBalanceAlwaysTestnetHeight = long.MaxValue;
         /// <summary>
         /// From this height an event of a Bitcoin report is proven at its transaction's own position in the block only
         /// (Bitcoin.Attestation.BtcMerkle.RootFromBranch). Bitcoin pairs the last node of an odd tree level with itself, so a
