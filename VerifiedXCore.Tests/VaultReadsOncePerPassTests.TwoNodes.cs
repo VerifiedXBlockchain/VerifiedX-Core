@@ -288,13 +288,21 @@ namespace VerifiedXCore.Tests
             try
             {
                 (BtcWithdrawals.PassRowsForTests, BtcWithdrawals.TurnUnitsForTests, BtcWithdrawals.TurnWorkForTests, BtcWithdrawals.MarkUnitsForTests) = (2, 2, 40, 4);
+                BtcWithdrawals.ReadTurnEachTimeForTests = false;
+                var before = BtcAttestStore.TurnLookupsForTests;
                 await LargeVaultTurnsHistory(seed);
-                var blocks = RecordedBlocks;
+                var liveReads = BtcAttestStore.TurnLookupsForTests - before;
+                var blocks = RecordedBlocks!;
                 RecordedBlocks = null;
                 var fixedInOrder = BtcWithdrawals.PinOrderForTests!;
                 BtcWithdrawals.PinOrderForTests = new();
-                BtcWithdrawals.ReadTurnEachTimeForTests = true;
-                var plain = await ApplyAgain(blocks, RecordedTipBefore, CancelsAndRaisesJudged, null);
+                // ApplyAgain restores the switches before every block. Keep the original recording
+                // for the node that forgets its in-memory answers.
+                var plainBlocks = blocks.Select(b => (b.Block, ReadingTurnsEachTime(b.Settings))).ToList();
+                before = BtcAttestStore.TurnLookupsForTests;
+                var plain = await ApplyAgain(plainBlocks, RecordedTipBefore, CancelsAndRaisesJudged, null);
+                var plainReads = BtcAttestStore.TurnLookupsForTests - before;
+                Assert.True(plainReads > liveReads, $"seed {seed}: {plainReads} plain turn reads, {liveReads} live");
                 BtcWithdrawals.ReadTurnEachTimeForTests = false;
                 Assert.Equal(fixedInOrder, BtcWithdrawals.PinOrderForTests);
                 BtcWithdrawals.PinOrderForTests = null;
@@ -305,7 +313,7 @@ namespace VerifiedXCore.Tests
                 var found = FirstDifference(blocks, plain.AfterEach, little.AfterEach);
                 var turns = blocks.Count(b => b.Block.Height % BtcAttestRules.TakeRetryBlocks == 0);
                 System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "two-node-seeds.log"),
-                    $"seed {seed}: {blocks.Count} blocks ({turns} 30th), S3C settled {HistoryFigures.Settled} re-keys {HistoryFigures.Rekeys} kept {HistoryFigures.Kept}, pair rows paid so far {PairsPaid}, {(found == null ? "alike" : "differ")}; {little.Steps.Count(x => x.Contains("other order"))} reorders, {little.Steps.Count(x => x.Contains("back to"))} restores: {string.Join("; ", little.Steps.Where(x => x.Contains("back to")))}\n");
+                    $"seed {seed}: {blocks.Count} blocks ({turns} 30th), turn reads {liveReads} live and {plainReads} plain, S3C settled {HistoryFigures.Settled} re-keys {HistoryFigures.Rekeys} kept {HistoryFigures.Kept}, pair rows paid so far {PairsPaid}, {(found == null ? "alike" : "differ")}; {little.Steps.Count(x => x.Contains("other order"))} reorders, {little.Steps.Count(x => x.Contains("back to"))} restores: {string.Join("; ", little.Steps.Where(x => x.Contains("back to")))}\n");
                 Assert.True(found == null, $"seed {seed} ({blocks.Count} blocks): the node that knows little differs at {found}\n  its steps: {string.Join("; ", little.Steps)}");
             }
             finally { BtcWithdrawals.PinOrderForTests = null; BtcWithdrawals.ReadTurnEachTimeForTests = false; RecordedBlocks = null; Use(prior); RestoreMatchHeights(priorMatch); (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null); }
