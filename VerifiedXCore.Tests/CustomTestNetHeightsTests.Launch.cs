@@ -486,7 +486,7 @@ namespace VerifiedXCore.Tests
         public void TheBlockHashAndTheRoot_StartInEitherOrder(long hash, long root)
         {
             var genesis = new string('a', 64);
-            var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 0L);
+            var heights = LaunchHeights(0);
             (heights[nameof(Globals.BlockHashV2Height)], heights[nameof(Globals.TransactionsAsWrittenHeight)]) = (hash, root);
             Assert.Empty(LateRules(genesis, heights));
             Assert.Empty(InvalidStarts(genesis, heights));
