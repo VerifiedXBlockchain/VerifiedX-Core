@@ -29,7 +29,8 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// One step, at the <paramref name="Height"/> the chain recorded it (the cursor pages by it), and <paramref name="At"/>,
-        /// the height it is of: an age is recorded when the address queues, after the block it was reached at.
+        /// the height it is of: an age is recorded when the address queues, after the block it was reached at. It is below 0 for the
+        /// first bonds of a new chain, which are dated back.
         /// </summary>
         public sealed record SeatEvent(long Height, string Kind, string Address, long At);
 
@@ -71,15 +72,15 @@ namespace VerifiedXCore.Services
             var events = new List<SeatEvent>();
             foreach (var bond in ValidatorBond.AllRows(db))
             {
-                if (bond.FundedSinceHeight > 0) events.Add(new SeatEvent(bond.FundedSinceHeight, BondFunded, bond.Address, bond.FundedSinceHeight));
+                if (bond.FundedSinceHeight != 0) events.Add(new SeatEvent(FundingToldAt(bond.FundedSinceHeight, bond.BondedAtHeight), BondFunded, bond.Address, bond.FundedSinceHeight));
                 foreach (var span in bond.ClosedSpans ?? new List<BondSpan>())
-                    if (span.FundedSinceHeight > 0) events.Add(new SeatEvent(span.FundedSinceHeight, BondFunded, bond.Address, span.FundedSinceHeight));
+                    if (span.FundedSinceHeight != 0) events.Add(new SeatEvent(FundingToldAt(span.FundedSinceHeight, span.BondedAtHeight), BondFunded, bond.Address, span.FundedSinceHeight));
             }
             foreach (var seat in ValidatorSeats.AllRows(db))
             {
-                // The age is recorded when the address queues: paged by that height, so a reader that passed the age's own
-                // height still gets it.
-                if (seat.AgedAtHeight > 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
+                // The age is recorded when the address queues, or enters with the first seats: paged by that height, so a reader
+                // that passed the age's own height still gets it.
+                if (seat.AgedAtHeight != 0) events.Add(new SeatEvent(Math.Max(seat.AgedAtHeight, seat.QueuedAtHeight > 0 ? seat.QueuedAtHeight : seat.EnteredAtHeight), SeatAged, seat.Address, seat.AgedAtHeight));
                 if (seat.QueuedAtHeight > 0) events.Add(new SeatEvent(seat.QueuedAtHeight, SeatQueued, seat.Address, seat.QueuedAtHeight));
                 if (seat.EnteredAtHeight > 0) events.Add(new SeatEvent(seat.EnteredAtHeight, EnteredP, seat.Address, seat.EnteredAtHeight));
             }
@@ -98,13 +99,20 @@ namespace VerifiedXCore.Services
             return ordered.TakeWhile(e => e.Height <= lastHeight).ToList();
         }
 
+        /// <summary>
+        /// The block that recorded a funding: its own, or, for a bond dated back by the ceremony age when the bonds started, the first
+        /// look in the block after. The first bonds of a new chain are dated before block 0; only a date of 0 is not funded.
+        /// </summary>
+        private static long FundingToldAt(long funded, long bonded) => funded < bonded ? bonded + 1 : funded;
+
         /// <summary>The alarm at the tip: the stake waiting to join against P in force for the next block, or the eligible set before P.</summary>
         public static AlarmFigures AlarmAt(long tip, LiteDatabase? db = null)
         {
             var next = tip + 1;
             // A bond that has exited is leaving, not joining, though it stays held through its wait (and, from
-            // Globals.KeyShareHoldHeight, while a current key lists it): it is neither waiting nor in the eligible set.
-            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight > 0 && b.ExitHeight == 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
+            // Globals.KeyShareHoldHeight, while a current key lists it): it is neither waiting nor in the eligible set. The first
+            // bonds of a new chain are dated before block 0; only 0 is not funded.
+            var funded = ValidatorBond.AllRows(db).Where(b => b.FundedSinceHeight != 0 && b.ExitHeight == 0 && ValidatorBond.Holds(b, next, db)).Select(b => b.Address).ToList();
             var set = ValidatorSeats.SetInForceAt(next, db);
             var members = new HashSet<string>(set?.Members ?? new List<string>(), StringComparer.Ordinal);
             // S3C validators are not waiting to join. The seat rows say who is S3C once the seats are kept; before then their
@@ -516,12 +524,14 @@ namespace VerifiedXCore.Services
             }
         }
 
+        private static string Dated(long height) => height > 0 ? $"block {height}" : "from the start of the chain";
+
         private static void Compare(string address, Seen now, List<string> lines, bool tell)
         {
             var was = _seen.TryGetValue(address, out var w) ? w : new Seen(0, 0, 0, 0);
             if (!tell) { _seen[address] = now; return; }
-            if (now.Funded > 0 && now.Funded != was.Funded) lines.Add($"[SEATS] Bond funded: {address} (block {now.Funded}).");
-            if (now.Aged > 0 && now.Aged != was.Aged) lines.Add($"[SEATS] Seat aged: {address} (block {now.Aged}).");
+            if (now.Funded != 0 && now.Funded != was.Funded) lines.Add($"[SEATS] Bond funded: {address} ({Dated(now.Funded)}).");
+            if (now.Aged != 0 && now.Aged != was.Aged) lines.Add($"[SEATS] Seat aged: {address} ({Dated(now.Aged)}).");
             if (now.Queued > 0 && now.Queued != was.Queued) lines.Add($"[SEATS] Seat queued: {address} (change point {now.Queued}).");
             if (now.Entered > 0 && now.Entered != was.Entered) lines.Add($"[SEATS] Seat entered P: {address} (change point {now.Entered}).");
             _seen[address] = now;
