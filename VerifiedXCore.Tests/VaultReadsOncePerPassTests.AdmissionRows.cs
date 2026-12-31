@@ -315,6 +315,14 @@ namespace VerifiedXCore.Tests
             string CoinOf(string uid) => $"{100 * vaults.IndexOf(uid) + draw.Next(6):x64}:0";
             List<VaultPaymentRow> PaymentsOf(string uid) => BtcAttestStore.PaymentsOfSeenSince(uid, 0).Where(p => p.BitcoinHeight < 5).OrderBy(p => p.Txid, StringComparer.Ordinal).ToList();
 
+            // A transaction pays the same whenever it is seen, and whichever vault it is kept for.
+            VaultPaymentRow Paying(string uid, int number)
+            {
+                var its = new Random(100 * seed + number);
+                var sats = new[] { 400L, 12_000L, 18_900L, 19_000L, 25_000L };
+                return BookingPayment(uid, number, draw.Next(5), Tip, Enumerable.Range(0, 1 + its.Next(3)).Select(_ => (addresses[its.Next(addresses.Length)], sats[its.Next(sats.Length)])).ToArray());
+            }
+
             // Whether it wrote anything of the vault's rows.
             bool WriteOf(string uid)
             {
@@ -339,7 +347,7 @@ namespace VerifiedXCore.Tests
                     {
                         var kept = PaymentsOf(uid);
                         var payment = kept.Count > 6 || kept.Count > 0 && draw.Next(2) == 0 ? One(kept.ToArray())
-                            : BookingPayment(uid, draw.Next(8), draw.Next(5), Tip, Enumerable.Range(0, 1 + draw.Next(3)).Select(_ => (One(addresses), One(400L, 12_000L, 18_900L, 19_000L, 25_000L))).ToArray());
+                            : Paying(uid, draw.Next(8));
                         if (draw.Next(2) == 0) payment.ClaimedByRef = payment.ClaimedByRef == null ? "taken" : null;
                         else if (draw.Next(3) == 0) payment.Dropped = !payment.Dropped;
                         BtcAttestStore.SavePayment(payment);
