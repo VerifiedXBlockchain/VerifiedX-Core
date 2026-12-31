@@ -139,8 +139,8 @@ namespace VerifiedXCore.Services
             return true;
         }
 
-        // The decision for a known hash lasts until this validation ends. A direct arrival
-        // or a block whose certificate is completed later can qualify at HeaderChecked.
+        // The known hash counts throughout validation, even after its window for staged
+        // arrivals closes. A direct arrival or a later certificate can qualify at HeaderChecked.
         internal static long? Judging(Block? block)
         {
             if (string.IsNullOrEmpty(block?.Validator)) return null;
@@ -150,7 +150,7 @@ namespace VerifiedXCore.Services
                 var prior = Current(block, now);
                 if (prior != null && prior.Hash == block.Hash)
                 {
-                    _lockCounts = prior.CountsAt(now);
+                    _lockCounts = true;
                     return null;
                 }
                 _lockCounts = prior == null;
