@@ -278,7 +278,128 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before, limits.OthersByNetwork());
         }
 
-        // ---- Over sockets, on the P2P host as the node builds it ----
+        /// <summary>
+        /// A client opens its socket on a second connection while its first, whose negotiate was answered, may still be
+        /// closing. With no other room the second takes the first one's place: only from its own source, only after the
+        /// answer, and under each of the limits that would refuse it.
+        /// </summary>
+        [Fact]
+        public void A_clients_second_connection_takes_the_place_of_its_own_whose_negotiate_was_answered_and_of_no_other()
+        {
+            var client = IPAddress.Parse("198.51.100.7");
+            var neighbour = IPAddress.Parse("198.51.100.8"); // same network, another source
+
+            // The total full with one place a network, the client's own first connection among them.
+            var limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 4, knownTotal: 8, isKnown: a => a == KnownValidator);
+            for (var n = 0; n < 3; n++) Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"198.18.{n}.1")));
+            var first = limits.TryAdmit(client)!;
+            Assert.Null(limits.TryAdmit(client));            // nothing answered yet: no place to take
+            limits.NegotiatedOn(first);
+            Assert.Null(limits.TryAdmit(neighbour));         // not its connection
+            Assert.True(limits.IsHeld(first));
+            var second = limits.TryAdmit(client);
+            Assert.NotNull(second);
+            Assert.False(limits.IsHeld(first));
+            Assert.Equal(1, limits.HeldCount(client));
+            Assert.Equal(4, limits.HeldCount());
+            Assert.Null(limits.TryAdmit(client));            // taken once
+            limits.Release(first);                           // the first one's connection ends: nothing more is given back
+            Assert.Equal(4, limits.HeldCount());
+
+            // The source at its own limit, and the IPv6 site at its.
+            var full = new P2PConnectionLimits(perSource: 2, perIPv6Site: 3, total: 100, knownTotal: 100);
+            var held = new[] { full.TryAdmit(client)!, full.TryAdmit(client)! };
+            Assert.Null(full.TryAdmit(client));
+            full.NegotiatedOn(held[1]);
+            Assert.NotNull(full.TryAdmit(client));
+            Assert.True(full.IsHeld(held[0]));
+            Assert.False(full.IsHeld(held[1]));
+            var atSite = Enumerable.Range(1, 3).Select(n => full.TryAdmit(IPAddress.Parse($"2001:db8:5:{n}::1"))!).ToList();
+            full.NegotiatedOn(atSite[0]);
+            Assert.Null(full.TryAdmit(IPAddress.Parse("2001:db8:5:2::1")));
+            Assert.NotNull(full.TryAdmit(IPAddress.Parse("2001:db8:5:1::1")));
+
+            // A known validator's place is no outsider's, though they share an IPv6 network; with its own total full it takes its own.
+            var known = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 1, knownTotal: 1, isKnown: a => a == "2001:db8:7:1::1");
+            var validators = known.TryAdmit(IPAddress.Parse("2001:db8:7:1::1"))!;
+            known.NegotiatedOn(validators);
+            Assert.NotNull(known.TryAdmit(IPAddress.Parse("203.0.113.1")));
+            Assert.True(known.IsHeld(validators));
+            Assert.NotNull(known.TryAdmit(IPAddress.Parse("2001:db8:7:1::2"))); // takes 203.0.113.1's, whose network holds more
+            Assert.True(known.IsHeld(validators));
+            Assert.NotNull(known.TryAdmit(IPAddress.Parse("2001:db8:7:1::1")));
+            Assert.False(known.IsHeld(validators));
+            Assert.Equal(2, known.HeldCount());
+        }
+
+        // ---- Over sockets, on the hosts as the node builds them ----
+
+        /// <summary>
+        /// With the port full and every network holding one place, a client that negotiates first, as every node and wallet
+        /// does, connects and stays connected.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task With_the_port_full_and_one_place_a_network_a_client_that_negotiates_connects_and_stays(bool ipv6)
+        {
+            var limits = ProductionLimits();
+            for (var i = 0; i < P2PConnectionLimits.Total; i++)
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"10.{i / 256}.{i % 256}.1")));
+            var (host, port) = await StartAsync(limits);
+            try
+            {
+                for (var i = 0; i < 5; i++) // each time: whether the first connection is closed before the second arrives varies
+                {
+                    limits.TryAdmit(IPAddress.Parse($"10.200.{i}.1")); // the port full again after the last round
+                    Assert.Equal(P2PConnectionLimits.Total, limits.HeldCount());
+                    await using var client = Hub(port, ipv6, skipNegotiation: false);
+                    await StartHubAsync(client);
+                    Assert.Equal(HubConnectionState.Connected, client.State);
+                    Assert.InRange(limits.OthersByNetwork().Values.Sum(), 1, P2PConnectionLimits.Total);
+                    await client.StopAsync();
+                    Assert.True(await GoneFromAsync(limits, ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback));
+                }
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>The same on the validator port, whose outsiders share 32 places: 16 networks holding two each, and 32 holding one each.</summary>
+        [Theory]
+        [InlineData(16, 2)]
+        [InlineData(32, 1)]
+        public async Task With_the_validator_port_full_a_client_that_negotiates_opens_its_socket_and_keeps_it(int networks, int each)
+        {
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site,
+                P2PConnectionLimits.ValidatorPortTotal, P2PConnectionLimits.ValidatorPortKnownTotal);
+            for (var i = 0; i < networks * each; i++)
+                Assert.NotNull(limits.TryAdmit(IPAddress.Parse($"10.{i % networks}.0.1")));
+            Assert.Equal(P2PConnectionLimits.ValidatorPortTotal, limits.HeldCount());
+            var (host, port) = await P2PConnectionLimitsTests.StartValidatorPortAsync(limits: limits);
+            try
+            {
+                for (var i = 0; i < 5; i++)
+                {
+                    using var http = new HttpClient();
+                    var (token, _) = await P2PConnectionLimitsTests.NegotiateAsync(http, port, "/consensus");
+                    using var socket = await P2PConnectionLimitsTests.OpenSocketAsync("127.0.0.1", port, $"/consensus?id={token}");
+                    Assert.NotNull(socket);
+                    await Task.Delay(100);
+                    Assert.Equal(System.Net.WebSockets.WebSocketState.Open, socket!.State);
+                    Assert.InRange(limits.HeldCount(IPAddress.Loopback), 1, 2);
+                    socket.Dispose();
+                    Assert.True(await GoneFromAsync(limits, IPAddress.Loopback));
+                    limits.TryAdmit(IPAddress.Parse($"10.{200 + i}.0.1")); // the port full again
+                }
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
 
         private static IHost Host(int port, P2PConnectionLimits limits) =>
             new HostBuilder()
@@ -312,10 +433,22 @@ namespace VerifiedXCore.Tests
             })
             .Build();
 
+        /// <summary>Whether every connection from <paramref name="source"/> has ended, waiting for the last to close.</summary>
+        private static async Task<bool> GoneFromAsync(P2PConnectionLimits limits, IPAddress source)
+        {
+            for (var i = 0; i < 200 && limits.HeldCount(source) > 0; i++) await Task.Delay(25);
+            return limits.HeldCount(source) == 0;
+        }
+
+        /// <summary>
+        /// Connects, and waits until the hub is done with the new peer: it first looks whether the peer's port is open, over
+        /// a connection of its own from the same address. The hub answers a call only after that.
+        /// </summary>
         private static async Task StartHubAsync(HubConnection hub)
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await hub.StartAsync(cts.Token);
+            Assert.Equal("HelloBackPeer", await hub.InvokeAsync<string>("PingBackPeer", cts.Token));
         }
 
         private static async Task<TcpClient> IdleSocketAsync(int port, IPAddress to)
@@ -352,6 +485,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 await StartHubAsync(open);
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 1, TimeSpan.FromSeconds(5)));
                 for (var i = 0; i < 3; i++) idle.Add(await IdleSocketAsync(port, IPAddress.Loopback));
                 Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 4, TimeSpan.FromSeconds(5)));
 
@@ -424,6 +558,7 @@ namespace VerifiedXCore.Tests
             try
             {
                 await StartHubAsync(open);                       // older
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 1, TimeSpan.FromSeconds(5)));
                 idle = await IdleSocketAsync(port, IPAddress.Loopback); // newer, but no hub
                 Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 2, TimeSpan.FromSeconds(5)));
 

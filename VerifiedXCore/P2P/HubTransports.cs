@@ -1,9 +1,11 @@
-using System.Collections.Concurrent;
+using System.Buffers;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
-using Microsoft.Extensions.Options;
+using Microsoft.AspNetCore.WebUtilities;
 
 namespace VerifiedXCore.P2P
 {
@@ -12,8 +14,8 @@ namespace VerifiedXCore.P2P
     /// connections ask for nothing else. A WebSocket connection is one TCP connection, which each port's connection guard
     /// counts (<see cref="P2PConnectionLimits.Server"/>, <see cref="P2PConnectionLimits.ValidatorPort"/>). Long polling and server-sent events carry each hub connection over
     /// short HTTP requests instead, so one TCP connection could open many hub connections and fill each one's receive
-    /// buffer, none of which the limits saw. A hub connection negotiated but not yet opened is held by the server too: it
-    /// takes a place of the same limits until its socket opens or the server forgets it.
+    /// buffer, none of which the limits saw. The server makes a hub connection only when its socket opens: a negotiate is
+    /// answered here and leaves nothing behind, so what the port holds is what its limits count.
     /// </summary>
     public static class HubTransports
     {
@@ -24,131 +26,93 @@ namespace VerifiedXCore.P2P
         public static void WebSocketsOnly(HttpConnectionDispatcherOptions options) => options.Transports = Allowed;
 
         /// <summary>
-        /// Hub connections negotiated and not yet opened, by the token their socket names (<c>id</c>), with the place
-        /// each holds.
+        /// On a hub's connection path (not its negotiate path) only the request that opens a WebSocket is taken; any
+        /// other ends here with 405, its body unread. The socket opens a hub connection of its own, whatever connection
+        /// its request names: none is waiting for it (<see cref="AnswerNegotiateAsync"/>). Placed after routing, so the
+        /// request's endpoint is known.
         /// </summary>
-        private static readonly ConcurrentDictionary<string, (P2PConnectionLimits Limits, P2PConnectionLimits.Held Place)> _negotiated = new(StringComparer.Ordinal);
-
-        /// <summary>Hub connections negotiated and not yet opened that hold a place of <paramref name="limits"/>.</summary>
-        internal static int NegotiatedCount(P2PConnectionLimits limits) => _negotiated.Values.Count(v => v.Limits == limits);
+        public static IApplicationBuilder UseWebSocketOnlyHubs(this IApplicationBuilder app) => app.Use(async (context, next) =>
+        {
+            var endpoint = context.GetEndpoint();
+            if (endpoint?.Metadata.GetMetadata<HubMetadata>() == null)
+            {
+                await next(context);
+                return;
+            }
+            if (endpoint.Metadata.GetMetadata<NegotiateMetadata>() != null)
+            {
+                await AnswerNegotiateAsync(context);
+                return;
+            }
+            if (!OpensAWebSocket(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+                return;
+            }
+            // With no id the hub makes the connection now, for this socket.
+            context.Request.Query = new QueryCollection(context.Request.Query
+                .Where(q => !string.Equals(q.Key, "id", StringComparison.OrdinalIgnoreCase)).ToDictionary(q => q.Key, q => q.Value));
+            context.Response.OnStarting(() =>
+            {
+                if (context.Response.StatusCode == StatusCodes.Status101SwitchingProtocols && PlaceOf(context) is { } held)
+                    held.Limits.HubOpenedOn(held.Place);
+                return Task.CompletedTask;
+            });
+            await next(context);
+        });
 
         /// <summary>
-        /// On a hub's connection path (not its negotiate path) only the request that opens a WebSocket is taken; any
-        /// other ends here with 405. The hub's own transport check refuses a long-polling or event-stream GET, but a POST
-        /// to a negotiated connection that has no transport yet is written into that connection's buffer whatever the
-        /// hub allows. A negotiate takes a place of the limits that admitted its TCP connection, before the server makes
-        /// the hub connection; with no place left the request is cut off, as the guard cuts off a connection it has no room for.
-        /// The place is given back when the connection's socket opens (101), or once the server has forgotten a
-        /// connection that was never opened (its DisconnectTimeout, which the server checks each second, and a second
-        /// more). Placed after routing, so the request's endpoint is known.
+        /// Answers a hub's negotiate as the server would, with WebSockets alone on offer, and holds nothing for it: the
+        /// server's own answer keeps a hub connection waiting for its socket. A client still gets an id, which it needs to
+        /// go on and which opens nothing. The connection the request came over closes with the answer, and its place goes
+        /// to the client's socket if the port has no other (<see cref="P2PConnectionLimits.TryAdmit"/>).
         /// </summary>
-        public static IApplicationBuilder UseWebSocketOnlyHubs(this IApplicationBuilder app)
+        private static async Task AnswerNegotiateAsync(HttpContext context)
         {
-            var forgottenAfter = (app.ApplicationServices.GetService<IOptions<ConnectionOptions>>()?.Value.DisconnectTimeout
-                                  ?? TimeSpan.FromSeconds(15)) + TimeSpan.FromSeconds(2);
-            return app.Use(async (context, next) =>
+            context.Response.Headers.Connection = "close";
+            if (!HttpMethods.IsPost(context.Request.Method))
             {
-                var endpoint = context.GetEndpoint();
-                if (endpoint?.Metadata.GetMetadata<HubMetadata>() == null)
+                context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+                return;
+            }
+
+            var version = 0; // a client that names none speaks the first
+            var understood = !context.Request.Query.TryGetValue("negotiateVersion", out var asked)
+                             || (int.TryParse(asked.ToString(), out version) && version >= 0);
+            var id = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
+            var answer = new ArrayBufferWriter<byte>(256);
+            NegotiateProtocol.WriteResponse(understood
+                ? new NegotiationResponse
                 {
-                    await next(context);
-                    return;
-                }
-                if (endpoint.Metadata.GetMetadata<NegotiateMetadata>() != null)
-                {
-                    await NegotiateAsync(context, next, forgottenAfter);
-                    return;
-                }
-                if (!OpensAWebSocket(context))
-                {
-                    context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
-                    return;
-                }
-                var token = context.Request.Query["id"].ToString();
-                context.Response.OnStarting(() =>
-                {
-                    if (context.Response.StatusCode == StatusCodes.Status101SwitchingProtocols)
+                    Version = Math.Min(version, 1),
+                    ConnectionId = id,
+                    ConnectionToken = id,
+                    AvailableTransports = new List<AvailableTransport>
                     {
-                        if (token.Length > 0) GiveBack(token);
-                        MarkHubOpened(context);
-                    }
-                    return Task.CompletedTask;
-                });
-                await next(context);
-            });
+                        new()
+                        {
+                            Transport = nameof(HttpTransportType.WebSockets),
+                            TransferFormats = new List<string> { nameof(TransferFormat.Text), nameof(TransferFormat.Binary) },
+                        },
+                    },
+                }
+                : new NegotiationResponse { Error = "The client requested an invalid protocol version." }, answer);
+
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength = answer.WrittenCount;
+            // Before the answer goes out: the client's socket may arrive the moment it has it.
+            if (understood && PlaceOf(context) is { } held) held.Limits.NegotiatedOn(held.Place);
+            await context.Response.Body.WriteAsync(answer.WrittenMemory, context.RequestAborted);
         }
 
-        private static async Task NegotiateAsync(HttpContext context, RequestDelegate next, TimeSpan forgottenAfter)
-        {
-            var limits = context.Features.Get<IConnectionItemsFeature>()?.Items.TryGetValue(typeof(P2PConnectionLimits), out var guard) == true
-                ? guard as P2PConnectionLimits
-                : null;
-            if (limits == null)
-            {
-                await next(context);
-                return;
-            }
-            var place = limits.TryAdmit(context.Connection.RemoteIpAddress);
-            if (place == null)
-            {
-                context.Abort();
-                return;
-            }
-
-            string? token = null;
-            var body = context.Response.Body;
-            using var answer = new MemoryStream();
-            try
-            {
-                context.Response.Body = answer;
-                await next(context);
-                token = NegotiatedToken(context.Response.StatusCode, answer);
-            }
-            finally
-            {
-                context.Response.Body = body;
-                if (token != null && _negotiated.TryAdd(token, (limits, place)))
-                    _ = Task.Delay(forgottenAfter).ContinueWith(_ => GiveBack(token), TaskScheduler.Default);
-                else
-                    limits.Release(place);
-            }
-            answer.Position = 0;
-            await answer.CopyToAsync(body, context.RequestAborted);
-        }
-
-        /// <summary>The token a negotiate answer hands out (connectionToken, or connectionId before version 1), or null.</summary>
-        private static string? NegotiatedToken(int status, MemoryStream answer)
-        {
-            if (status != StatusCodes.Status200OK || answer.Length == 0) return null;
-            try
-            {
-                using var json = System.Text.Json.JsonDocument.Parse(answer.ToArray());
-                foreach (var name in new[] { "connectionToken", "connectionId" })
-                    if (json.RootElement.TryGetProperty(name, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String
-                        && !string.IsNullOrEmpty(value.GetString()))
-                        return value.GetString();
-                return null;
-            }
-            catch (System.Text.Json.JsonException)
-            {
-                return null;
-            }
-        }
-
-        /// <summary>The connection's place in the limits that admitted it is one a hub connection has opened on.</summary>
-        private static void MarkHubOpened(HttpContext context)
+        /// <summary>The place the request's connection holds, with the limits that admitted it; null on a port without them.</summary>
+        private static (P2PConnectionLimits Limits, P2PConnectionLimits.Held Place)? PlaceOf(HttpContext context)
         {
             var items = context.Features.Get<IConnectionItemsFeature>()?.Items;
-            if (items == null) return;
-            if (items.TryGetValue(typeof(P2PConnectionLimits), out var guard) && guard is P2PConnectionLimits limits
-                && items.TryGetValue(typeof(P2PConnectionLimits.Held), out var held) && held is P2PConnectionLimits.Held place)
-                limits.HubOpenedOn(place);
-        }
-
-        private static void GiveBack(string token)
-        {
-            if (_negotiated.TryRemove(token, out var held))
-                held.Limits.Release(held.Place);
+            return items != null
+                && items.TryGetValue(typeof(P2PConnectionLimits), out var guard) && guard is P2PConnectionLimits limits
+                && items.TryGetValue(typeof(P2PConnectionLimits.Held), out var held) && held is P2PConnectionLimits.Held place
+                ? (limits, place) : null;
         }
 
         /// <summary>A GET that asks to be upgraded to a WebSocket (RFC 6455, section 4.1).</summary>

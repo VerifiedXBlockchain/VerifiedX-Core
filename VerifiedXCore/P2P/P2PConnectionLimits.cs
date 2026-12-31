@@ -104,6 +104,8 @@ namespace VerifiedXCore.P2P
             public long Order;
             /// <summary>Whether a hub connection has opened on this connection (its WebSocket answered 101).</summary>
             public bool HubOpened;
+            /// <summary>Whether a negotiate was answered over this connection: it is closing, and its client opens another for its socket.</summary>
+            public bool Negotiated;
         }
 
         /// <param name="perSource">Connections one source may hold.</param>
@@ -160,7 +162,7 @@ namespace VerifiedXCore.P2P
             {
                 var place = TryAdmit((connection.RemoteEndPoint as IPEndPoint)?.Address, connection);
                 if (place == null) return;
-                // A hub connection negotiated over this connection holds a place of these limits until its socket opens.
+                // For the hubs' requests over this connection (HubTransports).
                 connection.Items[typeof(P2PConnectionLimits)] = this;
                 connection.Items[typeof(Held)] = place;
                 try { await next(connection); }
@@ -175,6 +177,9 @@ namespace VerifiedXCore.P2P
         /// holding fewer places than the network holding the most takes one of that network's places: one whose connection
         /// has not opened a hub first, the oldest first. That connection is closed. A known validator's or caster's place
         /// is never taken, and a newcomer still needs room under its own source's and IPv6 site's limits.
+        /// Where there is no room under any of these limits, a newcomer first takes the place of a connection of its own
+        /// source that has had its negotiate answered. A client opens its socket on a second connection while the port may
+        /// still be closing the first, so connecting takes one place, not two.
         /// </summary>
         internal Held? TryAdmit(IPAddress? remote, ConnectionContext? connection = null)
         {
@@ -192,15 +197,16 @@ namespace VerifiedXCore.P2P
                 // before it is in the list CloseAll closes.
                 if (Globals.BannedIPs?.ContainsKey(address) == true) return null;
                 _bySource.TryGetValue(source, out var places);
-                if (places?.Count >= _perSource) return null;
-                if (site != null && _bySite.TryGetValue(site, out var atSite) && atSite >= _perIPv6Site) return null;
-                if (budget.Held >= budget.Total)
+                var roomOfItsOwn = !(places?.Count >= _perSource)
+                                   && !(site != null && _bySite.TryGetValue(site, out var atSite) && atSite >= _perIPv6Site);
+                if (!roomOfItsOwn || budget.Held >= budget.Total)
                 {
-                    givenUp = network == null ? null : PlaceToGiveUp(network);
+                    givenUp = places?.Find(p => p.Negotiated && p.Budget == budget);
+                    if (givenUp == null && roomOfItsOwn && network != null) givenUp = PlaceToGiveUp(network);
                     if (givenUp == null) return null;
                     ReleaseLocked(givenUp);
                 }
-                if (places == null) _bySource[source] = places = new List<Held>();
+                if (!_bySource.TryGetValue(source, out places)) _bySource[source] = places = new List<Held>();
                 held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Order = ++_admitted };
                 places.Add(held);
                 if (site != null) _bySite[site] = _bySite.TryGetValue(site, out var n) ? n + 1 : 1;
@@ -212,7 +218,7 @@ namespace VerifiedXCore.P2P
                 budget.Held++;
             }
             // Outside the gate: closing runs the closed connection's own release, which takes it.
-            givenUp?.Connection?.Abort(new ConnectionAbortedException("Its place was given to a network holding fewer."));
+            if (givenUp?.Connection != null) Close(givenUp.Connection, "Its place was given to a newcomer.");
             return held;
         }
 
@@ -264,6 +270,12 @@ namespace VerifiedXCore.P2P
             lock (_gate) place.HubOpened = true;
         }
 
+        /// <summary>Marks a connection's place as one whose negotiate is answered: its source's next connection may take it.</summary>
+        internal void NegotiatedOn(Held place)
+        {
+            lock (_gate) place.Negotiated = true;
+        }
+
         /// <summary>Tests only: the places held by sources that are not known, by network.</summary>
         internal Dictionary<string, int> OthersByNetwork()
         {
@@ -297,11 +309,14 @@ namespace VerifiedXCore.P2P
             lock (_gate)
                 closing = _bySource.Values.SelectMany(p => p).Where(h => h.Address == address && h.Connection != null)
                     .Select(h => h.Connection!).ToList();
-            foreach (var connection in closing)
-            {
-                try { connection.Abort(new ConnectionAbortedException("The address was banned.")); }
-                catch (Exception ex) { ErrorLogUtility.LogError($"Closing a banned address's connection failed: {ex.Message}", "P2PConnectionLimits.CloseAll()"); }
-            }
+            foreach (var connection in closing) Close(connection, "The address was banned.");
+        }
+
+        /// <summary>Closes a connection. Never throws: a newcomer whose place is taken already would keep it for good.</summary>
+        private static void Close(ConnectionContext connection, string why)
+        {
+            try { connection.Abort(new ConnectionAbortedException(why)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Closing a connection failed ({why}): {ex.Message}", "P2PConnectionLimits.Close()"); }
         }
     }
 }
