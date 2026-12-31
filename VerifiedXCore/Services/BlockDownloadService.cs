@@ -298,7 +298,7 @@ namespace VerifiedXCore.Services
                 .ThenBy(n => PeerOrderKey(n.NodeIP), StringComparer.Ordinal).FirstOrDefault() ?? usual;
 
         /// <summary>
-        /// Whether a peer's last answer to a block request took more than half the time allowed, within
+        /// Whether a peer was slow or gave three empty answers for heights it reported, within
         /// <see cref="NO_PROGRESS_EXIT_SECONDS"/> (<see cref="NodeInfo.SlowAnswerUntil"/>, set in P2PClient.GetBlock).
         /// </summary>
         internal static bool AnsweredSlowly(NodeInfo node) => node.SlowAnswerUntil > TimeUtil.GetTime();
@@ -406,6 +406,7 @@ namespace VerifiedXCore.Services
                         // The tip's next block has just been asked for once.
                         long tipRefetchHeight = tipHeight;
                         var tipRefetches = 1;
+                        var unanswered = 0;
 
                         while (taskDict.Any())
                         {
@@ -426,7 +427,11 @@ namespace VerifiedXCore.Services
                                     x.Value.task.IsCompleted).ToArray();
 
                                 foreach (var badTask in badTasks)
+                                {
+                                    // Keep rotating sources, but no block came back for validation to reject.
+                                    if (badTask.Key == tipRefetchHeight) unanswered++;
                                     taskDict.TryRemove(badTask.Key, out _);
+                                }
 
                                 heightToDownload = Math.Min(heightToDownload, badTasks.Min(x => x.Key));
                             }
@@ -483,12 +488,13 @@ namespace VerifiedXCore.Services
                                         {
                                             tipRefetchHeight = heightToDownload;
                                             tipRefetches = 1;
+                                            unanswered = 0;
                                         }
 
-                                        if (ExceededTipRefetches(tipRefetches))
+                                        if (ExceededTipRefetches(tipRefetches - unanswered))
                                         {
                                             LogUtility.Log(
-                                                $"[GetAllBlocks] download loop exiting: block {heightToDownload} was fetched {tipRefetches} times " +
+                                                $"[GetAllBlocks] download loop exiting: block {heightToDownload} was fetched {tipRefetches - unanswered} times " +
                                                 $"without the tip advancing past {Globals.LastBlock.Height} — it is being rejected by validation, not failing to download.",
                                                 "BlockDownloadService");
                                             exitRequested = true;

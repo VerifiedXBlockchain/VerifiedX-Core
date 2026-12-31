@@ -724,14 +724,13 @@ namespace VerifiedXCore.P2P
 
         #region Send Queued Block - returns specific block
         //Send Block to client from p2p server
-        public async Task<Block?> SendQueuedBlock(long currentBlock)
+        public async Task<WrittenBlock?> SendQueuedBlock(long currentBlock)
         {
             try
             {
-                if(Globals.NetworkBlockQueue.TryGetValue(currentBlock, out var block))
-                {
-                    return block;
-                }
+                if (!await TakeBlockPlace()) return null;
+                return HandOver(Globals.NetworkBlockQueue.TryGetValue(currentBlock, out var block)
+                    ? new WrittenBlock(block, BlockOptions) : null);
             }
             catch (Exception ex)
             {
@@ -741,6 +740,7 @@ namespace VerifiedXCore.P2P
                     $"HAL-024: Exception in SendQueuedBlock from {peerIP}: {ex.Message}",
                     "P2PValidatorServer.SendQueuedBlock()");
             }
+            finally { EndBlockWork(); }
 
             return null;
 
@@ -750,24 +750,12 @@ namespace VerifiedXCore.P2P
 
         #region Send Block - returns specific block
         //Send Block to client from p2p server
-        public async Task<Block?> SendBlockVal(long currentBlock)
+        public async Task<WrittenBlock?> SendBlockVal(long currentBlock)
         {
             try
             {
-                var peerIP = GetIP(Context);
-
-                var message = "";
-                var nextBlockHeight = currentBlock + 1;
-                var nextBlock = BlockchainData.GetBlockByHeight(nextBlockHeight);
-
-                if (nextBlock != null)
-                {
-                    return nextBlock;
-                }
-                else
-                {
-                    return null;
-                }
+                if (!await TakeBlockPlace()) return null;
+                return HandOver(BlockReplies.ForHub(currentBlock + 1, BlockOptions));
             }
             catch (Exception ex)
             {
@@ -777,6 +765,7 @@ namespace VerifiedXCore.P2P
                     $"HAL-024: Exception in SendBlockVal from {peerIP}: {ex.Message}",
                     "P2PValidatorServer.SendBlockVal()");
             }
+            finally { EndBlockWork(); }
 
             return null;
 

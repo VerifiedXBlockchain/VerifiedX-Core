@@ -1395,6 +1395,12 @@ namespace VerifiedXCore.Utilities
                     try
                     {
                         response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        if (response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+                        {
+                            response.Dispose();
+                            await Task.Delay(125, fetch.Token);
+                            response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, fetch.Token);
+                        }
                         if (response != null && response.IsSuccessStatusCode)
                         {
                             blockJson = await VerifiedXCore.Services.CasterDiscoveryService.ReadBodyBoundedAsync(response.Content, NodeHttp.MaxBlockAnswerBytes, fetch.Token);

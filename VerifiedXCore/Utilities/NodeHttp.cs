@@ -117,11 +117,18 @@ namespace VerifiedXCore.Utilities
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             deadline.CancelAfter(timeout ?? PeerReplyTimeout);
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
             using var client = PeerClient();
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-            if (!response.IsSuccessStatusCode) return null;
-            return await Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, maxBytes, deadline.Token);
+            var block = maxBytes == MaxBlockAnswerBytes && url.Contains("/GetBlock/", StringComparison.OrdinalIgnoreCase);
+            for (int attempt = 0; ; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(125, deadline.Token);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                if (block && attempt == 0 && response.StatusCode == HttpStatusCode.ServiceUnavailable) continue;
+                if (!response.IsSuccessStatusCode) return null;
+                var body = await Bitcoin.Attestation.Net.BtcValidatorSource.ReadBoundedAsync(response.Content, maxBytes, deadline.Token);
+                if (!block || attempt != 0 || body is not ("0" or "")) return body;
+            }
         }
 
         /// <summary>
