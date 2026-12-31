@@ -327,7 +327,6 @@ namespace VerifiedXCore.P2P
                                 NextAssetOwnerAddress = bsd.NextAssetOwnerAddress,
                                 SmartContractUID = bsd.SmartContractUID,
                                 IsReady = false,
-                                MD5List = added.Count == 0 ? bsd.MD5List : null!, // the whole contract's: kept once a call
                                 Reference = bsd.Reference,
                                 DeleteAfterDownload = firstOfAll && beaconAuth.Item2
                             });

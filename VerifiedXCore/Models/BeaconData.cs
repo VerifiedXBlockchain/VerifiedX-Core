@@ -18,6 +18,7 @@ namespace VerifiedXCore.Models
         public long AssetExpireDate { get; set; }
         public string NextAssetOwnerAddress { get; set; }
         public string NextOwnerReference { get; set; }
+        /// <summary>Not kept (null): nothing here reads it, and who asks for a file has it from the chain.</summary>
         public string MD5List { get; set; }
         public bool IsReady { get; set; }
         public bool IsDownloaded { get; set; }
@@ -61,6 +62,8 @@ namespace VerifiedXCore.Models
             && texts.Concat(files).All(text => (text?.Length ?? 0) <= LongestText);
 
         private static LiteDB.LiteDatabase? _indexed;
+        /// <summary>For tests: the store is taken as opened anew.</summary>
+        internal static void OpenedAnew() => _indexed = null;
 
         public static LiteDB.ILiteCollection<BeaconData>? GetBeacon()
         {
@@ -71,17 +74,12 @@ namespace VerifiedXCore.Models
                 if (!ReferenceEquals(_indexed, store))
                 {
                     _indexed = store;
-                    try
-                    {
-                        beacon.EnsureIndexSafe(x => x.SmartContractUID);
-                        beacon.EnsureIndexSafe(x => x.Reference);
-                        beacon.EnsureIndexSafe(x => x.NextOwnerReference);
-                    }
-                    catch (Exception ex)
-                    {
-                        // An older row with a text too long for an index: the rows are read one by one, as before.
-                        ErrorLogUtility.LogError(ex.ToString(), "BeaconData.GetBeacon()");
-                    }
+                    // Where an older row has a text too long for an index there is none (logged): the rows are read one by one, as before.
+                    beacon.EnsureIndexSafe(x => x.SmartContractUID);
+                    beacon.EnsureIndexSafe(x => x.Reference);
+                    beacon.EnsureIndexSafe(x => x.NextOwnerReference);
+                    // Rows written before they were kept without their contract's checksums: each call reads its contract's rows whole.
+                    beacon.UpdateManySafe(x => new BeaconData { MD5List = null! }, x => x.MD5List != null);
                 }
                 return beacon;
             }
@@ -93,9 +91,9 @@ namespace VerifiedXCore.Models
 
         }
 
-        /// <summary>The rows of one contract, found by index.</summary>
+        /// <summary>The rows of one contract, found by index, the first announced first.</summary>
         internal static List<BeaconData> OfContract(LiteDB.ILiteCollection<BeaconData> beacon, string smartContractUID) =>
-            beacon.Find(x => x.SmartContractUID == smartContractUID).ToList();
+            beacon.Find(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id).ToList();
 
         public static List<BeaconData>? GetBeaconData()
         {

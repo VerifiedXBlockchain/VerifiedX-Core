@@ -64,7 +64,7 @@ namespace VerifiedXCore.Tests
             var rows = BeaconData.GetBeaconData()!;
             Assert.Equal(files.OrderBy(f => f, StringComparer.Ordinal), rows.Select(r => r.AssetName).OrderBy(f => f, StringComparer.Ordinal));
             Assert.All(rows, r => Assert.Equal((uid, owner.Address, Signers[1].Address, "a-reference", false), (r.SmartContractUID, r.CurrentAssetOwnerAddress, r.NextAssetOwnerAddress, r.Reference, r.IsReady)));
-            Assert.Equal(checksums, Assert.Single(rows, r => r.MD5List != null).MD5List);
+            Assert.All(rows, r => Assert.Null(r.MD5List)); // the receiver has them from the chain
 
             // The receiver's wallet asks for them all, once the sender's has left.
             Assert.True(Globals.Beacon.TryRemove(Here, out var senders));
@@ -160,6 +160,41 @@ namespace VerifiedXCore.Tests
             Assert.True(await client.InvokeAsync<bool>("BeaconIsFileReady", $"[\"{uid}\",\"a\"]"));
             await client.InvokeAsync<bool>("BeaconFileIsDownloaded", $"[\"{uid}\",\"a\"]");
             Assert.Equal("b>1,c>1,e>2", Rows());
+            await host.StopAsync();
+            host.Dispose();
+        }
+
+        /// <summary>Rows written with a list of checksums lose it when the store is opened, and nothing else of them.</summary>
+        [Fact]
+        public void AnOlderStoresRows_KeepAllButTheirChecksums()
+        {
+            string Rows() => string.Join(",", BeaconData.GetBeacon()!.FindAll().OrderBy(r => r.Id).Select(r => $"{r.Id} {r.SmartContractUID} {r.AssetName} {r.IPAdress} {r.Reference} {r.AssetExpireDate} {r.IsReady}"));
+            DbContext.DB_Beacon.GetCollection<BeaconData>(DbContext.RSRV_BEACON_DATA).InsertBulk(Enumerable.Range(0, 300).Select(i => new BeaconData
+            {
+                SmartContractUID = "c" + i % 3, AssetName = "f" + i, IPAdress = "a" + i % 5, Reference = "r" + i, AssetExpireDate = 1_000 + i, IsReady = i % 2 == 0,
+                MD5List = i % 4 == 0 ? null! : new string('m', 30_000),
+            }));
+            var before = Rows();
+            BeaconData.OpenedAnew();
+            Assert.Equal(before, Rows());
+            Assert.All(BeaconData.GetBeaconData()!, r => Assert.Null(r.MD5List));
+            Assert.Equal(300, BeaconData.GetBeaconData()!.Count);
+        }
+
+        /// <summary>A file announced from several addresses is asked for at the first of them, however many there are.</summary>
+        [Fact]
+        public async Task AFileOfSeveralAddresses_IsAskedForAtTheFirst()
+        {
+            var (host, port, uid, owner, signature) = await ABeaconAndAContract(1790500085);
+            BeaconData.GetBeacon()!.InsertBulkSafe(Enumerable.Range(0, 50).Select(i => new BeaconData
+            {
+                SmartContractUID = uid, AssetName = "a", IPAdress = "10.0.0." + i, Reference = "r" + i, CurrentAssetOwnerAddress = owner.Address, NextAssetOwnerAddress = Signers[1].Address,
+                AssetExpireDate = TimeUtil.GetTimeForBeaconRelease(), AssetReceiveDate = TimeUtil.GetTime(),
+            }).ToList());
+            await using var client = To(port, "/beacon");
+            await client.StartAsync();
+            Assert.True(await client.InvokeAsync<bool>("ReceiveDownloadRequest", new BeaconData.BeaconDownloadData { SmartContractUID = uid, Assets = new() { "a" }, Signature = signature, Reference = "r2" }));
+            Assert.Equal("10.0.0.0", Assert.Single(BeaconData.GetBeaconData()!, r => r.NextOwnerReference == "r2").IPAdress);
             await host.StopAsync();
             host.Dispose();
         }
