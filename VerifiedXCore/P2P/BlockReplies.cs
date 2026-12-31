@@ -34,6 +34,7 @@ namespace VerifiedXCore.P2P
         private static readonly ConditionalWeakTable<LiteDatabase, BlockReplies> Stores = new();
         private readonly StoreRoom.CollectionRevision _blocks;
         private readonly Dictionary<Question, Lazy<object?>> _answers = new();
+        private readonly Dictionary<Lazy<object?>, List<Func<bool>>> _readers = new();
         private readonly Queue<(Question Key, int Size)> _written = new();
         private long _version;
         private long _bytes;
@@ -42,26 +43,54 @@ namespace VerifiedXCore.P2P
         private BlockReplies(StoreRoom.CollectionRevision blocks) => _blocks = blocks;
         internal static void Watch(LiteDatabase db, StoreRoom.CollectionRevision blocks) => Stores.Add(db, new BlockReplies(blocks));
 
-        public static string? ForHttp(long height) => Read(new(height, height), () =>
-            BlockchainData.GetBlockByHeight(height) is { } b ? Newtonsoft.Json.JsonConvert.SerializeObject(b) : null);
-
-        public static WrittenBlock? ForHub(long height, JsonSerializerOptions options) => Read(new(height, height, options), () =>
-            BlockchainData.GetBlockByHeight(height) is { } b ? new WrittenBlock(b, options) : null);
-
-        public static string? List(long start, long end, Func<string?> build) => Read(new(start, end, List: true), build);
-
-        private static T? Read<T>(Question key, Func<T?> build) where T : class
+        internal static int ListReadersForTests
         {
-            var db = DbContext.DB;
-            if (!Stores.TryGetValue(db, out var store) || !store._blocks.SameForAll) return build();
-            var version = store._blocks.Version;
-            if (store._blocks.Pending) return build();
-            return (T?)store.Answer(key, version, () => build());
+            get
+            {
+                if (!Stores.TryGetValue(DbContext.DB, out var store)) return 0;
+                lock (store._answers) return store._readers.Values.Sum(list => list.Count);
+            }
         }
 
-        private object? Answer(Question key, long version, Func<object?> build)
+        public static string? ForHttp(long height) => Read(new(height, height), _ =>
+            BlockchainData.GetBlockByHeight(height) is { } b ? Newtonsoft.Json.JsonConvert.SerializeObject(b) : null);
+
+        public static WrittenBlock? ForHub(long height, JsonSerializerOptions options) => Read(new(height, height, options), _ =>
+            BlockchainData.GetBlockByHeight(height) is { } b ? new WrittenBlock(b, options) : null);
+
+        public static string? List(long start, long end, Func<string?> build) =>
+            List(start, end, static () => false, _ => build());
+
+        internal static string? List(long start, long end, Func<bool> left, Func<Func<bool>, string?> build) =>
+            Read(new(start, end, List: true), build, left);
+
+        private static T? Read<T>(Question key, Func<Func<bool>, T?> build, Func<bool>? left = null) where T : class
         {
-            Lazy<object?>? answer;
+            var db = DbContext.DB;
+            left ??= static () => false;
+            if (!Stores.TryGetValue(db, out var store) || !store._blocks.SameForAll) return build(left);
+            var version = store._blocks.Version;
+            if (store._blocks.Pending) return build(left);
+            return (T?)store.Answer(key, version, stopped => build(stopped), left);
+        }
+
+        private object? Answer(Question key, long version, Func<Func<bool>, object?> build, Func<bool> left)
+        {
+            Lazy<object?>? answer = null;
+
+            // Readers already waiting for this list share the work. If all have
+            // gone, detach it before stopping so a later reader starts afresh.
+            bool Stopped()
+            {
+                if (!left()) return false;
+                lock (_answers)
+                {
+                    if (_readers[answer!].Any(gone => !gone())) return false;
+                    if (_answers.GetValueOrDefault(key) == answer) _answers.Remove(key);
+                    return true;
+                }
+            }
+
             bool first = false;
             lock (_answers)
             {
@@ -76,10 +105,13 @@ namespace VerifiedXCore.P2P
                 else if (!_answers.TryGetValue(key, out answer))
                 {
                     first = true;
-                    _answers.Add(key, answer = new Lazy<object?>(build));
+                    _answers.Add(key, answer = new Lazy<object?>(() => build(Stopped)));
+                    if (key.List) _readers.Add(answer, new());
                 }
+                if (key.List && answer != null && _readers.TryGetValue(answer, out var readers))
+                    readers.Add(left);
             }
-            if (answer == null) return build();
+            if (answer == null) return build(left);
             if (!first) return answer.Value;
 
             // The first reader writes the reply outside the lock. Another reader asking
@@ -90,6 +122,7 @@ namespace VerifiedXCore.P2P
             {
                 lock (_answers)
                 {
+                    if (key.List) _readers.Remove(answer);
                     if (_answers.GetValueOrDefault(key) == answer)
                     {
                         int size = value switch { string s => s.Length * 2, WrittenBlock b => b.Bytes.Length, _ => 0 };

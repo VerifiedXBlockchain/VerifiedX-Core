@@ -49,6 +49,11 @@ namespace VerifiedXCore.P2P
 
         internal static int TrackedPeerCount => Public.Count + Validators.Count + Casters.Count;
 
+        internal static (int Turns, int Sources, int Replies, long Bytes) PublicUseForTests
+        {
+            get { lock (Public) return (Public.Serving, Public.Sources.Count, Public.Delivering.Count, Public.Bytes); }
+        }
+
         /// <summary>
         /// Validates and clamps a requested height range. Returns null when the request is malformed
         /// (negative start, end before start, start past the tip).
@@ -69,12 +74,17 @@ namespace VerifiedXCore.P2P
         /// returned, stopping once <see cref="MaxListBytes"/> is reached (at least one block is always
         /// included so progress is guaranteed). Bytes are measured locally, never taken from Block.Size.
         /// </summary>
-        public static (string Json, int Count) BuildListJson(long start, long end, Func<long, Block?> getBlock)
+        public static (string Json, int Count) BuildListJson(long start, long end, Func<long, Block?> getBlock) =>
+            BuildListJson(start, end, getBlock, null);
+
+        internal static (string Json, int Count) BuildListJson(long start, long end, Func<long, Block?> getBlock, Func<bool>? stopped)
         {
             var sb = new StringBuilder("[");
             int count = 0;
             for (long h = start; h <= end; h++)
             {
+                // A cancelled prefix must never be kept as the reply to the whole range.
+                if (stopped?.Invoke() == true) return ("[]", 0);
                 var block = getBlock(h);
                 if (block == null) break;
                 var json = JsonConvert.SerializeObject(block);
@@ -109,7 +119,9 @@ namespace VerifiedXCore.P2P
             var place = await Enter(ip, WaitForPlace, ended);
             if (place == null) return null;
             place.Watch(ended, abort);
-            return ended.IsCancellationRequested ? null : place;
+            if (!ended.IsCancellationRequested) return place;
+            place.Dispose();
+            return null;
         }
 
         private static async Task<Place?> Enter(string ip, TimeSpan wait, CancellationToken ended)
@@ -137,6 +149,7 @@ namespace VerifiedXCore.P2P
                     {
                         lock (pool)
                         {
+                            if (ended.IsCancellationRequested) return null;
                             var room = pool != Public ? pool.Serving < 2
                                 : BlockValidatorService.BlockUnderWay
                                     ? pool.Serving == 0 && Environment.TickCount64 - pool.LastReply >= BetweenBusyRepliesMs
@@ -180,6 +193,8 @@ namespace VerifiedXCore.P2P
             private Timer? _timer;
             private LinkedListNode<Place>? _pending;
             private bool _done, _returned;
+            private volatile bool _ended;
+            internal bool CallerLeft() => _ended;
             private long _bytes, _ready, _until;
 
             internal Place(Pool pool, string key, PeerSlot slot) => (_pool, _key, _slot) = (pool, key, slot);
@@ -187,11 +202,23 @@ namespace VerifiedXCore.P2P
             internal void Watch(CancellationToken ended, Action abort)
             {
                 _abort = abort;
+                _closed = ended.Register(CallerEnded);
+            }
+
+            // Before Send the reader still owns both places, even after disconnection.
+            // After Send only the reply is outstanding and the caller can release it.
+            internal void CallerEnded()
+            {
                 lock (_pool)
                 {
-                    _closed = ended.Register(Dispose);
-                    if (_done) _closed.Unregister();
+                    _ended = true;
+                    if (!_done && _pending != null) Finish();
                 }
+            }
+
+            internal void WorkEnded()
+            {
+                lock (_pool) if (!_done && _pending == null) Finish();
             }
 
             // Start both clocks when the answer is ready. Allow one second
@@ -202,7 +229,7 @@ namespace VerifiedXCore.P2P
                 var ready = false;
                 lock (_pool)
                 {
-                    if (_done || _pending != null || bytes < 0 || bytes > SourceBytes) return false;
+                    if (_done || _ended || _pending != null || bytes < 0 || bytes > SourceBytes) return false;
                     var now = Environment.TickCount64;
                     bool Fits() => bytes <= SourceBytes - _slot.Bytes && bytes <= _pool.Capacity - _pool.Bytes;
                     while (!Fits())

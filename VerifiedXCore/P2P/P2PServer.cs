@@ -508,27 +508,30 @@ namespace VerifiedXCore.P2P
         // SignalR creates a hub per invocation and releases it after writing the completion.
         // Returning from the method is too early to give the place back.
         private BlockServeLimits.Place? _blockPlace;
+        private int _released;
 
         protected async Task<bool> TakeBlockPlace()
         {
-            _blockPlace = await BlockServeLimits.Take(GetIP(Context), Context.ConnectionAborted, Context.Abort);
-            return _blockPlace != null;
-        }
-
-        protected WrittenBlock? HandOver(WrittenBlock? block) =>
-            HandOver(block?.Bytes.Length ?? 4) ? block : null;
-
-        private bool HandOver(int bytes)
-        {
-            if (_blockPlace!.Send(bytes)) return true;
-            // No payload was admitted. Do not hold a turn for the refusal.
-            _blockPlace.Dispose();
+            var place = await BlockServeLimits.Take(GetIP(Context), Context.ConnectionAborted, Context.Abort);
+            if (place == null) return false;
+            Interlocked.Exchange(ref _blockPlace, place);
+            if (Volatile.Read(ref _released) == 0 && !place.CallerLeft()) return true;
+            place.Dispose();
             return false;
         }
 
+        protected WrittenBlock? HandOver(WrittenBlock? block) =>
+            _blockPlace!.Send(block?.Bytes.Length ?? 4) ? block : null;
+
+        protected void EndBlockWork() => _blockPlace?.WorkEnded();
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing) Interlocked.Exchange(ref _blockPlace, null)?.Dispose();
+            if (disposing)
+            {
+                Interlocked.Exchange(ref _released, 1);
+                Volatile.Read(ref _blockPlace)?.CallerEnded();
+            }
             base.Dispose(disposing);
         }
 
@@ -545,12 +548,12 @@ namespace VerifiedXCore.P2P
             // will actually serve from SendBlockList.
             if (!await TakeBlockPlace()) return null;
 
-            var blockSpan = await Blockchain.GetBlockSpan(startHeight, BlockServeLimits.ClampByteBudget(cumulativeBuffer));
-
-            if (!HandOver(20) || blockSpan == null)
-                return null;
-
-            return blockSpan.Value.Item2;
+            try
+            {
+                var blockSpan = await Blockchain.GetBlockSpan(startHeight, BlockServeLimits.ClampByteBudget(cumulativeBuffer));
+                return _blockPlace!.Send(20) ? blockSpan?.Item2 : null;
+            }
+            finally { EndBlockWork(); }
         }
 
         #endregion
@@ -560,14 +563,18 @@ namespace VerifiedXCore.P2P
         {
             var range = BlockServeLimits.ClampRange(startHeight, endHeight, Globals.LastBlock.Height);
             if (range == null || !await TakeBlockPlace()) return "0";
-            var (start, end) = range.Value;
-            var reply = BlockReplies.List(start, end, () =>
+            try
             {
-                var (json, count) = BlockServeLimits.BuildListJson(start, end, BlockchainData.GetBlockByHeight);
-                return count > 0 ? json.ToCompress() : null;
-            }) ?? "0";
-            // A compressed block list is base64.
-            return HandOver(reply.Length) ? reply : "0";
+                var (start, end) = range.Value;
+                var reply = BlockReplies.List(start, end, _blockPlace!.CallerLeft, stopped =>
+                {
+                    var (json, count) = BlockServeLimits.BuildListJson(start, end, BlockchainData.GetBlockByHeight, stopped);
+                    return count > 0 ? json.ToCompress() : null;
+                }) ?? "0";
+                // A compressed block list is base64.
+                return _blockPlace.Send(reply.Length) ? reply : "0";
+            }
+            finally { EndBlockWork(); }
         }
 
         #endregion
@@ -583,10 +590,10 @@ namespace VerifiedXCore.P2P
             }
             catch (Exception ex)
             {
-                _blockPlace?.Dispose();
                 ErrorLogUtility.LogError(ex.Message, "P2PServer.SendBlock()");
                 return null;
             }
+            finally { EndBlockWork(); }
         }
 
         #endregion

@@ -723,6 +723,7 @@ namespace VerifiedXCore.P2P
                     $"HAL-024: Exception in SendQueuedBlock from {peerIP}: {ex.Message}",
                     "P2PValidatorServer.SendQueuedBlock()");
             }
+            finally { EndBlockWork(); }
 
             return null;
 
@@ -747,6 +748,7 @@ namespace VerifiedXCore.P2P
                     $"HAL-024: Exception in SendBlockVal from {peerIP}: {ex.Message}",
                     "P2PValidatorServer.SendBlockVal()");
             }
+            finally { EndBlockWork(); }
 
             return null;
 
