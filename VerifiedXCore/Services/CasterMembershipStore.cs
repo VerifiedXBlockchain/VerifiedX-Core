@@ -368,6 +368,8 @@ namespace VerifiedXCore.Services
         /// Wave 6: arms cert enforcement from the stored genesis record (idempotent). The genesis
         /// EffectiveFromHeight is the boundary between historical cert-free blocks and new-rules
         /// blocks. Called on genesis install/adopt and on first store read after boot.
+        /// A chain that begins with this very record asks for certificates from its first block on (ConsensusCertificateVerifier.Required),
+        /// so its casters attach, complete and wait for them from there too.
         /// </summary>
         private static void TryArmFromGenesis()
         {
@@ -375,10 +377,10 @@ namespace VerifiedXCore.Services
             var col = Collection();
             var genesis = col?.FindById(0L);
             if (genesis == null) return;
-            Globals.CertEnforceHeight = genesis.EffectiveFromHeight;
+            Globals.CertEnforceHeight = Math.Min(genesis.EffectiveFromHeight, MembershipChain.StartingWith(genesis) ?? long.MaxValue);
             _armed = true;
             CasterLogUtility.Log(
-                $"MEMBERSHIP: ARMED from genesis record — record era + cert enforcement active from height {genesis.EffectiveFromHeight}.",
+                $"MEMBERSHIP: ARMED from genesis record — record era + cert enforcement active from height {Globals.CertEnforceHeight}.",
                 "MEMBERSHIP");
         }
 

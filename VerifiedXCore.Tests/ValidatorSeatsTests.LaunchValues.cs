@@ -230,6 +230,7 @@ namespace VerifiedXCore.Tests
                 var held = CasterMembershipStore.GetCurrent()!;
                 Assert.Equal(anchor.RecordHash, held.RecordHash);
                 Assert.Equal(MembershipChain.RecordFor(2)!.RecordHash, held.RecordHash);
+                Assert.Equal(1, Globals.CertEnforceHeight); // the casters wait for a certificate wherever a block needs one
 
                 await Apply(39);
                 Globals.LastBlock.Timestamp -= 2 * CasterMembershipStore.BootstrapResetMinStallSeconds; // a stall the seeds may end
@@ -271,11 +272,16 @@ namespace VerifiedXCore.Tests
             private static void Forget()
             {
                 MembershipChain.ResetForTests();
+                typeof(CasterMembershipStore).GetField("_armed", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, false); // as in a node that has just started
                 CasterMembershipStore.InvalidateCache();
             }
 
-            public void Pin(CasterMembershipRecord anchor, bool shipped) =>
+            /// <summary>A node that starts with a release that pins <paramref name="anchor"/>, and the records it held.</summary>
+            public void Pin(CasterMembershipRecord anchor, bool shipped)
+            {
                 (Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = (anchor.RecordHash, shipped ? Newtonsoft.Json.JsonConvert.SerializeObject(anchor) : "");
+                Forget();
+            }
 
             public void Dispose()
             {

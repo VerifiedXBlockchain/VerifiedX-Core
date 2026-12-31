@@ -365,6 +365,14 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
+        /// The height of the block that has to start the chain by carrying <paramref name="first"/>, where that is the first record of all
+        /// and the release ships it (<see cref="NotStartedRefusal"/> takes no other block there); null where the chain begins otherwise.
+        /// </summary>
+        internal static long? StartingWith(CasterMembershipRecord first) =>
+            Configured && first.RecordSeq == 0 && string.Equals(first.RecordHash, Globals.MembershipAnchorRecordHash, StringComparison.OrdinalIgnoreCase)
+                && ShippedAnchor() != null ? Math.Max(Globals.MembershipChainHeight, Globals.ReportV3RemainderRulesHeight) : null;
+
+        /// <summary>
         /// Why the run <paramref name="block"/> carries is not one this chain can take at its height, or null. Reads the
         /// block, the blocks below it and nothing else: no clock, no tip, no record this node holds.
         /// </summary>

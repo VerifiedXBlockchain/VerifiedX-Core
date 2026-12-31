@@ -284,6 +284,30 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A chain that begins with the shipped record asks for a certificate from its first block on, also for the blocks before that record's
+        /// height. A caster completes a copy that came without one from the signatures it has, there as later, and takes the block.
+        /// </summary>
+        [Fact]
+        public async Task ABlockBeforeTheFirstRecordsHeight_IsCompletedWithTheSignaturesInHand()
+        {
+            await BeforeTheFirstBlock("nothing", effective: 1_000);
+            var start = Globals.MembershipChainHeight;
+            Assert.True(await TakeTheFirstBlock());
+            Assert.Equal(start, Globals.CertEnforceHeight);
+
+            var block = NextBlock(null, null);
+            Assert.True(block.Height < _first.EffectiveFromHeight);
+            Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false)); // nobody signed it
+            Certify(block, Committee);
+            foreach (var a in block.ConsensusCertificate!.Attestations) Assert.True(ConsensusAttestationStore.TryAdd(block.Height, a.CasterAddress, block.Hash, a, out var not), not);
+            block.ConsensusCertificate = null;
+            var copy = Relayed(block);
+            Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(); // no peer is asked
+            await ConsensusCertificateHelper.TryCompleteCertificateAsync(copy);
+            Assert.True(await BlockValidatorService.ValidateBlock(copy, false));
+        }
+
+        /// <summary>
         /// Before the first block a node that holds another chain's records takes the shipped first record in their place, so that a seed casts
         /// that block with the others. One that holds none is left so: the seeds sign theirs then. Where the release ships none, nothing changes.
         /// </summary>
