@@ -10,11 +10,11 @@ namespace VerifiedXCore.Services
     {
         internal const int ForMs = 4_000;
         private const int CopiesForMs = 20_000; // allow another poll for the block
-        private const int CertifiedForMs = 60_000; // allow time to finish judging earlier copies
         private const int RetryAfterMs = 5 * 60 * 1_000;
         private sealed record Allowance(long Height, string Hash, bool Certified, long Opened, long Order)
         {
-            public long Until => Opened + (Certified ? CertifiedForMs : CopiesForMs);
+            // The certified hash keeps priority through this height. Only its individual arrivals time out.
+            public bool CountsAt(long at) => Certified || at - Opened < CopiesForMs;
         }
 
         private static readonly Dictionary<string, Allowance> BySigner = new();
@@ -38,11 +38,11 @@ namespace VerifiedXCore.Services
         private static bool Next(Block block, Block? tip) => tip != null &&
             block.Height == tip.Height + 1 && !string.IsNullOrEmpty(tip.Hash) && block.PrevHash == tip.Hash;
 
-        // Under BySigner. A new height starts afresh. Another hash at the same height
-        // waits five minutes after the original window. A certificate cannot renew itself.
+        // Under BySigner. Another hash must wait for the next height when a certificate was
+        // required. Otherwise the producer can try again five minutes after the window ends.
         private static Allowance? Current(Block block, long now) =>
             BySigner.TryGetValue(block.Validator, out var prior) && prior.Height == block.Height &&
-            (now < prior.Until + RetryAfterMs || prior.Certified && prior.Hash == block.Hash) ? prior : null;
+            (prior.Certified || now - prior.Opened < CopiesForMs + RetryAfterMs) ? prior : null;
 
         private static Allowance Open(Block block, long arrived, bool certified)
         {
@@ -97,8 +97,10 @@ namespace VerifiedXCore.Services
 
             StagedBlockArrival? Start(Allowance allowance, long now)
             {
-                if (allowance.Hash != block.Hash || now >= allowance.Until) return null;
-                var arrival = new StagedBlockArrival(source, block, Math.Min(arrived + ForMs, allowance.Until));
+                if (allowance.Hash != block.Hash || !allowance.CountsAt(now)) return null;
+                var until = arrived + ForMs;
+                if (!allowance.Certified) until = Math.Min(until, allowance.Opened + CopiesForMs);
+                var arrival = new StagedBlockArrival(source, block, until);
                 BySource.Add(source, arrival);
                 ByCopy.Add(block, arrival);
                 if (_latest == null || arrival._until > _latest._until) _latest = arrival;
@@ -148,7 +150,7 @@ namespace VerifiedXCore.Services
                 var prior = Current(block, now);
                 if (prior != null && prior.Hash == block.Hash)
                 {
-                    _lockCounts = now < prior.Until;
+                    _lockCounts = prior.CountsAt(now);
                     return null;
                 }
                 _lockCounts = prior == null;
@@ -165,7 +167,7 @@ namespace VerifiedXCore.Services
             {
                 if (!Next(block, Globals.LastBlock)) return;
                 var allowance = Current(block, Now) ?? Open(block, arrived, certified);
-                if (allowance.Hash == block.Hash && arrived < allowance.Until) _lockCounts = true;
+                if (allowance.Hash == block.Hash && allowance.CountsAt(arrived)) _lockCounts = true;
             }
         }
 

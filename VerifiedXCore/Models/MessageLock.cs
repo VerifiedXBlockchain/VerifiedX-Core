@@ -64,8 +64,9 @@
         /// start of that look-up, with no extra wait beside a block and no delay to the answer itself.</summary>
         public const int KnownPlaceMs = 125;
 
-        // Allow 25 concurrent TX validations for better throughput (increased from 3 to handle batch broadcasts)
-        public readonly SemaphoreSlim TxSemaphore = new SemaphoreSlim(25, 25);
+        private const int TransactionPlaces = 25;
+        public readonly SemaphoreSlim TxSemaphore = new SemaphoreSlim(TransactionPlaces, TransactionPlaces);
+        internal bool HoldsTransactionPlace => TxSemaphore.CurrentCount < TransactionPlaces;
         
         // General queries and other operations
         public readonly SemaphoreSlim QuerySemaphore = new SemaphoreSlim(2, 2);

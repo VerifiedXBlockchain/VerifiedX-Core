@@ -256,7 +256,7 @@ namespace VerifiedXCore.P2P
         {
             try
             {
-                return await P2PServer.SignalRQueue(Context, P2PServer.TransactionQueueCost(transaction), async () =>
+                return await P2PServer.SignalRQueue(Context, P2PServer.TransactionQueueCost(transaction), SignalRMessageType.Transaction, async () =>
                 {
                     // A peer's transaction: only validators check vBTC owner deposits against Electrum.
                     using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);

@@ -55,25 +55,18 @@ namespace VerifiedXCore.Services
                 var currentTime = TimeUtil.GetMillisecondTime();
                 var inactiveCutoff = currentTime - (INACTIVE_THRESHOLD_SECONDS * 1000);
                 
-                var inactiveKeys = Globals.MessageLocks
-                    .Where(kvp => kvp.Value.LastRequestTime < inactiveCutoff && Volatile.Read(ref kvp.Value.BufferCost) == 0) // nothing of its sender's runs or waits here
-                    .Select(kvp => kvp.Key)
-                    .ToList();
-
                 // The entries go by source (Globals.MessageLocks), the connections by address.
                 var connected = Globals.P2PValDict.Keys.Concat(Globals.P2PPeerDict.Keys).Select(RemoteIp.Source).ToHashSet();
                 int removedCount = 0;
-                foreach (var key in inactiveKeys)
+                foreach (var entry in Globals.MessageLocks)
                 {
-                    // Verify peer is actually disconnected before removing
-                    if (!connected.Contains(key) &&
-                        !Globals.FortisPool.TryGetFromKey1(key, out _))
-                    {
-                        if (Globals.MessageLocks.TryRemove(key, out _))
-                        {
-                            removedCount++;
-                        }
-                    }
+                    var held = entry.Value;
+                    // A refused transaction keeps its place after its bytes have been returned.
+                    if (Volatile.Read(ref held.LastRequestTime) < inactiveCutoff &&
+                        Volatile.Read(ref held.BufferCost) == 0 && !held.HoldsTransactionPlace &&
+                        !connected.Contains(entry.Key) && !Globals.FortisPool.TryGetFromKey1(entry.Key, out _) &&
+                        Globals.MessageLocks.TryRemove(entry))
+                        removedCount++;
                 }
 
                 if (removedCount > 0 && Globals.OptionalLogging)
