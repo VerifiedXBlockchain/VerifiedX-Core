@@ -341,6 +341,41 @@ namespace VerifiedXCore.Tests
             Assert.Equal(status == "200" ? new[] { "file" } : Array.Empty<string>(), Files().Select(File.ReadAllText));
         }
 
+        /// <summary>A form sent to a route of the validators' API that takes no body is not read into memory: it is in no count of what callers hold there.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task The_validators_api_keeps_no_form_in_memory(bool inParts)
+        {
+            Globals.ValidatorAddress = "xTestValidator";
+            var port = await StartAsync<StartupP2PCaster>(options => ValidatorService.CasterApiKestrel(options, 0, FrostConnectionLimits.ForCasterApi(() => Array.Empty<string>())));
+            Assert.StartsWith("HTTP/1.1 202", Ask(port)); // what the host makes at its first request is not counted
+            var start = GC.GetTotalMemory(true);
+            const int callers = 30;
+            for (var i = 0; i < callers; i++)
+            {
+                var client = Connect(port, $"198.51.{i / 10}.1");
+                var body = inParts ? TextPart.Concat(new byte[5 * MiB - 200].Select(_ => (byte)'a')).Concat(Text("\r\n")).Concat(TextPart).ToArray()
+                    : Text("a=" + new string('a', 4 * MiB - 100) + "&b=" + new string('b', MiB - 200));
+                try
+                {
+                    client.GetStream().Write(Head("/valapi/validator/HeartBeat/x", 5 * MiB, inParts ? "multipart/form-data; boundary=b" : "application/x-www-form-urlencoded", "GET"));
+                    client.GetStream().Write(body);
+                }
+                catch (IOException) { }
+            }
+            await Task.Delay(1_000);
+            var held = (GC.GetTotalMemory(true) - start) / MiB;
+            Assert.True(held < 40, $"{held} MB are held for {callers} requests of 5 MB.");
+
+            string Ask(int at)
+            {
+                var client = Connect(at);
+                client.GetStream().Write(Text("GET /valapi/validator/HeartBeat/x HTTP/1.1\r\nHost: api\r\n\r\n"));
+                return AnswerOn(client);
+            }
+        }
+
         /// <summary>The beacon's own round takes an expired file off the disk.</summary>
         [Fact]
         public async Task An_expired_file_is_deleted()
@@ -510,5 +545,26 @@ namespace VerifiedXCore.Tests
             finally { BeaconFiles.MostFiles = prior; }
         }
 
+        // ── Every host ───────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// No code of the node reads a form: the framework reads all of one before anything can be said about it, and keeps what is not a file in
+        /// memory. Read an upload part by part, as BeaconFiles does. And a host with controllers that others reach does not let the framework read
+        /// one for them; a new one belongs here. (The wallet's API listens at the machine itself unless the operator opens it.)
+        /// </summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public async Task No_host_that_others_reach_reads_a_form()
+        {
+            var source = PreAuthenticationDoSTests.NodeSource();
+            Assert.Empty(source.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Value, @"\.Form\b(?!\w)|\bReadForm(Async)?\(|\bIForm(File|Collection|Feature)\b|\[FromForm\b")).Select(f => f.Key));
+            Assert.Equal(new[] { "Startup.cs", "StartupP2PCaster.cs" },
+                source.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Value, @"^(?!\s*//).*\.(AddControllers|MapControllers|MapControllerRoute)\w*\(", System.Text.RegularExpressions.RegexOptions.Multiline))
+                    .Select(f => f.Key).OrderBy(f => f, StringComparer.Ordinal));
+
+            await StartAsync<StartupP2PCaster>(options => options.Listen(IPAddress.Loopback, 0));
+            var read = _hosts[^1].Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Mvc.MvcOptions>>().Value.ValueProviderFactories.Select(f => f.GetType().Name);
+            Assert.Equal(new[] { "QueryStringValueProviderFactory", "RouteValueProviderFactory" }, read.OrderBy(f => f, StringComparer.Ordinal));
+        }
     }
 }

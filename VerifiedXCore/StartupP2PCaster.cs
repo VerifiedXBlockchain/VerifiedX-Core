@@ -1,4 +1,5 @@
 ﻿using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using VerifiedXCore.Controllers;
 using VerifiedXCore.Nodes;
 using VerifiedXCore.P2P;
@@ -24,6 +25,11 @@ namespace VerifiedXCore
             services.AddControllers(options => {
                 options.EnableEndpointRouting = true;
                 options.Filters.Add(new Utilities.RequestTurns());
+                // No route here takes a form. For any route with a parameter, these would read one into memory, whatever the route does with
+                // it, and in no count of the bodies held (BoundedJsonBodies counts those of routes that take one).
+                options.ValueProviderFactories.RemoveType<FormValueProviderFactory>();
+                options.ValueProviderFactories.RemoveType<FormFileValueProviderFactory>();
+                options.ValueProviderFactories.RemoveType<JQueryFormValueProviderFactory>();
             }).ConfigureApplicationPartManager(apm =>
             {
                 var controllerFeatureProvider = new ExcludeControllersFeatureProvider<ValidatorController>();
