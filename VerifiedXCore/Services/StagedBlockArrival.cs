@@ -55,6 +55,9 @@ namespace VerifiedXCore.Services
         // if the committee cannot be read. A null answer grants no allowance.
         private static bool? Certified(Block block, bool checkedInValidation)
         {
+            // The verdict on a carried record is remembered, and on arrival the tip's state may still be written.
+            // Such a block gets its priority at HeaderChecked, under the validation lock.
+            if (!checkedInValidation && block.MembershipRecord != null) return null;
             try
             {
                 if (!ConsensusCertificateVerifier.Required(block)) return false;
