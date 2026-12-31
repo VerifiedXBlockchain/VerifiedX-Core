@@ -175,7 +175,7 @@ namespace VerifiedXCore.Tests
             BlockCountsNothing(new[] { Payment(Minter, 1.0M, 0.011M, 0), Payment(Minter, 2.0M, 0.011M, 1) }, block =>
             {
                 block.Transactions.Add(Relayed(block).Transactions[^1]);
-                Assert.True(block.HasItsRoot());   // the root alone does not tell the two apart
+                Assert.Equal(block.MerkleRoot, block.MerkleRootOf());   // the root alone does not tell the two apart
             }), nameof(Globals.TXHeightRule2), nameof(Globals.TXHeightRule4));
 
         /// <summary>

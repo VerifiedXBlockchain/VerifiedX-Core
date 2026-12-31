@@ -60,13 +60,54 @@ namespace VerifiedXCore.Tests
 
         private static Block Genesis()
         {
+            return BlockData.CreateGenesisBlock(new[] { FirstPayment("first account") });
+        }
+
+        private static Transaction FirstPayment(string to)
+        {
             var payment = new Transaction
             {
-                Amount = 10.0M, FromAddress = "rbx_genesis_transaction", ToAddress = "first account",
+                Amount = 10.0M, FromAddress = "rbx_genesis_transaction", ToAddress = to,
                 Signature = "COINBASE_TX", Timestamp = 1643932800, TransactionType = TransactionType.TX
             };
             payment.Build();
-            return BlockData.CreateGenesisBlock(new[] { payment });
+            return payment;
+        }
+
+        /// <summary>
+        /// The first block of a chain with the rule from its start carries as many payments as it states, whether the chain names its
+        /// genesis or not, and the scan of a stored chain says so where it does not.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFirstBlockThatCarriesAnotherNumberOfPaymentsThanItStates_IsNotTaken(bool named)
+        {
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight) = (0, 0, 0);
+                Block First() => BlockData.CreateGenesisBlock(new[] { "a", "b", "c" }.Select(FirstPayment).ToArray());
+                var (genesis, other) = (First(), First());
+                other.Transactions = other.Transactions.Append(FirstPayment("c")).ToList();
+                Assert.Equal((genesis.Hash, genesis.MerkleRoot), (other.GetBlockHash(), other.MerkleRootOf()));
+                Globals.ExpectedGenesisHash = named ? genesis.Hash : "";
+
+                Assert.False(await BlockValidatorService.ValidateBlock(other, false));
+                Assert.Null(BlockchainData.GetBlockByHeight(0));
+                Assert.Empty(StateData.GetAccountStateTrei().FindAll());
+                Assert.True(await BlockValidatorService.ValidateBlock(genesis, false));
+                Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("c")?.Balance);
+
+                Globals.LastBlock = genesis;
+                Assert.DoesNotContain(AuditReplayScanService.ScanChain().Hits, h => h.Rule.Contains("genesis merkle root"));
+                var stored = BlockchainData.GetBlockByHeight(0)!;
+                stored.Transactions.Add(FirstPayment("c"));
+                BlockchainData.GetBlocks().DeleteMany(b => b.Height == 0);
+                BlockchainData.GetBlocks().Insert(stored);
+                Assert.Contains(AuditReplayScanService.ScanChain().Hits, h => h.Rule.Contains("genesis merkle root"));
+            }
+            finally { (Globals.TransactionsAsWrittenHeight, Globals.BlockHashV2Height, Globals.CanonicalInputHeight) = prior; }
         }
 
         [Theory]

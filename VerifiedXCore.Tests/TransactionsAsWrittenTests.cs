@@ -317,6 +317,54 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockValidatorService.ValidateBlock(NextBlock(null, null, Payment(0)), false), BlockDiagnostics.MostRecentRollbackTag());
         }
 
+        /// <summary>
+        /// A block states how many transactions it has, and its hash covers the number. One that carries another number is not whole wherever
+        /// its root is asked for, with its last payment twice as well: it is refused at each of these places, and the producer's is taken.
+        /// </summary>
+        [Fact]
+        public async Task ABlockThatCarriesAnotherNumberOfTransactionsThanItStates_IsNotWhole_WhereverItsRootIsAskedFor()
+        {
+            await Start();
+            Globals.TransactionsAsWrittenHeight = Tip + 1;
+            var (good, sibling) = (NextBlock(null, null, Payment(0), Payment(1)), NextBlock(null, null, Payment(0), Payment(1), Payment(2), Payment(3)));
+            static Block LastTwice(Block block)
+            {
+                var copy = Relayed(block);
+                copy.Transactions.Add(Relayed(block).Transactions[^1]);
+                Assert.Equal((block.Hash, block.MerkleRoot, block.MerkleRoot), (copy.GetBlockHash(), copy.MerkleRoot, copy.MerkleRootOf()));
+                return copy;
+            }
+            var (priorCertificate, priorReorg) = (ForkCorrectionService.HasValidCertificate, ForkCorrectionService.Reorg);
+            var reorgs = new List<string>();
+            try
+            {
+                ForkCorrectionService.HasValidCertificate = _ => true;
+                ForkCorrectionService.Reorg = (_, hash, _, _, _) => { reorgs.Add(hash); return Task.FromResult(true); };
+                foreach (var (block, whole) in new[] { (LastTwice(good), false), (Relayed(good), true) })
+                {
+                    Assert.Equal(whole, block.HasItsRoot());
+                    Assert.Equal(whole, ProofUtility.IsWholeCopy(block, out _));
+                    Assert.Equal(whole, AttestationGuard.TimeIsBound(block));
+                    Assert.Equal(whole, ForkRecoveryUtility.ReplacementRefusal(block, block.Height, block.Hash) == null);
+                    Assert.Equal(whole, await BlockValidatorService.ValidateBlockForTask(Relayed(block), false));
+                    Assert.Equal(whole, await BlockValidatorService.ValidateBlock(block, false));
+                    Assert.Equal(whole ? good.Height : good.Height - 1, Tip);
+                }
+                // Another block of the height just taken, as a caster's correction for it.
+                await ForkCorrectionService.HandleForkCorrectionAsync(sibling.Height, Newtonsoft.Json.JsonConvert.SerializeObject(LastTwice(sibling)), "10.0.0.9");
+                Assert.Empty(reorgs);
+                await ForkCorrectionService.HandleForkCorrectionAsync(sibling.Height, Newtonsoft.Json.JsonConvert.SerializeObject(sibling), "10.0.0.9");
+                Assert.Equal(sibling.Hash, Assert.Single(reorgs));
+            }
+            finally { (ForkCorrectionService.HasValidCertificate, ForkCorrectionService.Reorg) = (priorCertificate, priorReorg); }
+
+            // Below the height the root alone is asked for, as before.
+            Globals.TransactionsAsWrittenHeight = long.MaxValue;
+            var below = NextBlock(null, null);
+            below.NumOfTx = 0;
+            Assert.True(below.HasItsRoot());
+        }
+
         private static string Root([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") => Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;
 
         /// <summary>The root of as large a block as there is, 3,000 transactions in 10 MB, takes a small part of a block's time.</summary>
