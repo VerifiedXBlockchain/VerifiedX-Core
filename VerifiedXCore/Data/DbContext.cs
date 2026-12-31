@@ -287,7 +287,7 @@ namespace VerifiedXCore.Data
         private static LiteDatabase OpenReserve(string file)
         {
             var writes = new StoreRoom.CollectionRevision(RSRV_RESERVE_TRANSACTIONS);
-            var db = new LiteDatabase(new StoreRoom(OpenEngine(file), writes));
+            var db = Named(new LiteDatabase(new StoreRoom(OpenEngine(file), writes)), file);
             ReserveWrites.Add(db, writes);
             return db;
         }

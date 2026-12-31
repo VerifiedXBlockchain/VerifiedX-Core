@@ -411,6 +411,7 @@ namespace VerifiedXCore.Tests
             var (_, db, collection) = StateSnapshotService.Sources.Single(s => s.Tag == tag);
             var id = db()!.GetCollection(collection).Insert(new LiteDB.BsonDocument { ["_id"] = tag is "btcscript" or "btccoin" or "btcpay" ? "a row" : 7_000_000 });
             var file = DbContext.FileNameOf(db()!);
+            Assert.EndsWith(".db", file); // the message names a file the operator can find
             Close();
             Globals.ExpectedGenesisHash = Here;
             var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
@@ -419,6 +420,58 @@ namespace VerifiedXCore.Tests
             Globals.ExpectedGenesisHash = "";
             Open();
             Assert.NotNull(db()!.GetCollection(collection).FindById(id));
+        }
+
+        /// <summary>
+        /// A file with keys may hold rows of the chain too. Alone in a new folder it stops the start, and what the message says to do brings the
+        /// keys over: beside the new node's blocks it is taken, and a rebuild clears those rows and leaves the keys.
+        /// </summary>
+        [Theory]
+        [InlineData("rsrvwaldata.db", "tokenvote")]
+        [InlineData("rsrvvbtc.db", "vbtcv2x")]
+        [InlineData("rsrvvbtc.db", "vbtcv2c")]
+        [InlineData("DB_Privacy.db", "privpool")]
+        public async Task KeysInAFileWithStateInIt_AreBroughtOverAsTheMessageSays(string file, string tag)
+        {
+            var block = Genesis();
+            LiteDB.ILiteCollection<LiteDB.BsonDocument> Keys() => file switch
+            {
+                "rsrvwaldata.db" => DbContext.DB_Wallet.GetCollection(DbContext.RSRV_ACCOUNTS),
+                "rsrvvbtc.db" => DbContext.DB_vBTC.GetCollection("rsrv_frost_validator_keys"),
+                _ => DbContext.DB_Privacy.GetCollection(Privacy.PrivacyDbContext.PRIV_WALLETS),
+            };
+            var (_, db, collection) = StateSnapshotService.Sources.Single(s => s.Tag == tag);
+            if (file == "rsrvwaldata.db") AccountData.GetAccounts().Insert(new Account { Address = "first account", PublicKey = "public", PrivateKey = "the key" });
+            else Keys().Insert(new LiteDB.BsonDocument { ["_id"] = 7, ["Key"] = "the key" });
+            var key = Keys().FindAll().Single().ToString();
+            db()!.GetCollection(collection).Insert(new LiteDB.BsonDocument { ["_id"] = 7_000_000 });
+            Close();
+            var old = Path.Combine(GetPathUtility.GetDatabasePath(), file);
+            Globals.ExpectedGenesisHash = block.Hash;
+
+            string NewFolder(string name)
+            {
+                Globals.CustomPath = Directory.CreateDirectory(Path.Combine(_root, name)).FullName + Path.DirectorySeparatorChar;
+                return GetPathUtility.GetDatabasePath();
+            }
+            File.Copy(old, Path.Combine(NewFolder("alone"), file));
+            var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
+            foreach (var text in GenesisRules.KeyFiles.Append(collection).Append("rebuildstate")) Assert.Contains(text, error.Message);
+            Assert.Contains(file, GenesisRules.KeyFiles);
+
+            var folder = NewFolder("new");
+            Open();
+            Assert.True(await BlockValidatorService.ValidateBlock(block, false, blockDownloads: true));
+            Close();
+            File.Copy(old, Path.Combine(folder, file), overwrite: true);
+            Open();
+            Assert.Equal(1, db()!.GetCollection(collection).Count());
+            Assert.True(await BlockRollbackUtility.ResetTreis()); // rebuildstate
+            Assert.Equal(0, db()!.GetCollection(collection).Count(LiteDB.Query.EQ("_id", 7_000_000)));
+            Assert.Contains("the key", Keys().FindAll().Single().ToString());
+            if (file != "rsrvwaldata.db") Assert.Equal(key, Keys().FindAll().Single().ToString());
+            else Assert.Equal(10M, AccountData.GetSingleAccount("first account")!.Balance);
+            Assert.Equal(10M, StateData.GetSpecificAccountStateTrei("first account")?.Balance);
         }
 
         /// <summary>A table that a state rebuild wipes is one the start asks: a new one can't be left out. (Nothing writes the old validator table any more.)</summary>

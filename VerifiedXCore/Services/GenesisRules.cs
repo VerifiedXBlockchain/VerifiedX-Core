@@ -67,6 +67,10 @@ namespace VerifiedXCore.Services
             }
         }
 
+        // The files with keys. Some hold rows of the chain too, which a state rebuild clears and nothing else: with blocks beside them they are taken.
+        internal static readonly string[] KeyFiles = { DbContext.RSRV_DB_WALLET_NAME, DbContext.RSRV_DB_HD_WALLET_NAME, DbContext.RSRV_DB_KEYSTORE,
+            DbContext.RSRV_DB_BITCOIN, DbContext.RSRV_DB_VBTC, DbContext.RSRV_DB_SHARES, DbContext.RSRV_DB_PRIVACY };
+
         private static bool NoBlocks() => IsEmpty(DbContext.DB, DbContext.RSRV_BLOCKS);
 
         private static bool IsEmpty(LiteDB.LiteDatabase db, string collection) =>
@@ -87,7 +91,7 @@ namespace VerifiedXCore.Services
                     file = DbContext.FileNameOf(db()!);
                     if (!IsEmpty(db()!, collection))
                         return $"{file} holds the state of a chain ({collection}) and there are no blocks it comes from. Expected block 0 {Globals.ExpectedGenesisHash}. "
-                            + "Start with a new, empty database folder and import the keys of this wallet there. Keep this folder: they are in it.";
+                            + $"Start with a new, empty database folder. Keep this folder: its keys are in it. To use them, let the new node sync and stop it, copy {string.Join(", ", KeyFiles)} there and start it once with rebuildstate.";
                 }
                 return null;
             }
