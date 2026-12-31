@@ -66,6 +66,25 @@ namespace VerifiedXCore.Services
         public static string LevelOf(int waiting, int n) =>
             n <= 0 || waiting <= 0 ? "none" : waiting * 2 >= n ? "half" : waiting * 3 >= n ? "third" : waiting * 10 >= n ? "tenth" : "none";
 
+        /// <summary>
+        /// The feed as the route answers it: the events above <paramref name="sinceHeight"/> and the alarm, as of the last block whose
+        /// state is written. A block is the tip before its state is (BlockchainData.AddBlock), and a reader that asks on from the tip
+        /// was never told what that block then wrote. Nothing, as of -1, while the state is rebuilt or restored, or when it was taken
+        /// back as it was read.
+        /// </summary>
+        public static (long AsOfHeight, List<SeatEvent> Events, AlarmFigures Alarm) Feed(long sinceHeight)
+        {
+            var takenBack = StateData.TimesTakenBack; // read before the height
+            var through = Math.Min(Globals.LastBlock?.Height ?? -1, StateData.StateAppliedThrough);
+            if (through >= 0)
+            {
+                var (events, alarm) = (Events(sinceHeight, through), AlarmAt(through));
+                // Asked after the rows were read: both are noted before the first row is removed.
+                if (!StateTreiStatusService.IsBeingReplaced() && StateData.TimesTakenBack == takenBack) return (through, events, alarm);
+            }
+            return (-1, new List<SeatEvent>(), new AlarmFigures { AsOfHeight = -1 });
+        }
+
         /// <summary>The events above <paramref name="sinceHeight"/> and at or below the tip, oldest first, at most <paramref name="max"/>.</summary>
         public static List<SeatEvent> Events(long sinceHeight, long tip, int max = 500, LiteDatabase? db = null)
         {
