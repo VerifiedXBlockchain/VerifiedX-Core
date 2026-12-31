@@ -18,43 +18,32 @@ namespace VerifiedXCore.Data
 {
     internal class TransactionData
     {
-        public static bool GenesisTransactionsCreated = false;
-        public static async Task CreateGenesisTransction()
+        internal static IEnumerable<Transaction> GenesisPayments(IReadOnlyDictionary<string, decimal> balanceSheet)
         {
-            if (GenesisTransactionsCreated != true)
+            var timeStamp = TimeUtil.GetTime();
+            foreach (var item in balanceSheet)
             {
-                var trxPool = TransactionData.GetPool();
-                await trxPool.DeleteAllSafeAsync();
-                var timeStamp = TimeUtil.GetTime();
-
-                var balanceSheet = GenesisBalanceUtility.GenesisBalances();
-                foreach(var item in balanceSheet)
+                var addr = item.Key;
+                var balance = item.Value;
+                var gTrx = new Transaction
                 {
-                    var addr = item.Key;
-                    var balance = item.Value;
-                    var gTrx = new Transaction
-                    {
-                        Amount = balance,
-                        Height = 0,
-                        FromAddress = "rbx_genesis_transaction",
-                        ToAddress = addr,
-                        Fee = 0,
-                        Hash = "", //this will be built down below. showing just to make this clear.
-                        Timestamp = timeStamp,
-                        Signature = "COINBASE_TX",
-                        TransactionType = TransactionType.TX,
-                        Nonce = 0
-                    };
+                    Amount = balance,
+                    Height = 0,
+                    FromAddress = "rbx_genesis_transaction",
+                    ToAddress = addr,
+                    Fee = 0,
+                    Hash = "", //this will be built down below. showing just to make this clear.
+                    Timestamp = timeStamp,
+                    Signature = "COINBASE_TX",
+                    TransactionType = TransactionType.TX,
+                    Nonce = 0
+                };
 
-                    gTrx.Build();
-
-                    AddToPool(gTrx);
-
-                }
-
+                gTrx.Build();
+                yield return gTrx;
             }
-
         }
+
         public static async Task AddTxToWallet(Transaction transaction, bool subtract = false)
         {
             using var step = VerifiedXCore.Services.NodeShutdown.BeginSendStep(transaction.Hash);
@@ -835,6 +824,11 @@ namespace VerifiedXCore.Data
             
         }
 
+        /// <summary>Only the row just past the threshold matters. Skip that many primary keys and ask for one
+        /// id, so neither the rest of the index nor any transaction text needs to be read.</summary>
+        internal static bool PoolHasMoreThan(LiteDB.ILiteCollection<Transaction> pool, int count) =>
+            pool.Query().Select("{ _id }").Offset(count).Limit(1).ToList().Count != 0;
+
         public static async Task ClearMempool()
         {
             var pool = GetPool();
@@ -844,7 +838,7 @@ namespace VerifiedXCore.Data
         public static void PrintMemPool()
         {
             var pool = GetPool();
-            if(pool.Count() != 0)
+            if (PoolHasMoreThan(pool, 0))
             {
                 var txs = pool.FindAll().ToList();
                 foreach(var tx in txs)
@@ -2606,7 +2600,7 @@ namespace VerifiedXCore.Data
                 {
                     // A holder set that cannot be read leaves the request out of this block; it must not cost the block.
                     bool holder;
-                    try { holder = LedgerIntegrityRules.WithdrawalKeyHolders(tx).Contains(self); }
+                    try { holder = LedgerIntegrityRules.HoldsWithdrawalKey(tx, self); }
                     catch (Exception ex) { holder = false; ErrorLogUtility.LogError($"Key holders of aged withdrawal request {tx.Hash} could not be read: {ex.Message}", "TransactionData.ProcessTxPool()"); }
                     if (!holder)
                     {
@@ -2878,8 +2872,9 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 using var turn = await P2P.PeerTransactionTurns.TakeAsync(); // for each time it is judged
-                if (turn.SenderLeft) return new(true, true, false, "Its sender left while it waited for a block's end.");
-                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, ""); // from another peer meanwhile
+                // A peer can leave while another copy is admitted. Report the row already there even then.
+                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
+                if (turn.SenderLeft) return new(true, true, false, "Its sender left while it waited for a turn.");
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
                 if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
                 {

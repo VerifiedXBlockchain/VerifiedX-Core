@@ -304,7 +304,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                                      .Where(c => !c.VaultMade && !c.IsCoinbase && c.ShallowBudget != true && c.RequiredDepthAtCredit > 0 && c.RequiredDepthAtCredit < depth)
                                      .OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList())
                         {
-                            var raised = Clone(earlier);
+                            var raised = earlier.Copy();
                             raised.RequiredDepthAtCredit = depth;
                             BtcAttestStore.SaveCoin(raised, earlier, db);
                         }
@@ -342,7 +342,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (effect.IsFreeze)
                 {
                     if (existing == null) continue; // a coin is created before anything can freeze it
-                    var frozen = Clone(existing);
+                    var frozen = existing.Copy();
                     frozen.Status = VaultCoinStatus.Frozen;
                     frozen.SpentByTxid = effect.Txid;
                     frozen.SpentInHeight = effect.BitcoinHeight;
@@ -354,7 +354,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (effect.IsSpend)
                 {
                     if (existing == null) continue; // created and spent inside this report: written by the create below, then here
-                    var spent = Clone(existing);
+                    var spent = existing.Copy();
                     spent.Status = VaultCoinStatus.Spent;
                     spent.SpentByTxid = effect.Txid;
                     spent.SpentInHeight = effect.BitcoinHeight;
@@ -502,14 +502,5 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>Tests compare the saved answer with an independent read for every output.</summary>
         internal static Action<bool, bool>? CheckBackingForTests;
-
-        private static VaultCoinRow Clone(VaultCoinRow c) => new()
-        {
-            Outpoint = c.Outpoint, SmartContractUID = c.SmartContractUID, ValueSats = c.ValueSats, Status = c.Status, CreatedInHeight = c.CreatedInHeight,
-            IsCoinbase = c.IsCoinbase, SpentByTxid = c.SpentByTxid, SpentInHeight = c.SpentInHeight, PinnedToRef = c.PinnedToRef,
-            AlsoPinnedTo = c.AlsoPinnedTo?.ToList(), FreeOf = c.FreeOf, ScriptHex = c.ScriptHex, LastModifiedHeight = c.LastModifiedHeight,
-            CreditedAtVfxHeight = c.CreditedAtVfxHeight, VaultMade = c.VaultMade, BacksNothing = c.BacksNothing,
-            RequiredDepthAtCredit = c.RequiredDepthAtCredit, ShallowBudget = c.ShallowBudget, HoldersToClose = c.HoldersToClose,
-        };
     }
 }

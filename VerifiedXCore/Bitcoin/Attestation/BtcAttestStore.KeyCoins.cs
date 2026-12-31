@@ -46,6 +46,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     : null;
             }
 
+            internal KeyCoinRow Copy() => (KeyCoinRow)MemberwiseClone();
+
             internal void Add(KeyCoinRow other)
             {
                 FreeCount += other.FreeCount;
@@ -99,8 +101,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ApplyKeyCoins(LiteDatabase db, Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultDepositScriptRow? depositKey = null)
         {
             var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
-            foreach (var of in changes.GroupBy(c => c.Key.Vault, c => c.Value.Swept, StringComparer.Ordinal))
-                AddSwept(db, of.Key, of.Aggregate(0L, (sum, one) => unchecked(sum + one)));
             foreach (var ((vault, script), delta) in changes)
             {
                 if (!delta.FreeChanged && delta.HeldCount == 0) continue;
@@ -128,6 +128,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (row.FreeCount == 0 && row.HeldCount == 0) rows.Delete(id);
                 else rows.Upsert(row);
             }
+            foreach (var of in changes.GroupBy(c => c.Key.Vault, StringComparer.Ordinal))
+                MarkVault(db, of.Key, of.Aggregate(0L, (sum, one) => unchecked(sum + one.Value.Swept)),
+                    of.Where(c => c.Value.FreeChanged || c.Value.HeldCount != 0).Select(c => c.Key.Script).ToArray());
         }
 
         // KeyCoins is rebuilt on open. The mark changes in the coin's transaction, including a
@@ -148,6 +151,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 named.SetKey(key);
                 rows.Update(named);
+                MarkVault(db, named.Vault, 0, key.ScriptHex);
             }
             var early = Affected(null);
             if (early.Count == 0 || FirstScriptRowForVault(vault, db) is not { } first) return;
@@ -155,6 +159,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 row.SetKey(first);
                 rows.Update(row);
+                MarkVault(db, row.Vault, 0, new string?[] { null });
             }
         }
 
@@ -227,22 +232,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     keys.Add(key);
             }
             return InGenerationOrder(keys);
-        }
-
-        internal static List<KeyCoinRow> CoinsByKey(string vault, LiteDatabase? db = null)
-        {
-            var d = db ?? Db;
-            var prefix = KeyCoinPart(vault) + "|";
-            var byScript = new Dictionary<string, KeyCoinRow>(StringComparer.Ordinal);
-            foreach (var row in d.GetCollection<KeyCoinRow>(KeyCoins).Find(DbQuery.Between("_id", prefix, prefix + "2")))
-            {
-                if (row.Vault != vault || string.IsNullOrEmpty(row.ScriptHex)) continue;
-                if (row.Id == prefix + "0") row.EarlyMark = row.FreeMark;
-                else row.NamedMark = row.FreeMark;
-                if (byScript.TryGetValue(row.ScriptHex, out var named)) named.Add(row);
-                else byScript.Add(row.ScriptHex, row);
-            }
-            return byScript.Values.OrderBy(r => r.Generation).ThenByDescending(r => r.Sibling).ThenBy(r => r.ScriptHex, StringComparer.Ordinal).ToList();
         }
     }
 }

@@ -15,7 +15,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// thread that does not see a transaction's writes yet does not see its mark either: both read the rows again. A row whose write did not
     /// end (<see cref="FixedFigures.RowChanges"/>) leaves its vault unkept until the next start. A wipe, a restore and a start, which
     /// write rows without their writer, let go of everything (<see cref="Forget"/>). Above <see cref="MaxBytes"/> only idle vaults make room.
-    /// Memory follows the fixed rows, about 500 bytes each for a typical payment on one coin. A block can use several
+    /// Memory follows the fixed rows, about 600 bytes each for a typical payment on one coin. A block can use several
     /// large vaults together. Refusing even one would read all its rows again every block.
     /// </remarks>
     internal static class KeptFixedRows
@@ -243,6 +243,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             static string Text(VaultFixedRows rows) => Newtonsoft.Json.JsonConvert.SerializeObject(new
             {
                 rows.Count, rows.Transactions, rows.CoinsNamed, rows.Bytes, Fees = rows.SweepFees(false), AtCeiling = rows.SweepFees(true), Keys = rows.SweptKeys.OrderBy(k => k, StringComparer.Ordinal), rows.SweptSum, All = rows.All(),
+                Payments = rows.PaymentsByKey() is { } sums ? new { Keys = sums.Keys.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => new { k.Key, k.Value.Exit, Values = k.Value.Values() }), Others = rows.Others(sums) } : null,
             });
             var (a, b) = (Text(kept), Text(read));
             if (a != b) throw new InvalidOperationException($"The fixed rows kept of {scUID} are not the store's.\nkept: {a}\nread: {b}");

@@ -10,9 +10,10 @@ namespace VerifiedXCore.Tests
         {
             if (collection != BtcAttestStore.KeyCoins) return JsonSerializer.Serialize(row);
 
-            // The free coin list's cache mark comes from a process counter and changes on a rebuild.
+            // The marks of the free coins and of the list of a vault's keys come from a process counter and change on a rebuild.
             var copy = new BsonDocument(row);
             copy.Remove(nameof(BtcAttestStore.KeyCoinRow.FreeMark));
+            copy.Remove(nameof(BtcAttestStore.SweptRow.KeysMark));
             return JsonSerializer.Serialize(copy);
         }
     }
