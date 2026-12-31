@@ -181,6 +181,8 @@ namespace VerifiedXCore.Tests
             Assert.True(okUpdate, updateMessage);
             Assert.True(updateRuns > 0, "the royalty rule reads the stored and the carried body of a rewrite");
 
+            // Update also reads and keeps the stored Evolving feature. Exercise the evolution's own read.
+            LedgerIntegrityRules.ForgetStoredFeatureReads();
             var (okEvolve, evolveMessage, evolveRuns) = await Verify(Call("Evolve()", uid, Body(uid, "stage 2"), _minter, _owner.Address));
             Assert.True(okEvolve, evolveMessage);
             Assert.True(evolveRuns > 0);
