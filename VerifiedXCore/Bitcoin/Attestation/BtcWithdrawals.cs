@@ -852,6 +852,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             using var applying = new ApplyingPins(vfxHeight, db);
             try
             {
+                SignedWalk.TakeUpWrites(db ?? BtcAttestStore.Db);
                 NoteHeldVaults(vfxHeight, db); // from Globals.WithdrawalMatchBudgetHeight, before any try of this block
                 NoteCoins(vfxHeight, db); // from Globals.CoinsInValueOrderHeight, before any try of this block chooses from them
                 CloseHoldersInTurns(vfxHeight, db); // from Globals.WithdrawalWorkInTurnsHeight, before any try: it frees coins

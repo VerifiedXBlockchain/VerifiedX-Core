@@ -10,36 +10,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal sealed class SignedWalk
         {
             private readonly record struct Key(string Vault, string Txid, bool Exits, string? Note = null);
-            private sealed record Link(string Reference, VaultPin Pin);
-            private sealed record Tail(long Version, VaultPin End);
-            private sealed record Step(Key Key, Link? Next)
+
+            // The link a walk ended with: the payment it was found at, and the one it leads to.
+            private sealed record Tail(long Version, Key From, string To);
+
+            // Where one payment leads, and the row that says so. What the payments spend is read once, at the end of a walk:
+            // a step takes the same room for each of them.
+            private sealed class Step
             {
-                public int Units => 1 + (Next?.Pin.Inputs.Count ?? 0);
-                public string? Reference => Key.Note ?? Next?.Reference;
+                public readonly Key Key;
+                public readonly string? Next;
+                // The marks a write drops this step by: of the row that decided it, and of the payment, which another row can come
+                // to decide. What a note says hangs on its row alone. Two that share a mark only cost a read.
+                public readonly int? Row, Payment;
+                public Step? SameRow, SamePayment, Older, Newer;
                 // A walk without notes that reached a miss can skip this suffix until a write.
                 public volatile Tail? Through;
+
+                public Step(Key key, string? next, int? row) => (Key, Next, Row, Payment) = (key, next, row, key.Note == null ? key.Txid.GetHashCode() : null);
             }
 
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Book> Books = new();
-            internal static void Watch(LiteDatabase db, StoreRoom.CollectionRevision rows) => Books.Add(db, new Book(db, rows));
+            internal static void Watch(LiteDatabase db, StoreRoom.CollectionRevision rows) => Books.Add(db, new Book(rows));
+
+            /// <summary>The most steps kept: about 90 MB, a step with the id of its payment takes 330 bytes.</summary>
+            private const int MostSteps = 270_000;
             internal static int? CapacityForTests;
+
+            // The mark of a row's id is the same for each spelling the store takes for one.
+            private static int MarkOf(LiteDatabase db, string reference) => db.Collation.Culture.CompareInfo.GetHashCode(reference, db.Collation.SortOptions);
 
             private sealed class Book
             {
                 private readonly StoreRoom.CollectionRevision _rows;
-                private readonly Dictionary<Key, LinkedListNode<Step>> _steps = new();
-                private readonly LinkedList<Step> _used = new();
-                private readonly SortedDictionary<string, HashSet<Key>> _byReference;
-                private readonly Dictionary<string, HashSet<Key>> _byPayment = new(StringComparer.Ordinal);
+                private readonly Dictionary<Key, Step> _steps = new();
+                private Step? _oldest, _newest;
+                // By the end of each mark the first step that has it; the others follow through the steps themselves.
+                private Step?[]? _byRow, _byPayment;
                 private long _at;
-                private int _units;
 
-                public Book(LiteDatabase db, StoreRoom.CollectionRevision rows)
-                {
-                    _rows = rows;
-                    _byReference = new(Comparer<string>.Create(db.Collation.Compare));
-                    _at = rows.Version;
-                }
+                public Book(StoreRoom.CollectionRevision rows) => (_rows, _at) = (rows, rows.Version);
+
+                private ref Step? First(int mark, bool row) => ref (row ? _byRow : _byPayment)![mark & (_byRow!.Length - 1)];
+                private static ref Step? Same(Step step, bool row) => ref row ? ref step.SameRow : ref step.SamePayment;
 
                 // No store reads under the book lock. A changed row may have lost its old
                 // pin, or become the first choice for any of the payments it now names.
@@ -52,16 +65,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         prior = _at;
                         if (prior == now) return now;
                         if (prior > now) return null;
+                        if (_steps.Count == 0) return _at = now;
                     }
                     var (_, ids) = _rows.Since(prior);
                     var clear = ids == null || ids.Any(id => !id.IsString);
-                    var payments = new HashSet<string>(StringComparer.Ordinal);
+                    HashSet<int> written = new(), pinned = new();
                     if (!clear)
                         foreach (var some in ids!.Chunk(256))
+                        {
+                            foreach (var id in some) written.Add(MarkOf(db, id.AsString));
                             foreach (var row in db.GetCollection(BtcAttestStore.Withdrawals).Query().Where(DbQuery.In("_id", some))
                                 .Select("{ Pins: $.Pins[*].Txid }").ToEnumerable())
                                 foreach (var pin in row["Pins"].AsArray)
-                                    if (pin.IsString) payments.Add(pin.AsString);
+                                    if (pin.IsString) pinned.Add(pin.AsString.GetHashCode());
+                        }
 
                     lock (_steps)
                     {
@@ -70,111 +87,127 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (clear)
                         {
                             _steps.Clear();
-                            _byReference.Clear();
-                            _byPayment.Clear();
-                            _used.Clear();
-                            _units = 0;
+                            _oldest = _newest = null;
+                            _byRow = _byPayment = null;
                         }
-                        else
+                        else if (_steps.Count > 0)
                         {
-                            foreach (var id in ids!) Drop(_byReference.GetValueOrDefault(id.AsString));
-                            foreach (var txid in payments) Drop(_byPayment.GetValueOrDefault(txid));
+                            foreach (var mark in written) Drop(mark, row: true);
+                            foreach (var mark in pinned) Drop(mark, row: false);
                         }
                         return _at = now;
                     }
                 }
 
-                private void Drop(HashSet<Key>? keys)
-                {
-                    if (keys != null)
-                        foreach (var key in keys.ToArray()) Remove(_steps[key]);
-                }
-
-                private void Remove(LinkedListNode<Step> node)
-                {
-                    var step = node.Value;
-                    _steps.Remove(step.Key);
-                    _used.Remove(node);
-                    _units -= step.Units;
-                    if (step.Reference is { } r && _byReference[r].Remove(step.Key) && _byReference[r].Count == 0)
-                        _byReference.Remove(r);
-                    if (step.Key.Note == null && _byPayment[step.Key.Txid].Remove(step.Key) && _byPayment[step.Key.Txid].Count == 0)
-                        _byPayment.Remove(step.Key.Txid);
-                }
-
                 public Step? Get(Key key, long version)
                 {
-                    lock (_steps)
-                    {
-                        if (_at != version || !_steps.TryGetValue(key, out var node)) return null;
-                        _used.Remove(node);
-                        _used.AddLast(node);
-                        return node.Value;
-                    }
+                    lock (_steps) return _at == version && _steps.TryGetValue(key, out var step) ? step : null;
                 }
 
-                public void Keep(long version, List<Step>? reads, List<Step>? path, VaultPin? end)
+                // The steps used longest ago make room. A walk is used from its end to its start:
+                // of one longer than the room the start stays, and leads on to the end by itself until a write.
+                public void Keep(long version, List<Step> walked, List<Step>? path, Tail? end)
                 {
                     lock (_steps)
                     {
                         if (_at != version || _rows.CommittedVersion != version) return;
-                        if (reads != null)
-                            foreach (var step in reads) Add(step);
                         if (path != null && end != null)
+                            foreach (var step in path) step.Through = end;
+                        _byRow ??= new Step?[1 << 18];
+                        _byPayment ??= new Step?[1 << 18];
+                        for (var i = walked.Count - 1; i >= 0; i--)
                         {
-                            var tail = new Tail(version, end);
-                            foreach (var step in path) step.Through = tail;
+                            var step = walked[i];
+                            if (_steps.TryGetValue(step.Key, out var kept)) Remove(kept);
+                            else if (_steps.Count >= (CapacityForTests ?? MostSteps)) Remove(_oldest!);
+                            _steps.Add(step.Key, step);
+                            Mark(step, step.Row, row: true);
+                            Mark(step, step.Payment, row: false);
+                            step.Older = _newest;
+                            if (_newest != null) _newest.Newer = step;
+                            _newest = step;
+                            _oldest ??= step;
                         }
                     }
                 }
 
-                private void Add(Step step)
+                private void Mark(Step step, int? mark, bool row)
                 {
-                    if (_steps.ContainsKey(step.Key)) return;
-                    var capacity = CapacityForTests ?? 100_000;
-                    if (step.Units > capacity) return;
-                    while (_units + step.Units > capacity) Remove(_used.First!);
-                    _steps.Add(step.Key, _used.AddLast(step));
-                    _units += step.Units;
-                    if (step.Reference is { } r)
+                    if (mark is not int own) return;
+                    Same(step, row) = First(own, row);
+                    First(own, row) = step;
+                }
+
+                private void Unmark(Step step, int? mark, bool row)
+                {
+                    if (mark is not int own) return;
+                    ref var at = ref First(own, row);
+                    while (at != step) at = ref Same(at!, row);
+                    at = Same(step, row);
+                    Same(step, row) = null;
+                }
+
+                private void Drop(int mark, bool row)
+                {
+                    for (var step = First(mark, row); step != null;)
                     {
-                        if (!_byReference.TryGetValue(r, out var keys)) _byReference.Add(r, keys = new());
-                        keys.Add(step.Key);
-                    }
-                    if (step.Key.Note == null)
-                    {
-                        if (!_byPayment.TryGetValue(step.Key.Txid, out var keys)) _byPayment.Add(step.Key.Txid, keys = new());
-                        keys.Add(step.Key);
+                        var next = Same(step, row);
+                        if ((row ? step.Row : step.Payment) == mark) Remove(step);
+                        step = next;
                     }
                 }
+
+                private void Remove(Step step)
+                {
+                    _steps.Remove(step.Key);
+                    Unmark(step, step.Row, row: true);
+                    Unmark(step, step.Payment, row: false);
+                    if (step.Older != null) step.Older.Newer = step.Newer; else _oldest = step.Newer;
+                    if (step.Newer != null) step.Newer.Older = step.Older; else _newest = step.Older;
+                    step.Older = step.Newer = null;
+                }
+            }
+
+            /// <summary>Takes up what was written since the last block: left until the next booking, it could be more than the store tells apart.</summary>
+            public static void TakeUpWrites(LiteDatabase db)
+            {
+                if (Books.TryGetValue(db, out var book)) book.Ready(db);
             }
 
             public static VaultPin? End(LiteDatabase db, string vault, string first, bool exits, List<PaymentSignedFor>? told)
             {
                 Books.TryGetValue(db, out var book);
+                // The row a kept walk ends on was written since: the store alone is followed.
+                return Follow(db, book, vault, first, exits, told, out var end) || Follow(db, null, vault, first, exits, told, out end) ? end : null;
+            }
+
+            private static bool Follow(LiteDatabase db, Book? book, string vault, string first, bool exits, List<PaymentSignedFor>? told, out VaultPin? end)
+            {
                 var version = book?.Ready(db);
-                var own = false;
-                List<Step>? reads = null;
+                bool own = false, reading = false;
+                var walked = new List<Step>();
+                (Key From, VaultPin By)? read = null;
                 Step Read(Key key)
                 {
-                    if (version is long at && book!.Get(key, at) is { } found) return found;
-                    if (reads == null)
+                    if (version is long at && book!.Get(key, at) is { } found)
                     {
-                        own = db.BeginTrans();
-                        reads = new();
+                        walked.Add(found);
+                        return found;
                     }
+                    if (!reading) (reading, own) = (true, db.BeginTrans());
                     SignedLinksReadForTests++;
-                    var step = new Step(key, Next(db, key));
-                    if (version.HasValue) reads.Add(step);
+                    var step = Next(db, key, out var by);
+                    if (by != null) read = (key, by);
+                    if (version.HasValue) walked.Add(step);
                     return step;
                 }
 
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 var path = version.HasValue && told is not { Count: > 0 } ? new List<Step>() : null;
-                VaultPin? last = null;
+                Tail? last = null;
                 try
                 {
-                    for (var id = first; ; id = last.Txid)
+                    for (var id = first; ; id = last.To)
                     {
                         if (!seen.Add(id))
                         {
@@ -184,35 +217,48 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var step = Read(new(vault, id, exits));
                         if (path != null && step.Through is { } tail && tail.Version == version)
                         {
-                            last = tail.End;
+                            last = tail;
                             break;
                         }
-                        var next = step.Next;
-                        if (next == null && told != null)
+                        if (step.Next == null && told != null)
                             foreach (var note in told)
                                 if (note.Txid == id && !string.IsNullOrEmpty(note.Ref)
-                                    && Read(new(vault, id, exits, note.Ref)).Next is { } noted)
+                                    && Read(new(vault, id, exits, note.Ref)) is { Next: not null } noted)
                                 {
-                                    next = noted;
+                                    step = noted;
                                     break;
                                 }
-                        if (next == null) break;
+                        if (step.Next == null) break;
                         path?.Add(step);
-                        last = next.Pin;
+                        last = new(version ?? 0, step.Key, step.Next);
+                    }
+                    end = null;
+                    if (last != null)
+                    {
+                        end = read is { } it && it.From == last.From ? it.By : null;
+                        if (end == null)
+                        {
+                            ReadingTheEndForTests?.Invoke();
+                            Next(db, last.From, out end);
+                        }
+                        if (end?.Txid != last.To) return false;
                     }
                 }
                 finally { if (own) db.Commit(); }
-                if (version is long at && (reads != null || path?.Count > 0)) book!.Keep(at, reads, path, last);
-                return last;
+                if (version is long now && walked.Count > 0) book!.Keep(now, walked, path, last);
+                return true;
             }
+
+            /// <summary>Tests only: before the last payment of a walk over kept steps is read once more, for what it spends.</summary>
+            internal static Action? ReadingTheEndForTests;
 
             // Only the identity of each pin and the figures of the one that paid are needed.
             // Do not bring the Bitcoin transactions into a booking, or fetch the same row by id.
-            private const string Short = "{ _id: $._id, SmartContractUID: $.SmartContractUID, State: $.State, IsSweep: $.IsSweep, "
+            private static readonly BsonExpression Short = BsonExpression.Create("{ _id: $._id, SmartContractUID: $.SmartContractUID, State: $.State, IsSweep: $.IsSweep, "
                 + "IsBridgeExit: $.IsBridgeExit, SettledTxid: $.SettledTxid, Pins: MAP($.Pins[*] => { Txid: @.Txid, "
-                + "ByUnfixedPayment: @.ByUnfixedPayment, Inputs: @.Inputs, DestinationSats: @.DestinationSats, ChangeSats: @.ChangeSats, FeeSats: @.FeeSats }) }";
+                + "ByUnfixedPayment: @.ByUnfixedPayment, Inputs: @.Inputs, DestinationSats: @.DestinationSats, ChangeSats: @.ChangeSats, FeeSats: @.FeeSats }) }");
 
-            private static Link? Next(LiteDatabase db, Key key)
+            private static Step Next(LiteDatabase db, Key key, out VaultPin? by)
             {
                 var (vault, txid, exits, note) = key;
                 IEnumerable<VaultWithdrawalRow> Read(BsonExpression where) =>
@@ -226,9 +272,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     .OrderBy(r => r.Ref, StringComparer.Ordinal);
                 foreach (var row in candidates)
                     if (row.State == VaultWithdrawalState.Settled && !row.IsSweep && row.SettledTxid != txid && (exits || !row.IsBridgeExit)
-                        && row.Pins.FirstOrDefault(p => p.Txid == row.SettledTxid && p.ByUnfixedPayment == true) is { } by)
-                        return new(row.Ref, by);
-                return null;
+                        && row.Pins.FirstOrDefault(p => p.Txid == row.SettledTxid && p.ByUnfixedPayment == true) is { } paid)
+                    {
+                        by = paid;
+                        return new(key, paid.Txid, MarkOf(db, note ?? row.Ref));
+                    }
+                by = null;
+                return new(key, null, note == null ? null : MarkOf(db, note));
             }
         }
     }

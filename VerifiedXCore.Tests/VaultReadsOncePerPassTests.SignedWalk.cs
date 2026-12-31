@@ -104,7 +104,7 @@ namespace VerifiedXCore.Tests
             const string vault = "few";
             BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, 20).Select(i =>
                 PaidInstead(vault, $"r{i}", $"a{i}", $"b{i}", "coin")).ToArray(), null);
-            BtcWithdrawals.SignedWalk.CapacityForTests = 9; // three links and their ends
+            BtcWithdrawals.SignedWalk.CapacityForTests = 6; // three links and their ends
             try
             {
                 string End(int i) => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = $"a{i}" }, Tip + 1).Txid;
@@ -120,6 +120,183 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(last + 2, BtcWithdrawals.SignedLinksReadForTests);
             }
             finally { BtcWithdrawals.SignedWalk.CapacityForTests = null; }
+        }
+
+        /// <summary>A step takes the same room whatever its payment spends: of a chain of payments with many coins each link is read once.</summary>
+        [Fact]
+        public async Task AChainOfPaymentsWithManyCoins_IsReadOnce()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const int count = 2_600, coins = 40;
+            const string vault = "wide";
+            string Id(int i) => i.ToString("x64");
+            var spent = Enumerable.Range(0, coins).Select(n => $"{Id(n)}:0").ToList();
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, count).Select(i =>
+            {
+                var row = PaidInstead(vault, $"row{i}", Id(i), Id(i + 1), "coin");
+                row.Pins[1].Inputs = spent;
+                return row;
+            }).ToArray(), null);
+            VaultPaymentRow End(int i) => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = Id(i) }, Tip + 1);
+            var before = BtcWithdrawals.SignedLinksReadForTests;
+            var ends = 0;
+            BtcWithdrawals.SignedWalk.ReadingTheEndForTests = () => ends++;
+            using var _ = new NoEndHook();
+            foreach (var from in new[] { 0, 1, 700, 0 })
+            {
+                var end = End(from);
+                Assert.Equal(Id(count), end.Txid);
+                Assert.Equal(spent, end.Inputs); // read at the end of the walk
+                Assert.Equal(count + 1, BtcWithdrawals.SignedLinksReadForTests - before);
+            }
+            // The withdrawal of another vault, as each block brings some: no link is read again.
+            BtcAttestStore.SaveWithdrawal(PaidInstead("other", "another", "x", "y", "coin"));
+            Assert.Equal(Id(count), End(0).Txid);
+            Assert.Equal(count + 1, BtcWithdrawals.SignedLinksReadForTests - before);
+            Assert.Equal(4, ends); // one row each, but for the walk that read them all
+        }
+
+        /// <summary>A chain longer than what is kept does not make room for itself: its start stays, and only what lies beyond the room is read again after a write.</summary>
+        [Fact]
+        public async Task OfAChainLongerThanTheRoom_TheStartStays()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const int count = 250, room = 100;
+            const string vault = "long";
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, count).Select(i => PaidInstead(vault, $"row{i}", $"p{i}", $"p{i + 1}", "coin")).ToArray(), null);
+            BtcWithdrawals.SignedWalk.CapacityForTests = room;
+            try
+            {
+                string End(int i) => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = $"p{i}" }, Tip + 1).Txid;
+                long Read(Action asks)
+                {
+                    var before = BtcWithdrawals.SignedLinksReadForTests;
+                    asks();
+                    return BtcWithdrawals.SignedLinksReadForTests - before;
+                }
+                Assert.Equal(count + 1, Read(() => Assert.Equal($"p{count}", End(0))));
+                Assert.Equal(0, Read(() => { for (var i = 0; i < room; i++) Assert.Equal($"p{count}", End(i)); }));
+                for (var block = 0; block < 3; block++)
+                {
+                    BtcAttestStore.SaveWithdrawal(PaidInstead("other", $"another{block}", "x", "y", "coin"));
+                    Assert.Equal(count + 1 - room, Read(() => Assert.Equal($"p{count}", End(0))));
+                    Assert.Equal(0, Read(() => Assert.Equal($"p{count}", End(0))));
+                }
+            }
+            finally { BtcWithdrawals.SignedWalk.CapacityForTests = null; }
+        }
+
+        /// <summary>Two chains that fit together are both kept. Where they don't, the one asked for longest ago gives way from its end on.</summary>
+        [Theory]
+        [InlineData(122, 0)]
+        [InlineData(100, 22)]
+        public async Task ASecondChain_TakesFromTheFirstOnlyWhatDoesNotFit(int room, int again)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const int count = 60;
+            BtcAttestStore.SaveWithdrawals(new[] { "one", "two" }.SelectMany(v => Enumerable.Range(0, count).Select(i =>
+                PaidInstead(v, $"{v}{i}", $"{v}-p{i}", $"{v}-p{i + 1}", "coin"))).ToArray(), null);
+            BtcWithdrawals.SignedWalk.CapacityForTests = room;
+            try
+            {
+                long Read(string vault)
+                {
+                    var before = BtcWithdrawals.SignedLinksReadForTests;
+                    Assert.Equal($"{vault}-p{count}", BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = $"{vault}-p0" }, Tip + 1).Txid);
+                    return BtcWithdrawals.SignedLinksReadForTests - before;
+                }
+                Assert.Equal(count + 1, Read("one"));
+                Assert.Equal(count + 1, Read("two"));
+                BtcAttestStore.SaveWithdrawal(PaidInstead("other", "another", "x", "y", "coin"));
+                Assert.Equal(again, Read("one"));
+            }
+            finally { BtcWithdrawals.SignedWalk.CapacityForTests = null; }
+        }
+
+        private sealed class NoEndHook : IDisposable
+        {
+            public void Dispose() => BtcWithdrawals.SignedWalk.ReadingTheEndForTests = null;
+        }
+
+        /// <summary>A write that comes between a walk over kept steps and the read of its last payment: the walk goes by the rows as they are now.</summary>
+        [Theory]
+        [InlineData("b", "c")] // the last row leads elsewhere, and from there one further
+        [InlineData(null, "p1")] // the last row pays with its own transaction again
+        public async Task AWriteJustBeforeTheLastRead_IsFollowed(string? to, string end)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "beside";
+            BtcAttestStore.SaveWithdrawals(new[] { PaidInstead(vault, "row0", "p0", "p1", "coin"), PaidInstead(vault, "last", "p1", "a", "coin"), PaidInstead(vault, "onward", "b", "c", "coin") }, null);
+            string End() => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = "p0" }, Tip + 1).Txid;
+            Assert.Equal("a", End());
+            var writes = 0;
+            using var _ = new NoEndHook();
+            BtcWithdrawals.SignedWalk.ReadingTheEndForTests = () =>
+            {
+                if (writes++ > 0) return;
+                var row = PaidInstead(vault, "last", "p1", to ?? "a", "coin");
+                if (to == null) row.SettledTxid = "p1";
+                Task.Run(() => BtcAttestStore.SaveWithdrawal(row)).Wait();
+            };
+            Assert.Equal(end, End());
+            Assert.True(writes > 0);
+            Assert.Equal(end, End());
+        }
+
+        /// <summary>A walk beside a writer ends where the rows led before the write or after it, never at a payment in between.</summary>
+        [Fact]
+        public async Task AWalkBesideAWriter_NeverMixesWhatWasAndWhatIs()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "beside";
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, 5).Select(i => PaidInstead(vault, $"row{i}", $"p{i}", $"p{i + 1}", "coin"))
+                .Append(PaidInstead(vault, "onward", "b", "c", "coin")).ToArray(), null);
+            var last = new[] { "a", "b" }.Select(to => PaidInstead(vault, "last", "p5", to, "coin")).ToArray(); // b leads on to c
+            BtcAttestStore.SaveWithdrawal(last[0]);
+            var ends = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+            using var done = new System.Threading.CancellationTokenSource();
+            var readers = Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+            {
+                while (!done.IsCancellationRequested)
+                    ends.AddOrUpdate(BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = "p0" }, Tip + 1).Txid, 1, (_, n) => n + 1);
+            })).ToArray();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            for (var i = 0; clock.ElapsedMilliseconds < 3_000 || !(ends.ContainsKey("a") && ends.ContainsKey("c")) && clock.ElapsedMilliseconds < 30_000; i++)
+                BtcAttestStore.SaveWithdrawal(last[i % 2]);
+            done.Cancel();
+            await Task.WhenAll(readers);
+            Assert.Equal(new[] { "a", "c" }, ends.Keys.OrderBy(end => end));
+        }
+
+        /// <summary>However many withdrawals are written before the next booking, a walk that was kept is not read again: each block takes up what the one before it wrote.</summary>
+        [Fact]
+        public async Task AWalkStaysKept_HoweverManyWithdrawalsAreWrittenMeanwhile()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const int count = 60, some = 5_000;
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, count).Select(i => PaidInstead("chain", $"row{i}", $"p{i}", $"p{i + 1}", "coin")).ToArray(), null);
+            string End() => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = "chain", Txid = "p0" }, Tip + 1).Txid;
+            Assert.Equal($"p{count}", End());
+            var before = BtcWithdrawals.SignedLinksReadForTests;
+            for (var block = 0; block < 5; block++)
+            {
+                BtcAttestStore.Db.GetCollection(BtcAttestStore.Withdrawals).InsertBulk(Enumerable.Range(block * some, some)
+                    .Select(i => BtcAttestStore.Db.Mapper.ToDocument(PaidInstead("other", $"other{i}", $"x{i}", $"y{i}", "coin"))));
+                var (taken, why) = await InPeerBlock(NewKey());
+                Assert.True(taken, why);
+            }
+            Assert.Equal($"p{count}", End());
+            Assert.Equal(before, BtcWithdrawals.SignedLinksReadForTests);
+            // And one of the chain's own rows, written between them, is seen.
+            BtcAttestStore.SaveWithdrawal(PaidInstead("chain", "row30", "p30", "elsewhere", "coin"));
+            Assert.True((await InPeerBlock(NewKey())).Item1);
+            Assert.Equal("elsewhere", End());
         }
 
         [Theory]
@@ -223,12 +400,23 @@ namespace VerifiedXCore.Tests
             Assert.Equal("back", Ask().Inputs.Single());
         }
 
-        [Fact]
-        public async Task SignedWalkAgreesWithTheWholeRowsAsThePaymentsAndPinsChange()
+        [Theory]
+        [InlineData(918, null)]
+        [InlineData(919, 1)]
+        [InlineData(920, 5)]
+        [InlineData(921, 12)]
+        public async Task SignedWalkAgreesWithTheWholeRowsAsThePaymentsAndPinsChange(int seed, int? room)
+        {
+            BtcWithdrawals.SignedWalk.CapacityForTests = room;
+            try { await WalksAsTheWholeRowsSay(seed); }
+            finally { BtcWithdrawals.SignedWalk.CapacityForTests = null; }
+        }
+
+        private async Task WalksAsTheWholeRowsSay(int seed)
         {
             using var heights = new BookingHeights();
             await Start();
-            var random = new Random(918);
+            var random = new Random(seed);
             const string uid = "TestVault";
             var rows = Enumerable.Range(0, 24).Select(i => PaidInstead(uid, $"r{i}", $"{i % 12}", $"{i % 12 + 1}", $"coin{i}")).ToArray();
             BtcAttestStore.SaveWithdrawals(rows, null);
@@ -241,6 +429,16 @@ namespace VerifiedXCore.Tests
                 row.SettledTxid = row.Pins[1].Txid = random.Next(14).ToString();
                 row.Pins[1].FeeSats = step;
                 BtcAttestStore.SaveWithdrawal(row);
+                if (step % 5 == 0) // written and taken back: the steps are those of the row as it was
+                {
+                    var db = BtcAttestStore.Db;
+                    Assert.True(db.BeginTrans());
+                    var other = rows[random.Next(rows.Length)];
+                    var changed = PaidInstead(uid, other.Ref, random.Next(14).ToString(), random.Next(14).ToString(), "rolled back");
+                    BtcAttestStore.SaveWithdrawal(changed);
+                    BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = uid, Txid = random.Next(14).ToString() }, Tip + 1);
+                    db.Rollback();
+                }
                 for (int start = 0; start < 14; start++)
                 {
                     var payment = new VaultPaymentRow { SmartContractUID = uid.ToLowerInvariant(), Txid = start.ToString(), SignedFor = new() };
