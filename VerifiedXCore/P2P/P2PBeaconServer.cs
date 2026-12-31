@@ -595,7 +595,8 @@ namespace VerifiedXCore.P2P
                 throw new HubException("Server at maximum capacity. Too much global buffer usage.");
             }
             
-            if (Globals.MessageLocks.TryGetValue(ipAddress, out var Lock))
+            var source = VerifiedXCore.Utilities.RemoteIp.Source(ipAddress); // as P2PServer's queue; a ban goes by the address itself
+            if (Globals.MessageLocks.TryGetValue(source, out var Lock))
             {
                 Lock.RecordRequest(now);
                 if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
@@ -611,11 +612,11 @@ namespace VerifiedXCore.P2P
             else
             {
                 var newLock = new MessageLock { BufferCost = sizeCost, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
-                if (Globals.MessageLocks.TryAdd(ipAddress, newLock))
+                if (Globals.MessageLocks.TryAdd(source, newLock))
                     return await SignalRQueue(newLock, sizeCost, func);
                 else
                 {
-                    Lock = Globals.MessageLocks[ipAddress];
+                    Lock = Globals.MessageLocks[source];
                     Lock.RecordRequest(now);
 
                     return await SignalRQueue(Lock, sizeCost, func);

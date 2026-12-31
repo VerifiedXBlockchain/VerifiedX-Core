@@ -537,7 +537,7 @@ namespace VerifiedXCore.Nodes
                     _ = ReceiveForkCorrection(data, ipAddress);
                     break;
                 case "7777":
-                    _ = TxMessage(data, ipAddress);
+                    _ = P2PServer.TakePushed(ipAddress, data, () => TxMessage(data, ipAddress));
                     break;
                 case "9999":
                     _ = FailedToConnect(data);
@@ -706,17 +706,18 @@ namespace VerifiedXCore.Nodes
         }
 
         //7777
-        private static async Task TxMessage(string data, string? ipAddress = null)
+        private static async Task<string> TxMessage(string data, string? ipAddress = null)
         {
             // A peer's transaction: only validators check vBTC owner deposits against Electrum.
             using var electrumScope = VerifiedXCore.Bitcoin.Services.ElectrumCheckScope.Enter(VerifiedXCore.Bitcoin.Services.ElectrumCheckMode.PeerAdmission);
             var transaction = JsonConvert.DeserializeObject<Transaction>(data);
+            var taken = false;
             if (transaction != null)
             {
                 var ablList = Globals.ABL.ToList();
                 if (ablList.Exists(x => x == transaction.FromAddress))
                 {
-                    return;
+                    return "TFVP";
                 }
 
                 var isTxStale = await TransactionData.IsTxTimestampStale(transaction);
@@ -733,6 +734,7 @@ namespace VerifiedXCore.Nodes
                             // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                             using var evidenceVerdict = EvidenceAdmission.Watch();
                             var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                            taken = received.Admitted;
                             if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "ValidatorNode.TxMessage()");
                             if (received.Verified == true)
                             {
@@ -782,6 +784,7 @@ namespace VerifiedXCore.Nodes
                         }
                         else
                         {
+                            taken = true;
                             //TODO Add this to also check in-mem blocks
                             var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
                             if (isCraftedIntoBlock)
@@ -804,6 +807,7 @@ namespace VerifiedXCore.Nodes
                         // Evidence refused for good costs the peer that relayed it (EvidenceAdmission).
                         using var evidenceVerdict = EvidenceAdmission.Watch();
                         var received = await TransactionData.AdmitReceived(transaction, mempool, twSkipVerify);
+                        taken = received.Admitted;
                         if (!received.Verified) EvidenceAdmission.PenaliseRelayer(ipAddress, transaction, evidenceVerdict, "ValidatorNode.TxMessage()");
                         if (received.Verified == true)
                         {
@@ -819,6 +823,7 @@ namespace VerifiedXCore.Nodes
                 }
 
             }
+            return taken ? "ATMP" : "TFVP"; // as the hubs answer
         }
 
         //FC — Fork Correction from caster

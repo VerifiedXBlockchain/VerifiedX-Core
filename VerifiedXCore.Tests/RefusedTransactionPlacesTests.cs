@@ -23,7 +23,7 @@ namespace VerifiedXCore.Tests
     /// applied, so many open calls are judged no faster than as many as there are places. Those that are taken give theirs back at once. Through the hubs' own methods.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class RefusedTransactionPlacesTests : BtcAttestTestBase
+    public partial class RefusedTransactionPlacesTests : BtcAttestTestBase
     {
         private const int Places = 25, OpenCalls = 200;
 
@@ -73,11 +73,15 @@ namespace VerifiedXCore.Tests
         internal static Task Keep(int calls, string ip, Func<HubCallerContext, Task<string>> send, Action<string> answered, CancellationToken stop)
         {
             var caller = Caller(ip);
-            return Task.WhenAll(Enumerable.Range(0, calls).Select(_ => Task.Run(async () =>
-            {
-                while (!stop.IsCancellationRequested) answered(await send(caller));
-            })));
+            return Keep(calls, () => caller, send, answered, stop);
         }
+
+        /// <summary>As above, each time from the caller <paramref name="next"/> names.</summary>
+        internal static Task Keep(int calls, Func<HubCallerContext> next, Func<HubCallerContext, Task<string>> send, Action<string> answered, CancellationToken stop) =>
+            Task.WhenAll(Enumerable.Range(0, calls).Select(_ => Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested) answered(await send(next()));
+            })));
 
         /// <summary>Waits for the calls still open once their senders have stopped: each gets a place at once.</summary>
         internal static async Task End(Task sending, CancellationTokenSource? stop = null)
@@ -280,7 +284,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>What an exit does first (NodeShutdown.CloseOnceAsync), and nothing else of it.</summary>
-        private static void ExitBegins()
+        internal static void ExitBegins()
         {
             const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
             typeof(NodeShutdown).GetField("_begun", hidden)!.SetValue(null, true);
