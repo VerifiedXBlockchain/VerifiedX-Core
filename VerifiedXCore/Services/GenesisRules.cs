@@ -1,5 +1,6 @@
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Services
 {
@@ -64,6 +65,43 @@ namespace VerifiedXCore.Services
             {
                 return $"{expected} Cannot read the block store. {ex.Message}";
             }
+        }
+
+        internal const string ConfigChainCollection = "rsrv_config_chain";
+
+        /// <summary>The one row of the config database that says which chain it is used with, by the hash of that chain's block 0.</summary>
+        public class ConfigChain
+        {
+            public int Id { get; set; } = 1;
+            public string GenesisHash { get; set; } = "";
+        }
+
+        // The config database lies beside the block store and outlives it when only that one is removed. The first start on the
+        // selected chain notes the chain in it. One noted for another chain stops the node, and so does one that names none and
+        // holds signatures while no block is stored: nothing says they were made on this chain. The node changes nothing in it then.
+        // Other rows stop nobody: a wallet signs none, and the committee records follow the chain's (CasterMembershipStore.FollowChain).
+        internal static string? ConfigRefusal()
+        {
+            if (!Selected) return null;
+            var file = DbContext.FileNameOf(DbContext.DB_Config);
+            var move = $"Move {file} out of the database folder.";
+            LiteDB.ILiteCollection<ConfigChain> rows;
+            try
+            {
+                rows = DbContext.DB_Config.GetCollection<ConfigChain>(ConfigChainCollection);
+                if (rows.FindById(1)?.GenesisHash is { Length: > 0 } noted)
+                    return noted == Globals.ExpectedGenesisHash ? null
+                        : $"{file} is of the chain with block 0 {noted}. Expected block 0 {Globals.ExpectedGenesisHash}. {move}";
+                if (BlockData.GetBlocks().LongCount() == 0 && SigningRecord.SignedIn(DbContext.DB_Config) is { } signed)
+                    return $"{file} holds what this node signed before ({signed}), and there are no blocks to say on which chain. It could keep the node from signing on the one with block 0 {Globals.ExpectedGenesisHash}. {move}";
+            }
+            catch (Exception ex)
+            {
+                return $"Cannot read which chain {file} is of. {ex.Message}";
+            }
+            try { rows.Upsert(new ConfigChain { GenesisHash = Globals.ExpectedGenesisHash }); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Could not note the chain in {file}; tried again at the next start. {ex.Message}", "GenesisRules.ConfigRefusal()"); }
+            return null;
         }
 
         internal static bool MayReplay()

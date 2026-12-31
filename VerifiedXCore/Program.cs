@@ -406,7 +406,7 @@ namespace VerifiedXCore
             try { StartupService.StartupDatabase(); }
             catch (GenesisRules.WrongChainException ex)
             {
-                // The block store is closed and no other stores have been opened.
+                // The stores that were opened to tell are closed again, and no others have been opened.
                 Console.WriteLine(ex.Message);
                 ErrorLogUtility.LogError(ex.Message, "Program.Main()");
                 Environment.ExitCode = NodeShutdown.StayDownCode;

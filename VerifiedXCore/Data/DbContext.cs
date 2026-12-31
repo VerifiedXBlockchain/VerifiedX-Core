@@ -327,6 +327,13 @@ namespace VerifiedXCore.Data
                 DB.Dispose();
                 throw new Services.GenesisRules.WrongChainException(why);
             }
+            DB_Config = Open(path + RSRV_DB_CONFIG);
+            if (Services.GenesisRules.ConfigRefusal() is { } configOfAnother)
+            {
+                DB_Config.Dispose();
+                DB.Dispose();
+                throw new Services.GenesisRules.WrongChainException(configOfAnother);
+            }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);
@@ -338,7 +345,6 @@ namespace VerifiedXCore.Data
             DB_HD_Wallet = Open(path + RSRV_DB_HD_WALLET_NAME);
             DB_Peers = Open(path + RSRV_DB_PEERS_NAME);
             DB_Banlist = Open(path + RSRV_DB_BANLIST_NAME);
-            DB_Config = Open(path + RSRV_DB_CONFIG);
             DB_Beacon = Open(path + RSRV_DB_BEACON);
             DB_DNR = Open(path + RSRV_DB_DNR);
             DB_DecShopStateTrei = Open(path + RSRV_DB_DECSHOPSTATE_TREI);

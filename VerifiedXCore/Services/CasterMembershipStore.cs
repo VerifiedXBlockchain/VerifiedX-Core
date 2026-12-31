@@ -20,7 +20,8 @@ namespace VerifiedXCore.Services
     public static class CasterMembershipStore
     {
         private const string COLLECTION_NAME = "rsrv_caster_membership";
-        private const string SIGNED_MARKER_COLLECTION = "rsrv_membership_signed";
+        internal const string SIGNED_MARKER_COLLECTION = "rsrv_membership_signed";
+        internal const string SIGNED_ELECTION_COLLECTION = "rsrv_vree_signed";
         private const string RESET_MARKER_COLLECTION = "rsrv_membership_reset";
 
         /// <summary>Where this node's operator last reset the membership store.</summary>
@@ -216,7 +217,7 @@ namespace VerifiedXCore.Services
         {
             lock (Mut)
             {
-                var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
+                var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION);
                 if (col == null) return false;
                 var id = ElectionMarkId(epochHash, rung, effectiveHeight);
                 var existing = col.FindById(id);
@@ -249,7 +250,7 @@ namespace VerifiedXCore.Services
         {
             lock (Mut)
             {
-                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed").FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash; }
+                try { return DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION).FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash; }
                 catch { return null; }
             }
         }
@@ -265,7 +266,7 @@ namespace VerifiedXCore.Services
             {
                 try
                 {
-                    var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>("rsrv_vree_signed");
+                    var col = DbContext.DB_Config?.GetCollection<ElectionSignMark>(SIGNED_ELECTION_COLLECTION);
                     if (col == null) return false;
                     recordHash = col.FindById(ElectionMarkId(epochHash, rung, effectiveHeight))?.RecordHash;
                     return true;

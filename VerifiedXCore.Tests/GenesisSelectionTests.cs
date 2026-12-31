@@ -269,6 +269,144 @@ namespace VerifiedXCore.Tests
             Assert.Null(BlockchainData.GetBlockByHeight(0));
         }
 
+        // ── The config database, which lies beside the block store and names no chain by itself ──────────────────
+
+        private const string ConfigFile = "rsrvconfig.db";
+        private static readonly string Here = new('c', 64), Elsewhere = new('d', 64);
+
+        private static LiteDB.ILiteCollection<LiteDB.BsonDocument> Config(string collection) => DbContext.DB_Config.GetCollection(collection);
+
+        private static string? Noted() => DbContext.DB_Config.GetCollection<GenesisRules.ConfigChain>(GenesisRules.ConfigChainCollection).FindById(1)?.GenesisHash;
+
+        private void StopsAt(params string[] said)
+        {
+            var error = Assert.Throws<GenesisRules.WrongChainException>(Open);
+            foreach (var text in said.Append(ConfigFile).Append(Globals.ExpectedGenesisHash)) Assert.Contains(text, error.Message);
+        }
+
+        public static System.Collections.Generic.IEnumerable<object[]> WhatANodeSigned() => SigningRecord.SignedRows.Append("silenced").Append("alarm").Select(r => new object[] { r });
+
+        /// <summary>
+        /// The block store of another chain was removed and the config database beside it was not: what the node signed there would keep it from
+        /// signing here. It does not start, says which file it is, and changes nothing in it. Without that file it starts.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(WhatANodeSigned))]
+        public void SignaturesWithNoBlockThatSaysOnWhichChain_StopTheStart_AndTheFileIsLeftAsItIs(string row)
+        {
+            var silence = row is "silenced" or "alarm";
+            var collection = silence ? SigningRecord.COLLECTION_NAME : row;
+            if (silence) DbContext.DB_Config.GetCollection<SigningRecord.SilenceRow>(collection).Upsert(new SigningRecord.SilenceRow { SilencedThrough = row == "silenced" ? 7_000_000 : 0, AlarmThrough = row == "alarm" ? 7_000_000 : 0 });
+            else Config(collection).Insert(new LiteDB.BsonDocument { ["_id"] = 7_000_000 });
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+
+            StopsAt(collection);
+            StopsAt(collection); // the next start too: nothing was noted
+
+            Globals.ExpectedGenesisHash = "";
+            Open();
+            Assert.Null(Noted());
+            Assert.Equal(1, Config(collection).Count());
+            Close();
+            File.Move(Path.Combine(GetPathUtility.GetDatabasePath(), ConfigFile), Path.Combine(_root, ConfigFile));
+            Globals.ExpectedGenesisHash = Here;
+            Open();
+            Assert.Equal(Here, Noted());
+        }
+
+        /// <summary>A node that never signed starts, whatever else it holds: committee records it pulled, and the row each node's first start writes.</summary>
+        [Fact]
+        public void AWalletThatNeverSigned_StartsWithItsOldConfigDatabase()
+        {
+            DbContext.DB_Config.GetCollection<CasterMembershipRecord>("rsrv_caster_membership").Insert(0, new CasterMembershipRecord { RecordSeq = 0, RecordHash = "another chain's" });
+            DbContext.DB_Config.GetCollection<SigningRecord.SilenceRow>(SigningRecord.COLLECTION_NAME).Insert(new SigningRecord.SilenceRow { PendingNoRecord = true });
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+            Open();
+            Assert.Equal(Here, Noted());
+        }
+
+        /// <summary>A node of the selected chain goes on starting with what it signed there, also when its block store is empty again.</summary>
+        [Fact]
+        public void ANodeOfTheSelectedChain_StartsWithItsSignatures()
+        {
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+            Open();
+            Assert.Equal(Here, Noted());
+            Assert.True(CasterMembershipStore.TryMarkSigned(1, "a record", "its casters", 40));
+            Close();
+            Open();
+            Assert.Equal(1, Config(CasterMembershipStore.SIGNED_MARKER_COLLECTION).Count());
+        }
+
+        /// <summary>A node that held the selected chain's blocks before there was a note is taken at its blocks' word.</summary>
+        [Fact]
+        public void ABlockStoreOfTheSelectedChain_SaysWhereTheSignaturesAreFrom()
+        {
+            var block = Genesis();
+            BlockchainData.GetBlocks().Insert(block);
+            Assert.True(CasterMembershipStore.TryMarkSigned(1, "a record", "its casters", 40));
+            Close();
+            Globals.ExpectedGenesisHash = block.Hash;
+            Open();
+            Assert.Equal(block.Hash, Noted());
+        }
+
+        /// <summary>A config database noted for another chain stops the start, signatures or not, with this chain's blocks beside it or none.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AConfigDatabaseOfAnotherChain_StopsTheStart(bool blocks)
+        {
+            var block = Genesis();
+            Close();
+            Globals.ExpectedGenesisHash = Elsewhere;
+            Open();
+            if (blocks) BlockchainData.GetBlocks().Insert(block);
+            Close();
+            Globals.ExpectedGenesisHash = block.Hash;
+            StopsAt(Elsewhere);
+            Globals.ExpectedGenesisHash = "";
+            Open();
+            Assert.Equal(Elsewhere, Noted());
+        }
+
+        [Fact]
+        public void AConfigDatabaseThatCannotBeRead_StopsTheStart()
+        {
+            Config(SigningRecord.COLLECTION_NAME).Insert(new LiteDB.BsonDocument { ["_id"] = 1, ["SilencedThrough"] = "not a height" });
+            Close();
+            Globals.ExpectedGenesisHash = Here;
+            Assert.Contains($"Cannot read which chain {ConfigFile} is of.", Assert.Throws<GenesisRules.WrongChainException>(Open).Message);
+        }
+
+        /// <summary>Where the release pins no genesis, as on every network today, the config database is neither asked nor marked.</summary>
+        [Fact]
+        public void WithNoGenesisSelected_TheConfigDatabaseIsLeftAlone()
+        {
+            Assert.True(CasterMembershipStore.TryMarkSigned(1, "a record", "its casters", 40));
+            Close();
+            Open();
+            Assert.False(DbContext.DB_Config.CollectionExists(GenesisRules.ConfigChainCollection));
+        }
+
+        /// <summary>A new collection of signatures belongs in the list the start goes by (rsrv_frost_*: in the vBTC database, by withdrawal request).</summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void EveryCollectionOfSignatures_IsAskedAtTheStart()
+        {
+            var source = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "VerifiedXCore");
+            var named = Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories)
+                .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"))
+                .SelectMany(f => System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(f), "\"(rsrv_(?!frost_)\\w*signed\\w*)\"")).Select(m => m.Groups[1].Value).Distinct().ToList();
+            Assert.Contains("rsrv_vree_signed", named);
+            Assert.Empty(named.Except(SigningRecord.SignedRows));
+        }
+
+        private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string file = "") => file;
+
         [Fact]
         public async Task ASlotCanRestoreOnlyOnTheSelectedChain_WithItsAnchor()
         {
