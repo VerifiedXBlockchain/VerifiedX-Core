@@ -162,6 +162,7 @@ namespace VerifiedXCore
             Globals.TakeoverPayoutBoundHeight = Globals.IsTestNet ? Globals.TakeoverPayoutBoundTestnetHeight : Globals.TakeoverPayoutBoundHeight;
             Globals.SignedPaymentSettlesHeight = Globals.IsTestNet ? Globals.SignedPaymentSettlesTestnetHeight : Globals.SignedPaymentSettlesHeight;
             Globals.SignedExitPaymentSettlesHeight = Globals.IsTestNet ? Globals.SignedExitPaymentSettlesTestnetHeight : Globals.SignedExitPaymentSettlesHeight;
+            Globals.PaymentsOnOtherCoinsHeight = Globals.IsTestNet ? Globals.PaymentsOnOtherCoinsTestnetHeight : Globals.PaymentsOnOtherCoinsHeight;
             Globals.ConsumedBurnExitRefundHeight = Globals.IsTestNet ? Globals.ConsumedBurnExitRefundTestnetHeight : Globals.ConsumedBurnExitRefundHeight;
             Globals.CoinBacksHeight = Globals.IsTestNet ? Globals.CoinBacksTestnetHeight : Globals.CoinBacksHeight;
             Globals.DepthAtCreditHeight = Globals.IsTestNet ? Globals.DepthAtCreditTestnetHeight : Globals.DepthAtCreditHeight;
@@ -720,6 +721,12 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetSignedExitPaymentSettlesHeight = 259_300;
         /// <summary>
+        /// Marigold's height for withdrawals whose transactions spend different coins (Globals.PaymentsOnOtherCoinsHeight): about two days
+        /// after <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, to upgrade every Marigold node first. Move it with the tip on the
+        /// day the build rolls out. A seat change point (107,500 + 277 x 600).
+        /// </summary>
+        public const long CustomTestNetPaymentsOnOtherCoinsHeight = 273_700;
+        /// <summary>
         /// Marigold's height for payment bookings naming their payment exactly (Globals.PaymentNamedExactlyHeight): that of
         /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, for the same reason. Move it with the tip on the day the build rolls out.
         /// </summary>
@@ -986,6 +993,7 @@ namespace VerifiedXCore
             Globals.MembershipRunFormHeight = CustomTestNetMembershipRunFormHeight;
             Globals.KeyClassRecordedHeight = CustomTestNetKeyClassRecordedHeight;
             Globals.SignedExitPaymentSettlesHeight = CustomTestNetSignedExitPaymentSettlesHeight;
+            Globals.PaymentsOnOtherCoinsHeight = CustomTestNetPaymentsOnOtherCoinsHeight;
             Globals.PaymentNamedExactlyHeight = CustomTestNetPaymentNamedExactlyHeight;
             Globals.ConsumedBurnExitRefundHeight = CustomTestNetConsumedBurnExitRefundHeight;
             Globals.RecoveryTokensNamedHeight = CustomTestNetReportV4RulesHeight;
