@@ -189,14 +189,14 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The casters hold the record the seeds made at block 0, and what they sign next extends it. A block can carry that only where the chain
-        /// began with the same record: from another one, though it names the same casters, their records and the chain's stay apart.
+        /// The casters hold the record the seeds made at block 0. The record that replaces a committee extends the chain's, and a node stores it only
+        /// on the one it holds itself. So where the chain began with another record, though it names the same casters, no node has the next one.
         /// </summary>
         [Theory]
         [InlineData(32, true)]
         [InlineData(1, false)]
         [InlineData(7_841_361, false)]
-        public async Task LaunchValues_ABlockCarriesTheNextCommitteeOnlyOnTheSeedsOwnRecord(long effective, bool carried)
+        public async Task LaunchValues_TheCommitteeCanBeReplacedOnlyWhereTheChainBeganWithTheSeedsRecord(long effective, bool replaced)
         {
             using var anchored = new AnchoredFromTheStart();
             ResetForFirstSeats();
@@ -228,18 +228,30 @@ namespace VerifiedXCore.Tests
                 CasterMembershipStore.FollowChain(MembershipChain.ChainAt(2)!, 2);
                 var held = CasterMembershipStore.GetCurrent()!;
                 Assert.Equal(made.RecordHash, held.RecordHash);
-                Assert.Equal(carried, MembershipChain.RecordFor(2)!.RecordHash == held.RecordHash);
+                Assert.Equal(replaced, MembershipChain.RecordFor(2)!.RecordHash == held.RecordHash);
 
                 await Apply(39);
-                var next = new Block { Height = 40, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
-                next.MembershipRecord = Signed(new CasterMembershipRecord
+                Globals.LastBlock.Timestamp -= 2 * CasterMembershipStore.BootstrapResetMinStallSeconds; // a stall the seeds may end
+                var chains = CasterMembershipStore.HeadToExtend()!;
+                Assert.Equal(anchor.RecordHash, chains.RecordHash);
+                var reset = Signed(new CasterMembershipRecord // as Services.BootstrapResetService makes it
                 {
-                    RecordSeq = held.RecordSeq + 1, EffectiveFromHeight = next.Height, PrevRecordHash = held.RecordHash,
+                    RecordSeq = chains.RecordSeq + 1, EffectiveFromHeight = Math.Max(chains.EffectiveFromHeight + 1, 40), PrevRecordHash = chains.RecordHash,
                     ChangeType = CasterMembershipStore.BootstrapResetChangeType, Casters = made.Casters,
                 });
-                Assert.Equal(carried ? VreeElection.CarriedVerdict.Valid : VreeElection.CarriedVerdict.Invalid, VreeElection.JudgeCarried(next));
+                Assert.Equal(replaced, CasterMembershipStore.TryAppend(reset, out var refused));
+                Assert.Equal(replaced ? "" : "prevRecordHash mismatch", refused);
+
+                var next = new Block { Height = 40, PrevHash = Globals.LastBlock.Hash, Transactions = new List<Transaction>() };
+                VreeElection.AttachRecord(next); // as the caster that certifies the block
+                Assert.Equal(replaced ? reset.RecordHash : null, next.MembershipRecord?.RecordHash);
+                Assert.Equal(replaced ? VreeElection.CarriedVerdict.Valid : VreeElection.CarriedVerdict.None, VreeElection.JudgeCarried(next));
             }
-            finally { foreach (var seed in seeds) Globals.BootstrapCasterAddresses.Remove(seed.Address); }
+            finally
+            {
+                foreach (var seed in seeds) Globals.BootstrapCasterAddresses.Remove(seed.Address);
+                CasterMembershipStore.ClearAllForOperatorReset();
+            }
         }
 
         /// <summary>The membership chain from block 1, as on a new chain, put back at the end.</summary>
