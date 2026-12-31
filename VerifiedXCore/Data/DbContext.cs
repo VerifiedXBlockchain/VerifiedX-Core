@@ -306,6 +306,11 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             DB = Open(path + RSRV_DB_NAME, mapper);
+            if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
+            {
+                DB.Dispose();
+                throw new Services.GenesisRules.WrongChainException(why);
+            }
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);

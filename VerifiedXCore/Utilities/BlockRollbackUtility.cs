@@ -949,6 +949,7 @@ namespace VerifiedXCore.Utilities
             using var recovery = SnapshotRestoreUtility.Recovery.TryBegin();
             if (recovery == null) return false;
             using var room = StoreRoom.ForABlock();
+            if (!GenesisRules.MayReplay()) return false;
             // RE-ENTRANCY GUARD: If ResetTreis is already running, reject the new request.
             // This prevents the infinite wipe→replay→wipe loop that occurs when TX-validation
             // failures keep triggering ResetTreis while a previous ResetTreis is still replaying 6.6M blocks.

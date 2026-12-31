@@ -36,7 +36,8 @@ namespace VerifiedXCore.Tests
             ["Controllers/PrivacyV1Controller.cs"] = 4,
             ["Controllers/V1Controller.cs"] = 4,
             ["Data/AccountData.cs"] = 6,
-            ["Data/BlockchainData.cs"] = 1,
+            // The local first block is inserted synchronously, other blocks asynchronously. Both write only the block store.
+            ["Data/BlockchainData.cs"] = 2,
             ["Data/DbContext.cs"] = 1,
             ["Data/StateData.Recoveries.cs"] = 1,
             ["Data/StateData.cs"] = 73, // MarkWaiting restamps the reserve transfer through UpsertSafeAsync.

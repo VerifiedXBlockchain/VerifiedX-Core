@@ -326,6 +326,81 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// A withdrawal loses both the coins its one transaction needs, each to another Bitcoin transaction: the first settles the withdrawal it was fixed for, the second is a
+        /// payment the chain never fixed. It is closed and refunded at its turn, not held for that payment's booking, and the same whether one report shows both or one each:
+        /// a coin the report itself has left for its turn counts as one that waited before it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AWithdrawalThatLosesBothItsCoins_IsClosed_NotHeld_AlsoWhenOneReportShowsBoth(bool oneReport)
+        {
+            using var rules = ClosesInTurns(inTurns: true, units: 0);
+            using var bookings = Bookings(true);
+            await Start();
+            var vault = await FixedOnCoinsOfTheirOwn(2, 2);
+            var (row, other) = (Row(vault.Requests[0], vault.Uid), Row(vault.Requests[1], vault.Uid));
+            var (its, taken) = (row.Pins.Single().Inputs, other.Pins.Single().Inputs[0]);
+            // What a takeover leaves: its transaction needs a coin of the other's.
+            row.Pins[0].Inputs = new List<string> { its[0], taken };
+            BtcAttestStore.SaveWithdrawal(row);
+            var (coin, was) = (Coin(taken), Coin(taken));
+            coin.AlsoPinnedTo = new List<string> { row.Ref };
+            BtcAttestStore.SaveCoin(coin, was);
+
+            var first = BtcTx.Parse(other.Pins.Single().TxHex, Network.Main);
+            var second = PaymentOf(new[] { its[0] }, OneCoin, vault.Script, 38_000, 3_000);                       // elsewhere than it is owed: not its amount
+            if (oneReport) await MineAndReport(first, second);
+            else
+            {
+                await MineAndReport(first);
+                await MineAndReport(second);
+            }
+            Assert.Equal(new[] { VaultWithdrawalState.Pinned, VaultWithdrawalState.Settled }, StatesOf(vault));
+            Assert.Equal(new[] { taken, its[0] }, Waiting());
+
+            BtcWithdrawals.CloseTurnUnitsForTests = null;
+            await Apply(Tip + 1);
+            Assert.Empty(Waiting());
+            Assert.Equal(new[] { VaultWithdrawalState.Void, VaultWithdrawalState.Settled }, StatesOf(vault));
+            await Backed(vault.Uid);
+        }
+
+        /// <summary>
+        /// Of two equal withdrawals the first loses its coin to another Bitcoin transaction, and a payment of what each is owed follows. It settles the second: the first only
+        /// waits to be closed, and is refunded at its turn. The same whether one report shows both transactions or one each.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task APaymentAfterASpend_SettlesTheWithdrawalThatIsStillOpen_AlsoWhenOneReportShowsBoth(bool oneReport)
+        {
+            using var rules = ClosesInTurns(inTurns: true, units: 0);
+            await Start();
+            var vault = await FixedOnCoinsOfTheirOwn(2, 1);
+            var inOrder = vault.Requests.OrderBy(r => Row(r, vault.Uid).Ref, StringComparer.Ordinal).ToList();    // asked for in one block: by reference
+            var (closing, open) = (Row(inOrder[0], vault.Uid).Pins.Single(), inOrder[1]);
+            var free = Free(vault.Uid).Last();
+            var owed = (long)(AmountOn(1) * 100_000_000M);
+            var (spend, payment) = (SpendOf(closing.Inputs), PaymentOf(new[] { free.Outpoint }, free.ValueSats, vault.Script, owed, owed - closing.DestinationSats));
+            if (oneReport) await MineAndReport(spend, payment);
+            else
+            {
+                await MineAndReport(spend);
+                await MineAndReport(payment);
+            }
+            Assert.Equal((VaultWithdrawalState.Settled, IdOf(payment)), (Row(open, vault.Uid).State, Row(open, vault.Uid).SettledTxid));
+            Assert.Equal(closing.Inputs, Waiting());
+
+            BtcWithdrawals.CloseTurnUnitsForTests = null;
+            await Apply(Tip + 1);
+            Assert.Empty(Waiting());
+            Assert.Equal(VaultWithdrawalState.Void, Row(inOrder[0], vault.Uid).State);
+            Assert.Equal(AmountOn(1), await Spendable(vault.Uid, _holder));                                       // one refunded, one paid
+            await Backed(vault.Uid);
+        }
+
+        /// <summary>
         /// Key holders vouch for a payment they signed for a withdrawal that another one settled meanwhile: an equal one that is open is owed it. One that only waits to be
         /// closed, asked for before it, is not: it is refunded at its turn, and the open one would be left on a transaction its holders do not sign.
         /// </summary>
