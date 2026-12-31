@@ -128,6 +128,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         held[row.Ref] = row;
                 }
             }
+            // One held because the coin it waits for can never exist (CloseWhatWaitsForLostCoins) is on none of the coins the payment spent.
+            if (vfxHeight >= Globals.PaymentsOnOtherCoinsHeight)
+                foreach (var dropped in touched.Where(c => c.Status == VaultCoinStatus.Spent && c.SpentInHeight > bitcoinHeight && c.SpentByTxid != null)
+                             .GroupBy(c => c.SmartContractUID, c => c.SpentByTxid!, StringComparer.Ordinal))
+                    foreach (var row in BtcAttestStore.WithdrawalsOf(dropped.Key, VaultWithdrawalState.Held, db).Where(r => dropped.Contains(r.HeldForTxid)))
+                        held.TryAdd(row.Ref, row);
             foreach (var row in completed.Values)
                 Unsettle(row, bitcoinHeight, rewind, db);
             Dictionary<string, VaultCoinRow>? beforeReopening = null;
@@ -171,10 +177,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     continue; // created and spent at or below the height: untouched (not selected, in fact)
                 }
-                if (next.Status == coin.Status && next.PinnedToRef == coin.PinnedToRef && next.SpentByTxid == coin.SpentByTxid && next.SpentInHeight == coin.SpentInHeight
-                    && RefsOn(next).SequenceEqual(RefsOn(coin), StringComparer.Ordinal))
+                var stored = beforeReopening?.GetValueOrDefault(coin.Outpoint) ?? coin;
+                var before = vfxHeight >= Globals.PaymentsOnOtherCoinsHeight ? stored : coin; // a dropped coin held again has nothing else that changes
+                if (next.Status == before.Status && next.PinnedToRef == before.PinnedToRef && next.SpentByTxid == before.SpentByTxid && next.SpentInHeight == before.SpentInHeight
+                    && RefsOn(next).SequenceEqual(RefsOn(before), StringComparer.Ordinal))
                     continue;
-                BtcAttestStore.SaveCoin(next, beforeReopening?.GetValueOrDefault(coin.Outpoint) ?? coin, db);
+                BtcAttestStore.SaveCoin(next, stored, db);
                 vaults.Add(coin.SmartContractUID);
             }
 
