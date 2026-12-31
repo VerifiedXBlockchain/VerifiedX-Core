@@ -67,6 +67,58 @@ namespace VerifiedXCore.Tests
                 Outpoint = outpoint, SmartContractUID = "v1", ValueSats = sats, Status = status, ScriptHex = script, CreatedInHeight = 1,
             });
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void BondReads_EndBeforeLookingUpWhoStillHoldsAKey(bool figures)
+        {
+            StoreRoom store = null!;
+            using var counts = CountedAttestStore.Install((engine, mapper) =>
+            {
+                var writes = new StoreRoom.CollectionRevision(BtcAttestStore.Scripts);
+                store = new StoreRoom(engine, writes);
+                var db = new LiteDB.LiteDatabase(store, mapper);
+                BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+                return db;
+            });
+            const long exit = 500;
+            const long tip = exit + 50_000;
+            var previousGate = Globals.KeyShareHoldHeight;
+            var previousOpen = StoreRoom.OpenForTests;
+            try
+            {
+                Globals.KeyShareHoldHeight = 1;
+                Globals.LastBlock = new Block { Height = tip };
+                Bond("xHolder000", exit);
+                Bond("xNoKey", exit - 1);
+                Bond("xActive");
+                Key("v1", "aa", 0, retired: false, holders: 2, threshold: 2);
+
+                var roomsAtKeyRead = new List<int>();
+                StoreRoom.OpenForTests = name =>
+                {
+                    if (name == BtcAttestStore.Scripts) roomsAtKeyRead.Add(store.NowForTests.Rooms);
+                };
+                using (StoreRoom.ForARequest("bond reads"))
+                {
+                    if (figures)
+                    {
+                        var result = VerifiedXCore.Bitcoin.Services.SecurityFigures.Compute();
+                        Assert.Equal(2, result.Bonds);
+                        Assert.Equal(2 * ValidatorService.ValidatorRequiredAmount(), result.BondedVfx);
+                    }
+                    else Assert.Equal(50_001, ValidatorBond.LongestWaitAt(tip));
+                }
+                Assert.NotEmpty(roomsAtKeyRead);
+                Assert.All(roomsAtKeyRead, rooms => Assert.Equal(1, rooms));
+            }
+            finally
+            {
+                StoreRoom.OpenForTests = previousOpen;
+                Globals.KeyShareHoldHeight = previousGate;
+            }
+        }
+
         [Fact]
         public async Task TheRoute_ShowsTheBondedStake_TheLockedBitcoin_AndEveryPublicVaultAddress()
         {

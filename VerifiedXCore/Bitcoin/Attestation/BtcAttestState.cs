@@ -1018,6 +1018,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             var store = db ?? Db;
             var changedStranding = false;
+            var before = BtcVaultKeys.KeyHolderIndex.BeforeSave(store);
             try
             {
                 WithKeyCoins(store, () =>
@@ -1035,6 +1036,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
+                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before);
             }
             finally
             {
