@@ -146,6 +146,8 @@ namespace VerifiedXCore.Tests
             public Type GetStreamItemType(string streamId) => typeof(Block);
         }
 
+        private static byte[] HubBytes(Block block) => new JsonHubProtocol().GetMessageBytes(new InvocationMessage("ReceiveBlock", new object?[] { block })).ToArray();
+
         /// <summary>As the bytes of a hub message, written and read by the protocol the hubs use.</summary>
         private static Block ByTheHub(Block block)
         {
@@ -247,6 +249,70 @@ namespace VerifiedXCore.Tests
                 LedgerIntegrityRules.NormalizeTransactionHeights(block);
                 return block;
             }
+        }
+
+        /// <summary>
+        /// Below the height nothing of a block is set as it is read: the bytes a node keeps and the bytes it sends on are those it was sent, for
+        /// every type and every field, a reward with a text for its signature among them. A block whose amounts, texts, ids and ratings are written any
+        /// way goes on as it came, twice over.
+        /// </summary>
+        [Theory]
+        [InlineData("the block store's mapper")]
+        [InlineData("AddBlock and the store")]
+        [InlineData("the casters' own store")]
+        [InlineData("JSON")]
+        [InlineData("JSON as a peer's block is read")]
+        [InlineData("the hub")]
+        public async Task BelowTheHeight_ABlockIsKeptAndSentByteForByteAsItCame(string way)
+        {
+            await Start();
+            var compared = 0;
+            foreach (var type in Enum.GetValues<TransactionType>())
+            {
+                Globals.TransactionsAsWrittenHeight = Tip + 2;
+                var before = Globals.LastBlock;
+                var transactions = Every(type);
+                var texts = transactions.Where(tx => new[] { tx.FromAddress, tx.ToAddress, tx.Data, tx.Signature }.All(text => text != "")).ToArray();
+                if (way is "the block store's mapper" or "AddBlock and the store") transactions = texts; // that store has always given back none for empty text
+                if (way is "JSON" or "JSON as a peer's block is read" or "the hub") // an id's digits have never come back from JSON, so a block that was sent has none
+                    foreach (var tx in transactions.Where(tx => tx.Id != null)) tx.Id = LiteDB.ObjectId.Empty;
+                var block = NextBlock(null, null, transactions);
+                block.Transactions[0].Signature = "COINBASE_TX";
+                block.Size = 12_345;
+                block.StateRoot = way == "AddBlock and the store" && block.GetStateRoot() is { Length: > 0 } own ? own : null!;
+                Assert.True(block.HasItsRoot());
+                var (text, bytes) = (JsonConvert.SerializeObject(block), HubBytes(block));
+                var stored = InTheStore(DbContext.CreateDbMapper().ToDocument(block));
+                for (var time = 0; time < 2; time++)
+                {
+                    var got = way switch
+                    {
+                        "the block store's mapper" => ByTheMapper(block),
+                        "AddBlock and the store" => await ByAddBlock(block),
+                        "the casters' own store" => ByTheCastersStore(block),
+                        "JSON" => ByJson(block, null),
+                        "JSON as a peer's block is read" => ByJson(block, JsonSecurityHelper.PeerObjectSettings),
+                        _ => ByTheHub(block),
+                    };
+                    if (way == "AddBlock and the store")
+                    {
+                        Assert.Equal(stored, InTheStore(DbContext.DB.GetCollection(BlockchainData.GetBlocks().Name).FindOne(LiteDB.Query.EQ("Height", block.Height))));
+                        BlockchainData.GetBlocks().DeleteMany(b => b.Height == got.Height);
+                        Globals.LastBlock = BlockchainData.GetLastBlock() ?? before;
+                    }
+                    Assert.Equal(text, JsonConvert.SerializeObject(got));
+                    if (time > 0 || !way.StartsWith("JSON")) Assert.Equal(bytes, HubBytes(got));
+                    else bytes = HubBytes(got); // this JSON has always written a whole amount with one place
+                    if (time > 0 || !(way.StartsWith("JSON") || way == "the hub")) // and either writes minus zero as zero
+                        for (var i = 0; i < block.Transactions.Count; i++, compared++)
+                            Assert.Equal(new[] { block.Transactions[i].Amount, block.Transactions[i].Fee }.SelectMany(decimal.GetBits), new[] { got.Transactions[i].Amount, got.Transactions[i].Fee }.SelectMany(decimal.GetBits));
+                    block = got;
+                }
+            }
+            Console.WriteLine($"{way}: {compared} transactions compared");
+
+            static byte[] InTheStore(LiteDB.BsonDocument document) =>
+                LiteDB.BsonSerializer.Serialize(new LiteDB.BsonDocument { ["Transactions"] = document["Transactions"] });
         }
 
         /// <summary>

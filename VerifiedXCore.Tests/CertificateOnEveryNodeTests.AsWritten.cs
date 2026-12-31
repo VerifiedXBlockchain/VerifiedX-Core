@@ -181,6 +181,77 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        /// <summary>
+        /// The last block below the height, by every way a block can come in: a node keeps its transactions as they came, with the amounts as they are
+        /// written, a text for the reward's signature, the ids and ratings, and what it sends on is byte for byte what it was sent. An
+        /// empty text is none in the store there too.
+        /// </summary>
+        [Theory]
+        [InlineData("hub")]
+        [InlineData("validators' hub")]
+        [InlineData("casters' hub")]
+        [InlineData("message 7")]
+        [InlineData("message 7 to a caster")]
+        [InlineData("pushed to a caster")]
+        [InlineData("download")]
+        [InlineData("the casters' own store")]
+        [InlineData("a check on the side")]
+        [InlineData("fork recovery")]
+        public async Task BelowTheHeight_ABlockIsKeptAndSentAsItCame_ByEveryWay(string route)
+        {
+            await StartTheChain();
+            typeof(Nodes.BlockcasterNode).GetField("_acceptedHeight", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, -1L); // another test's chain was longer
+            var prior = (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs);
+            try
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs) = (Tip + 2, Tip + 2, Tip + 1, new(), 0);
+                Globals.DownloadCertificateHeight = Tip + 1;
+                var payment = PaymentFrom(Minter);
+                (payment.Amount, payment.Fee) = (1.5000M, payment.Fee + 0.0000000000M);
+                payment.Build();
+                payment.Signature = SignatureService.CreateSignature(payment.Hash, Minter.Key, Minter.Pub);
+                payment.Data = ""; // hashed as none
+                (payment.Id, payment.TransactionRating, payment.TransactionStatus) = (LiteDB.ObjectId.Empty, TransactionRating.D, TransactionStatus.Pending); // an id's digits do not come back from JSON
+                var good = NextBlock(Committee.Take(3), null, payment);
+                good.Transactions[0].Signature = "COINBASE_TX";
+                foreach (var tx in good.Transactions) tx.Height = good.Height; // a node sets it at every height
+                good = Relayed(good); // as it is once it was sent: this JSON writes a whole amount with one place
+                Assert.True(good.HasItsRoot());
+                static string Text(Block block) => Newtonsoft.Json.JsonConvert.SerializeObject(block.Transactions);
+                static string OnTheHub(Block block) => System.Text.Json.JsonSerializer.Serialize(block.Transactions);
+                static string AsKept(string text) => text.Replace("\"Data\":\"\"", "\"Data\":null").Replace("\"data\":\"\"", "\"data\":null");
+                var (text, hub) = (Text(good), OnTheHub(good));
+                Assert.Contains("1.5000", text);
+                Assert.NotEqual(text, AsKept(text));
+
+                if (route == "a check on the side")
+                {
+                    var side = Relayed(good);
+                    Assert.True(await BlockValidatorService.ValidateBlockForTask(side, false));
+                    Assert.Equal((text, hub), (Text(side), OnTheHub(side)));
+                }
+                else if (route == "fork recovery")
+                {
+                    var side = Relayed(good);
+                    Assert.Null(ForkCorrectionService.TransactionIntegrityError(side));
+                    Assert.Equal((text, hub), (Text(side), OnTheHub(side)));
+                }
+                else await Send(route, good, Peer);
+                if (route is "a check on the side" or "fork recovery")
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(good), false));
+
+                Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
+                var kept = BlockchainData.GetBlockByHeight(good.Height)!;
+                Assert.Equal((AsKept(text), AsKept(hub)), (Text(kept), OnTheHub(kept)));
+                Assert.Equal((AsKept(text), AsKept(hub)), (Text(Relayed(kept)), OnTheHub(Relayed(kept))));
+            }
+            finally
+            {
+                (Globals.TransactionsAsWrittenHeight, Globals.CanonicalInputHeight, Globals.CertEnforceHeight, Globals.BannedIPs, Globals.BlockProcessingDelayMs) = prior;
+                Globals.NetworkValidators.TryRemove(Producer.Address, out _);
+            }
+        }
+
         /// <summary>A block by the way it comes in; the copy given is the one that is judged.</summary>
         private async Task Send(string route, Block sent, string from)
         {

@@ -13,7 +13,7 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     [Collection("DbContextSequential")]
-    public class GenesisSelectionTests : IDisposable
+    public partial class GenesisSelectionTests : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"genesis_{Guid.NewGuid():N}") + Path.DirectorySeparatorChar;
         private readonly string? _path = Globals.CustomPath;
