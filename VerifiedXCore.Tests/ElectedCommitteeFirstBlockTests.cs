@@ -568,6 +568,66 @@ namespace VerifiedXCore.Tests
             Assert.False(Globals.CasterApprovedBlockHashDict.ContainsKey(height));
         }
 
+        /// <summary>
+        /// A node that does not hold the election yet is sent its first block while another copy of it waits: one without a certificate that holds,
+        /// without the election, or with one that is not ratified. The block takes the place of that copy, and is committed.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "certificate")]
+        [InlineData(true, "election")]
+        [InlineData(true, "election's signatures")]
+        [InlineData(true, "certificate and election")]
+        [InlineData(false, "certificate")]
+        [InlineData(false, "election")]
+        [InlineData(false, "election's signatures")]
+        [InlineData(false, "certificate and election")]
+        public async Task TheFirstBlockOfAnElection_TakesThePlaceOfAnotherCopyOfIt_OnANodeThatDoesNotHoldTheElection(bool namedCommittee, string another)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
+            {
+                var block = Draft();
+                block.MembershipRecord = _elected;
+                block.ConsensusCertificate = new ConsensusCertificate
+                {
+                    BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                    Attestations = _elected.Casters.Select(c => ElectedSigns(_candidates.First(v => v.Address == c.Address), block)).ToList(),
+                };
+                VfxBlock Copy() => JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                var copy = Copy();
+                if (another.StartsWith("certificate")) copy.ConsensusCertificate!.Attestations = copy.ConsensusCertificate.Attestations.Take(1).ToList();
+                if (another.EndsWith("election")) copy.MembershipRecord = null;
+                if (another == "election's signatures") copy.MembershipRecord!.Signatures[^1].Signature = copy.MembershipRecord.Signatures[0].Signature;
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+
+                Assert.True(BlockStaging.TryStageGossip(copy, "10.9.0.2"));
+                Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(Copy(), "10.9.0.1"));
+                // It stays, whatever comes after it.
+                Assert.False(BlockcasterNode.StageGossipOrWithdrawPin(copy, "10.9.0.2"));
+                await BlockValidatorService.ValidateBlocks();
+
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.RecordHash, Globals.LastBlock.MembershipRecord?.RecordHash);
+            }
+            finally { Globals.IsBlockCaster = caster; }
+        }
+
+        /// <summary>What a member of the elected committee signs for the first block, which carries the election.</summary>
+        private static CasterAttestation ElectedSigns(V member, VfxBlock block)
+        {
+            string? text = null;
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                Assert.True(MembershipChain.TryCommitteeField(block, out var committee));
+                text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator, block.PrevHash, block.Timestamp,
+                    committee, new List<GaveUpEntry>(), AttestationV2.None));
+            }
+            var signed = text ?? ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            return new CasterAttestation { CasterAddress = member.Address, Signature = SignatureService.CreateSignature(signed, member.Key, member.Pub), Text = text! };
+        }
+
         // ── A copy got from another caster ─────────────────────────────────────────────────────────────────────
 
         private sealed class CasterAnswers : HttpMessageHandler

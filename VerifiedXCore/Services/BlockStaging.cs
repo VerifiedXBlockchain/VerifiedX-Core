@@ -397,17 +397,15 @@ namespace VerifiedXCore.Services
         }
 
         /// <summary>
-        /// Whether the producer's signature and the certificate of the block hold. Read without the membership record it carries: the verdict on one
-        /// is remembered, and it is not judged before validation.
+        /// Whether the producer's signature and the certificate of the block hold, under the election it carries where it is the first block of one,
+        /// as validation asks for it: a node need not hold that election yet.
         /// </summary>
         private static bool Holds(Block block)
         {
             try
             {
-                if (!SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature)) return false;
-                var read = block.ForCertificateCheck();
-                read.MembershipRecord = null;
-                return ConsensusCertificateVerifier.HasValidCertificate(read);
+                return SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature)
+                    && ConsensusCertificateVerifier.HasValidCertificate(block.ForCertificateCheck());
             }
             catch { return false; }
         }
