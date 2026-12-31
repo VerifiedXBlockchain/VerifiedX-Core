@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
 {
     /// <summary>
     /// A caster catching up to its pool goes to the height a majority of the casters that answered have reached, and stops
-    /// when its source has no block for a height. One caster answering the largest height there is, and nothing for any
+    /// after one retry if its source has no block for a height. One caster answering the largest height there is, and nothing for any
     /// block, no longer holds it in the catch-up loop. A source's answer for a block is judged as text before a block is
     /// built from it.
     /// </summary>
@@ -78,16 +78,18 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task ASourceWithNoBlockForAHeight_EndsTheCatchUpAtOnce()
+        public async Task ASourceWithNoBlockForAHeight_IsAskedOnceMoreThenTheCatchUpEnds()
         {
             var pool = Casters(new() { ["10.0.0.1"] = long.MaxValue, ["10.0.0.2"] = Tip + 5, ["10.0.0.3"] = Tip + 5 });
 
             await BlockcasterNode.SyncHeightWithPeersAsync();
 
-            // The target is the majority's height, its nearest source is asked first, and its "0" ends the loop.
-            Assert.Single(pool.BlockAsks);
-            Assert.DoesNotContain("10.0.0.1", pool.BlockAsks.Single());
-            Assert.EndsWith($"/GetBlock/{Tip + 1}", pool.BlockAsks.Single());
+            // Retry the same source and height once, then leave this height for the next round.
+            Assert.Equal(2, pool.BlockAsks.Count);
+            var request = Assert.Single(pool.BlockAsks.Distinct());
+            Assert.DoesNotContain("10.0.0.1", request);
+            Assert.EndsWith($"/GetBlock/{Tip + 1}", request);
+            Assert.Equal(Tip, Globals.LastBlock.Height);
         }
 
         [Fact]

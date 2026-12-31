@@ -65,6 +65,7 @@ namespace VerifiedXCore
         {
             options.ApplicationMaxBufferSize = HubReceiveBufferBytes;
             options.TransportMaxBufferSize = HubSendBufferBytes;
+            options.TransportSendTimeout = BlockServeLimits.DeliveryTime;
             HubTransports.WebSocketsOnly(options);
         }
 

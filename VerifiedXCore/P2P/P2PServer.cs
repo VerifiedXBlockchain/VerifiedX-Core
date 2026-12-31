@@ -507,14 +507,16 @@ namespace VerifiedXCore.P2P
 
         // SignalR creates a hub per invocation and releases it after writing the completion.
         // Returning from the method is too early to give the place back.
-        private IDisposable? _blockPlace;
+        private BlockServeLimits.Place? _blockPlace;
 
         protected async Task<bool> TakeBlockPlace()
         {
-            if (Context.ConnectionAborted.IsCancellationRequested) return false;
-            _blockPlace = await BlockServeLimits.TryEnterAsync(GetIP(Context), BlockServeLimits.WaitForPlace);
-            return _blockPlace != null && !Context.ConnectionAborted.IsCancellationRequested;
+            _blockPlace = await BlockServeLimits.Take(GetIP(Context), Context.ConnectionAborted, Context.Abort);
+            return _blockPlace != null;
         }
+
+        protected WrittenBlock? HandOver(WrittenBlock? block) =>
+            block != null && _blockPlace!.Send(block.Bytes.Length) ? block : null;
 
         protected override void Dispose(bool disposing)
         {
@@ -537,7 +539,7 @@ namespace VerifiedXCore.P2P
 
             var blockSpan = await Blockchain.GetBlockSpan(startHeight, BlockServeLimits.ClampByteBudget(cumulativeBuffer));
 
-            if (blockSpan == null)
+            if (blockSpan == null || !_blockPlace!.Send(20))
                 return null;
 
             return blockSpan.Value.Item2;
@@ -551,11 +553,13 @@ namespace VerifiedXCore.P2P
             var range = BlockServeLimits.ClampRange(startHeight, endHeight, Globals.LastBlock.Height);
             if (range == null || !await TakeBlockPlace()) return "0";
             var (start, end) = range.Value;
-            return BlockReplies.List(start, end, () =>
+            var reply = BlockReplies.List(start, end, () =>
             {
                 var (json, count) = BlockServeLimits.BuildListJson(start, end, BlockchainData.GetBlockByHeight);
                 return count > 0 ? json.ToCompress() : null;
-            }) ?? "0";
+            });
+            // A compressed block list is base64.
+            return reply != null && _blockPlace!.Send(reply.Length) ? reply : "0";
         }
 
         #endregion
@@ -567,7 +571,7 @@ namespace VerifiedXCore.P2P
             try
             {
                 if (!await TakeBlockPlace()) return null;
-                return BlockReplies.ForHub(currentBlock + 1, BlockOptions);
+                return HandOver(BlockReplies.ForHub(currentBlock + 1, BlockOptions));
             }
             catch (Exception ex)
             {

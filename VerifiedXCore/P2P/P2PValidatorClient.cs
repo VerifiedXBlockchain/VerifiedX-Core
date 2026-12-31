@@ -1346,8 +1346,8 @@ namespace VerifiedXCore.P2P
             {
                 try
                 {
-                    var source = new CancellationTokenSource(2000);
-                    var qBlock = await val.Connection.InvokeCoreAsync<Block>("SendQueuedBlock", args: new object?[] { height }, source.Token);
+                    using var source = new CancellationTokenSource(2000);
+                    var qBlock = await P2PClient.AskBlock<Block>(val.Connection, "SendQueuedBlock", new object?[] { height }, source.Token);
                     if (qBlock != null)
                     {
                         var result = await BlockValidatorService.ValidateBlock(qBlock, false, false, true);

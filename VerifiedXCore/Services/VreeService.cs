@@ -109,8 +109,10 @@ namespace VerifiedXCore.Services
             if (!InputValidationHelper.IsPeerIPAddress(ip)) return null;
             try
             {
-                using var client = Globals.HttpClientFactory.CreateClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(HttpTimeoutSeconds));
+                if (path.StartsWith("GetBlock/", StringComparison.Ordinal))
+                    return await NodeHttp.GetForShortReplyAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/{path}", cts.Token, maxBytes: NodeHttp.MaxBlockAnswerBytes);
+                using var client = Globals.HttpClientFactory.CreateClient();
                 var resp = await client.GetAsync($"http://{ip}:{Globals.ValAPIPort}/valapi/validator/{path}", cts.Token);
                 return resp.IsSuccessStatusCode ? await resp.Content.ReadAsStringAsync() : null;
             }

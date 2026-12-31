@@ -24,40 +24,27 @@ namespace VerifiedXCore.P2P
         public const int MaxConcurrentPerIp = 2;
         public static int MaxConcurrentGlobal => Math.Clamp(Environment.ProcessorCount, 3, 6);
 
-        /// <summary>
-        /// One entry per peer address that is being served or waiting; removed when its last user leaves. Kept forever,
-        /// the table grew by one semaphore for every distinct address that ever asked (an IPv6 host has billions).
-        /// </summary>
-        private sealed class PeerSlot
+        // Classify the connection address before grouping callers by source. A public
+        // waiter never holds a turn or reply space reserved for production.
+        private static readonly Pool Public = new(), Producers = new();
+        internal sealed class Pool
         {
-            public readonly SemaphoreSlim Semaphore = new(MaxConcurrentPerIp, MaxConcurrentPerIp);
-            public int Users;
-        }
-        private static readonly Dictionary<string, PeerSlot> _perIp = new(StringComparer.Ordinal);
-        private static readonly object _perIpLock = new();
-
-        /// <summary>Peer addresses currently tracked (for tests).</summary>
-        internal static int TrackedPeerCount { get { lock (_perIpLock) return _perIp.Count; } }
-
-        private static PeerSlot EnterSlot(string key)
-        {
-            lock (_perIpLock)
-            {
-                if (!_perIp.TryGetValue(key, out var slot))
-                    _perIp[key] = slot = new PeerSlot();
-                slot.Users++;
-                return slot;
-            }
+            internal readonly SemaphoreSlim Next = new(1, 1);
+            internal readonly SemaphoreSlim Returned = new(0, 1);
+            internal readonly Dictionary<string, PeerSlot> Sources = new(StringComparer.Ordinal);
+            internal int Serving;
+            internal long LastReply, Bytes;
+            internal int Count { get { lock (this) return Sources.Count; } }
         }
 
-        private static void LeaveSlot(string key, PeerSlot slot)
+        internal sealed class PeerSlot
         {
-            lock (_perIpLock)
-            {
-                if (--slot.Users == 0 && _perIp.TryGetValue(key, out var current) && ReferenceEquals(current, slot))
-                    _perIp.Remove(key);
-            }
+            internal readonly SemaphoreSlim Semaphore = new(MaxConcurrentPerIp, MaxConcurrentPerIp);
+            internal int Users;
+            internal long Bytes;
         }
+
+        internal static int TrackedPeerCount => Public.Count + Producers.Count;
 
         /// <summary>
         /// Validates and clamps a requested height range. Returns null when the request is malformed
@@ -98,77 +85,146 @@ namespace VerifiedXCore.P2P
             return (sb.ToString(), count);
         }
 
-        // Only the next caller waits on the global count. Other callers wait off-thread
-        // in arrival order, after taking their source's place. A busy node can always
-        // hand a block to a syncing peer, with a short gap between replies.
-        private static readonly SemaphoreSlim Next = new(1, 1);
-        private static int _serving;
+        // Only one waiter per pool polls the count. Others wait off thread, in
+        // arrival order, after taking a place for their own source.
         private const int BetweenBusyRepliesMs = 20;
-        internal static readonly TimeSpan WaitForPlace = TimeSpan.FromSeconds(2);
-        private static long _lastReply;
+        internal static readonly TimeSpan DeliveryTime = TimeSpan.FromMilliseconds(1800);
+        private static readonly TimeSpan WaitForPlace = TimeSpan.FromMilliseconds(2400);
 
-        public static async Task<IDisposable?> TryEnterAsync(string ip, TimeSpan wait)
+        // The largest JSON message a peer will read fits on its own. Charge the wire
+        // payload per answer even when two callers share the same written block.
+        internal const long SourceBytes = 64L * 1024 * 1024;
+        internal const long PoolBytes = 2 * SourceBytes;
+
+        public static async Task<IDisposable?> TryEnterAsync(string ip, TimeSpan wait) =>
+            await Enter(ip, wait, default);
+
+        internal static async Task<Place?> Take(string ip, CancellationToken ended, Action abort)
         {
+            var place = await Enter(ip, WaitForPlace, ended);
+            if (place == null) return null;
+            place.Watch(ended, abort);
+            return ended.IsCancellationRequested ? null : place;
+        }
+
+        private static async Task<Place?> Enter(string ip, TimeSpan wait, CancellationToken ended)
+        {
+            var known = BanService.IsCasterIP(ip) || BanService.IsValidatorIP(ip);
+            var pool = known ? Producers : Public;
             var key = RemoteIp.Source(ip ?? "");
-            var slot = EnterSlot(key);
             var until = Environment.TickCount64 + (long)wait.TotalMilliseconds;
             int Left() => (int)Math.Clamp(until - Environment.TickCount64, 0, int.MaxValue);
+            PeerSlot slot;
+            lock (pool)
+            {
+                if (!pool.Sources.TryGetValue(key, out slot!)) pool.Sources[key] = slot = new();
+                slot.Users++;
+            }
             var source = false;
             var serving = false;
             try
             {
-                source = await slot.Semaphore.WaitAsync(Left());
-                if (!source || !await Next.WaitAsync(Left())) return null;
+                source = await slot.Semaphore.WaitAsync(Left(), ended);
+                if (!source || !await pool.Next.WaitAsync(Left(), ended)) return null;
                 try
                 {
                     do
                     {
-                        lock (_perIpLock)
+                        lock (pool)
                         {
-                            var room = BlockValidatorService.BlockUnderWay
-                                ? _serving == 0 && Environment.TickCount64 - _lastReply >= BetweenBusyRepliesMs
-                                : _serving < MaxConcurrentGlobal;
+                            var room = known ? pool.Serving < 2
+                                : BlockValidatorService.BlockUnderWay
+                                    ? pool.Serving == 0 && Environment.TickCount64 - pool.LastReply >= BetweenBusyRepliesMs
+                                    : pool.Serving < MaxConcurrentGlobal;
                             if (room)
                             {
-                                _serving++;
+                                pool.Serving++;
                                 serving = true;
-                                return new Releaser(key, slot);
+                                return new Place(pool, key, slot);
                             }
                         }
                         var left = Left();
                         if (left == 0) return null;
-                        await Task.Delay(Math.Min(10, left));
+                        // Wake the head of the line as soon as a reply ends. Also
+                        // notice a change to BlockUnderWay when no reply ends.
+                        await pool.Returned.WaitAsync(Math.Min(10, left), ended);
                     } while (true);
                 }
-                finally { Next.Release(); }
+                finally { pool.Next.Release(); }
             }
+            catch (OperationCanceledException) when (ended.IsCancellationRequested) { return null; }
             finally
             {
                 if (!serving)
                 {
                     if (source) slot.Semaphore.Release();
-                    LeaveSlot(key, slot);
+                    lock (pool) if (--slot.Users == 0) pool.Sources.Remove(key);
                 }
             }
         }
 
-        private sealed class Releaser : IDisposable
+        // Completion, a disconnected caller and the deadline may race. Only the
+        // deadline of a still outstanding answer may close the connection.
+        internal sealed class Place : IDisposable
         {
+            private readonly Pool _pool;
             private readonly string _key;
-            private PeerSlot? _slot;
-            public Releaser(string key, PeerSlot slot) { _key = key; _slot = slot; }
-            public void Dispose()
+            private readonly PeerSlot _slot;
+            private CancellationTokenRegistration _closed;
+            private Timer? _deadline;
+            private bool _done;
+            private long _bytes;
+
+            internal Place(Pool pool, string key, PeerSlot slot) => (_pool, _key, _slot) = (pool, key, slot);
+
+            internal void Watch(CancellationToken ended, Action abort)
             {
-                var slot = Interlocked.Exchange(ref _slot, null);
-                if (slot == null) return;
-                lock (_perIpLock)
+                _deadline = new Timer(_ =>
                 {
-                    _lastReply = Environment.TickCount64;
-                    _serving--;
+                    if (!End()) return;
+                    try { abort(); }
+                    catch (Exception ex) { ErrorLogUtility.LogError(ex.Message, "BlockServeLimits.Abort"); }
+                }, null, DeliveryTime, Timeout.InfiniteTimeSpan);
+                lock (_pool)
+                {
+                    _closed = ended.Register(Dispose);
+                    if (_done) _closed.Unregister();
                 }
-                slot.Semaphore.Release();
-                LeaveSlot(_key, slot);
             }
+
+            internal bool Send(long bytes)
+            {
+                lock (_pool)
+                {
+                    if (_done || bytes < 0 || bytes > SourceBytes - _slot.Bytes || bytes > PoolBytes - _pool.Bytes)
+                        return false;
+                    _bytes += bytes;
+                    _slot.Bytes += bytes;
+                    _pool.Bytes += bytes;
+                    return true;
+                }
+            }
+
+            private bool End()
+            {
+                lock (_pool)
+                {
+                    if (_done) return false;
+                    _done = true;
+                    _pool.LastReply = Environment.TickCount64;
+                    _pool.Serving--;
+                    if (_pool.Returned.CurrentCount == 0) _pool.Returned.Release();
+                    _slot.Bytes -= _bytes;
+                    _pool.Bytes -= _bytes;
+                    if (--_slot.Users == 0) _pool.Sources.Remove(_key);
+                }
+                _deadline?.Dispose();
+                _closed.Unregister();
+                _slot.Semaphore.Release();
+                return true;
+            }
+
+            public void Dispose() => End();
         }
     }
 }

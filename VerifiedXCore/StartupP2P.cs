@@ -77,6 +77,7 @@ namespace VerifiedXCore
                 if(Globals.AdjudicateAccount == null)
                 {
                     endpoints.MapHub<P2PServer>("/blockchain", options => {
+                        options.TransportSendTimeout = BlockServeLimits.DeliveryTime;
                         HubTransports.WebSocketsOnly(options);
                         options.ApplicationMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large
                         options.TransportMaxBufferSize = 1500000; // values might need tweaking if mem consumption gets too large                    

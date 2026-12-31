@@ -9,22 +9,34 @@ namespace VerifiedXCore.Controllers
     // The controller returns text before MVC has written it to the response. Keep
     // the same place as a hub reply until the response completes or disconnects.
     [AttributeUsage(AttributeTargets.Method)]
-    internal sealed class BlockReplyAttribute : Attribute, IAsyncResourceFilter
+    internal sealed class BlockReplyAttribute : Attribute, IAsyncResourceFilter, IAsyncResultFilter
     {
+        public bool WaitForCandidate { get; set; }
+
         internal static async Task<bool> Take(HttpContext context)
         {
             if (context.RequestAborted.IsCancellationRequested) return false;
             var source = RemoteIp.Text(context.Connection.RemoteIpAddress);
-            var slot = await BlockServeLimits.TryEnterAsync(source ?? "", BlockServeLimits.WaitForPlace);
+            var slot = await BlockServeLimits.Take(source ?? "", context.RequestAborted, context.Abort);
             if (slot == null) return false;
             context.Response.RegisterForDispose(slot);
+            context.Items[typeof(BlockReplyAttribute)] = slot;
             return !context.RequestAborted.IsCancellationRequested;
         }
 
         public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
         {
-            if (await Take(context.HttpContext)) await next();
+            if (WaitForCandidate || await Take(context.HttpContext)) await next();
             else context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
+        }
+
+        public async Task OnResultExecutionAsync(ResultExecutingContext context, ResultExecutionDelegate next)
+        {
+            if (context.HttpContext.Items[typeof(BlockReplyAttribute)] is BlockServeLimits.Place place
+                && context.Result is ObjectResult { Value: string text }
+                && !place.Send(System.Text.Encoding.UTF8.GetByteCount(text)))
+                context.Result = new StatusCodeResult(StatusCodes.Status503ServiceUnavailable);
+            await next();
         }
     }
 }

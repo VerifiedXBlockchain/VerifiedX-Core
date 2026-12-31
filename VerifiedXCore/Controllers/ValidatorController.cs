@@ -1905,6 +1905,7 @@ namespace VerifiedXCore.Controllers
 
         [HttpGet]
         [Route("VerifyBlock/{nextBlock}/{**proofHash}")]
+        [BlockReply(WaitForCandidate = true)]
         public async Task<ActionResult<string>> VerifyBlock(long nextBlock, string proofHash)
         {
             // From the proof-rules height, a node without its PLONK verifier does not hand out a block it produced.

@@ -31,7 +31,7 @@ namespace VerifiedXCore.Tests
     /// one call materialises the whole block table plus several copies.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class VX09_BlockListBoundsTests : IDisposable
+    public partial class VX09_BlockListBoundsTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
