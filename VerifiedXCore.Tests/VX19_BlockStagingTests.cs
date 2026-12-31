@@ -113,6 +113,73 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AnArrivalEndsWithItsBlock_EvenWhenValidationGoesOnToTheNextCandidate()
+        {
+            var first = Genuine(1, -1);
+            var next = Genuine(1);
+            const string source = "10.9.9.9";
+            var counted = new List<bool>();
+            Assert.True(BlockStaging.TryStageGossip(first, source));
+            using var arrival = StagedBlockArrival.Count(first, source, Environment.TickCount64);
+            Assert.NotNull(arrival);
+            try
+            {
+                BlockValidatorService.BlockLockTakenForTests = () =>
+                {
+                    counted.Add(BlockValidatorService.BlockUnderWay);
+                    if (counted.Count == 1) BlockStaging.TryStageGossip(next, source);
+                };
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal(new[] { true, false }, counted);
+            }
+            finally { BlockValidatorService.BlockLockTakenForTests = null; }
+        }
+
+        [Fact]
+        public async Task WithCertificatesAndTwoCasters_AValidatorsNextBlockStillReachesTheLockWithoutRenewingPriority()
+        {
+            var prior = (Globals.IsBlockCaster, Globals.IsChainSynced, Globals.V4Height, Globals.CertEnforceHeight,
+                Globals.BlockCasters, Globals.BlockProcessingDelayMs);
+            var caller = HubCaller("10.9.9.9");
+            var hub = new P2PValidatorServer { Context = caller.Context, Clients = caller.Clients };
+            var counted = new List<bool>();
+            try
+            {
+                Globals.IsBlockCaster = false;
+                Globals.IsChainSynced = true;
+                Globals.V4Height = Globals.CertEnforceHeight = 1;
+                Globals.BlockCasters = new(new[] { new Peers { PeerIP = "10.9.9.7" }, new Peers { PeerIP = "10.9.9.8" } });
+                Globals.BlockProcessingDelayMs = 0;
+                BlockValidatorService.BlockLockTakenForTests = () => counted.Add(BlockValidatorService.BlockUnderWay);
+                foreach (var attempt in new[] { 0, 1 })
+                {
+                    var block = Genuine(1, attempt - 1);
+                    Assert.True(ConsensusCertificateVerifier.Required(block));
+                    await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
+                    Task<bool>? received = null;
+                    try
+                    {
+                        received = hub.ReceiveBlockVal(block);
+                        Assert.True(BlockStaging.IsStaged(block));
+                        Assert.Equal(attempt == 0, BlockValidatorService.BlockUnderWay);
+                    }
+                    finally
+                    {
+                        BlockValidatorService.ValidateBlocksSemaphore.Release();
+                        if (received != null) Assert.False(await received.WaitAsync(TimeSpan.FromSeconds(10)));
+                    }
+                }
+                Assert.Equal(new[] { true, false }, counted);
+            }
+            finally
+            {
+                BlockValidatorService.BlockLockTakenForTests = null;
+                (Globals.IsBlockCaster, Globals.IsChainSynced, Globals.V4Height, Globals.CertEnforceHeight,
+                    Globals.BlockCasters, Globals.BlockProcessingDelayMs) = prior;
+            }
+        }
+
+        [Fact]
         public async Task TheHubsWithADelay_ReachTheBlockLockWithoutAPoolWorker()
         {
             var caller = HubCaller("172.28.1.22");
