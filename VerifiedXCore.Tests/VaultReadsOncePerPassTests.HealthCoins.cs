@@ -74,6 +74,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(retired, old.Count);
                 var coins = db.GetCollection<VaultCoinRow>(BtcAttestStore.Coins).FindAll().ToDictionary(c => c.ScriptHex!);
                 var totals = BtcAttestStore.CoinsByKey(vault).ToDictionary(k => k.ScriptHex);
+                var inOrder = db.GetCollection<BtcAttestStore.KeyCoinRow>(BtcAttestStore.KeyCoins).FindAll().Where(r => r.SweepOrder != null).Select(r => r.ScriptHex).ToHashSet();
                 Assert.Equal(retired, coins.Count);
                 Assert.Equal(retired, totals.Count);
                 foreach (var (script, key) in old)
@@ -82,7 +83,7 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(counted ? 0 : holders.Count, key.HealthyHolders);
                     Assert.Equal(counted ? turns[script] : 0, key.StrandedSinceVfxHeight);
                     Assert.Equal(counted, totals[script].Stranded);
-                    Assert.Equal(counted, totals[script].SweepOrder == null);
+                    Assert.Equal(!counted, inOrder.Contains(script));
                     Assert.Equal(VaultCoinStatus.Unspent, coins[script].Status);
                     Assert.Equal(vault, coins[script].FreeOf);
                     Assert.Equal(1, totals[script].FreeCount);

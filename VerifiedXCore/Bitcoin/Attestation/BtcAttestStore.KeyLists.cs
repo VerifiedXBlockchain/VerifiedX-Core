@@ -13,7 +13,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// Whoever writes rows of a vault's keys gives the vault a new mark in the same transaction, after the rows (<see cref="MarkVault"/>), and
         /// a mark is never used again. So the mark a reader finds says which rows it sees: a writer its own, a reader beside it those from before,
         /// and after a rollback the old ones again. The writes this operation makes itself are noted with the mark before and after. When every one
-        /// between two marks is known, only the rows they name are read again, those taken back too. Otherwise all of them are.
+        /// since the last reading is known, only the rows they name are read again. Otherwise all of them are, so also when a write that was read
+        /// has been taken back.
         /// </remarks>
         private sealed class KeyList
         {
@@ -92,7 +93,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (now == 0) return false;
                 if (now != _mark)
                 {
-                    if (Written(_mark, now) is not { } scripts || scripts.Count > LeastKeptKeys + Count / 4) return false;
+                    if (WrittenUpTo(now) is not { } scripts || scripts.Count > LeastKeptKeys + Count / 4) return false;
                     if (!ReadAgain(scripts) || KeysMarkOf(_vault, _db) != now) return false;
                     _mark = now;
                 }
@@ -100,16 +101,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return true;
             }
 
-            // Back from both marks to where they parted: what was written after it on the way here is gone, on the way there it is new.
-            private HashSet<string?>? Written(long from, long to)
+            // Back from the mark that stands now to the one last read. Null when a write between them is not known.
+            private HashSet<string?>? WrittenUpTo(long mark)
             {
                 var scripts = new HashSet<string?>(StringComparer.Ordinal);
-                while (from != to)
+                while (mark != _mark)
                 {
-                    if (!_steps.TryGetValue(Math.Max(from, to), out var step)) return null;
+                    if (mark < _mark || !_steps.TryGetValue(mark, out var step)) return null;
                     scripts.UnionWith(step.Scripts);
-                    if (from > to) from = step.Before;
-                    else to = step.Before;
+                    mark = step.Before;
                 }
                 return scripts;
             }
@@ -165,7 +165,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// The lists of one operation (<see cref="VaultFigureReads"/>). A vault's sweep fees are worked out again after most writes of a block, and
-        /// each time they ask for all its keys, of which a write changes one or two. No list outlives its operation, and none is read while
+        /// each time they ask for all its keys, of which a write changes one or two. Another operation starts with none. Work that a block starts and
+        /// leaves running keeps the block's until it ends, and goes by the marks like every other reader. No list is read while
         /// the lock here is held: a write noted meanwhile is one the list does not know, and all its rows are read again.
         /// </summary>
         internal sealed class KeyLists
