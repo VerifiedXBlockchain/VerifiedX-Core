@@ -40,6 +40,12 @@ namespace VerifiedXCore.Tests
             var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll().ToList();
             var due = new Dictionary<string, string>();
             foreach (var row in rows.Where(r => r.RetiredAtVfxHeight == 0 && r.RekeyDueSinceVfxHeight > 0)) due.TryAdd(BtcVaultKeys.NextKeyHex(row), row.SmartContractUID);
+            foreach (var vault in rows.Select(r => r.SmartContractUID).Append("none").Distinct(StringComparer.Ordinal))
+            {
+                var listed = rows.Where(r => r.SmartContractUID == vault).SelectMany(BtcVaultKeys.Holders).ToHashSet(StringComparer.Ordinal);
+                foreach (var name in rows.SelectMany(BtcVaultKeys.Holders).Append("nobody").Distinct(StringComparer.Ordinal))
+                    Assert.Equal(listed.Contains(name), BtcVaultKeys.KeyHolderIndex.HoldsIn(vault, name, db));
+            }
             foreach (var hex in rows.Select(BtcVaultKeys.NextKeyHex)) Assert.Equal(due.GetValueOrDefault(hex), BtcVaultKeys.DueKeyClaiming(hex + ":1", db));
             foreach (var vault in rows.Select(r => r.SmartContractUID).Distinct().SelectMany(v => new[] { v, v.ToUpperInvariant() }).Append("missing"))
             {
@@ -55,7 +61,9 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(whole.Listing.Keys.OrderBy(n => n, StringComparer.Ordinal), index.Listing.Keys.OrderBy(n => n, StringComparer.Ordinal));
                 foreach (var (name, ranges) in whole.Listing) Assert.Equal(ranges, index.Listing[name]);
                 var names = rows.SelectMany(BtcVaultKeys.Holders).Append("nobody").Distinct(StringComparer.Ordinal).ToList();
-                Assert.Equal(whole.KeysOf(names), index.KeysOf(names));
+                List<(string, string, bool, string)> KeysOf(BtcVaultKeys.KeyHolderIndex of) => of.KeysOf(names.Where((_, i) => i % 3 == 0).ToHashSet())
+                    .Select(k => (k.Vault, k.Script, k.Retired, string.Join(",", k.Holders))).ToList();
+                Assert.Equal(KeysOf(whole), KeysOf(index));
                 Assert.True(names.Where(n => n != "nobody").ToHashSet().SetEquals(index.Everyone()));
                 foreach (var name in names)
                     for (var from = 1L; from < 80; from += 13)
@@ -145,7 +153,7 @@ namespace VerifiedXCore.Tests
             Save(Key("aa01", "v1", 30, 0, "holder2", "newHolder"));
             Assert.Equal(31, BtcVaultKeys.FirstBlockNotListing("holder1", 11, 60));
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("newHolder", 31, 60));
-            Assert.Equal(2 + 2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the two keys, the rows Retire looked up, and what each save of a key that is there compares with
+            Assert.Equal(2 + 2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the two keys, the rows Retire looked up, and those its saves replaced
             // A reader that still holds the index of before goes on with its answers.
             Assert.Equal(long.MaxValue, before.FirstGap("holder1", 11, 60));
             Assert.Equal(31, before.FirstGap("newHolder", 31, 60));
@@ -156,7 +164,41 @@ namespace VerifiedXCore.Tests
             Save(Key("0005", "v5", 10, 0, "fifth"));
             foreach (var name in new[] { "third", "fourth", "fifth" }) Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing(name, 11, 60));
             foreach (var i in new[] { 3, 4, 5 }) Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("holder" + i, 11, 60));
-            Assert.Equal(OtherKeys + 1 + 2, counts.Documents(BtcAttestStore.Scripts)); // every key, and the rows the two saves compare with
+            Assert.Equal(OtherKeys + 1 + 2, counts.Documents(BtcAttestStore.Scripts)); // every key, and the rows the two saves replaced
+            AssertAsBuiltWhole(db);
+        }
+
+        /// <summary>A key another thread writes between the start of a save and its end is not taken for a part of the save.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public void AKeyWrittenBesideASave_IsReadToo(int beside)
+        {
+            using var counts = WithTheIndexBuilt();
+            var db = BtcAttestStore.Db;
+            var (prior, saver) = (StoreRoom.TransactionEndedForTests, Environment.CurrentManagedThreadId);
+            var written = false;
+            try
+            {
+                StoreRoom.TransactionEndedForTests = () => // the save's own row is stored, and the save not yet noted
+                {
+                    if (written || Environment.CurrentManagedThreadId != saver) return;
+                    written = true;
+                    var other = new System.Threading.Thread(() =>
+                    {
+                        for (var i = 0; i < beside; i++)
+                            Assert.True(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Update(Key((3 + i).ToString("x4"), "v" + (3 + i), 10, 0, "beside" + i)));
+                    });
+                    other.Start();
+                    other.Join();
+                };
+                Save(Key("0002", "v2", 10, 0, "second"));
+            }
+            finally { StoreRoom.TransactionEndedForTests = prior; }
+            Assert.True(written);
+            foreach (var name in Enumerable.Range(0, beside).Select(i => "beside" + i).Append("second"))
+                Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing(name, 11, 60));
+            foreach (var i in Enumerable.Range(2, 1 + beside)) Assert.Equal(11, BtcVaultKeys.FirstBlockNotListing("holder" + i, 11, 60));
             AssertAsBuiltWhole(db);
         }
 
@@ -196,7 +238,7 @@ namespace VerifiedXCore.Tests
                 }
                 for (var i = 1; i <= 5; i++) Assert.Equal((height, 0L), (ValidatorBond.Row("holder" + i)!.BondedAtHeight, ValidatorBond.Row("holder" + i)!.ExitHeight));
                 Assert.Equal(20, ValidatorBond.Row("holder6")!.BondedAtHeight);
-                Assert.Equal(5 + 5, counts.Documents(BtcAttestStore.Scripts)); // and the row each save compares with
+                Assert.Equal(5 + 2 * 5, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced, and the keys saved: once to compare (retired in an earlier block, they differ), once for the index
             }
             finally { (Globals.ValidatorBondHeight, Globals.KeyShareHoldHeight) = prior; }
         }

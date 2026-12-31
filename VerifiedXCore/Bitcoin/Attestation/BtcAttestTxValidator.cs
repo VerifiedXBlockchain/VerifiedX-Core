@@ -924,15 +924,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             // Each control is judged against the burn's exit and controls before the block: a second, or the burn's exit beside it,
             // would find what the first changed (a cancelled burn's exit is refused; a rate below one just asked for).
-            if (BtcWithdrawals.ExitControlActive((Globals.LastBlock?.Height ?? 0) + 1))
+            if (BtcWithdrawals.ExitControlActive(next))
             {
+                string BurnOf(string id) => VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.NormalizeBurn(
+                    next >= Globals.ExitFeeWorkHeight ? VerifiedXCore.Bitcoin.Services.BaseBridgeService.CanonicalBurnId(id) ?? id : id);
                 if (tx.TransactionType == TransactionType.VBTC_V2_BRIDGE_EXIT_CONTROL)
                 {
-                    var burn = VerifiedXCore.Bitcoin.Models.VBTCBridgeBtcExitState.NormalizeBurn(BtcWithdrawals.ParseExitControl(tx.Data, (Globals.LastBlock?.Height ?? 0) + 1)?.BurnHash ?? tx.Hash);
+                    var burn = BurnOf(BtcWithdrawals.ParseExitControl(tx.Data, next)?.BurnHash ?? tx.Hash);
                     return !state.ExitedBurns.Contains(burn) && state.ControlledBurns.Add(burn) ? (true, "") : (false, ExitControlOnceReason);
                 }
                 if (BtcWithdrawals.ExitBurnOf(tx) is { Length: > 0 } exited)
                 {
+                    if (next >= Globals.ExitFeeWorkHeight) exited = BurnOf(exited);
                     if (state.ControlledBurns.Contains(exited)) return (false, ExitControlOnceReason);
                     state.ExitedBurns.Add(exited);
                 }

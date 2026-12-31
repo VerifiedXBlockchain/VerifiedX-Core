@@ -220,7 +220,7 @@ namespace VerifiedXCore.Services
             if (height < least) return true;
             if (!KeyShareHoldApplies(exitHeight) || height >= exitHeight + MostWaitAfter(exitHeight)) return false;
             // Held while every block from the least wait through this one had a current key listing the address.
-            return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.FirstBlockNotListing(address, least, height + 1, db) > height;
+            return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ListedThrough(address, least, height, db);
         }
 
         /// <summary>

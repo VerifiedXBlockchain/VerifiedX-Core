@@ -2134,6 +2134,10 @@ namespace VerifiedXCore
         public static long SweepsInTurnHeight = long.MaxValue;
         public const long SweepsInTurnTestnetHeight = long.MaxValue;
 
+        /// <summary>Count a holder's rate request by exit parts and spread automatic fee raises across blocks.</summary>
+        public static long ExitFeeWorkHeight = long.MaxValue;
+        public const long ExitFeeWorkTestnetHeight = long.MaxValue;
+
         /// <summary>From this height, delayed reserve sends settle in turns after each block. Unset on both public networks.</summary>
         public static long ReserveSettlementHeight = long.MaxValue;
         public const long ReserveSettlementTestnetHeight = long.MaxValue;

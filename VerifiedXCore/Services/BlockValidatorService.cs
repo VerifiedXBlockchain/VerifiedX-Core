@@ -24,7 +24,7 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
-        /// <summary>A staged arrival with priority, or the lock held for other work than a producer's retry.</summary>
+        /// <summary>A staged arrival with priority, a validation that began with priority or other work under the lock.</summary>
         internal static bool BlockUnderWay => StagedBlockArrival.Waiting || (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
 
         private static readonly object CheckpointBeforeBlock = new();
@@ -1023,7 +1023,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                StagedBlockArrival.Judging(block);
+                var arrived = StagedBlockArrival.Judging(block);
                 BlockLockTakenForTests?.Invoke();
                 // Double-check after acquiring semaphore (recovery may have started while waiting, or a withdrawal-store
                 // rebuild held the lock and did not finish)
@@ -1247,8 +1247,8 @@ namespace VerifiedXCore.Services
                 // A block carrying an election record has no such exemption: it is the record's first block, and its certificate is what ties the two.
                 // Nor, from DownloadCertificateHeight, has a block whose committee the membership chain gives (DownloadNeedsCertificate).
                 var heldBeforeCertificate = HeldRecord(); // before the committee is read: a record that arrives after this is a newer one
-                if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block))
-                    && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                var checkCertificate = !validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block));
+                if (checkCertificate && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
                     // From the evidence height: refused because a quorum signed a slashing digest other than this node's as of
                     // the tip the block extends. This node is the odd one out: it stops here, naming both digests, records it
@@ -1596,6 +1596,9 @@ namespace VerifiedXCore.Services
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-11");
                     return result;//block rejected
                 }
+
+                if (checkCertificate && block.Height != 0 && arrived is long atLock)
+                    StagedBlockArrival.HeaderChecked(block, atLock);
 
                 // The membership records the block carries, under its hash and its producer's signature.
                 if (MembershipChain.RunRefusal(block) is { } runRefusal)

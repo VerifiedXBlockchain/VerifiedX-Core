@@ -147,13 +147,16 @@ namespace VerifiedXCore.Tests
         // ── Blocks ───────────────────────────────────────────────────────────────────────────────
 
         /// <summary>The next block, as its producer serves it: these transactions, this run, and a certificate by <paramref name="attestors"/> (none when null).</summary>
-        protected VfxBlock NextBlock(IEnumerable<V>? attestors, List<CasterMembershipRecord>? run, params VfxTx[] transactions)
+        protected VfxBlock NextBlock(IEnumerable<V>? attestors, List<CasterMembershipRecord>? run, params VfxTx[] transactions) =>
+            NextBlockBy(Producer, attestors, run, transactions);
+
+        protected VfxBlock NextBlockBy(V producer, IEnumerable<V>? attestors, List<CasterMembershipRecord>? run, params VfxTx[] transactions)
         {
             var height = Tip + 1;
             var prev = Globals.LastBlock.Hash;
             var reward = new VfxTx
             {
-                FromAddress = "Coinbase_BlkRwd", ToAddress = Producer.Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
+                FromAddress = "Coinbase_BlkRwd", ToAddress = producer.Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(),
                 Amount = BlockVersionUtility.GetBlockVersion(height) < 4 ? BlockchainData.GetBlockReward() : 0.0M,
             };
             reward.Build();
@@ -162,12 +165,12 @@ namespace VerifiedXCore.Tests
             var block = new VfxBlock
             {
                 Height = height, Version = BlockVersionUtility.GetBlockVersion(height), PrevHash = prev, Timestamp = TimeUtil.GetTime(), NumOfTx = txs.Count,
-                Validator = Producer.Address, ValidatorAnswer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash,
+                Validator = producer.Address, ValidatorAnswer = ProofUtility.ComputeVrf(producer.Pub, height, VrfSeed.ThirdInput(height, prev) ?? prev).ProofHash,
                 ChainRefId = "test-chain", Transactions = txs, MembershipRun = run,
             };
             block.MerkleRoot = block.MerkleRootOf();
             block.Hash = block.GetBlockHash();
-            block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
+            block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, producer.Key, producer.Pub);
             if (attestors != null)
                 Certify(block, attestors);
             return block;

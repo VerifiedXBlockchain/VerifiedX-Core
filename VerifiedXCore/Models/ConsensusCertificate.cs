@@ -10,10 +10,19 @@ namespace VerifiedXCore.Models
         public string WinnerAddress { get; set; } = string.Empty;
         public string PrevHash { get; set; } = string.Empty;
         public List<CasterAttestation> Attestations { get; set; } = new List<CasterAttestation>();
+
+        internal ConsensusCertificate CopyForCheck()
+        {
+            var copy = (ConsensusCertificate)MemberwiseClone();
+            if (copy.Attestations is { } entries) copy.Attestations = entries.ConvertAll(a => a?.CopyForCheck()!);
+            return copy;
+        }
     }
 
     public class CasterAttestation
     {
+        internal CasterAttestation CopyForCheck() => (CasterAttestation)MemberwiseClone();
+
         public string CasterAddress { get; set; } = string.Empty;
         public string Signature { get; set; } = string.Empty;
         public long Timestamp { get; set; }
