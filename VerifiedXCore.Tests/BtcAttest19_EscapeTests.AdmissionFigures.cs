@@ -71,11 +71,11 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// A block's rows are written before they are committed, and until then every other thread reads the ones before them, at the
-        /// tip the block has already moved. What an admission reads in between counts no longer once they are committed.
+        /// Rows written in a transaction over all databases, as the genesis block's are, are read by every other thread as they were before
+        /// until the commit. What an admission reads in between counts no longer once they are committed.
         /// </summary>
         [Fact]
-        public async Task WhatAnAdmissionReadsWhileABlocksRowsAreOpen_EndsWithTheCommit()
+        public async Task WhatAnAdmissionReadsWhileRowsAreOpen_EndsWithTheCommit()
         {
             await Start();
             var vault = await CreateVault(H1 + 1, keyHolders: Signers);

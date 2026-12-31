@@ -83,8 +83,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         [ThreadStatic] private static (long All, long OfCoins) _writtenAtCommit;
 
         /// <summary>
-        /// This thread's open writes are committed. Until now every other thread read the rows as they were before them, at the tip the block
-        /// had already moved: what an admission kept of those ends here. A commit with nothing written on its own thread ends nothing.
+        /// This thread's writes to all databases are committed together (DbContext.Commit): the genesis block, and what is written at the start of a
+        /// node. Until now every other thread read the rows as they were before them: what an admission kept of those ends here. An ordinary block
+        /// does not come here: its vault rows are committed singly or in small groups, each of which drops the vault's figures after its own
+        /// commit (BtcAttestStore). A commit with nothing written on its own thread ends nothing.
         /// </summary>
         internal static void Committed()
         {
