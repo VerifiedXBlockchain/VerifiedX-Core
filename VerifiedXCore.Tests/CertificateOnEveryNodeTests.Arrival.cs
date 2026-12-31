@@ -22,7 +22,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task OnlyACertificateStartsTheLongerWindow_AndCheckingLeavesTheStagedCopyAlone()
+        public async Task OnlyACertificateKeepsPriorityForTheHeight_AndCheckingLeavesTheStagedCopyAlone()
         {
             await StartTheChain();
             var chosen = WithPayment();
@@ -68,18 +68,22 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(3, checks);
                 StagedBlockArrival.Judging(same);
                 now++;
+                Assert.True(StagedBlockArrival.Waiting);
+                now += StagedBlockArrival.ForMs - 1;
                 Assert.False(StagedBlockArrival.Waiting);
                 Assert.True(StagedBlockArrival.LockCounts);
                 StagedBlockArrival.Judged();
-                StagedBlockArrival.Judging(same);
-                Assert.False(StagedBlockArrival.LockCounts);
-                now += 299_999;
+
+                now = opened + 600_000;
                 Assert.Null(StagedBlockArrival.Count(other, Peer, now));
-                now++;
-                Assert.Null(StagedBlockArrival.Count(chosen, Peer, now));
-                using var next = StagedBlockArrival.Count(other, Peer, now);
+                StagedBlockArrival.Judging(other);
+                Assert.False(StagedBlockArrival.LockCounts);
+                StagedBlockArrival.HeaderChecked(other, now);
+                Assert.False(StagedBlockArrival.LockCounts);
+                StagedBlockArrival.Judged();
+                using var next = StagedBlockArrival.Count(same, Peer, now);
                 Assert.NotNull(next);
-                Assert.Equal(6, checks);
+                Assert.Equal(3, checks); // the first certificate still serves copies of this hash
             }
             finally
             {
@@ -88,6 +92,41 @@ namespace VerifiedXCore.Tests
                 StagedBlockArrival.Taken(chosen);
                 StagedBlockArrival.ClockForTests = null;
                 Globals.CertificateCheckBoundHeight = prior;
+            }
+        }
+
+        [Theory]
+        [InlineData(61_000)]
+        [InlineData(600_000)]
+        public async Task ACertifiedBlockKeepsPriorityAtTheLockUntilTaken(int elapsed)
+        {
+            await StartTheChain();
+            var chosen = WithPayment();
+            var now = Environment.TickCount64;
+            var prior = StagedBlockArrival.RememberedForTests;
+            StagedBlockArrival.ClockForTests = () => now;
+            try
+            {
+                using (var first = StagedBlockArrival.Count(Relayed(chosen), Peer, now))
+                    Assert.NotNull(first);
+                now += elapsed;
+                Assert.False(StagedBlockArrival.Waiting);
+
+                // The first copy has gone. A later copy reaches the lock on its own.
+                bool? atLock = null;
+                BlockValidatorService.BlockLockTakenForTests = () => atLock = BlockValidatorService.BlockUnderWay;
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(chosen), false));
+                Assert.True(atLock);
+                Assert.Equal(chosen.Hash, Globals.LastBlock.Hash);
+                Assert.Equal(prior, StagedBlockArrival.RememberedForTests);
+                Assert.Null(StagedBlockArrival.Count(Relayed(chosen), Peer, now));
+                Assert.False(StagedBlockArrival.Waiting);
+            }
+            finally
+            {
+                BlockValidatorService.BlockLockTakenForTests = null;
+                StagedBlockArrival.Taken(chosen);
+                StagedBlockArrival.ClockForTests = null;
             }
         }
 

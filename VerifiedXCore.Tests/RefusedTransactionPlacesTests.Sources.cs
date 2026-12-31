@@ -125,14 +125,80 @@ namespace VerifiedXCore.Tests
                 pushed = Enumerable.Range(0, Places + 5).Select(_ => Task.Run(() => Bring("pushed to a validator", node, Payment(Funded(), 1M)))).ToArray();
                 await Until(() => Globals.MessageLocks.TryGetValue(node, out var its) && its.BufferCost > 0, 5);
                 var held = Globals.MessageLocks[node];
+                held.LastRequestTime = TimeUtil.GetMillisecondTime() - 3_600_000;
                 MessageLocksCleanupService.RunCleanup();
                 Assert.Same(held, Assert.Single(Globals.MessageLocks).Value);
                 return 0;
             });
             await Task.WhenAll(pushed).WaitAsync(TimeSpan.FromSeconds(20));
-            await Until(() => Globals.MessageLocks[node].BufferCost == 0, 5);
+            await Until(() => Globals.MessageLocks[node].BufferCost == 0 && Globals.MessageLocks[node].TxSemaphore.CurrentCount == Places, 5);
+            Globals.MessageLocks[node].LastRequestTime = TimeUtil.GetMillisecondTime() - 3_600_000;
             MessageLocksCleanupService.RunCleanup();
             Assert.Empty(Globals.MessageLocks);
+        }
+
+        [Fact]
+        public async Task PushesLeaveTheQuietTimeBetweenHubCallsAlone()
+        {
+            const string ip = "172.31.3.4";
+            var last = TimeUtil.GetMillisecondTime() - 2_000;
+            var quiet = new MessageLock { LastRequestTime = last, DelayLevel = 4 };
+            var held = Globals.MessageLocks[ip] = new MessageLock { LastRequestTime = last, DelayLevel = 4 };
+            for (var i = 0; i < 3; i++)
+            {
+                await P2PServer.TakePushed(ip, "payment", () => Task.FromResult("ATMP"));
+                Assert.Equal((last, 4), (held.LastRequestTime, held.DelayLevel));
+            }
+
+            quiet.RecordRequest(last + 2_000);
+            held.RecordRequest(last + 2_000);
+            Assert.Equal(2, held.DelayLevel);
+            Assert.Equal(quiet.DelayMs, held.DelayMs);
+        }
+
+        [Fact]
+        public async Task ARefusedPushKeepsItsPlaceAcrossCleanupWhenItsBytesAreFree()
+        {
+            const string ip = "172.31.3.5";
+            await P2PServer.TakePushed(ip, "payment", () => Task.FromResult("TFVP"));
+            var held = Globals.MessageLocks[ip];
+            Assert.Equal(0, held.BufferCost);
+            Assert.Equal(Places - 1, held.TxSemaphore.CurrentCount);
+            held.LastRequestTime = TimeUtil.GetMillisecondTime() - 3_600_000;
+            MessageLocksCleanupService.RunCleanup();
+            Assert.Same(held, Assert.Single(Globals.MessageLocks).Value);
+            await Until(() => held.TxSemaphore.CurrentCount == Places, 10);
+            MessageLocksCleanupService.RunCleanup();
+            Assert.Empty(Globals.MessageLocks);
+        }
+
+        [Fact]
+        public async Task ATransactionWaitingAtTheAdjudicatorLeavesWithItsConnection()
+        {
+            await Start();
+            const string ip = "172.31.3.6";
+            using var ends = new CancellationTokenSource();
+            var hub = new P2PAdjServer { Context = Caller(ip, ends.Token) };
+            var tx = Payment(Funded(), 1M);
+            var held = Globals.MessageLocks[ip] = new MessageLock();
+            var before = Globals.PeerRequestBytes;
+            for (var i = 0; i < Places; i++) Assert.True(held.TxSemaphore.Wait(0));
+            try
+            {
+                var waiting = hub.ReceiveTX(tx);
+                Assert.False(waiting.IsCompleted);
+                Assert.Equal(P2PServer.TransactionQueueCost(tx), held.BufferCost);
+                ends.Cancel();
+                Assert.False(await waiting.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Equal(0, held.BufferCost);
+                Assert.Equal(before, Globals.PeerRequestBytes);
+                Assert.Equal(0, held.TxSemaphore.CurrentCount);
+            }
+            finally
+            {
+                ends.Cancel();
+                held.TxSemaphore.Release(Places);
+            }
         }
 
         /// <summary>A beacon caller's first request leaves nothing counted once it has ended.</summary>

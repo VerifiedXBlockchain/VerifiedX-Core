@@ -333,20 +333,54 @@ namespace VerifiedXCore.Tests
                 Assert.True(StagedBlockArrival.LockCounts); // reached the lock in time
                 StagedBlockArrival.Judged();
                 StagedBlockArrival.Judging(copy);
-                Assert.False(StagedBlockArrival.LockCounts);
+                Assert.True(StagedBlockArrival.LockCounts);
                 Assert.Null(StagedBlockArrival.Count(first, "172.28.1.22", now));
                 now += 299_999;
                 Assert.Null(StagedBlockArrival.Count(other, "172.28.1.22", now));
                 now++;
                 using var renewed = StagedBlockArrival.Count(other, "172.28.1.22", now);
                 Assert.NotNull(renewed);
-                Assert.False(StagedBlockArrival.LockCounts); // this validation's decision did not change
+                Assert.True(StagedBlockArrival.LockCounts); // this validation's decision did not change
             }
             finally
             {
                 StagedBlockArrival.Judged();
                 StagedBlockArrival.Taken(first);
                 StagedBlockArrival.ClockForTests = null;
+            }
+        }
+
+        [Theory]
+        [InlineData(21_000)]
+        [InlineData(60_000)]
+        [InlineData(300_000)]
+        public async Task AfterTheArrivalWindowOnlyTheKnownHashCountsAtTheLock(int elapsed)
+        {
+            const string source = "10.9.9.9";
+            var first = Genuine(1);
+            var other = Genuine(1, 2);
+            var now = Environment.TickCount64;
+            var counted = new List<bool>();
+            StagedBlockArrival.ClockForTests = () => now;
+            try
+            {
+                Assert.False(ConsensusCertificateVerifier.Required(first));
+                using (var arrival = StagedBlockArrival.Count(first, source, now))
+                    Assert.NotNull(arrival);
+                now += elapsed;
+                Assert.Null(StagedBlockArrival.Count(first, source, now));
+                Assert.False(StagedBlockArrival.Waiting);
+
+                BlockValidatorService.BlockLockTakenForTests = () => counted.Add(BlockValidatorService.BlockUnderWay);
+                await BlockValidatorService.ValidateBlock(other, false);
+                await BlockValidatorService.ValidateBlock(first, false);
+                Assert.Equal(new[] { false, true }, counted);
+            }
+            finally
+            {
+                BlockValidatorService.BlockLockTakenForTests = null;
+                StagedBlockArrival.ClockForTests = null;
+                StagedBlockArrival.Taken(first);
             }
         }
 
