@@ -1036,7 +1036,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>The same for every spelling the store takes for one vault (its collation: equal sort keys, equal UIDs).</summary>
         private static string VaultKeyOf(LiteDatabase store, string uid) =>
-            Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
+            store.Collation.SortOptions == System.Globalization.CompareOptions.Ordinal ? uid // each spelling a vault of its own; there is no sort key for that order
+                : Convert.ToBase64String(store.Collation.Culture.CompareInfo.GetSortKey(uid, store.Collation.SortOptions).KeyData);
 
         /// <summary><see cref="_reportOpenRows"/> by <see cref="VaultKeyOf"/>.</summary>
         [ThreadStatic] private static Dictionary<string, List<ReportOpenRows>>? _reportOpenRowsByVault;
