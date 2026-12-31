@@ -400,7 +400,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 connection.Features.Set(place);
                 try
                 {
-                    var end = place.End = ConnectionEnd.Begin(connection);
+                    var end = place.End = ConnectionEnd.Begin(connection, isKnown: place.CasterAddress != null || place.ValidatorAddress != null);
                     try { await next(connection); }
                     finally { await end.FinishAsync(); }
                 }

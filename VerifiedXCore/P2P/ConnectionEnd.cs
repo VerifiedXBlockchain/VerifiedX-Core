@@ -13,6 +13,9 @@ namespace VerifiedXCore.P2P
     /// gives a place back only after <see cref="FinishAsync"/>, when the answers have arrived or were dropped and nothing
     /// of the connection is left. On Linux the system says what has arrived. Elsewhere the server's own part is waited for
     /// and up to one send buffer stays with the system, uncounted.
+    /// How much the system holds for a connection is limited too, where it grew to several MB when left to itself: 256 KB, and
+    /// 416 KB for a known caster's or validator's (<see cref="SendBufferBytes"/>, <see cref="KnownSendBufferBytes"/>). A port
+    /// whose every place is held by callers that do not read takes no more of the system than that for each.
     /// </summary>
     internal sealed class ConnectionEnd
     {
@@ -20,6 +23,16 @@ namespace VerifiedXCore.P2P
         internal static readonly TimeSpan NothingReadFor = TimeSpan.FromSeconds(5);
         /// <summary>The slowest a caller may read what still waits, after <see cref="NothingReadFor"/> of grace: what a FROST answer asks for too.</summary>
         internal const int SlowestBytesPerSecond = 16 * 1024;
+        /// <summary>
+        /// What the system takes of an answer before its caller has read any of it. Linux sets aside twice as much, for its
+        /// own bookkeeping. A caller 200 ms away still gets about 0.6 MB a second or more over one connection.
+        /// </summary>
+        internal const int SendBufferBytes = 128 * 1024;
+        /// <summary>
+        /// The same for a known caster's or validator's connection, so that a block between distant ones is not held up: the
+        /// most that Linux allows without a change to its settings.
+        /// </summary>
+        internal const int KnownSendBufferBytes = 208 * 1024;
         /// <summary>How long a server that stops waits for what a connection still has inside it.</summary>
         private const int StoppingMs = 1000;
 
@@ -32,20 +45,25 @@ namespace VerifiedXCore.P2P
         private readonly CountedOutput? _output;
         private volatile bool _askedToEnd;
 
-        private ConnectionEnd(ConnectionContext connection)
+        private ConnectionEnd(ConnectionContext connection, bool isKnown)
         {
             _connection = connection;
             _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
             if (_socket == null) return;
             // From here on closing the socket drops what still waits to be sent: a connection cut off leaves nothing behind.
             Linger(dropWhatWaits: true);
+            try { _socket.SendBufferSize = isKnown ? KnownSendBufferBytes : SendBufferBytes; }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
             _transport = connection.Transport;
             _output = new CountedOutput(_transport.Output);
             connection.Transport = new CountedTransport(_transport.Input, _output);
         }
 
-        /// <summary>Takes a connection over that has just been admitted, before anything is read from it or sent.</summary>
-        internal static ConnectionEnd Begin(ConnectionContext connection) => new(connection);
+        /// <summary>
+        /// Takes a connection over that has just been admitted, before anything is read from it or sent: as a known caster's or
+        /// validator's (<paramref name="isKnown"/>), or as anybody else's.
+        /// </summary>
+        internal static ConnectionEnd Begin(ConnectionContext connection, bool isKnown) => new(connection, isKnown);
 
         /// <summary>
         /// Ends the connection once nothing is served on it any more, and returns when its socket is closed. What still waits

@@ -200,7 +200,7 @@ namespace VerifiedXCore.P2P
                 connection.Items[typeof(Held)] = place;
                 try
                 {
-                    var end = ConnectionEnd.Begin(connection);
+                    var end = ConnectionEnd.Begin(connection, isKnown: place.Budget == _known);
                     try { await next(connection); }
                     // A negotiate's answer is a few hundred bytes. Its connection ends at once, whatever its client reads: its
                     // place may be another's already, and it would fill the room for closing connections.

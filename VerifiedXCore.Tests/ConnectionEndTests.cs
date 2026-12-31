@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -85,6 +86,11 @@ namespace VerifiedXCore.Tests
             {
                 app.Use(async (HttpContext context, RequestDelegate go) =>
                 {
+                    if (context.Request.Path == "/test/buffer")
+                    {
+                        await context.Response.WriteAsync(context.Features.Get<IConnectionSocketFeature>()!.Socket.SendBufferSize.ToString());
+                        return;
+                    }
                     if (context.Request.Path != "/test/answer") { await go(context); return; }
                     await FrostConnectionLimits.TrackRequest(context, async () =>
                     {
@@ -98,7 +104,8 @@ namespace VerifiedXCore.Tests
             };
         }
 
-        private static byte[] Answer(int bytes) => Enumerable.Range(0, bytes).Select(i => (byte)(i % 251)).ToArray();
+        private static readonly byte[] _longestAnswer = Enumerable.Range(0, 8 * Mb).Select(i => (byte)(i % 251)).ToArray();
+        private static byte[] Answer(int bytes) => _longestAnswer[..bytes];
 
         private async Task<Port> StartAsync<TStartup>(string name, Action<KestrelServerOptions, int> configure, Func<int> counted) where TStartup : class
         {
@@ -307,7 +314,7 @@ namespace VerifiedXCore.Tests
             var limits = new P2PConnectionLimits(perSource: 64, perIPv6Site: 256, total: 8, knownTotal: 8);
             var port = await P2PAsync(limits);
             for (var i = 0; i < 8; i++) await AskAsync(port, 8 * Mb, holder);
-            await EventuallyAsync(() => InTheSystem(port) is { Connections: 8, MostWaiting: > 10_000 }, "All answers are on their way.");
+            await EventuallyAsync(() => InTheSystem(port) is { Connections: 8, MostWaiting: > 10_000 }, "All answers are on their way.", 15_000);
 
             var newcomer = await AskAsync(port, 8 * Mb, "203.0.113.9");
             await EventuallyAsync(() => limits.HeldCount(IPAddress.Parse(holder)) == 7 && port.Counted() == 8 && InTheSystem(port).Connections == 8, "One gave its place up, and is gone.");
@@ -404,6 +411,42 @@ namespace VerifiedXCore.Tests
             }
         }
 
+        // ── What the system holds ────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// On every port the system takes a limited part of an answer nobody reads, whoever asks, and more for a known caster's
+        /// or validator's connection than for anybody else's.
+        /// </summary>
+        [Fact]
+        public async Task The_system_holds_a_limited_part_of_an_answer_that_is_not_read()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            const string casterIp = "198.51.100.1";
+            var priorCasters = Globals.BlockCasters;
+            Globals.BlockCasters = new ConcurrentBag<VerifiedXCore.Models.Peers> { new() { PeerIP = casterIp, ValidatorAddress = "xCaster" } };
+            try
+            {
+                P2PConnectionLimits Hubs() => new(64, 256, 512, 512, address => address is casterIp or ValidatorIp);
+                var ports = new[] { await P2PAsync(Hubs()), await ValidatorHubAsync(Hubs()) }.Concat((await AllPortsAsync()).Skip(2)).ToArray();
+                var most = Math.Min(ConnectionEnd.KnownSendBufferBytes, int.Parse(File.ReadAllText("/proc/sys/net/core/wmem_max")));
+                await Task.WhenAll(ports.Select(async port =>
+                {
+                    foreach (var (from, known) in new[] { ("203.0.113.9", false), (ValidatorIp, port.Name is not ("beacon" or "arbiter")), (casterIp, port.Name is not ("beacon" or "arbiter" or "FROST")) })
+                    {
+                        var asks = await ConnectAsync(port, from);
+                        await asks.SendAsync(Get("/test/buffer"), SocketFlags.None);
+                        var said = Encoding.ASCII.GetString(await ReadAsync(asks));
+                        Assert.Contains((2 * (known ? most : ConnectionEnd.SendBufferBytes)).ToString(), said); // Linux says what it sets aside
+                        for (var i = 0; i < 4; i++) await AskAsync(port, 8 * Mb, from);
+                    }
+                    await EventuallyAsync(() => InTheSystem(port) is { Connections: 12, MostWaiting: > 50_000 }, "Answers wait for all of them.", 15_000);
+                    await Task.Delay(1500);
+                    Assert.InRange(InTheSystem(port).MostWaiting, 50_000, 2 * most);
+                }));
+            }
+            finally { Globals.BlockCasters = priorCasters; }
+        }
+
         // ── Without waiting ──────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -455,7 +498,7 @@ namespace VerifiedXCore.Tests
             var ended = new ConcurrentQueue<long>();
             var port = await StartAsync<ArbiterStartup>("own", (options, number) => options.ListenAnyIP(number, listen => listen.Use(next => async connection =>
             {
-                var end = ConnectionEnd.Begin(connection);
+                var end = ConnectionEnd.Begin(connection, isKnown: false);
                 // More than the system takes of a caller that does not read, with the server's request long done.
                 _ = connection.Transport.Output.WriteAsync(new byte[6 * Mb]);
                 await Task.Delay(300);
