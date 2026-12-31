@@ -14,8 +14,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// (<see cref="BtcAttestStore.WritesVersion"/>, which moves after every write as well as before), and for another
     /// database or height. Kept for the flow that opened the scope only (and the work it awaits), never across operations,
     /// so no other thread's half-written state reaches it, but for admissions: a scope opened for one transaction's admission
-    /// alone (no block, no pool pass around it) also takes what an earlier admission read under the same version, so each
-    /// owner debit sent to a node, refused ones included, does not walk the vault's coins again. A block's validation and
+    /// alone (no block, no pool pass around it) also takes what an earlier admission read at the same tip, as long as
+    /// nothing of that vault was written, and one of them reads it for all that wait: so each owner debit sent to a node,
+    /// refused ones included, does not walk the vault's coins again, also beside a block that writes other vaults' coins. A block's validation and
     /// apply and the producer's choice never take from that: what decides a block is read within its own operation. Outside
     /// a scope every call reads.
     /// </summary>
@@ -28,7 +29,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly BtcWithdrawals.PayoutRows PayoutRows = new();
             public long Reads;
             public bool Admission;
-            public bool Transfer;
             public bool Settling;
             public Booking? Booking;
             public long BookedPayments;
@@ -47,13 +47,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// waiting payments and restores the caller's scope when the batch ends.
         /// <paramref name="admission"/>: one transaction's admission, which may take what earlier admissions read (above); it
         /// counts only for a scope this call opens, never for one nested in a block's or a pool pass's.
-        /// <paramref name="transfer"/>: a transfer admission can also keep its figures at this tip through unrelated writes.
         /// </summary>
-        public static IDisposable Open(bool admission = false, bool settling = false, bool transfer = false)
+        public static IDisposable Open(bool admission = false, bool settling = false)
         {
             var outer = _scope.Value;
             if (!settling && outer != null) return NoScope.Instance;
-            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling, Transfer = admission && !settling && transfer };
+            _scope.Value = new Scope { Admission = admission && !settling, Settling = settling };
             return new Closer(outer);
         }
 
@@ -79,13 +78,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         // The transfer check and its comparison with another waiting send share this same entry.
         // Of the key writes only a change of stranded status affects which young coins count.
-        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.StrandedKeysVersion);
+        private static long YoungVersion => unchecked(BtcAttestStore.CoinsVersion + BtcAttestStore.StrandedKeysVersion + Interlocked.Read(ref _coinCommits));
+        private static long _coinCommits;
+        [ThreadStatic] private static (long All, long OfCoins) _writtenAtCommit;
+
+        /// <summary>
+        /// This thread's open writes are committed. Until now every other thread read the rows as they were before them, at the tip the block
+        /// had already moved: what an admission kept of those ends here. A commit with nothing written on its own thread ends nothing.
+        /// </summary>
+        internal static void Committed()
+        {
+            var written = (BtcAttestStore.WritesOnThisThread, BtcAttestStore.CoinWritesOnThisThread);
+            if (written == _writtenAtCommit) return;
+            if (written.CoinWritesOnThisThread != _writtenAtCommit.OfCoins) Interlocked.Increment(ref _coinCommits);
+            _writtenAtCommit = written;
+            TransferInputsChanged(BtcAttestStore.Db);
+        }
 
         public static long Read(string kind, string? scUID, long height, LiteDatabase? db, Func<long> read, Func<long>? versionOf = null, bool ofCoins = false)
         {
             var scope = _scope.Value;
             if (scope == null || OffForTests || string.IsNullOrEmpty(scUID)) { if (scope != null) scope.Reads++; return read(); }
-            if (scope.Transfer && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
+            if (scope.Admission && db == null && BtcAttestStore.Db is { } storeForTransfer && Globals.LastBlock is { } tip)
             {
                 var figures = _transfers.GetValue(storeForTransfer, d => new(4_096, StringComparer.Create(d.Collation.Culture, d.Collation.SortOptions)));
                 TransferFigures? entry;
@@ -145,8 +159,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             return value;
         }
 
-        // Transfer admission alone can reuse a vault's three inputs at the same tip. Balances, pending
-        // sends and completed withdrawals are still read for each transfer. Keep spelling exact on read,
+        // Admissions alone can reuse a vault's three inputs at the same tip, whatever kind of transaction asks. Balances,
+        // pending sends and completed withdrawals are still read for each. Keep spelling exact on read,
         // but invalidate every spelling the store considers equal. A racing read fills only its old entry.
         private sealed record TransferFigures(string Vault, string? Tip, long Height)
         {

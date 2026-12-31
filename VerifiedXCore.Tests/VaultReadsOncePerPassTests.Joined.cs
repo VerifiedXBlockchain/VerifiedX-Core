@@ -36,7 +36,7 @@ namespace VerifiedXCore.Tests
             using var other = new NodeThread();
             long Read() => other.Run(() =>
             {
-                using var reading = VaultFigureReads.Open(admission: true, transfer: true);
+                using var reading = VaultFigureReads.Open(admission: true);
                 return Task.FromResult(BtcVaultKeys.BackingSats(vault.Uid));
             });
             var before = BtcVaultKeys.BackingSats(vault.Uid);

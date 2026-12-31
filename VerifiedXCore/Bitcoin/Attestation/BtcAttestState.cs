@@ -1030,7 +1030,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             finally
             {
-                if (changedStranding) Interlocked.Increment(ref _strandedKeysVersion);
+                if (changedStranding)
+                {
+                    Interlocked.Increment(ref _strandedKeysVersion);
+                    _coinWritesOnThisThread++;
+                }
                 NoteScriptsWritten(row.SmartContractUID, db);
             }
         }
@@ -1158,6 +1162,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long WritesOnThisThread => _writesOnThisThread;
         [ThreadStatic] private static long _writesOnThisThread;
 
+        /// <summary>How many times this thread has moved <see cref="CoinsVersion"/> or <see cref="StrandedKeysVersion"/>. Node-local; never stored.</summary>
+        internal static long CoinWritesOnThisThread => _coinWritesOnThisThread;
+        [ThreadStatic] private static long _coinWritesOnThisThread;
+
         // Both counters only increase. A pin changes the coins available to a sweep.
         // An open bridge lock changes the fee ceiling, even without a coin or key write.
         private static long _sweepWrites;
@@ -1171,7 +1179,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static void NoteWritten(bool keepsHeldCoins, bool ofCoins = true)
         {
-            if (!keepsHeldCoins && ofCoins) Interlocked.Increment(ref _coinsVersion);
+            if (!keepsHeldCoins && ofCoins)
+            {
+                Interlocked.Increment(ref _coinsVersion);
+                _coinWritesOnThisThread++;
+            }
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
             Interlocked.Increment(ref _sweepWrites);
             NoteAccountingWrite();

@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
                     await turn.WaitAsync(stop.Token);
                     try
                     {
-                        using var scope = VaultFigureReads.Open(admission: true, transfer: true);
+                        using var scope = VaultFigureReads.Open(admission: true);
                         var result = await TransactionValidatorService.VerifyTX(tx);
                         Assert.False(result.Item1);
                         seen += VaultFigureReads.ReadsInScope;
