@@ -287,19 +287,22 @@ namespace VerifiedXCore.Tests
             }));
         }
 
-        /// <summary>A caller that ends its own sending first, before or after its answer is written, leaves nothing behind either.</summary>
+        /// <summary>A caller that ends its own sending first, before, while or after its answer is written, leaves nothing behind either.</summary>
         [Fact]
         public async Task On_every_port_a_caller_that_ends_its_sending_first_leaves_nothing_behind()
         {
             if (!OperatingSystem.IsLinux()) return;
             await Task.WhenAll((await AllPortsAsync()).Select(async port =>
             {
+                var clients = new List<Socket>();
+                for (var i = 0; i < 6; i++) clients.Add(await ConnectAsync(port));
+                await EventuallyAsync(() => port.Counted() == 6, $"All are connected to the {port.Name} port.");
                 for (var i = 0; i < 6; i++)
                 {
-                    var client = await AskAsync(port, 100_000, last: i % 2 == 0);
-                    if (i < 4) await EventuallyAsync(() => InTheSystem(port).MostWaiting > 1000, "Its answer is written.");
-                    client.Shutdown(SocketShutdown.Send);
+                    await clients[i].SendAsync(Get($"/test/answer?bytes={(i < 2 ? 8 * Mb : 100_000)}", last: i % 2 == 0), SocketFlags.None); // 8 MB: more than the buffers take
+                    if (i == 3) await EventuallyAsync(() => InTheSystem(port).MostWaiting > 1000, "Answers are written.");
                 }
+                foreach (var client in clients) client.Shutdown(SocketShutdown.Send);
                 await Task.Delay(500);
                 await AssertCountedUntilGoneAsync(port);
             }));
@@ -379,6 +382,23 @@ namespace VerifiedXCore.Tests
             foreach (var port in ports) await EventuallyAsync(() => port.Counted() == 0, $"Every place on the {port.Name} port is given back.");
         }
 
+        /// <summary>A caller that ends its own sending and reads its answer only then gets all of it, on every port.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task A_caller_that_ends_its_sending_first_gets_its_whole_answer(bool systemKnowsWhatArrived)
+        {
+            ConnectionEnd.SystemKnowsWhatArrived &= systemKnowsWhatArrived;
+            await Task.WhenAll((await AllPortsAsync()).SelectMany(port => new[] { true, false }.Select(async last =>
+            {
+                var client = await AskAsync(port, 100_000, last: last);
+                await Task.Delay(1000); // it is written
+                client.Shutdown(SocketShutdown.Send);
+                await Task.Delay(1000);
+                AssertWhole(100_000, await ReadAsync(client));
+            })));
+        }
+
         /// <summary>
         /// A validator whose room changes while its answer is on its way gets the whole of it, and an orderly end: one whose
         /// answer is still being written, and one whose request is done and has not read the last of it. Both keep their
@@ -389,6 +409,8 @@ namespace VerifiedXCore.Tests
         [InlineData(100_000)]
         public async Task A_validator_whose_room_changes_during_an_answer_gets_all_of_it(int bytes)
         {
+            // Elsewhere the place of a request that is done is given back as soon as the system has the answer.
+            if (bytes < 8 * Mb && !OperatingSystem.IsLinux()) return;
             foreach (var api in new[] { false, true })
             {
                 _validators = new[] { ValidatorIp };
@@ -494,6 +516,7 @@ namespace VerifiedXCore.Tests
         [Fact]
         public async Task Where_the_system_does_not_say_what_arrived_a_connection_still_ends_and_gives_its_place_back()
         {
+            if (!OperatingSystem.IsLinux()) return; // what another system takes at once is not known
             ConnectionEnd.SystemKnowsWhatArrived = false;
             var ended = new ConcurrentQueue<long>();
             var port = await StartAsync<ArbiterStartup>("own", (options, number) => options.ListenAnyIP(number, listen => listen.Use(next => async connection =>
@@ -509,7 +532,7 @@ namespace VerifiedXCore.Tests
             var client = await ConnectAsync(port);
             await EventuallyAsync(() => ended.Count == 1, "It is cut off.", 10_000);
             Assert.InRange(ended.Single(), 4500, 8000);
-            if (OperatingSystem.IsLinux()) Assert.Equal(0, InTheSystem(port).Connections);
+            Assert.Equal(0, InTheSystem(port).Connections);
             await Assert.ThrowsAsync<SocketException>(() => ReadAsync(client));
         }
 
@@ -517,7 +540,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A connection guard that gives a place back when the connection's requests are done, and not when its socket is closed,
-        /// fails here: it takes the connection over with ConnectionEnd.Begin and waits for FinishAsync before it gives the place back.
+        /// fails here: it takes the connection over with ConnectionEnd.Begin, serves the one that gives, and waits for FinishAsync before it gives
+        /// the place back.
         /// </summary>
         [Fact]
         [Trait("Category", "CodeRules")]
@@ -536,7 +560,7 @@ namespace VerifiedXCore.Tests
                 {
                     guards.Add(name);
                     var body = text[guard.Index..text.IndexOf("\n        }", guard.Index, StringComparison.Ordinal)];
-                    var steps = new[] { @"ConnectionEnd\.Begin\(", @"await next\(", @"await \w+\.FinishAsync\(", @"Release\(|\.Dispose\(" }
+                    var steps = new[] { @"ConnectionEnd\.Begin\(", @"await next\(end\.Connection\)", @"await \w+\.FinishAsync\(", @"Release\(|\.Dispose\(" }
                         .Select(step => Regex.Match(body, step) is { Success: true } found ? found.Index : -1).ToArray();
                     Assert.True(steps[0] >= 0 && steps.SequenceEqual(steps.OrderBy(at => at)), $"{name}: {body}");
                 }

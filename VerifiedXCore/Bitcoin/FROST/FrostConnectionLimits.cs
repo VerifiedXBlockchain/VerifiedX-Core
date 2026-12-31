@@ -401,7 +401,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                 try
                 {
                     var end = place.End = ConnectionEnd.Begin(connection, isKnown: place.CasterAddress != null || place.ValidatorAddress != null);
-                    try { await next(connection); }
+                    try { await next(end.Connection); }
                     finally { await end.FinishAsync(); }
                 }
                 finally { place.Dispose(); }
@@ -747,7 +747,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
 
             /// <summary>Closes the connection whose place was given up: to another connection, or because its address lost a validator's room.</summary>
-            internal void Close(string why) => _connection?.Abort(new ConnectionAbortedException(why));
+            internal void Close(string why)
+            {
+                if (_connection != null) ConnectionEnd.CutOff(_connection, new ConnectionAbortedException(why));
+            }
 
             public void Dispose()
             {

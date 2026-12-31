@@ -201,7 +201,7 @@ namespace VerifiedXCore.P2P
                 try
                 {
                     var end = ConnectionEnd.Begin(connection, isKnown: place.Budget == _known);
-                    try { await next(connection); }
+                    try { await next(end.Connection); }
                     // A negotiate's answer is a few hundred bytes. Its connection ends at once, whatever its client reads: its
                     // place may be another's already, and it would fill the room for closing connections.
                     finally { await end.FinishAsync(waitForCaller: !place.Negotiated); }
@@ -426,7 +426,7 @@ namespace VerifiedXCore.P2P
         /// <summary>Closes a connection. Never throws: a newcomer whose place is taken already would keep it for good.</summary>
         private static void Close(ConnectionContext connection, string why)
         {
-            try { connection.Abort(new ConnectionAbortedException(why)); }
+            try { ConnectionEnd.CutOff(connection, new ConnectionAbortedException(why)); }
             catch (Exception ex) { ErrorLogUtility.LogError($"Closing a connection failed ({why}): {ex.Message}", "P2PConnectionLimits.Close()"); }
         }
     }

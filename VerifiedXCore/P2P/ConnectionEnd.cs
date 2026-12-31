@@ -1,7 +1,9 @@
 using System.IO.Pipelines;
+using System.Net;
 using System.Net.Sockets;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.Http.Features;
 
 namespace VerifiedXCore.P2P
 {
@@ -39,6 +41,9 @@ namespace VerifiedXCore.P2P
         /// <summary>Whether the system says how much of what was sent has arrived. Tests set it to false.</summary>
         internal static bool SystemKnowsWhatArrived = OperatingSystem.IsLinux();
 
+        /// <summary>The connection for the server to serve: the one taken over, as <see cref="ServedConnection"/>.</summary>
+        internal ConnectionContext Connection { get; }
+
         private readonly ConnectionContext _connection;
         private readonly Socket? _socket;
         private readonly IDuplexPipe? _transport;
@@ -47,16 +52,15 @@ namespace VerifiedXCore.P2P
 
         private ConnectionEnd(ConnectionContext connection, bool isKnown)
         {
-            _connection = connection;
+            Connection = _connection = connection;
             _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
             if (_socket == null) return;
-            // From here on closing the socket drops what still waits to be sent: a connection cut off leaves nothing behind.
-            Linger(dropWhatWaits: true);
             try { _socket.SendBufferSize = isKnown ? KnownSendBufferBytes : SendBufferBytes; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
             _transport = connection.Transport;
             _output = new CountedOutput(_transport.Output);
             connection.Transport = new CountedTransport(_transport.Input, _output);
+            Connection = new ServedConnection(connection, _output);
         }
 
         /// <summary>
@@ -77,12 +81,7 @@ namespace VerifiedXCore.P2P
         /// </param>
         internal async Task FinishAsync(bool waitForCaller = true)
         {
-            if (_socket == null) return;
-            if (!waitForCaller)
-            {
-                Linger(dropWhatWaits: false);
-                return;
-            }
+            if (_socket == null || !waitForCaller) return;
             var stopping = _connection.Features.Get<IConnectionLifetimeNotificationFeature>()?.ConnectionClosedRequested ?? default;
             bool ServerStops() => stopping.IsCancellationRequested && !_askedToEnd;
 
@@ -127,14 +126,12 @@ namespace VerifiedXCore.P2P
         /// <summary>Closes the socket as soon as the system has everything, and cuts the connection off if that takes longer than <paramref name="withinMs"/>.</summary>
         private async Task CloseInOrderAsync(int withinMs)
         {
-            Linger(dropWhatWaits: false);
             _transport!.Output.Complete(); // the server closes the socket after the last of it
             var began = Environment.TickCount64;
             for (var round = 0; !_socket!.SafeHandle.IsClosed; round++)
             {
                 if (Environment.TickCount64 - began >= withinMs)
                 {
-                    Linger(dropWhatWaits: true);
                     CutOff();
                     return;
                 }
@@ -150,7 +147,16 @@ namespace VerifiedXCore.P2P
             else await Task.Delay(Math.Min(1 << Math.Min(round - AtOnce, 7), 100), until);
         }
 
-        private void CutOff() => _connection.Abort(new ConnectionAbortedException("The end of its answers was not read."));
+        private void CutOff() => CutOff(_connection, new ConnectionAbortedException("The end of its answers was not read."));
+
+        /// <summary>Closes a connection at once, whatever it is doing. What still waits for its caller is dropped, so nothing is left of it.</summary>
+        internal static void CutOff(ConnectionContext connection, ConnectionAbortedException why)
+        {
+            // Without this the system may keep what waits, and go on sending it after the socket is closed.
+            try { if (connection.Features.Get<IConnectionSocketFeature>()?.Socket is { } socket) socket.LingerState = new LingerOption(true, 0); }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
+            connection.Abort(why);
+        }
 
         /// <summary>What was written and not sent on its way goes out, as it would when the server ends the output itself.</summary>
         private void SendWhatWasWritten()
@@ -158,13 +164,6 @@ namespace VerifiedXCore.P2P
             // Not waited for: a caller that does not read holds it up. Its result says nothing more than TryLook does.
             try { if (_transport!.Output.UnflushedBytes > 0) _ = _transport.Output.FlushAsync(); }
             catch (InvalidOperationException) { } // the output has ended: the socket is closed
-        }
-
-        /// <summary>Whether closing the socket drops what still waits to be sent, or leaves it with the system to deliver.</summary>
-        private void Linger(bool dropWhatWaits)
-        {
-            try { _socket!.LingerState = new LingerOption(dropWhatWaits, 0); }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
         }
 
         /// <summary>
@@ -186,6 +185,34 @@ namespace VerifiedXCore.P2P
             open = info[0] != StateClosed;
             arrived = BitConverter.ToInt64(info[BytesAckedAt..]);
             return true;
+        }
+
+        /// <summary>
+        /// The connection as the server sees it. When a caller has ended its own sending, the server closes the socket at once
+        /// (Abort without a reason), with the end of an answer still on its way: uncounted, or lost. Here the answer it is
+        /// writing ends, and the socket stays open for <see cref="FinishAsync"/>, which closes it when the caller has the rest.
+        /// </summary>
+        private sealed class ServedConnection : ConnectionContext
+        {
+            private readonly ConnectionContext _connection;
+            private readonly CountedOutput _output;
+
+            internal ServedConnection(ConnectionContext connection, CountedOutput output) { (_connection, _output) = (connection, output); }
+
+            public override void Abort(ConnectionAbortedException? abortReason)
+            {
+                if (abortReason != null) CutOff(_connection, abortReason);
+                else _output.CancelPendingFlush(); // the server writes no more, and must not wait for a caller that does not read
+            }
+
+            public override string ConnectionId { get => _connection.ConnectionId; set => _connection.ConnectionId = value; }
+            public override IFeatureCollection Features => _connection.Features;
+            public override IDictionary<object, object?> Items { get => _connection.Items; set => _connection.Items = value; }
+            public override IDuplexPipe Transport { get => _connection.Transport; set => _connection.Transport = value; }
+            public override CancellationToken ConnectionClosed { get => _connection.ConnectionClosed; set => _connection.ConnectionClosed = value; }
+            public override EndPoint? LocalEndPoint { get => _connection.LocalEndPoint; set => _connection.LocalEndPoint = value; }
+            public override EndPoint? RemoteEndPoint { get => _connection.RemoteEndPoint; set => _connection.RemoteEndPoint = value; }
+            public override ValueTask DisposeAsync() => _connection.DisposeAsync();
         }
 
         private sealed record CountedTransport(PipeReader Input, PipeWriter Output) : IDuplexPipe;
