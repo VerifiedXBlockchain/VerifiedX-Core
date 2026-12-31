@@ -42,6 +42,7 @@ namespace VerifiedXCore.Tests
             private readonly System.Threading.SemaphoreSlim _atOnce = new(FrostSignatureChecks.FailuresPerAddressAMinute);
             public readonly List<V> Owners = new();
             public TimeSpan FirstRoundsTake = TimeSpan.FromSeconds(12);
+            public Task HoldFirstRoundsUntil = Task.CompletedTask;
             public int Refused, MostAtOnce, Ran;
             public string? LastRefusal;
             private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _refusals = new();
@@ -79,7 +80,9 @@ namespace VerifiedXCore.Tests
                         return attempt;
                     }
                     lock (Owners) MostAtOnce = Math.Max(MostAtOnce, FrostSessionStorage.DKGSessions.Values.Count(s => FrostSessionStorage.DkgIsUnderWay(s, TimeUtil.GetTime())));
-                    await Task.Delay(System.Threading.Interlocked.Increment(ref Ran) <= FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE ? FirstRoundsTake : TimeSpan.FromMilliseconds(300));
+                    var first = System.Threading.Interlocked.Increment(ref Ran) <= FrostSessionStorage.MAX_DKG_SESSIONS_PER_SOURCE;
+                    await Task.Delay(first ? FirstRoundsTake : TimeSpan.FromMilliseconds(300));
+                    if (first) await HoldFirstRoundsUntil;
                     FrostSessionStorage.HeldDkg(session)!.IsCompleted = true;
                     attempt.Result = new FrostDKGResult { TaprootAddress = "bc1p" + uid, ParticipantAddresses = participants.Select(p => p.ValidatorAddress).ToList() };
                     return attempt;
@@ -246,6 +249,8 @@ namespace VerifiedXCore.Tests
                 for (var until = DateTime.UtcNow.AddSeconds(60); here.Refused == 0 && DateTime.UtcNow < until; ) await Task.Delay(10);
                 foreach (var other in others) { await Task.Delay(300); other.IsCompleted = true; }
             });
+            // With both servers running here, keep the first group in progress until the second actually competes for a place.
+            if (start == "its own key") here.HoldFirstRoundsUntil = ending;
             var ended = await Task.WhenAll(here.Owners.Select(o => Task.Run(() =>
             {
                 var uid = FrostDkgAttestation.NewContractUid(o.Address);
