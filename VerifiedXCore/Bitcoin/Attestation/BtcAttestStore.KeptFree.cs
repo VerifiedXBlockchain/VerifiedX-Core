@@ -382,7 +382,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var values = FreeCoinsFrom(vault, script, first, LeastSweptSats, d).Select(c => c.ValueSats).ToList();
                 BtcCanonicalWithdrawal.NoteSweepWalk();
                 Interlocked.Add(ref _freeCoinsVisited, values.Count);
-                return VaultFixedRows.ByKey.OfFree(values);
+                return VaultFixedRows.ByKey.Of(values);
             });
             if (fromStore && keep && !off && Agrees(found, at)) kept.Keep(vault, script, at.Named, at.Early, found);
             return found;

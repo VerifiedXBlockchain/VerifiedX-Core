@@ -4,9 +4,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         internal sealed partial class ByKey
         {
-            // Fixed payments keep one list of sums. A key's free coins change one or a few at a time, so their sums stand in
-            // short runs, each in an array of its own size: a change makes anew the runs it touches and shares the others with
-            // the sums before it. About eight bytes a coin; which coins they are is not kept.
+            // Sums of the largest inputs first; their differences give the individual values too. A key's coins change one or a
+            // few at a time, so the sums stand in short runs, each in an array of its own size: a change makes anew the runs it
+            // touches and shares the others with the sums before it. About eight bytes a coin; which coins they are is not kept.
             private const int RunSize = 256;
             private readonly record struct Run(int Before, long Prior, long[] Sums)
             {
@@ -14,10 +14,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 internal long Total => Prior + Sums[^1];
                 internal long Last => Sums[^1] - Sums[^2];
             }
-            private Run[]? _parts;
+            private Run[] _parts = Array.Empty<Run>();
 
-            /// <summary>The sums of these free coins' values, in whatever order they come.</summary>
-            internal static ByKey OfFree(List<long> sats)
+            /// <summary>The sums of these coins' values, in whatever order they come.</summary>
+            internal static ByKey Of(List<long> sats)
             {
                 sats.Sort((a, b) => b.CompareTo(a));
                 var runs = new Runs(sats.Count / RunSize + 1);
@@ -26,11 +26,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary>About what they take in memory.</summary>
-            internal long Bytes => 160 + (_parts?.Sum(run => 24L + 24 + 8 * run.Sums.Length) ?? 0);
+            internal long Bytes => 160 + _parts.Sum(run => 24L + 24 + 8 * run.Sums.Length);
 
             private long Prefix(int count)
             {
-                if (_parts == null || count == 0) return _sats[count];
+                if (count == 0) return 0;
                 int low = 0, high = _parts.Length - 1;
                 while (low < high)
                 {
@@ -59,7 +59,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 net.RemoveAll(n => n.Count == 0);
                 if (net.Count == 0) return this;
 
-                var before = _parts ?? Array.Empty<Run>();
+                var before = _parts;
                 var runs = new Runs(before.Length + net.Count / RunSize + 2);
                 var at = 0;
                 for (var i = 0; i < before.Length; i++)

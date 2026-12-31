@@ -38,6 +38,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 Transactions = Transactions, CoinsNamed = CoinsNamed, Bytes = Bytes, _sweepFees = _sweepFees, _sweepFeesAtCeiling = _sweepFeesAtCeiling, _sweptSum = _sweptSum,
             };
             foreach (var (text, same) in _shared) copy._shared[text] = same;
+            lock (_shared) // somebody may be asking for the payments' sums
+            {
+                (copy._payments, copy._paymentsTried, copy._index, copy._changed) = (_payments, _paymentsTried, _index, _changed);
+                (_index, _changed) = (null, null);
+            }
             return copy;
         }
 
@@ -104,11 +109,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>A row as it is now in place of what it was: fixed (<paramref name="now"/>), or no longer among them. Before these are handed out only.</summary>
         internal void Set(string reference, FixedWithdrawal? now)
         {
+            var at = PlaceOf(reference);
+            var (was, next) = (at >= 0 ? _rows[at] : null, now == null ? null : Pack(now));
+            if (_index != null) _changed![reference] = (_changed.TryGetValue(reference, out var earlier) ? earlier.Was : was, next);
             _payments = null;
             _paymentsTried = false;
-            var at = PlaceOf(reference);
             if (at >= 0) Remove(at);
-            if (now != null) Insert(at >= 0 ? at : ~at, Pack(now));
+            if (next != null) Insert(at >= 0 ? at : ~at, next);
         }
 
         private int PlaceOf(string reference)
@@ -148,10 +155,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             Transactions += sign * Math.Max(1, opened.Says.Transactions);
             CoinsNamed += sign * opened.Says.CoinsNamed;
             Bytes += sign * row.Bytes;
-            // Allow for a payment's position or its prefix sums, even if each payment has a key of its own.
+            // Allow for a payment's place in the index and its sums (PaymentIndex), even if each payment has a key of its own.
             if (!row.Summed)
             {
-                Bytes += sign * (opened.IsSweep ? 8L : 224L + 16L * opened.Coins.Count);
+                Bytes += sign * ((opened.IsSweep ? 8L : 224L) + 112L * opened.Coins.Count);
                 return;
             }
             _sweepFees += sign * opened.Says.NewestFeeSats;
@@ -197,7 +204,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// One row, packed: its coins first when each is of the usual form, then the rest in the order <see cref="Open"/> reads it. What
         /// <see cref="Open"/> gives is what was packed.
         /// </summary>
-        private sealed class Row
+        internal sealed class Row
         {
             private readonly byte[] _packed;
             private readonly string _vault;
@@ -206,12 +213,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly long CountedFrom;
             private readonly int _coins; // packed at the front; -1 when they stand among the rest as they are written
             public readonly bool IsSweep;
+            public readonly bool IsExit;
             public readonly bool Summed;
+            /// <summary>A payment with a transaction that can still confirm and with its coins' figures: in the payments' sums (<see cref="PaymentIndex"/>).</summary>
+            public readonly bool Noted;
 
             public Row(FixedWithdrawal row, string vault, string? key)
             {
                 var says = row.Says;
-                (_vault, _key, IsSweep) = (vault, key, row.IsSweep);
+                (_vault, _key, IsSweep, IsExit) = (vault, key, row.IsSweep, row.IsBridgeExit);
                 if (says.Pays is { } pays) Pays = pays;
                 CountedFrom = row.IsBridgeExit ? says.NewestAt : says.MovingSince;
                 using var bytes = new System.IO.MemoryStream(160);
@@ -227,6 +237,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // A sweep whose coins are all noted and are those of its newest transaction: nothing of it depends on another row or on a coin's.
                 Summed = row.IsSweep && Pays >= 0 && _coins >= 0 && key != null && says.NewestCoins == null && says.CoinSats?.Count == _coins && says.CoinHeights?.Count == _coins
                     && says.CoinSats.TrueForAll(s => s > 0) && !SumNothingForTests;
+                Noted = !row.IsSweep && Pays >= 0 && key != null && says.CoinSats?.Count == says.Coins.Count && says.CoinHeights?.Count == says.Coins.Count;
                 var afterVault = BtcWithdrawals.SweepPrefix + vault + "|";
                 if (row.Ref.Length == 65 + vault.Length && row.Ref[64] == '|' && row.Ref.EndsWith(vault, StringComparison.Ordinal) && KeptPaymentsCache.IsHex(row.Ref[..64]))
                 {
@@ -252,6 +263,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 write.Flush();
                 _packed = bytes.ToArray();
             }
+
+            public string Vault => _vault;
+            public string? Key => _key;
 
             /// <summary>The object with its place in the list, and its bytes, each as the runtime holds it.</summary>
             public long Bytes => 72 + 8 + 24 + (_packed.Length + 7 & ~7);
