@@ -131,12 +131,13 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// The first payment is there before the exit is back, and the exit comes back in a block whose budget is spent. Its holder's cancel is
         /// mined before its turn, which finds the first part paid. The other part was refunded at that turn, whatever the time; it waits
-        /// for its own payment as well, with the cancel spent.
+        /// for its own payment as well, with the cancel spent, and is refunded once, after the same wait, when that does not come.
         /// </summary>
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ACancelledExitsPartNeverFixed_WaitsForItsOwnPayment_WhenTheOtherTurnsOutPaid(bool rule)
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task ACancelledExitsPartNeverFixed_WaitsForItsOwnPayment_WhenTheOtherTurnsOutPaid(bool rule, bool itConfirms)
         {
             var prior = (Globals.VaultPinBudgetHeight, Globals.ExitCancelBeforePinHeight, Globals.WithdrawalMatchBudgetHeight, Globals.ExitHolderControlHeight);
             using var rules = new ExitRules(rule ? 1 : long.MaxValue);
@@ -169,6 +170,16 @@ namespace VerifiedXCore.Tests
                 StillWaits(burn, second.Uid);
                 await AdvanceTo(Looks(Tip + 400));
                 StillWaits(burn, second.Uid);
+                if (!itConfirms)
+                {
+                    var due = Looks(Part(burn, second.Uid).RequestVfxHeight + BtcAttestRules.HeldForBookingBlocks + 1);
+                    await AdvanceTo(due - BtcAttestRules.TakeRetryBlocks);
+                    StillWaits(burn, second.Uid);
+                    await AdvanceTo(due);
+                    Assert.Equal((due, 400_000L, 0L), (Part(burn, second.Uid).ExitRefundedAtVfxHeight, PartRefund(burn, second.Uid)!.AmountSats, DrawnOn(second.Uid)));
+                    Assert.True(Record(burn) is { IsComplete: true, IsFailedRecord: false });
+                    return;
+                }
                 await SignAndConfirm(two!);
                 Assert.Equal((VaultWithdrawalState.Settled, two!.Txid), (Part(burn, second.Uid).State, Part(burn, second.Uid).SettledTxid));
                 Assert.True(Record(burn) is { IsComplete: true, IsFailedRecord: false });

@@ -909,7 +909,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Of an exit on two vaults that is back, one part waits for coins and the other is paid: the chain refunds the first after its window. It may be signed for from
+        /// Of an exit on two vaults that is back, one part waits for coins and the other is paid: the chain refunds the first after its wait. It may be signed for from
         /// before the rewind, so no validator vouches for that part on Base while that payment may confirm, though the exit is complete here.
         /// </summary>
         [Theory]
@@ -931,7 +931,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, second.Uid).State);
             await SignAndConfirm(one!);
             Assert.Equal(VaultWithdrawalState.Settled, Part(burn, vault).State);
-            await AdvanceTo(Looks(Tip + 400));
+            await AdvanceTo(Looks(Tip + BtcAttestRules.HeldForBookingBlocks + 1));
             var refund = VBTCBridgeRefundState.Get(VBTCBridgeRefundState.PartRefundId(burn, second.Uid))!;
             Assert.Equal((400_000L, VaultWithdrawalState.Void), (refund.AmountSats, Part(burn, second.Uid).State));
             await SignedRequestCarry.ResubmitDueAsync();
@@ -972,7 +972,7 @@ namespace VerifiedXCore.Tests
             await Mine(HoldersExit(burn, (firstLock, vault, 0.004M), (thirdLock, third.Uid, 0.004M)));
             Assert.Equal(VaultWithdrawalState.Waiting, Part(burn, third.Uid).State);
             await SignAndConfirm(one!);
-            await AdvanceTo(Looks(Tip + 400));
+            await AdvanceTo(Looks(Tip + BtcAttestRules.HeldForBookingBlocks + 1));
             var refund = VBTCBridgeRefundState.Get(VBTCBridgeRefundState.PartRefundId(burn, third.Uid))!;
             Assert.Equal((400_000L, VaultWithdrawalState.Void), (refund.AmountSats, Part(burn, third.Uid).State));
             await SignedRequestCarry.ResubmitDueAsync();
