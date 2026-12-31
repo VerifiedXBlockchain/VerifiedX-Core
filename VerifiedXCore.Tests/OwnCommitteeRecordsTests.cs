@@ -398,13 +398,13 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// What following the chain leaves of the records, by what is stored alone: from the first of the chain's records held otherwise its own take
-        /// their place, and what is held above them goes once the chain can no longer carry it.
+        /// their place (the chain's first only where it is the first record of all), and what is held above them goes once the chain can no longer carry it.
         /// </summary>
         private static List<CasterMembershipRecord> FollowedByTheStore(List<CasterMembershipRecord> held, List<CasterMembershipRecord> chain, long next)
         {
             static bool Same(CasterMembershipRecord? a, CasterMembershipRecord b) => string.Equals(a?.RecordHash, b.RecordHash, StringComparison.OrdinalIgnoreCase);
             var differs = chain.FindIndex(r => !Same(held.Find(h => h.RecordSeq == r.RecordSeq), r));
-            if (differs > 0) held = held.Where(h => h.RecordSeq < chain[differs].RecordSeq).Concat(chain.Skip(differs)).ToList();
+            if (differs > 0 || (differs == 0 && chain[0].RecordSeq == 0)) held = held.Where(h => h.RecordSeq < chain[differs].RecordSeq).Concat(chain.Skip(differs)).ToList();
             var head = chain[^1];
             var first = held.Find(h => h.RecordSeq > head.RecordSeq);
             if (first == null || !Same(held.Find(h => h.RecordSeq == head.RecordSeq), head)) return held;

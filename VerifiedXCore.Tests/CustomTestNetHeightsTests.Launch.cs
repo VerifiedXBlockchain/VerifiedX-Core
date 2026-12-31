@@ -168,8 +168,8 @@ namespace VerifiedXCore.Tests
         /// Why a new chain of this release has no committee from its start, or null. The committee is read from the chain, which begins with
         /// the anchor record: the release pins its hash and ships the record, so that every producer can carry it (Services.MembershipChain).
         /// It has to be the record the seeds sign together at block 0 (Services.BootstrapCoordinationService): they sign no other
-        /// first one there. A node stores a later record only on the one it holds, so on a chain that begins with another one no committee
-        /// follows the first, and the chain stops at the end of that committee's term.
+        /// first one there. A node takes the chain's in its place with the first block (Services.CasterMembershipStore.FollowChain), but
+        /// what replaces a committee takes effect after it: from a record that begins far ahead none could, and the chain would stop with its term.
         /// </summary>
         private static string? NoFirstCommittee(string genesis)
         {
