@@ -1372,9 +1372,10 @@ namespace VerifiedXCore.Tests
             const long low = 9_000_000L, late = 9_700_000L;
             foreach (var (bookings, named, applied) in new[] { (low, long.MaxValue, low), (low, late, low), (late, low, low), (long.MaxValue, low, low) })
             {
-                (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight) = (bookings, named);
+                (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight, Globals.SignedPaymentSettlesHeight) = (bookings, named, low);
                 Globals.ApplyNetworkHeights();
                 Assert.Equal((bookings, applied), (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight));
+                Assert.Equal(bookings, Globals.SignedPaymentSettlesHeight);
                 Assert.True(Globals.PaymentNamedExactlyHeight <= Globals.SignedPaymentSettlesHeight, $"{Globals.SignedPaymentSettlesHeight}");
             }
         }
