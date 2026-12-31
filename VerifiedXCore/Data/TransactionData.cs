@@ -2883,8 +2883,9 @@ namespace VerifiedXCore.Data
             for (var judged = 0; judged < MostJudgements; judged++)
             {
                 using var turn = await P2P.PeerTransactionTurns.TakeAsync(); // for each time it is judged
+                // A peer can leave while another copy is admitted. Report the row already there even then.
+                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, "");
                 if (turn.SenderLeft) return new(true, true, false, "Its sender left while it waited for a turn.");
-                if (turn.Waited && RowsIdenticalTo(tx, pool).Any()) return new(true, true, true, ""); // from another peer meanwhile
                 var mark = MempoolEvictionUtility.ArrivalMark; // before anything is judged
                 if (SenderWaitingLimit.Refusal(tx, pool) is { } full)
                 {

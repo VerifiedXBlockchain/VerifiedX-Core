@@ -893,7 +893,7 @@ namespace VerifiedXCore.P2P
                                     VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                     try
                                     {
-                                        TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                        if (!received.Stands) TransactionData.RemoveRefusedFromPool(mempool, txReceived);
                                     }
                                     catch (Exception ex)
                                     {
@@ -1012,7 +1012,7 @@ namespace VerifiedXCore.P2P
                                 VerifiedXCore.Privacy.MempoolNullifierTracker.ReleaseClaimsIfNotPooled(txReceived.Hash); // verified but not pooled: claims nothing (round 32)
                                 try
                                 {
-                                    TransactionData.RemoveRefusedFromPool(mempool, txReceived); // only the row identical to this copy
+                                    if (!received.Stands) TransactionData.RemoveRefusedFromPool(mempool, txReceived);
                                 }
                                 catch { }
 
