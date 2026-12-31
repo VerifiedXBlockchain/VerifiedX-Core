@@ -225,20 +225,66 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void PriorityEndsFromArrivalAndCannotBeRenewedByTheSameBlockOrHeldTwiceByOneSource()
+        public void PriorityEndsFromArrivalAndCannotBeExtendedByACopyOrHeldTwiceByOneSource()
         {
             var first = Genuine(1);
+            var copy = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(Newtonsoft.Json.JsonConvert.SerializeObject(first))!;
             var other = Genuine(1, 2);
-            var now = Environment.TickCount64;
-            Assert.Null(StagedBlockArrival.Count(other, "172.28.1.20", now - StagedBlockArrival.ForMs));
-            using (var pending = StagedBlockArrival.Count(first, "172.28.1.20", now))
+            var opened = Environment.TickCount64;
+            var now = opened;
+            StagedBlockArrival.ClockForTests = () => now;
+            try
             {
+                Assert.Null(StagedBlockArrival.Count(other, "172.28.1.20", now - StagedBlockArrival.ForMs));
+                using var pending = StagedBlockArrival.Count(first, "172.28.1.20", opened);
                 Assert.NotNull(pending);
                 Assert.True(BlockValidatorService.BlockUnderWay);
-                Assert.Null(StagedBlockArrival.Count(other, "::ffff:172.28.1.20", now));
+                Assert.Null(StagedBlockArrival.Count(copy, "::ffff:172.28.1.20", now));
+                Assert.Null(StagedBlockArrival.Count(other, "172.28.1.21", now));
+                now += 4_000;
+                Assert.False(StagedBlockArrival.Waiting);
+
+                now = opened + 19_999;
+                using var late = StagedBlockArrival.Count(copy, "172.28.1.20", now);
+                Assert.NotNull(late);
+                pending!.Dispose();
+                Assert.True(StagedBlockArrival.Waiting);
+                StagedBlockArrival.Judging(copy);
+                now++;
+                Assert.False(StagedBlockArrival.Waiting);
+                Assert.True(StagedBlockArrival.LockCounts); // reached the lock in time
+                StagedBlockArrival.Judged();
+                StagedBlockArrival.Judging(copy);
+                Assert.False(StagedBlockArrival.LockCounts);
+                Assert.Null(StagedBlockArrival.Count(first, "172.28.1.22", now));
+                now += 299_999;
+                Assert.Null(StagedBlockArrival.Count(other, "172.28.1.22", now));
+                now++;
+                using var renewed = StagedBlockArrival.Count(other, "172.28.1.22", now);
+                Assert.NotNull(renewed);
+                Assert.False(StagedBlockArrival.LockCounts); // this validation's decision did not change
             }
-            Assert.Null(StagedBlockArrival.Count(first, "172.28.1.22", Environment.TickCount64));
-            Assert.False(BlockValidatorService.BlockUnderWay);
+            finally
+            {
+                StagedBlockArrival.Judged();
+                StagedBlockArrival.Taken(first);
+                StagedBlockArrival.ClockForTests = null;
+            }
+        }
+
+        [Fact]
+        public void ASourceAlreadyWaitingDoesNotStartAnotherProducersWindow()
+        {
+            var first = Genuine(1);
+            var signer = NewKey();
+            var second = Genuine(1, by: signer);
+            using var one = StagedBlockArrival.Count(first, "172.28.1.21", Environment.TickCount64);
+            Assert.NotNull(one);
+            Assert.Null(StagedBlockArrival.Count(second, "172.28.1.21", Environment.TickCount64));
+            using var two = StagedBlockArrival.Count(Genuine(1, 2, signer), "172.28.1.22", Environment.TickCount64);
+            Assert.NotNull(two);
+            one!.Dispose();
+            Assert.True(StagedBlockArrival.Waiting);
         }
 
         [Fact]

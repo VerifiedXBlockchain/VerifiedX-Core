@@ -24,7 +24,7 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
-        /// <summary>A staged arrival with priority, or the lock held for other work than a producer's retry.</summary>
+        /// <summary>A staged arrival with priority, a validation that began with priority or other work under the lock.</summary>
         internal static bool BlockUnderWay => StagedBlockArrival.Waiting || (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
 
         private static readonly object CheckpointBeforeBlock = new();
@@ -1018,7 +1018,7 @@ namespace VerifiedXCore.Services
 
             try
             {
-                StagedBlockArrival.Judging(block);
+                var arrived = StagedBlockArrival.Judging(block);
                 BlockLockTakenForTests?.Invoke();
                 // Double-check after acquiring semaphore (recovery may have started while waiting, or a withdrawal-store
                 // rebuild held the lock and did not finish)
@@ -1591,6 +1591,9 @@ namespace VerifiedXCore.Services
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-11");
                     return result;//block rejected
                 }
+
+                if (!validateOnly && block.Height != 0 && arrived is long atLock)
+                    StagedBlockArrival.HeaderChecked(block, atLock);
 
                 // The membership records the block carries, under its hash and its producer's signature.
                 if (MembershipChain.RunRefusal(block) is { } runRefusal)
