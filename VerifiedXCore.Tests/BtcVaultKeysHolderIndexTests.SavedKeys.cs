@@ -14,8 +14,8 @@ using Xunit;
 namespace VerifiedXCore.Tests
 {
     /// <summary>
-    /// The index of the vault keys after keys saved one at a time (BtcAttestStore.SaveScript): only the saved keys' rows are
-    /// read again, and it answers as one built from every row.
+    /// The index of the vault keys after keys saved one at a time (BtcAttestStore.SaveScript): it takes them over from the saves,
+    /// reads no row again, and answers as one built from every row.
     /// </summary>
     public partial class BtcVaultKeysHolderIndexTests
     {
@@ -139,11 +139,11 @@ namespace VerifiedXCore.Tests
             counts.Reset();
             Save(Key("aa02", "v1", 40, 0, "few", "holder1"));
             Assert.True(Holds("v1", "few") && Holds("v1", "holder1") && !Holds("v1", "many7"));
-            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts)); // the saved key alone
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts));
         }
 
         [Fact]
-        public void KeysSavedOneAtATime_AreReadAloneAgain_AndAnyOtherWriteReadsEveryKey()
+        public void KeysSavedOneAtATime_AreNotReadAgain_AndAnyOtherWriteReadsEveryKey()
         {
             using var counts = WithTheIndexBuilt();
             var db = BtcAttestStore.Db;
@@ -153,7 +153,7 @@ namespace VerifiedXCore.Tests
             Save(Key("aa01", "v1", 30, 0, "holder2", "newHolder"));
             Assert.Equal(31, BtcVaultKeys.FirstBlockNotListing("holder1", 11, 60));
             Assert.Equal(long.MaxValue, BtcVaultKeys.FirstBlockNotListing("newHolder", 31, 60));
-            Assert.Equal(2 + 2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the two keys, the rows Retire looked up, and those its saves replaced
+            Assert.Equal(2 + 2, counts.Documents(BtcAttestStore.Scripts)); // the rows Retire looked up, and those its saves replaced
             // A reader that still holds the index of before goes on with its answers.
             Assert.Equal(long.MaxValue, before.FirstGap("holder1", 11, 60));
             Assert.Equal(31, before.FirstGap("newHolder", 31, 60));
@@ -203,7 +203,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public void ACreationAfterASavedKey_ReadsThatKeyToSeeWhetherItsUidIsOneFixedForADueKey()
+        public void ACreationAfterASavedKey_IsToldWhetherItsUidIsOneFixedForADueKey()
         {
             using var counts = WithTheIndexBuilt();
             var key = Key("0001", "v1", 10, 0, "holder1");
@@ -214,12 +214,12 @@ namespace VerifiedXCore.Tests
             uid = BtcVaultKeys.NextKeyHex(key) + ":1";
             Save(key);
             Assert.Contains("fixed for vault v1's next key", LedgerIntegrityRules.CreatedUidWasNeverWatched(uid));
-            Assert.InRange(counts.Documents(BtcAttestStore.Scripts), 1, 2);
+            Assert.InRange(counts.Documents(BtcAttestStore.Scripts), 0, 1);
         }
 
         /// <summary>Each of these addresses left long ago, its stake free: it bonds anew in a block that also saves keys.</summary>
         [Fact]
-        public void RegistrationsInABlockThatSavesKeys_ReadTheSavedKeysAlone()
+        public void RegistrationsInABlockThatSavesKeys_ReadNoKeyAgain()
         {
             var prior = (Globals.ValidatorBondHeight, Globals.KeyShareHoldHeight);
             try
@@ -238,13 +238,13 @@ namespace VerifiedXCore.Tests
                 }
                 for (var i = 1; i <= 5; i++) Assert.Equal((height, 0L), (ValidatorBond.Row("holder" + i)!.BondedAtHeight, ValidatorBond.Row("holder" + i)!.ExitHeight));
                 Assert.Equal(20, ValidatorBond.Row("holder6")!.BondedAtHeight);
-                Assert.Equal(5 + 2 * 5, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced, and the keys saved: once to compare (retired in an earlier block, they differ), once for the index
+                Assert.Equal(5, counts.Documents(BtcAttestStore.Scripts)); // the rows the saves replaced
             }
             finally { (Globals.ValidatorBondHeight, Globals.KeyShareHoldHeight) = prior; }
         }
 
         [Fact]
-        public void TheRecordedHolders_ReadNoKeyAfterACommit_AndASavedKeyAlone()
+        public void TheRecordedHolders_ReadNoKeyAfterACommitOrASave()
         {
             using var counts = WithTheIndexBuilt();
             var holders = FrostHolderIdentity.RecordedHolders();
@@ -258,7 +258,7 @@ namespace VerifiedXCore.Tests
             Save(Key("aa01", "v1", 30, 30, "elsewhere")); // made on another branch: its holders have shares all the same
             Assert.Contains("elsewhere", FrostHolderIdentity.RecordedHolders());
             Assert.Equal(OtherKeys + 1, FrostHolderIdentity.RecordedHolders().Count);
-            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(0, counts.Documents(BtcAttestStore.Scripts));
         }
     }
 }

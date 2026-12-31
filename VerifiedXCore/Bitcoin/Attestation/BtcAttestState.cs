@@ -1043,10 +1043,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var changedStranding = false;
             try
             {
+                VaultDepositScriptRow? prior = null;
                 var ownTransaction = WithKeyCoins(store, () =>
                 {
                     var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
-                    var prior = scripts.FindById(row.ScriptHex);
+                    prior = scripts.FindById(row.ScriptHex);
                     changedStranding = (prior?.StrandedSinceVfxHeight > 0) != (row.StrandedSinceVfxHeight > 0);
                     scripts.Upsert(row);
                     SaveRekeyTarget(store, prior, row);
@@ -1059,10 +1060,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
-                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before, ownTransaction);
+                BtcVaultKeys.KeyHolderIndex.Saved(store, prior, row, before, ownTransaction);
             }
             finally
             {
+                BtcVaultKeys.KeyHolderIndex.SaveEnded(store, before);
                 if (changedStranding)
                 {
                     Interlocked.Increment(ref _strandedKeysVersion);

@@ -912,8 +912,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The blocks for which each vault key lists each address among its holders, built once from the key rows of a
         /// database and kept until the store reports a key change, so <see cref="FirstBlockNotListing"/> does not read every key for every exited
-        /// bond. After keys saved one at a time (<see cref="BtcAttestStore.SaveScript"/>) only their rows are read again; after any
-        /// other change every row is. Node-local: it answers exactly as reading the rows does.
+        /// bond. Keys saved one at a time (<see cref="BtcAttestStore.SaveScript"/>) are taken over from the save, and no row is read
+        /// again; after any other change every row is. Node-local: it answers exactly as reading the rows does.
         /// </summary>
         internal sealed class KeyHolderIndex
         {
@@ -1052,18 +1052,20 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private Kept[] _keys = Array.Empty<Kept>();
             private HashSet<string> _names = new(StringComparer.Ordinal);
 
+            /// <summary>The one copy of a name in these.</summary>
+            private static string One(string name, HashSet<string> names)
+            {
+                if (names.TryGetValue(name, out var kept)) return kept;
+                names.Add(name);
+                return name;
+            }
+
             private static Kept Keep(VaultDepositScriptRow key, HashSet<string> names)
             {
-                string One(string name)
-                {
-                    if (names.TryGetValue(name, out var kept)) return kept;
-                    names.Add(name);
-                    return name;
-                }
                 return new Kept(key.ScriptHex, key.SmartContractUID, key.CreatedAtVfxHeight + 1,
                     key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight,
                     key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0 ? NextKeyHex(key) : null,
-                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(One).ToArray() : null,
+                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(n => One(n, names)).ToArray() : null,
                     key.Holders?.Count > FrostDkgAttestation.MaxParticipants);
             }
 
@@ -1162,45 +1164,101 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public bool Building;
                 public VerifiedXCore.Data.StoreRoom.CollectionRevision? Writes;
 
-                // The keys saved one at a time from one revision of the rows to another, with no other write between, and the
-                // revision each was last saved at.
-                private readonly Dictionary<string, long> _saved = new(StringComparer.Ordinal);
+                // The keys saved one at a time from one revision of the rows to another, with no other write between, as each was last
+                // saved and the revision that made. A save that leaves all the index keeps of a key as it was moves on the revision alone.
+                private readonly Dictionary<string, (long At, Kept Key)> _saved = new(StringComparer.Ordinal);
                 private long _from, _to;
+                private int _saving; // saves under way
+                private long _saves; // saves noted, ever
+                private bool _full;  // so many are noted that it is time to bring the index up to date
 
                 /// <summary>What the keys saved since an index was made are known to leave as it was (<see cref="SameThrough(LiteDatabase, long)"/>).</summary>
                 public Compared? Same;
 
-                /// <summary>A key was saved, which alone moved the rows on from <paramref name="before"/> to <paramref name="after"/>.</summary>
-                public void Save(string script, long before, long after)
+                /// <summary>Something else than a save has uncommitted writes of the rows now. In the lock: no save ends between the two looks.</summary>
+                public bool OtherWritePending(VerifiedXCore.Data.StoreRoom.CollectionRevision writes) { lock (_saved) return _saving == 0 && writes.Pending; }
+
+                public void SaveBegins() { lock (_saved) _saving++; }
+
+                /// <summary>True when it is time to bring the index up to date.</summary>
+                public bool SaveEnded()
                 {
                     lock (_saved)
                     {
-                        if (_to != before || _saved.Count >= MostSavedApart)
-                        {
-                            _saved.Clear();
-                            _from = before;
-                        }
-                        _saved[script] = _to = after;
+                        _saving--;
+                        Monitor.PulseAll(_saved);
+                        return _full && Volatile.Read(ref Index) is { } index && _from <= index._version.Writes && !Volatile.Read(ref Building);
                     }
                 }
 
-                /// <summary>Those of the keys saved since the index of revision <paramref name="from"/> that were saved after <paramref name="read"/>; null as in <see cref="SavedBetween"/>.</summary>
-                public string[]? SavedAfter(long read, long from, long to)
-                {
-                    lock (_saved)
-                        return _from > from || _to != to ? null : _saved.Where(s => s.Value > read).Select(s => s.Key).ToArray();
-                }
-
-                /// <summary>The keys saved since the index of revision <paramref name="from"/>; null when something else may have written them too.</summary>
-                public string[]? SavedBetween(long from, long to)
+                /// <summary>
+                /// A key was saved, which alone moved the rows on from <paramref name="before"/> to <paramref name="after"/>, unless they are not at
+                /// that. <paramref name="key"/> is null when the index has the same of it as before.
+                /// </summary>
+                public void Save(string script, long before, long after, Kept? key)
                 {
                     lock (_saved)
                     {
-                        if (_from > from || _to != to) return null;
-                        foreach (var (script, at) in _saved)
-                            if (at <= from) _saved.Remove(script); // that index has them
-                        _from = from;
-                        return _saved.Keys.ToArray();
+                        // Looked at in here: one who waits for this save (Since) has the rows as they were at a moment while it waited.
+                        if (Writes?.Version != after) return;
+                        if (_to != before) Restart(before);
+                        _to = after;
+                        _saves++;
+                        if (key == null) return;
+                        var most = Math.Max(MostSavedApart, (Volatile.Read(ref Index)?._keys.Length ?? 0) / 4);
+                        if (_saved.Count >= 2 * most) Restart(before); // nobody could bring the index up to date for as long again
+                        _saved[script] = (after, key);
+                        _full = _saved.Count >= most;
+                    }
+                }
+
+                private void Restart(long at)
+                {
+                    _saved.Clear();
+                    _full = false;
+                    _from = at;
+                }
+
+                /// <summary>The keys saved after revision <paramref name="read"/> and up to <paramref name="to"/>; null when something else may have written them since revision <paramref name="from"/>.</summary>
+                public Kept[]? SavedAfter(long read, long from, long to)
+                {
+                    lock (_saved) return _from > from || _to != to ? null : After(read);
+                }
+
+                private Kept[] After(long read) => _saved.Values.Where(s => s.At > read).Select(s => s.Key).ToArray();
+
+                /// <summary>
+                /// The keys saved since revision <paramref name="from"/> and the revision they lead to, which the rows stood at during this call;
+                /// null when something else may have written them too. Waits for the end of a save under way, never for a row.
+                /// </summary>
+                public (Kept[] Keys, long Revision)? Since(long from, VerifiedXCore.Data.StoreRoom.CollectionRevision writes)
+                {
+                    lock (_saved)
+                    {
+                        var (saves, deadline) = (_saves, Environment.TickCount64 + 5_000);
+                        while (true)
+                        {
+                            var now = writes.Version;
+                            if (!writes.Pending && now == from) return (Array.Empty<Kept>(), from);
+                            if (_saves != saves || (!writes.Pending && now == _to)) break;
+                            var remaining = deadline - Environment.TickCount64;
+                            if (_saving == 0 || remaining <= 0) return null;
+                            Monitor.Wait(_saved, (int)remaining);
+                        }
+                        return _from > from ? null : (After(from), _to);
+                    }
+                }
+
+                /// <summary>An index of this revision is the one kept from now on: what was saved up to it is in it.</summary>
+                public void Published(long revision)
+                {
+                    lock (_saved)
+                    {
+                        if (revision < _from || revision > _to) return;
+                        foreach (var (script, saved) in _saved)
+                            if (saved.At <= revision) _saved.Remove(script);
+                        _full = false;
+                        _from = revision;
                     }
                 }
             }
@@ -1210,7 +1268,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             /// <summary>
             /// The last index made, when it still tells who is listed for every block through <paramref name="through"/>: each key
-            /// saved since is read and compared with what the index has of it. Null when one of them differs there, or anything else
+            /// saved since is compared with what the index has of it. Null when one of them differs there, or anything else
             /// was written; the index is brought up to date then (<see cref="Of"/>).
             /// </summary>
             internal static KeyHolderIndex? SameThrough(LiteDatabase db, long through)
@@ -1226,15 +1284,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (same.Read != version)
                 {
                     if (slot.SavedAfter(same.Read, from, version) is not { } saved) return null;
-                    var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
                     var last = same.Through;
-                    foreach (var script in saved)
-                    {
-                        if (rows.FindById(script) is not { } row) return null;
-                        last = Math.Min(last, index.SameThrough(Keep(row, new HashSet<string>(StringComparer.Ordinal)), db));
-                    }
-                    // Rows read while another write came are not all of one moment.
-                    if (writes.Pending || writes.Version != version) return null;
+                    foreach (var key in saved) last = Math.Min(last, index.SameThrough(key, db));
                     Volatile.Write(ref slot.Same, same = new Compared(from, version, last));
                 }
                 return same.Through >= through ? index : null;
@@ -1259,26 +1310,49 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private static long _made;
             /// <summary>Tests only: how many indexes were made, from every row or from the one before.</summary>
             internal static long MadeForTests => Interlocked.Read(ref _made);
-
-            /// <summary>The most keys saved one at a time whose rows are read again by themselves; after more every row is.</summary>
-            internal const int MostSavedApart = 4_096;
-
-            /// <summary>The revision of the key rows before a key is saved; null when a save there is not followed (<see cref="Saved"/>).</summary>
-            internal static long? BeforeSave(LiteDatabase? db) =>
-                db != null && Slots.TryGetValue(db, out var slot) && slot.Writes is { } writes && !writes.TransactionWrite.Value.HasValue
-                    ? writes.Version : null;
+            private static long _whole;
+            /// <summary>Tests only: how many of them from every row.</summary>
+            internal static long WholeForTests => Interlocked.Read(ref _whole);
 
             /// <summary>
-            /// Notes a key saved, unless any other write moved the rows on meanwhile. The save itself moves them on by one, and once
-            /// more at the end of a transaction of its own (StoreRoom.CollectionRevision): which of the two it was has to be known, or
-            /// another write beside a save without a transaction would pass for that end.
+            /// How many keys that differ from the index are kept beside it before a save has it brought up to date, or a quarter of the keys
+            /// it has when that is more. Tests set it lower.
             /// </summary>
-            internal static void Saved(LiteDatabase db, string script, long? before, bool ownTransaction)
+            internal static int MostSavedApart = 4_096;
+
+            /// <summary>The revision of the key rows before a key is saved; null when a save there is not followed (<see cref="Saved"/>). <see cref="SaveEnded"/> has to come after.</summary>
+            internal static long? BeforeSave(LiteDatabase? db)
             {
-                if (before is not { } from) return;
-                var after = from + (ownTransaction ? 2 : 1);
-                if (Slots.TryGetValue(db, out var slot) && slot.Writes?.Version == after) slot.Save(script, from, after);
+                if (db == null || !Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes || writes.TransactionWrite.Value.HasValue) return null;
+                slot.SaveBegins();
+                return writes.Version;
             }
+
+            internal static void SaveEnded(LiteDatabase? db, long? before)
+            {
+                if (before != null && Slots.TryGetValue(db!, out var slot) && slot.SaveEnded()) Shared(db!, readRows: false);
+            }
+
+            /// <summary>
+            /// Notes a key saved in place of <paramref name="prior"/>, unless any other write moved the rows on meanwhile. The save itself moves
+            /// them on by one, and once more at the end of a transaction of its own (StoreRoom.CollectionRevision): which of the two it was has
+            /// to be known, or another write beside a save without a transaction would pass for that end.
+            /// </summary>
+            internal static void Saved(LiteDatabase db, VaultDepositScriptRow? prior, VaultDepositScriptRow row, long? before, bool ownTransaction)
+            {
+                if (before is not { } from || !Slots.TryGetValue(db, out var slot)) return;
+                // As the store gives the row back.
+                var key = SameInIndex(prior, row) ? null
+                    : Keep(db.Mapper.ToObject<VaultDepositScriptRow>(db.Mapper.ToDocument(row)), new HashSet<string>(StringComparer.Ordinal));
+                slot.Save(row.ScriptHex, from, from + (ownTransaction ? 2 : 1), key);
+            }
+
+            /// <summary>Whether all that <see cref="Keep"/> takes of a key's row is the same in both, as after a new count of its holders.</summary>
+            private static bool SameInIndex(VaultDepositScriptRow? prior, VaultDepositScriptRow row) =>
+                prior != null && prior.ScriptHex == row.ScriptHex && prior.SmartContractUID == row.SmartContractUID
+                && prior.CreatedAtVfxHeight == row.CreatedAtVfxHeight && prior.RetiredAtVfxHeight == row.RetiredAtVfxHeight
+                && (row.RetiredAtVfxHeight != 0 || (prior.RekeyDueSinceVfxHeight == row.RekeyDueSinceVfxHeight && prior.Generation == row.Generation))
+                && (prior.Holders ?? new List<string>()).SequenceEqual(row.Holders ?? new List<string>(), StringComparer.Ordinal);
 
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Slot> Slots = new();
 
@@ -1289,14 +1363,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             internal static KeyHolderIndex Of(LiteDatabase db) =>
                 Shared(db) ?? Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), default);
 
-            private static KeyHolderIndex? Shared(LiteDatabase db)
+            private static KeyHolderIndex? Shared(LiteDatabase db, bool readRows = true)
             {
                 // The version is read before the rows: a write after this read moves it on, and the next use builds again.
                 // A caller can supply an independent database without the node's store wrapper.
                 // Its direct writes cannot invalidate an index, so never share one on that handle.
                 // An explicit transaction sees its own snapshot. Neither consume nor publish a shared answer there.
-                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes
-                    || writes.TransactionWrite.Value.HasValue || writes.Pending) return null;
+                if (!Slots.TryGetValue(db, out var slot) || slot.Writes is not { } writes || writes.TransactionWrite.Value.HasValue
+                    || slot.OtherWritePending(writes)) return null;
                 var version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
                 var index = Volatile.Read(ref slot.Index);
                 if (index != null && index._version == version && !writes.Pending) return index;
@@ -1312,7 +1386,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         var remaining = deadline - Environment.TickCount64;
                         if (remaining <= 0 || !Monitor.Wait(slot, (int)remaining)) return null;
                     }
-                    if (writes.Pending) return null;
+                    if (slot.OtherWritePending(writes)) return null;
                     version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
                     index = slot.Index;
                     if (index != null && index._version == version && !writes.Pending) return index;
@@ -1320,14 +1394,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
                 try
                 {
-                    bool Unchanged() => !writes.Pending && version == (writes.Version, Globals.ReplacedKeyCoinsHeight);
-                    index = index != null && index._version.ReplacedHeight == version.Item2
-                        && slot.SavedBetween(index._version.Writes, version.Item1) is { } saved ? index.With(saved, db, version) : null;
-                    // Rows read one by one while another write came are not all of one moment: read every row then.
-                    if (index == null || !Unchanged())
-                        index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version, db);
-                    if (Unchanged()) Volatile.Write(ref slot.Index, index);
-                    return index;
+                    // Brought up to date with the keys saved since, it is right for a moment of this call, also when the next save has begun.
+                    var next = index?._version.ReplacedHeight == version.Item2 && slot.Since(index._version.Writes, writes) is { } saved
+                        ? index.With(saved.Keys, db, (saved.Revision, version.Item2)) : null;
+                    if (next == null && !readRows) return null;
+                    if (next == null)
+                    {
+                        // Every row, each as it stood at this revision or later, and then the keys saved since.
+                        version = (writes.Version, Globals.ReplacedKeyCoinsHeight);
+                        var whole = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version, db);
+                        if (slot.Since(version.Item1, writes) is not { } meanwhile) return whole; // written by something else: this caller's own view
+                        next = whole.With(meanwhile.Keys, db, (meanwhile.Revision, version.Item2));
+                    }
+                    Volatile.Write(ref slot.Index, next);
+                    slot.Published(next._version.Writes);
+                    return next;
                 }
                 finally
                 {
@@ -1341,31 +1422,33 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> rows, (long Writes, long ReplacedHeight) version, LiteDatabase? db = null)
             {
+                Interlocked.Increment(ref _whole);
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 var keys = rows.Select(r => Keep(r, names)).ToArray();
                 return From(keys, names, version, db == null ? null : VaultsOf(keys, db));
             }
 
-            /// <summary>This index with the rows of the keys <paramref name="saved"/> read again; null when one of them is gone.</summary>
-            private KeyHolderIndex? With(string[] saved, LiteDatabase db, (long Writes, long ReplacedHeight) version)
+            /// <summary>This index with the keys <paramref name="saved"/> as they were saved since.</summary>
+            private KeyHolderIndex With(Kept[] saved, LiteDatabase db, (long Writes, long ReplacedHeight) version)
             {
-                var rows = db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
-                var keys = _keys.ToList();
+                if (saved.Length == 0)
+                {
+                    if (_version == version) return this;
+                    var same = (KeyHolderIndex)MemberwiseClone();
+                    same._version = version;
+                    return same;
+                }
+                var keys = (Kept[])_keys.Clone();
                 var order = ByScript(db);
                 var changed = new HashSet<string>(StringComparer.Ordinal);
                 var added = new List<Kept>();
                 var sameHolders = true; // of every key there was: a vault's holders only grow by the keys added
-                foreach (var script in saved)
+                foreach (var key in saved)
                 {
-                    if (rows.FindById(script) is not { } row) return null;
-                    var now = Keep(row, _names);
-                    var at = keys.BinarySearch(now, order);
+                    var now = key with { Names = key.Names?.Select(n => One(n, _names)).ToArray() };
+                    var at = Array.BinarySearch(keys, now, order);
                     var was = at < 0 ? null : keys[at];
-                    if (was == null)
-                    {
-                        keys.InsertRange(~at, new[] { now });
-                        added.Add(now);
-                    }
+                    if (was == null) added.Add(now);
                     else keys[at] = now;
                     var sameNames = was != null && SameNames(was, now);
                     if (was != null) sameHolders &= sameNames && was.Vault == now.Vault && was.LargeList == now.LargeList;
@@ -1373,7 +1456,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     changed.UnionWith(was?.Names ?? Array.Empty<string>());
                     changed.UnionWith(now.Names ?? Array.Empty<string>());
                 }
-                return From(keys.ToArray(), _names, version, sameHolders && _vaults != null ? VaultsWith(_vaults, added) : VaultsOf(keys, db), this, changed);
+                if (added.Count > 0)
+                {
+                    added.Sort(order);
+                    var all = new Kept[keys.Length + added.Count];
+                    for (int i = 0, a = 0; i < all.Length; i++) // both are in the order of the rows
+                        all[i] = a < added.Count && (i - a == keys.Length || order.Compare(added[a], keys[i - a]) < 0) ? added[a++] : keys[i - a];
+                    keys = all;
+                }
+                return From(keys, _names, version, sameHolders && _vaults != null ? VaultsWith(_vaults, added) : VaultsOf(keys, db), this, changed);
             }
 
             /// <summary>The index of these keys. With <paramref name="before"/>: only the listings of the names <paramref name="changed"/> differ from its.</summary>
