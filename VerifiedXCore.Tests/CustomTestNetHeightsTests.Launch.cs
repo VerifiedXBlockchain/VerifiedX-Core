@@ -73,14 +73,15 @@ namespace VerifiedXCore.Tests
             var anchor = heights[nameof(Globals.SeatAnchorHeight)];
             var seats = heights[nameof(Globals.SeatPopulationHeight)];
             // When the initial validators register after genesis, the first funding check is the block after bonding.
-            var staged = grandfather > 0 && grandfather < bond && bond < anchor && anchor < seats && seats < long.MaxValue;
+            var staged = grandfather > 0 && grandfather < bond && bond < seats && seats < long.MaxValue;
             var burn = staged || bond is 0 or 1 ? bond + 2 : 1;
             foreach (var (name, height) in heights)
             {
                 var invalid = name switch
                 {
                     nameof(Globals.SpecialBlockHeight) => height != 0, // off
-                    nameof(Globals.SeatAnchorHeight) => height is 7_841_361 or long.MaxValue or < 0,
+                    // The first ordinary bond can be funded at bond + 1. The launch anchor stays at or before grandfathering.
+                    nameof(Globals.SeatAnchorHeight) => height is 7_841_361 or long.MaxValue or < 0 || height > bond || height > grandfather,
                     nameof(Globals.ValidatorBondGrandfatherHeight) or nameof(Globals.ValidatorBondHeight)
                         or nameof(Globals.SeatPopulationHeight) => !staged && height > 1,
                     nameof(Globals.SlashBurnHeight) or nameof(Globals.ElectionSlashBurnHeight)
@@ -170,7 +171,7 @@ namespace VerifiedXCore.Tests
             Globals.V3Height = Globals.VbtcPrivacyDisableHeight = 1;
             Globals.ValidatorBondGrandfatherHeight = 400;
             Globals.ValidatorBondHeight = 500;
-            Globals.SeatAnchorHeight = 550;
+            Globals.SeatAnchorHeight = 400;
             Globals.SeatPopulationHeight = 600;
             Globals.ApplyNetworkHeights();
             var heights = MainnetHeights();
@@ -179,10 +180,14 @@ namespace VerifiedXCore.Tests
             var genesis = new string('a', 64);
             Assert.Empty(InvalidStarts(genesis, heights));
             Assert.Empty(LateRules(genesis, heights));
+            foreach (var late in new[] { 401L, 500L, 501L, 550L })
+            {
+                heights[nameof(Globals.SeatAnchorHeight)] = late;
+                Assert.Equal(nameof(Globals.SeatAnchorHeight), Assert.Single(InvalidStarts(genesis, heights)));
+            }
+            heights[nameof(Globals.SeatAnchorHeight)] = 400;
             heights[nameof(Globals.VaultLedgerHeight)] = 600;
             Assert.Equal(nameof(Globals.VaultLedgerHeight), Assert.Single(InvalidStarts(genesis, heights)));
-            heights[nameof(Globals.SeatAnchorHeight)] = 500;
-            Assert.Contains(nameof(Globals.ValidatorBondHeight), InvalidStarts(genesis, heights));
         }
 
         [Fact]

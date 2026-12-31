@@ -2,6 +2,8 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using VerifiedXCore.Bitcoin.Attestation;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Bitcoin.Services;
 using VerifiedXCore.Data;
 using VerifiedXCore.Extensions;
@@ -16,11 +18,11 @@ namespace VerifiedXCore.Tests
         private const long FullAge = 204_000;
 
         [Theory]
-        [InlineData(1, 500, 550, 600, -13_899, 1)]
-        [InlineData(400, 500, 550, 600, -13_899, 2)]
+        [InlineData(1, 500, 1, 600, -13_899, 1)]
+        [InlineData(400, 500, 400, 600, -13_899, 2)]
         [InlineData(400, 500, 0, 600, -13_899, 2)]
         [InlineData(400, 500, 1, 600, -13_899, 2)]
-        [InlineData(14_300, 14_400, 14_450, 14_500, 1, 2)]
+        [InlineData(14_300, 14_400, 14_300, 14_500, 1, 2)]
         public async Task AnchorAge_TheFirstTenSitAndRemainEligibleToSign(long grandfather, long bond, long anchor, long seats, long funded, long registered)
         {
             await StartWithBonds(grandfather, bond, anchor, seats, registered);
@@ -40,7 +42,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(10, ValidatorBond.CeremonyEligibleBefore(active, seats + 1).Count);
         }
 
-        private async Task StartWithBonds(long grandfather, long bond, long anchor, long seats, long registered = 2)
+        private async Task StartWithBonds(long grandfather, long bond, long anchor, long seats, long registered = 2, V? later = null)
         {
             ResetForFirstSeats();
             Globals.ValidatorBondGrandfatherHeight = grandfather;
@@ -51,6 +53,7 @@ namespace VerifiedXCore.Tests
             if (registered > 1) await Apply(1);
             await Apply(registered, _old.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER)).ToArray());
             if (grandfather > 3) await Apply(grandfather - 1, Heartbeats(_old));
+            if (later != null) await Apply(grandfather + 1, LifecycleTx(later, TransactionType.VBTC_V2_VALIDATOR_REGISTER));
             await Apply(bond - 20, Heartbeats(_old));
             await Apply(bond);
             await Apply(bond + 1);
@@ -103,9 +106,49 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public async Task AnchorAge_OnlyTheGrandfatheredTenEnterTheFirstSeatAndSignerSets()
+        {
+            var later = _late[0];
+            await StartWithBonds(400, 500, 400, 600, later: later);
+            Assert.Equal(501, ValidatorBond.Row(later.Address)!.FundedSinceHeight);
+            await Apply(600);
+            var expected = _old.Select(v => v.Address).OrderBy(a => a, StringComparer.Ordinal).ToList();
+            Assert.Equal(expected, Members(600));
+            var active = VBTCValidatorRegistry.GetActiveValidatorsAt(600);
+            Assert.Contains(active, v => v.ValidatorAddress == later.Address);
+            Assert.Equal(expected, FrostDkgAttestation.EligibleSet(false, 601, () => active).OrderBy(a => a, StringComparer.Ordinal));
+            Globals.BitcoinAttestationRecordHeight = 601;
+            await Apply(601);
+            Assert.Equal(expected, BtcAttestStore.SignerSet(BtcAttestRules.EpochOf(601))!.Addresses);
+        }
+
+        [Fact]
+        public async Task AnchorAge_FundingAt501WaitsAll204000BlocksAndThenTheNextChangePoint()
+        {
+            var later = _late[0];
+            await StartWithBonds(400, 500, 400, 600, later: later);
+            await Apply(600);
+            Assert.Equal(501, ValidatorBond.Row(later.Address)!.FundedSinceHeight);
+            Assert.DoesNotContain(later.Address, Members(600));
+            var all = _old.Append(later);
+            for (var at = 600L + Globals.SeatChangePointBlocks; at < 501 + FullAge; at += Globals.SeatChangePointBlocks)
+            {
+                await Apply(at - 1, Heartbeats(all));
+                await Apply(at);
+                Assert.DoesNotContain(later.Address, Members(at));
+            }
+            Assert.False(ValidatorSeats.MaySitBy(later.Address, 204_500));
+            Assert.True(ValidatorSeats.MaySitBy(later.Address, 204_501));
+            await Apply(209_399, Heartbeats(all));
+            await Apply(209_400);
+            Assert.Contains(later.Address, Members(209_400));
+            Assert.Equal(204_501, ValidatorSeats.Row(later.Address)!.AgedAtHeight);
+        }
+
+        [Fact]
         public async Task AnchorAge_ZeroIsStillUnfundedAtTheFirstLook()
         {
-            await StartWithBonds(14_300, 14_399, 14_450, 14_451);
+            await StartWithBonds(14_300, 14_399, 14_300, 14_451);
             Assert.Equal(0, ValidatorBond.Row(_old[0].Address)!.FundedSinceHeight);
             await Apply(14_451);
             Assert.Empty(Members(14_451));

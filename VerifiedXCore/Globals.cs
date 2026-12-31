@@ -1269,7 +1269,8 @@ namespace VerifiedXCore
 
         /// <summary>
         /// The first seats use bonds whose recorded funding height is at or before this block (Services.ValidatorSeats).
-        /// A grandfathered bond can have a funding height before block zero. Choose the anchor for each chain.
+        /// On a new chain put the anchor at or before the grandfather height, before an ordinary bond can be funded.
+        /// Elections, report signers and public key ceremonies read seats directly and rely on their two-day bond age.
         /// </summary>
         public static long SeatAnchorHeight = 7_841_361L;
         /// <summary>The same block on testnet (GlobalsNetworkHeights): set on the release day, from a block already mined.</summary>
