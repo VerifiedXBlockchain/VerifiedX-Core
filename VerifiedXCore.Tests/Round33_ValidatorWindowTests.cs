@@ -293,7 +293,13 @@ namespace VerifiedXCore.Tests
                     _ => null,
                 });
                 var reader = type == TransactionType.VBTC_V2_VALIDATOR_EXIT ? "ReadExit" : type == TransactionType.VBTC_V2_VALIDATOR_REGISTER ? "ProcessRegister" : "ProcessHeartbeat";
-                JsonConvert.DefaultSettings = () => failed == 0 && new System.Diagnostics.StackTrace().ToString().Contains("." + reader + "(")
+                bool InReader()
+                {
+                    var stack = new System.Diagnostics.StackTrace().ToString();
+                    // The runtime can inline ReadExit into ProcessExit after the first calls.
+                    return stack.Contains("." + reader + "(") || type == TransactionType.VBTC_V2_VALIDATOR_EXIT && stack.Contains(".ProcessExit(");
+                }
+                JsonConvert.DefaultSettings = () => failed == 0 && InReader()
                     ? throw new OutOfMemoryException($"this node's own {++failed}") : settings?.Invoke() ?? new JsonSerializerSettings();
                 try { VBTCValidatorRegistry.GetActiveValidatorsAt(10); }
                 catch (OutOfMemoryException) { }                                      // the block being judged then is judged again

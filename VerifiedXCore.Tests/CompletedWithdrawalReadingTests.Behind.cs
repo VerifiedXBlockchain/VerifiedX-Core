@@ -640,9 +640,13 @@ namespace VerifiedXCore.Tests
                 using var behind = new BitcoinServer(_server, 10, 100_000_000) { NoHistory = true };
                 using var too = new BitcoinServer(_server, 10, 100_000_000) { NoHistory = true };
                 Use(behind, too, _server);
+                // With two ready servers both stay eligible. Break ties by rank even when their measured latencies swap.
+                // A change of order between checks can cost more reads. Only unwatched vaults use this path, and the launch rules freeze them.
+                too.Settings.IsLagging = true;
                 ElectrumServerPool.ReportFailure(_server.Settings, "for a moment");
                 for (var pass = 0; pass < 2; pass++)
                 {
+                    Assert.Equal(new[] { behind.Settings, too.Settings }, ElectrumServerPool.GetCandidates());
                     var before = (behind.Asked.Count + too.Asked.Count, behind.Balances + too.Balances);
                     Assert.Empty(await TransactionData.ProcessTxPool());
                     Assert.InRange(behind.Asked.Count + too.Asked.Count - before.Item1, pass == 0 ? 1 : 0, 2); // each is asked once, and the next block takes what they said
