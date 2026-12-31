@@ -1171,7 +1171,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // Leave an expired held request to close without fixing new coins. The periodic
             // retry still gives every waiting row its last try, even if resumed in a later block.
             if (!periodicRetry && vfxHeight >= Globals.WithdrawalMatchBudgetHeight && vfxHeight % BtcAttestRules.TakeRetryBlocks != 0
-                && PastItsWindow(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
+                && ClosesUntried(row, vfxHeight) && (HeldBackUntried(row, vfxHeight) || row.WaitingReason == PastItsWindowReason))
                 return false;
             // Not fixed on a key that cannot sign any more (plan 8.8): pinned, it could be neither paid nor given up; waiting,
             // it expires and its requester is refunded.
@@ -1194,6 +1194,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return false;
             }
             ChargePinWork(vfxHeight, PinTryCharge);
+            if (WaitsForCoinReads(row.SmartContractUID, vfxHeight, db))
+            {
+                NoteWaiting(row, PinBudgetWaitingReason, vfxHeight, db, forCoinReads: true);
+                return false;
+            }
             ChargeVaultRead(row.SmartContractUID, vfxHeight, db);
             row.ShortfallShareSats = ShareLeftUnpaid(row, figure ??= ShortfallOf(row.SmartContractUID, vfxHeight, db), 0);
             var tx = BtcCanonicalWithdrawal.Build(row.SmartContractUID, row.DestinationScriptHex, PayableSats(row), row.FeeRate, vfxHeight, out var reason, db);
@@ -1237,13 +1242,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>What a withdrawal's or exit part's Bitcoin transaction pays out of the vault: its amount less its share of the vault's shortfall.</summary>
         internal static long PayableSats(VaultWithdrawalRow row) => row.AmountSats - Math.Max(0, row.ShortfallShareSats);
 
-        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db)
+        private static void NoteWaiting(VaultWithdrawalRow row, string? reason, long vfxHeight, LiteDatabase? db, bool forCoinReads = false)
         {
-            if (row.WaitingReason == reason) return;
+            if (row.WaitingReason == reason)
+            {
+                if (!forCoinReads || row.WaitsForCoinReads != null) return;
+                row.WaitsForCoinReads = true; // held already, for something else: it keeps its place
+                if (!KeepNote(row, vfxHeight, db)) BtcAttestStore.SaveWithdrawal(row, db, reasonOnly: true);
+                return;
+            }
+            row.WaitsForCoinReads = forCoinReads ? true : null;
             // From Globals.WithdrawalMatchBudgetHeight, when it was first held back by the budget (HeldInTurn); none once it waits for anything else.
             if (vfxHeight >= Globals.WithdrawalMatchBudgetHeight)
-                // A row waiting again for its large vault's turn keeps the place its mark held.
-                row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null : row.MatchMark is { } mark && mark.Since < vfxHeight ? mark.Since : vfxHeight;
+                // A row waiting again for its large vault's turn keeps the place its mark held; not one held past its window, which its turn still tries (ClosesUntried).
+                row.HeldSinceVfxHeight = reason != PinBudgetWaitingReason ? null
+                    : row.MatchMark is { } mark && mark.Since < vfxHeight && !(vfxHeight >= Globals.CoinWaitsCountedHeight && PastItsWindow(row, vfxHeight)) ? mark.Since : vfxHeight;
             else if (row.HeldSinceVfxHeight != null && reason != PinBudgetWaitingReason) row.HeldSinceVfxHeight = null;
             row.WaitingReason = reason;
             if (reason == PinBudgetWaitingReason) EnterIfUnmarked(row, vfxHeight, db, save: false); // a large vault's: into the turns, saved below
