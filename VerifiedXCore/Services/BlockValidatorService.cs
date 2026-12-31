@@ -210,10 +210,16 @@ namespace VerifiedXCore.Services
 
         // Only the refused transaction is examined here. An incomplete or unreadable copy tells
         // the node nothing about its state. Private transfers and attestations have their own forms.
-        private static bool HasTransactionEvidence(Transaction tx, long height)
+        // A refusal on the committee is read with the block: a copy whose certificate does not hold under the
+        // committee it was judged by lacks the record that seats its own committee, or that certificate. Neither
+        // is in the block's hash. With both in place, or where no certificate is asked for, it counts as any other.
+        private static bool HasTransactionEvidence(Transaction tx, Block block, string? reason)
         {
+            var height = block.Height;
             try
             {
+                if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusal(reason) && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                    return false;
                 if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
                     return PrivateTransactionValidatorService.VerifyPrivateHash(tx, height);
                 if (!TransactionValidatorService.StandardHashMatches(tx, height)) // as the block's own check reads it
@@ -1094,7 +1100,7 @@ namespace VerifiedXCore.Services
                     // NEW-25: genesis transactions skip VerifyTX; bind their contents to their hashes (and so to the
                     // genesis block hash that block 1 links to).
                     if (block.Transactions.Any(t => LedgerIntegrityRules.ContentMatchesHash(t) != null)
-                        || !block.MerkleRoot.Equals(new Block { Transactions = block.Transactions }.MerkleRootOf()))
+                        || !block.HasItsRoot())
                     {
                         DbContext.Rollback("BlockValidatorService.ValidateBlock()-genesisContent");
                         return result;
@@ -1586,7 +1592,7 @@ namespace VerifiedXCore.Services
                     return result;//block rejected
                 }
 
-                if (!newBlock.MerkleRoot.Equals(block.MerkleRoot))
+                if (!block.HasTheRoot(newBlock.MerkleRoot)) // its own number of transactions too: the block built anew has the right one
                 {
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-11");
                     return result;//block rejected
@@ -2034,7 +2040,7 @@ namespace VerifiedXCore.Services
                             // Blocks at several heights can arrive out of order. Count across heights, but
                             // allow time for a good copy to arrive and clear the count before starting a restore.
                             if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch
-                                && HasTransactionEvidence(refusedTransaction, block.Height))
+                                && HasTransactionEvidence(refusedTransaction, block, rejectBlockReason))
                             {
                                 var now = TxFailureClockForTests?.Invoke() ?? Environment.TickCount64;
                                 FirstTxFailureAt ??= now;
@@ -2620,7 +2626,7 @@ namespace VerifiedXCore.Services
                 return result;//block rejected
             }
 
-            if (!newBlock.MerkleRoot.Equals(block.MerkleRoot))
+            if (!block.HasTheRoot(newBlock.MerkleRoot)) // its own number of transactions too: the block built anew has the right one
             {
                 ValidatorLogUtility.Log("Block validated failed due to merkel root not matching", "BlockValidatorService.ValidateBlockForTask()");
                 return result;//block rejected

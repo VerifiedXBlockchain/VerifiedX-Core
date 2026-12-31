@@ -3082,13 +3082,18 @@ namespace VerifiedXCore.Services
         /// request's Height to 1 so it was applied as pre-escrow (no debit; burned later at COMPLETE without a balance
         /// check). Validation and apply therefore use the block's own height for every transaction. The field is
         /// overwritten rather than checked: mainnet history contains non-coinbase transactions with Height 0 (blocks
-        /// 2,684,414-2,750,422), and refusing them stopped a sync from genesis (fifth review).
+        /// 2,684,414-2,750,422), and refusing them stopped a sync from genesis (fifth review). From
+        /// Globals.TransactionsAsWrittenHeight the rest of what the block's root leaves open is set with it.
         /// </summary>
         public static void NormalizeTransactionHeights(Block block)
         {
             if (block?.Transactions == null) return;
             foreach (var tx in block.Transactions)
-                if (tx != null) tx.Height = block.Height;
+                if (tx != null)
+                {
+                    tx.Height = block.Height;
+                    Block.SetFieldsOutsideTheRoot(block.Height, tx);
+                }
         }
 
         // ── NEW-10: contract UIDs are exact ─────────────────────────────────────────────────────────────────────

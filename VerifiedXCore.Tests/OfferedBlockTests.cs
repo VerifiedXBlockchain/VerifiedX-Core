@@ -37,9 +37,9 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
-        private async Task<ClusterSetup> Stand(bool namesTheChain = false)
+        private async Task<ClusterSetup> Stand(bool namesTheChain = false, bool asWritten = false)
         {
-            var setup = await NewSetup(producers: 1, namesTheChain);
+            var setup = await NewSetup(producers: 1, namesTheChain, asWritten: asWritten);
             var self = Casters[0];
             AccountData.GetAccounts().InsertSafe(new Account { Address = self.Address, PublicKey = self.Pub, PrivateKey = Secret(self), IsValidating = true });
             Globals.ValidatorAddress = self.Address;
@@ -57,9 +57,9 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The block as this node takes it from the producer, and from another caster; null where it does not.</summary>
-        private async Task<List<VfxBlock?>> Taken(string served)
+        private async Task<List<VfxBlock?>> Taken(string served, bool read = true)
         {
-            Assert.Null(ProofUtility.ServedBlockRefusal(served));   // a caster reads the text as it is served
+            Assert.Equal(read, ProofUtility.ServedBlockRefusal(served) == null);   // a caster reads the text as it is served
             Globals.HttpClientFactory = new Serves(served);
             return new()
             {
@@ -148,6 +148,46 @@ namespace VerifiedXCore.Tests
                 Assert.Contains(name, notTaken);
         }
 
+        /// <summary>
+        /// A caster that asks for a block reads no more of an answer than a block and its certificate can be, and takes none it could not
+        /// offer to the others; what a certificate holds is not measured there, as the casters make it again. An answer too long for either,
+        /// by a text outside the block's hash, is no answer of that node: nothing is kept of it, and the block is taken from the next one
+        /// that serves it.
+        /// </summary>
+        [Fact]
+        public async Task AnAnswerTooLongForABlock_SaysNothingOfTheBlock_WhichTheNextNodeServes()
+        {
+            var setup = await Stand();
+            var largest = Globals.MaxBlockSizeBytes;
+            try
+            {
+                var number = 0;
+                foreach (var (ofTheCertificate, set) in new (bool, Action<VfxBlock, string>)[]
+                {
+                    (false, (b, text) => b.Transactions[0].Signature = text), (false, (b, text) => b.StateRoot = text), (false, (b, text) => b.AdjudicatorSignature = text),
+                    (false, (b, text) => b.VrfProof = text), (false, (b, text) => b.VrfMix = text),
+                    (true, (b, text) => b.ConsensusCertificate!.BlockHash = text), (true, (b, text) => b.ConsensusCertificate!.WinnerAddress = text), (true, (b, text) => b.ConsensusCertificate!.PrevHash = text),
+                    (true, (b, text) => b.ConsensusCertificate!.Attestations.Add(new CasterAttestation { CasterAddress = "x", Signature = text })),
+                })
+                    foreach (var length in new[] { 60_000, 70_000, 400_000 }) // read, and longer than a block; longer than one text may be; not read to its end
+                    {
+                        var block = BlockBy(Producers[0], setup.StartedAt + 2 + ++number, null);
+                        block.ConsensusCertificate = new ConsensusCertificate();
+                        var served = Served(block);
+                        Globals.MaxBlockSizeBytes = served.Length + 1_000;
+                        Assert.InRange(NodeHttp.MaxBlockAnswerBytes, 200_000, 400_000);
+                        set(block, new string('t', length));
+                        Assert.Equal(block.Hash, block.GetBlockHash());
+                        var copies = await Taken(JsonConvert.SerializeObject(block), read: length == 60_000);
+                        Assert.All(copies, b => Assert.Equal(ofTheCertificate && length == 60_000, b != null));
+                        Assert.False(BlockValidatorService.WasRefusedForItsContents(block.Height, block.Hash));
+
+                        Assert.All(await Taken(served), b => Assert.Equal(block.Hash, b?.Hash));
+                    }
+            }
+            finally { Globals.MaxBlockSizeBytes = largest; }
+        }
+
         /// <summary>A block just within what is read as it is served, and past it when it is written again.</summary>
         [Theory]
         [InlineData('\u0085', false)]
@@ -199,15 +239,25 @@ namespace VerifiedXCore.Tests
         /// that was committed when the others took the one its producer served, at the size limit too.
         /// </summary>
         [Theory]
-        [InlineData(0, false)]
-        [InlineData(-61, false)]
-        [InlineData(-62, true)]
-        public async Task ABlockWithoutItsStateRoot_IsTakenBeforeAndAfterItIsCommitted_OrByNobody(int over, bool taken)
+        [InlineData(0, false, false)]
+        [InlineData(-61, false, false)]
+        [InlineData(-62, true, false)]
+        [InlineData(0, false, true)]
+        [InlineData(-61, false, true)]
+        [InlineData(-62, true, true)]
+        public async Task ABlockWithoutItsStateRoot_IsTakenBeforeAndAfterItIsCommitted_OrByNobody(int over, bool taken, bool asWritten)
         {
-            await Stand();
+            await Stand(asWritten: asWritten);
             var block = LargestBlock(over);
             block.Transactions.Last().Data += new string('y', block.StateRoot.Length - 2);   // what the state root made up; without one the block says "null"
             block.StateRoot = null!;
+            for (var length = block.ValidatorSignature.Length; asWritten && (!block.HasItsRoot() || block.ValidatorSignature.Length != length);)
+            {   // it is the block of that payment, and as long as it was
+                block.Timestamp++;
+                block.MerkleRoot = block.MerkleRootOf();
+                block.Hash = block.GetBlockHash();
+                block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producers[0].Key, Producers[0].Pub);
+            }
             var served = JsonConvert.SerializeObject(block);
             block.SetTextsOutsideTheHash();   // as it is before a block is stored
             var committed = JsonConvert.SerializeObject(block);

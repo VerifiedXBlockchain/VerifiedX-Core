@@ -44,7 +44,7 @@ namespace VerifiedXCore.Tests
             Assert.True(await TakeABlock());
         }
 
-        private sealed class RecoveryClock : IDisposable
+        internal sealed class RecoveryClock : IDisposable
         {
             private readonly Func<long>? _priorClock = BlockValidatorService.TxFailureClockForTests;
             private readonly Action<Func<Task>>? _priorSchedule = BlockValidatorService.ScheduleTransactionRecoveryForTests;
