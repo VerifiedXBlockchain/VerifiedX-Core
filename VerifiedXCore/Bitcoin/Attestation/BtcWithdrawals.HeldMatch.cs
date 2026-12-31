@@ -166,10 +166,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
 
                 // If the old winner is gone, look just beyond it. With many differences or
-                // a long gap, ask the amount index instead. Neither limit affects the charge.
+                // a long gap, ask the amount index instead, which looks up each output: a row is asked in
+                // a few steps, so a payment of many outputs looks as many rows on. Neither limit affects the charge.
                 private bool Follow(Offer offer, out string? first)
                 {
-                    const int nearby = 8;
+                    var nearby = Math.Max(8, offer.Outputs.Length);
                     first = null;
                     if (_again.Count > nearby) return false;
                     first = offer.First;
