@@ -1961,8 +1961,9 @@ namespace VerifiedXCore
         /// checkpoint is justified, or a node found to have diverged, only by votes of at least a third of the seats, rounded up
         /// (Finality.QuorumFor): suspended seats do not vote, so the voters left can be few. While fewer than that can vote finality
         /// waits. From the first change point at this height a node also counts a seat that has no vote yet as heard, by its
-        /// heartbeats, before it names those it did not hear from (SeatRollCallService). No earlier than FinalityEnforceHeight, from
-        /// which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
+        /// heartbeats, before it names those it did not hear from (SeatRollCallService). And a block carries no vote for a checkpoint
+        /// above its own epoch (Finality.Refusal); a node takes none into its pool or a block it makes at any height. No earlier than
+        /// FinalityEnforceHeight, from which suspended seats are no voters; on mainnet together with it. Unset (long.MaxValue) on mainnet and testnet.
         /// </summary>
         public static long FinalityLeastVotesHeight = long.MaxValue;
         public const long FinalityLeastVotesTestnetHeight = long.MaxValue;
