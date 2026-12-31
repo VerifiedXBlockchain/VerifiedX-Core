@@ -247,7 +247,7 @@ namespace VerifiedXCore.Beacon
             await OneAtATime.WaitAsync();
             try { (_counted, _inCounted) = (new(OnDisk), 0); }
             finally { OneAtATime.Release(); }
-            var all = false;
+            bool all = false, read = true;
             try
             {
                 foreach (var folder in new DirectoryInfo(BeaconStartup.SaveArea).EnumerateDirectories().Where(d => NFTAssetFileUtility.IsSafeScUidFolder(d.Name)))
@@ -257,6 +257,7 @@ namespace VerifiedXCore.Beacon
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         ErrorLogUtility.LogError(ex.ToString(), "BeaconFiles.TakeOffUnnamedAsync()"); // this folder cannot be read, the others can
+                        read = false;
                     }
                 }
                 all = true;
@@ -264,7 +265,7 @@ namespace VerifiedXCore.Beacon
             finally
             {
                 await OneAtATime.WaitAsync();
-                if (all) _files = _inCounted;
+                if (all) _files = read ? _inCounted : Math.Max(_files, _inCounted); // the files of a folder that cannot be read are in the first alone, if they were ever counted
                 _counted = null;
                 OneAtATime.Release();
             }

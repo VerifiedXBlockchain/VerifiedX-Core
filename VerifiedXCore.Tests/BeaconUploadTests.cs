@@ -471,11 +471,42 @@ namespace VerifiedXCore.Tests
                 File.WriteAllText(Path.Combine(folder, "art.bin"), "x");
                 File.SetLastWriteTimeUtc(Path.Combine(folder, "art.bin"), DateTime.UtcNow.AddDays(-2));
             }
-            void Mode(string mode) => System.Diagnostics.Process.Start("chmod", new[] { mode, folders[4] })!.WaitForExit();
-            Mode("000");
+            Mode(folders[4], "000");
             try { await ARoundAsync(); }
-            finally { Mode("755"); }
+            finally { Mode(folders[4], "755"); }
             Assert.Equal(new[] { folders[4] }, Directory.GetDirectories(BeaconStartup.SaveArea));
+        }
+
+        private static void Mode(string folder, string mode) => System.Diagnostics.Process.Start("chmod", new[] { mode, folder })!.WaitForExit();
+
+        /// <summary>The files of a folder that cannot be read stay in the number they were in before. Where there was none, at the node's start, the other folders' files are counted all the same.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task A_folder_that_cannot_be_read_takes_nothing_off_the_count(bool countedBefore)
+        {
+            if (OperatingSystem.IsWindows()) return; // no such folder can be made simply there
+            var prior = BeaconFiles.MostFiles;
+            await ARoundAsync(); // nothing is here
+            var folders = Enumerable.Range(0, 9).Select(i => Directory.CreateDirectory(Path.Combine(BeaconStartup.SaveArea, "aa" + i)).FullName).ToList();
+            foreach (var folder in folders) File.WriteAllText(Path.Combine(folder, "art.bin"), "x");
+            if (countedBefore) await ARoundAsync();
+            Mode(folders[4], "000");
+            try
+            {
+                await ARoundAsync();
+                BeaconFiles.MostFiles = (countedBefore ? 9 : 8) + 1;
+                var port = await StartBeaconAsync();
+                Announce("last.bin");
+                Announce("too many.bin");
+                Assert.StartsWith("HTTP/1.1 200", Send(port, "last.bin", 0));
+                Assert.StartsWith("HTTP/1.1 507", Send(port, "too many.bin", 0));
+            }
+            finally
+            {
+                Mode(folders[4], "755");
+                BeaconFiles.MostFiles = prior;
+            }
         }
 
         /// <summary>A downloaded file goes at once where the beacon is set so, but not while another receiver waits for it.</summary>
