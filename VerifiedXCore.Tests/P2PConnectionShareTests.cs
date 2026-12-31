@@ -332,7 +332,95 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, known.HeldCount());
         }
 
+        /// <summary>
+        /// A client that is still connecting has opened no hub yet. A source that lost its place to it and reconnects at once
+        /// takes the oldest place, not the client's; only a connection that has had its ten seconds and opened no hub goes
+        /// ahead of older ones.
+        /// </summary>
+        [Fact]
+        public void A_connection_has_ten_seconds_to_open_its_hub_before_its_place_goes_ahead_of_older_ones()
+        {
+            const int total = 32;
+            long now = 1_000;
+            var limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total, knownTotal: 8) { NowMs = () => now };
+            IPAddress Other(int i) => IPAddress.Parse($"10.{i}.0.1");
+            var others = Enumerable.Range(0, total).Select(i => limits.TryAdmit(Other(i))!).ToList();
+            foreach (var place in others) limits.HubOpenedOn(place);
+            now += 60_000;
+
+            var client = IPAddress.Parse("198.51.100.7");
+            var connecting = limits.TryAdmit(client)!;      // takes the oldest place, 10.0.0.1's
+            Assert.False(limits.IsHeld(others[0]));
+            for (var i = 0; i < total - 1; i++)             // whoever lost a place is back at once, and so on through all of them
+            {
+                now += 100;
+                Assert.NotNull(limits.TryAdmit(Other(i)));
+                Assert.False(limits.IsHeld(others[i + 1]));
+                Assert.True(limits.IsHeld(connecting));
+            }
+
+            // A hub that opened in that time holds its place like any other. One that opened none in its ten seconds goes first.
+            foreach (var (seconds, opened, keepsItsPlace) in new[] { (9.9, false, true), (10.0, true, true), (10.0, false, false) })
+            {
+                now = 1_000;
+                limits = new P2PConnectionLimits(perSource: 8, perIPv6Site: 32, total: 3, knownTotal: 8) { NowMs = () => now };
+                var older = limits.TryAdmit(Other(1))!;
+                limits.HubOpenedOn(older);
+                var place = limits.TryAdmit(client)!;
+                if (opened) limits.HubOpenedOn(place);
+                now += (long)(seconds * 1000);
+                limits.HubOpenedOn(limits.TryAdmit(Other(2))!);
+                Assert.NotNull(limits.TryAdmit(Other(3)));
+                Assert.Equal(keepsItsPlace, limits.IsHeld(place));
+                Assert.Equal(!keepsItsPlace, limits.IsHeld(older));
+            }
+        }
+
         // ---- Over sockets, on the hosts as the node builds them ----
+
+        /// <summary>
+        /// The validator port full, one place a network, and every source that loses its place back at once: a client that
+        /// negotiates still opens its socket and keeps it past the time it had to.
+        /// </summary>
+        [Fact]
+        public async Task A_client_that_negotiates_connects_while_those_that_lose_their_place_reconnect_at_once()
+        {
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site,
+                P2PConnectionLimits.ValidatorPortTotal, P2PConnectionLimits.ValidatorPortKnownTotal);
+            long ahead = 0;
+            limits.NowMs = () => Environment.TickCount64 + Interlocked.Read(ref ahead);
+            // One more network than there are places, so there is always one that has just lost its place.
+            var others = Enumerable.Range(0, P2PConnectionLimits.ValidatorPortTotal + 1).Select(i => IPAddress.Parse($"10.{i}.0.1")).ToArray();
+            var places = others.Select(a => limits.TryAdmit(a)!).ToArray();
+            foreach (var place in places) limits.HubOpenedOn(place);
+            void OneIsBack()
+            {
+                var i = Array.FindIndex(places, p => !limits.IsHeld(p));
+                Assert.InRange(i, 0, others.Length - 1);
+                places[i] = limits.TryAdmit(others[i])!;
+                Assert.NotNull(places[i]);
+                limits.HubOpenedOn(places[i]);
+            }
+
+            var (host, port) = await P2PConnectionLimitsTests.StartValidatorPortAsync(limits: limits);
+            try
+            {
+                using var http = new HttpClient();
+                var (token, _) = await P2PConnectionLimitsTests.NegotiateAsync(http, port, "/consensus");
+                for (var i = 0; i < 10; i++) OneIsBack();
+                using var socket = await P2PConnectionLimitsTests.OpenSocketAsync("127.0.0.1", port, $"/consensus?id={token}");
+                Assert.NotNull(socket);
+                Interlocked.Add(ref ahead, 11_000);
+                for (var i = 0; i < 10; i++) OneIsBack();
+                await Task.Delay(200);
+                Assert.Equal(System.Net.WebSockets.WebSocketState.Open, socket!.State);
+                Assert.Equal(1, limits.HeldCount(IPAddress.Loopback));
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
 
         /// <summary>
         /// With the port full and every network holding one place, a client that negotiates first, as every node and wallet
@@ -544,14 +632,16 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The network holding the most gives up a connection that has not opened a hub before one that has: a newcomer from
-        /// ::1 takes the idle socket's place, the open hub stays, and a second newcomer from ::1 (its network now holding as
-        /// many as any) is refused.
+        /// The network holding the most gives up a connection that has had its ten seconds and opened no hub before one that
+        /// opened one: a newcomer from ::1 takes the idle socket's place, the open hub stays, and a second newcomer from ::1
+        /// (its network now holding as many as any) is refused.
         /// </summary>
         [Fact]
-        public async Task A_connection_that_has_not_opened_a_hub_gives_its_place_up_before_an_open_hub()
+        public async Task A_connection_that_opened_no_hub_in_its_time_gives_its_place_up_before_an_open_hub()
         {
-            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 2, knownTotal: 8);
+            long ahead = 0; // the limits' clock only: the port's own timeout has not closed the idle socket yet
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 2, knownTotal: 8)
+                { NowMs = () => Environment.TickCount64 + Interlocked.Read(ref ahead) };
             var (host, port) = await StartAsync(limits);
             await using var open = Hub(port, ipv6: false, skipNegotiation: true);
             TcpClient? idle = null;
@@ -561,6 +651,7 @@ namespace VerifiedXCore.Tests
                 Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 1, TimeSpan.FromSeconds(5)));
                 idle = await IdleSocketAsync(port, IPAddress.Loopback); // newer, but no hub
                 Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 2, TimeSpan.FromSeconds(5)));
+                Interlocked.Add(ref ahead, (long)P2PConnectionLimits.WaitingConnectionTimeout.TotalMilliseconds);
 
                 await using var newcomer = Hub(port, ipv6: true, skipNegotiation: true);
                 await StartHubAsync(newcomer);

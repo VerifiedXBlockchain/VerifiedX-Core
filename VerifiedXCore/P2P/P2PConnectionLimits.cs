@@ -43,6 +43,8 @@ namespace VerifiedXCore.P2P
         /// <summary>
         /// How long the P2P port keeps a connection open that is waiting for its next request (or its first). An open hub
         /// connection is an upgraded connection, which this does not apply to; it is closed by the hub's own client timeout.
+        /// On both ports it is also the time a connection has to open its hub before its place is taken ahead of the others
+        /// (<see cref="PlaceToGiveUp"/>); a node gives up on connecting after 8 seconds.
         /// </summary>
         public static readonly TimeSpan WaitingConnectionTimeout = TimeSpan.FromSeconds(10);
         /// <summary>The prefix lengths of the networks that share the total when it is full: an IPv4 /24, an IPv6 /48.</summary>
@@ -82,6 +84,8 @@ namespace VerifiedXCore.P2P
         /// <summary>The places of sources that are not known, by network (<see cref="ShareV4Bits"/>, <see cref="ShareV6Bits"/>).</summary>
         private readonly Dictionary<string, List<Held>> _othersByNetwork = new(StringComparer.Ordinal);
         private long _admitted;
+        /// <summary>The clock, in milliseconds. Tests set their own.</summary>
+        internal Func<long> NowMs = () => Environment.TickCount64;
 
         private sealed class Budget
         {
@@ -102,6 +106,8 @@ namespace VerifiedXCore.P2P
             public string? Network;
             /// <summary>The order places were admitted in: a lower number is older.</summary>
             public long Order;
+            /// <summary>When it was admitted (<see cref="NowMs"/>).</summary>
+            public long Since;
             /// <summary>Whether a hub connection has opened on this connection (its WebSocket answered 101).</summary>
             public bool HubOpened;
             /// <summary>Whether a negotiate was answered over this connection: it is closing, and its client opens another for its socket.</summary>
@@ -175,7 +181,7 @@ namespace VerifiedXCore.P2P
         /// host for IPv4 and the /64 network for IPv6 (one IPv6 host is handed a /64 and can use every address in it).
         /// When the total of sources that are not known is full, a newcomer from a network (an IPv4 /24, an IPv6 /48)
         /// holding fewer places than the network holding the most takes one of that network's places: one whose connection
-        /// has not opened a hub first, the oldest first. That connection is closed. A known validator's or caster's place
+        /// has had <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest. That connection is closed. A known validator's or caster's place
         /// is never taken, and a newcomer still needs room under its own source's and IPv6 site's limits.
         /// Where there is no room under any of these limits, a newcomer first takes the place of a connection of its own
         /// source that has had its negotiate answered. A client opens its socket on a second connection while the port may
@@ -207,7 +213,7 @@ namespace VerifiedXCore.P2P
                     ReleaseLocked(givenUp);
                 }
                 if (!_bySource.TryGetValue(source, out places)) _bySource[source] = places = new List<Held>();
-                held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Order = ++_admitted };
+                held = new Held { Source = source, Site = site, Address = address, Connection = connection, Budget = budget, Network = network, Order = ++_admitted, Since = NowMs() };
                 places.Add(held);
                 if (site != null) _bySite[site] = _bySite.TryGetValue(site, out var n) ? n + 1 : 1;
                 if (network != null)
@@ -224,24 +230,20 @@ namespace VerifiedXCore.P2P
 
         /// <summary>
         /// The place a newcomer from <paramref name="newcomerNetwork"/> takes when the total is full: of the networks holding
-        /// the most places, and only if they hold more than the newcomer's, the one whose connection has not opened a hub
-        /// first, the oldest first. Null when no network holds more than the newcomer's.
+        /// the most places, and only if they hold more than the newcomer's, the one whose connection has had
+        /// <see cref="WaitingConnectionTimeout"/> and opened no hub first, then the oldest. A connection still within that time
+        /// is not taken ahead of an open hub: it may be a client that is just connecting. Null when no network holds more than
+        /// the newcomer's.
         /// </summary>
         private Held? PlaceToGiveUp(string newcomerNetwork)
         {
             var newcomerHolds = _othersByNetwork.TryGetValue(newcomerNetwork, out var own) ? own.Count : 0;
             var most = _othersByNetwork.Count == 0 ? 0 : _othersByNetwork.Values.Max(p => p.Count);
             if (most <= newcomerHolds) return null;
-            Held? chosen = null;
-            foreach (var inNetwork in _othersByNetwork.Values)
-            {
-                if (inNetwork.Count != most) continue;
-                foreach (var place in inNetwork)
-                    if (chosen == null || (!place.HubOpened && chosen.HubOpened)
-                        || (place.HubOpened == chosen.HubOpened && place.Order < chosen.Order))
-                        chosen = place;
-            }
-            return chosen;
+            var now = NowMs();
+            bool OpenedNone(Held place) => !place.HubOpened && now - place.Since >= WaitingConnectionTimeout.TotalMilliseconds;
+            return _othersByNetwork.Values.Where(p => p.Count == most).SelectMany(p => p)
+                .OrderBy(p => OpenedNone(p) ? 0 : 1).ThenBy(p => p.Order).First();
         }
 
         internal void Release(Held place)
@@ -264,7 +266,7 @@ namespace VerifiedXCore.P2P
             ((Budget)place.Budget!).Held--;
         }
 
-        /// <summary>Marks a connection's place as one a hub connection has opened on: such a place is taken after the rest.</summary>
+        /// <summary>Marks a connection's place as one a hub connection has opened on.</summary>
         internal void HubOpenedOn(Held place)
         {
             lock (_gate) place.HubOpened = true;
