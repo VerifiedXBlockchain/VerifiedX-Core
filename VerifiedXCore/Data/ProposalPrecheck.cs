@@ -150,10 +150,9 @@ namespace VerifiedXCore.Data
                 // The sender became a validator since: what it sends may no longer touch the bonded stake.
                 if (ValidatorBond.SpendRefusal(tx, _height, facts.Debits) is { } bonded)
                     return bonded;
-                // (The full check asks a voter's balance except while this node downloads blocks.)
-                if (tx.TransactionType == TransactionType.VOTE && facts.Dispatched.Function == "TopicVote()"
+                if (tx.TransactionType == TransactionType.VOTE
                     && (from?.Balance ?? 0M) - (tx.Amount + tx.Fee) < ValidatorService.ValidatorRequiredAmount()
-                    && Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
+                    && TransactionValidatorService.AsksForTheVotersBalance(facts.Dispatched.Function, _height))
                     return "its sender no longer holds the balance a vote needs";
             }
             // Every rule of the full check that a transaction valid when it came can fail by waiting (ClockRules.Dying).

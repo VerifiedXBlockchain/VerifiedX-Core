@@ -3041,22 +3041,22 @@ namespace VerifiedXCore.Services
 
                                     if(voteExist)
                                         return (txResult, "You have already voted on this topic and may not do so again.");
+                                }
 
-                                    if(Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0)
+                                if (AsksForTheVotersBalance(function, blockHeight ?? ((Globals.LastBlock?.Height ?? 0) + 1)))
+                                {
+                                    var stAcct = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
+                                    if (stAcct != null)
                                     {
-                                        var stAcct = StateData.GetSpecificAccountStateTrei(txRequest.FromAddress);
-                                        if (stAcct != null)
+                                        var balance = (stAcct.Balance - (txRequest.Amount + txRequest.Fee));
+                                        if (balance < ValidatorService.ValidatorRequiredAmount())
                                         {
-                                            var balance = (stAcct.Balance - (txRequest.Amount + txRequest.Fee));
-                                            if (balance < ValidatorService.ValidatorRequiredAmount())
-                                            {
-                                                return (txResult, $"Balance is under {ValidatorService.ValidatorRequiredAmount()}. Vote will not be allowed.");
-                                            }
+                                            return (txResult, $"Balance is under {ValidatorService.ValidatorRequiredAmount()}. Vote will not be allowed.");
                                         }
-                                        else
-                                        {
-                                            return (txResult, "Could not locate account in state trei.");
-                                        }
+                                    }
+                                    else
+                                    {
+                                        return (txResult, "Could not locate account in state trei.");
                                     }
                                 }
                             }
@@ -5264,6 +5264,14 @@ namespace VerifiedXCore.Services
             }
             return null;
         }
+
+        /// <summary>
+        /// Whether the sender of a VOTE whose Data names <paramref name="function"/> must hold the validator balance after paying, in the block at
+        /// <paramref name="height"/>: always from Globals.VoterBalanceAlwaysHeight, below it as the previous releases judged it. The one place in the check
+        /// of a transaction that asks whether this node downloads blocks: a rule of a block goes by what every node holds alike.
+        /// </summary>
+        internal static bool AsksForTheVotersBalance(string? function, long height) => height >= Globals.VoterBalanceAlwaysHeight
+            || (function == "TopicVote()" && Globals.BlocksDownloadSlim.CurrentCount != 0 && Globals.BlocksDownloadV2Slim.CurrentCount != 0);
 
         internal const string VoteTopicIsTopicAddReason = "A voting topic transaction creates a topic: its Function is TopicAdd().";
         internal const string TopicEndDateWithoutOffsetReason = "This topic's voting end date was written without a UTC offset; it cannot be voted on.";
