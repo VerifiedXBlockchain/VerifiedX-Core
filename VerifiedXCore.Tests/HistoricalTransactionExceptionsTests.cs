@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath;
         private readonly bool _priorIsTestNet;
+        private readonly bool _custom = Globals.IsCustomTestNet;
 
         public HistoricalTransactionExceptionsTests()
         {
@@ -38,12 +39,15 @@ namespace VerifiedXCore.Tests
             _priorIsTestNet = Globals.IsTestNet;
             Globals.CustomPath = _tempRoot;
             Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
             DbContext.Initialize();
+            BlockchainData.GetBlocks().Insert(new Block { Height = 0, Transactions = Array.Empty<Transaction>(), Hash = "417ccd2bc8062876261b42609c55527c6fab6f873063086ca5b8403b2ad52f81" });
         }
 
         public void Dispose()
         {
             try { DbContext.CloseDB(); } catch { }
+            Globals.IsCustomTestNet = _custom;
             Globals.IsTestNet = _priorIsTestNet;
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
@@ -117,11 +121,56 @@ namespace VerifiedXCore.Tests
             Assert.Equal(2, HistoricalTransactionExceptions.TestnetCount);
         }
 
+        private static void ChangeChain(string hash)
+        {
+            var blocks = BlockchainData.GetBlocks();
+            Assert.Equal(1, blocks.DeleteMany(b => b.Height == 0));
+            blocks.Insert(new Block { Height = 0, Transactions = Array.Empty<Transaction>(), Hash = hash });
+        }
+
+        [Fact]
+        public void ReplayReadsTheChainInTheStore_AfterReopeningAndAfterReplacement()
+        {
+            var tx = Load(SelfTransferJson);
+            DbContext.CloseDB();
+            DbContext.Initialize();
+            Assert.True(LedgerIntegrityRules.IsHonoredWhitelistEntry(tx, 3_202_099));
+            Assert.Empty(AuditReplayScanService.CheckTransaction(tx, 3_202_099));
+            ChangeChain(new string('a', 64));
+            Assert.False(LedgerIntegrityRules.IsHonoredWhitelistEntry(tx, 3_202_099));
+            Assert.NotEmpty(AuditReplayScanService.CheckTransaction(tx, 3_202_099));
+        }
+
+        [Fact]
+        public void MissingGenesis_IsALocalFaultOnlyWhenTheEntryIsNeeded()
+        {
+            var tx = Load(SelfTransferJson);
+            BlockchainData.GetBlocks().DeleteMany(b => b.Height == 0);
+            Assert.False(HistoricalTransactionExceptions.IsAccepted(tx, 3_202_100));
+            Assert.Throws<NodeStateFaultException>(() => LedgerIntegrityRules.IsHonoredWhitelistEntry(tx, 3_202_099));
+            Assert.Contains(AuditReplayScanService.CheckTransaction(tx, 3_202_099), hit => hit.Rule == "SCAN-ERROR");
+        }
+
+        private const string EarlierTestnet = "8fff47ecff1b42466c21a067748d856ca44dd62219ef0b50c9340d78af61b8fa";
+
+        [Fact]
+        public void NoTestnetExceptionAfterTheRestartOrOnACustomNetwork()
+        {
+            Globals.IsTestNet = true;
+            var tx = Load(TestnetBridgeExitJson);
+            ChangeChain("a14aec4b3de65a9d8d114ce826f412a770e663a7970e72b82355fd586aa1d07c");
+            Assert.False(HistoricalTransactionExceptions.IsAccepted(tx, 64_607));
+            ChangeChain(EarlierTestnet);
+            Globals.IsCustomTestNet = true;
+            Assert.False(HistoricalTransactionExceptions.IsAccepted(tx, 64_607));
+        }
+
         [Fact]
         public async Task TestnetBridgeExit_IsAcceptedInItsOwnTestnetBlockOnly()
         {
             var tx = Load(TestnetBridgeExitJson);
             Globals.IsTestNet = true;
+            ChangeChain(EarlierTestnet);
             Assert.True(HistoricalTransactionExceptions.IsAccepted(tx, 64_607));
             Assert.True((await TransactionValidatorService.VerifyTX(tx, true, true, false, null, false, 64_607)).Item1);
             Assert.False(HistoricalTransactionExceptions.IsAccepted(tx, 64_608));
