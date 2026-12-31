@@ -29,6 +29,7 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorCustomPath;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VerifiedXCore.Models.Peers>? _priorBanned = Globals.BannedIPs;
         private readonly int _priorPort = Globals.Port;
+        private readonly VerifiedXCore.Models.Beacons? _priorBeacon = Globals.SelfBeacon;
 
         public P2PConnectionLimitsTests()
         {
@@ -39,6 +40,7 @@ namespace VerifiedXCore.Tests
             DbContext.Initialize();
             Globals.BannedIPs = new();
             Globals.P2PPeerDict.Clear();
+            Globals.SelfBeacon = new() { SelfBeaconActive = true }; // a node that runs a beacon serves its hub too
         }
 
         public void Dispose()
@@ -46,6 +48,7 @@ namespace VerifiedXCore.Tests
             Globals.P2PPeerDict.Clear();
             Globals.BannedIPs = _priorBanned!;
             Globals.Port = _priorPort;
+            Globals.SelfBeacon = _priorBeacon;
             DbContext.CloseDB();
             Globals.CustomPath = _priorCustomPath;
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }

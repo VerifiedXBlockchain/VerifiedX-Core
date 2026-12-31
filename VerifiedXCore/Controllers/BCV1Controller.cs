@@ -76,7 +76,7 @@ namespace VerifiedXCore.Controllers
             {
                 await StartupService.SetSelfBeacon();
                 Globals.Beacons[beacon.IPAddress] = beacon;
-                output = JsonConvert.SerializeObject(new { Result = "Success", Message = "Beacon has been added." });
+                output = JsonConvert.SerializeObject(new { Result = "Success", Message = "Beacon has been added. Restart the node for it to run." });
             }
 
             return output;

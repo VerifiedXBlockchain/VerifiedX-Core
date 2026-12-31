@@ -352,8 +352,13 @@ namespace VerifiedXCore.P2P
         public async Task SendNetworkValidatorList(string data) =>
             await SignalRQueue(Context, TextQueueCost(data), async () => { await ReceiveNetworkValidatorList(data); return true; });
 
+        /// <summary>So many addresses of a list are looked at in one turn: each has a signature to check, as a transaction has.</summary>
+        private const int ListedInOneTurn = 25;
+
         private async Task ReceiveNetworkValidatorList(string data)
         {
+            // A list takes the turns of the peers' transactions, so that few are looked at at once, of all peers together.
+            var turn = await PeerTransactionTurns.TakeAsync();
             try
             {
                 var peerIP = GetIP(Context);
@@ -404,14 +409,25 @@ namespace VerifiedXCore.P2P
                     {
                         int processedCount = 0;
                         int rejectedCount = 0;
+                        var looked = 0;
 
-                        foreach(var networkValidator in validatorsToProcess)
+                        // Each address is looked at once: a list has one entry for a validator, and any more of the same count as its first.
+                        foreach(var sameAddress in validatorsToProcess.GroupBy(x => x?.Address))
                         {
+                            if (looked++ == ListedInOneTurn)
+                            {
+                                looked = 1;
+                                turn.Dispose();
+                                turn = await PeerTransactionTurns.TakeAsync();
+                            }
+                            var networkValidator = sameAddress.First();
+                            var entries = sameAddress.Count();
+
                             // HAL-15 Security Fix: Validate each individual validator
                             var validatorValidation = InputValidationHelper.ValidateNetworkValidator(networkValidator);
                             if (!validatorValidation.IsValid)
                             {
-                                rejectedCount++;
+                                rejectedCount += entries;
                                 if (Globals.OptionalLogging)
                                 {
                                     LogUtility.Log($"Rejected invalid validator from {peerIP}: {string.Join(", ", validatorValidation.Errors)}", "SendNetworkValidatorList");
@@ -426,9 +442,9 @@ namespace VerifiedXCore.P2P
                                 // IP or swap its key). Local trust and first-seen are kept by the merge
                                 // (CASTER-PROMOTE-FIX semantics preserved).
                                 if (await NetworkValidator.AddValidatorToPool(networkValidator, peerIP))
-                                    processedCount++;
+                                    processedCount += entries;
                                 else
-                                    rejectedCount++;
+                                    rejectedCount += entries;
                             }
 
                             else
@@ -438,18 +454,18 @@ namespace VerifiedXCore.P2P
                                 // that were just cleared by the fresh-startup detection.
                                 if (TimeUtil.GetTime() < Globals.GossipCooldownUntil)
                                 {
-                                    rejectedCount++;
+                                    rejectedCount += entries;
                                     continue;
                                 }
                                 // HAL-15 Security Fix: Use secure validator addition method
                                 var added = await NetworkValidator.AddValidatorToPool(networkValidator, peerIP);
                                 if (added)
                                 {
-                                    processedCount++;
+                                    processedCount += entries;
                                 }
                                 else
                                 {
-                                    rejectedCount++;
+                                    rejectedCount += entries;
                                 }
                             }
                         }
@@ -480,6 +496,7 @@ namespace VerifiedXCore.P2P
                 
                 BanService.BanPeer(peerIP, "Validator list processing error", "SendNetworkValidatorList");
             }
+            finally { turn.Dispose(); }
         }
         #endregion
 
