@@ -314,6 +314,28 @@ namespace VerifiedXCore.Tests
             }));
         }
 
+        /// <summary>
+        /// An answer with more left than the buffers hold is dropped when its caller ends its sending, on every port: its request
+        /// is over then, with the room it had in memory, so the rest does not wait for a caller that reads little or nothing.
+        /// </summary>
+        [Fact]
+        public async Task On_every_port_a_long_answer_is_dropped_when_its_caller_ends_its_sending()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            await Task.WhenAll((await AllPortsAsync()).Select(async port =>
+            {
+                foreach (var more in port.Name == "FROST" ? new[] { "", "&ceremony" } : new[] { "" })
+                {
+                    var client = await AskAsync(port, 8 * Mb, last: false, more: more);
+                    await EventuallyAsync(() => InTheSystem(port).MostWaiting > 50_000, "Its answer is on its way.", 15_000);
+                    await Task.Delay(300);
+                    Assert.Equal((port.Name, 1), (port.Name, port.Counted()));
+                    client.Shutdown(SocketShutdown.Send);
+                    await EventuallyAsync(() => port.Counted() == 0 && InTheSystem(port).Connections == 0, $"The {port.Name} port has dropped it.", 2000);
+                }
+            }));
+        }
+
         /// <summary>A connection the node cuts off, for a newcomer that takes its place or because its address is banned, leaves nothing of its answer in the system.</summary>
         [Fact]
         public async Task A_connection_that_is_cut_off_leaves_nothing_behind()
@@ -403,6 +425,34 @@ namespace VerifiedXCore.Tests
                 await Task.Delay(1000);
                 AssertWhole(100_000, await ReadAsync(client));
             })));
+        }
+
+        /// <summary>
+        /// Once a caller has ended its sending, the server waits for it no more, neither with what it is writing nor with what it
+        /// writes after that. All of it arrives.
+        /// </summary>
+        [Fact]
+        public async Task Nothing_the_server_writes_waits_for_a_caller_that_ended_its_sending()
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            const int most = ConnectionEnd.BufferBytes + 64 * 1024, end = 5;
+            var done = new TaskCompletionSource<(bool WaitedAtFirst, bool WaitedOn)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var port = await StartAsync<ArbiterStartup>("own", (options, number) => options.ListenAnyIP(number, listen => listen.Use(next => async connection =>
+            {
+                var its = ConnectionEnd.Begin(connection, isKnown: false);
+                var output = its.Connection.Transport.Output;
+                var writes = output.WriteAsync(Answer(most)).AsTask();
+                await Task.Delay(500);
+                var waitedAtFirst = !writes.IsCompleted;
+                its.Connection.Abort(null!); // as the server does
+                var rest = Task.WhenAll(writes, output.WriteAsync(new byte[end]).AsTask());
+                await Task.WhenAny(rest, Task.Delay(2000));
+                done.SetResult((waitedAtFirst, !rest.IsCompletedSuccessfully));
+                await its.FinishAsync();
+            })), () => 0);
+            var client = await ConnectAsync(port);
+            Assert.Equal((true, false), await done.Task);
+            Assert.Equal(Answer(most).Concat(new byte[end]), await ReadAsync(client));
         }
 
         /// <summary>

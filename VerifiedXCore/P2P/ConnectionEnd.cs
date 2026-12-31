@@ -43,6 +43,8 @@ namespace VerifiedXCore.P2P
         internal const int KnownBufferBytes = 208 * 1024;
         /// <summary>What the server takes of a connection's requests before it gets to them, where it took 1 MB. No request line or header is as long.</summary>
         internal const int ReadAheadBytes = 256 * 1024;
+        /// <summary>What the server keeps of an answer that the system does not take yet: its own default. A request is done when no more than that is left.</summary>
+        private const int ServersPartBytes = 64 * 1024;
         /// <summary>How long a server that stops waits for what a connection still has inside it.</summary>
         private const int StoppingMs = 1000;
 
@@ -56,6 +58,7 @@ namespace VerifiedXCore.P2P
         private readonly Socket? _socket;
         private readonly IDuplexPipe? _transport;
         private readonly CountedOutput? _output;
+        private readonly int _bufferBytes;
         private volatile bool _askedToEnd;
 
         private ConnectionEnd(ConnectionContext connection, bool isKnown)
@@ -63,11 +66,12 @@ namespace VerifiedXCore.P2P
             Connection = _connection = connection;
             _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
             if (_socket == null) return;
-            LimitWhatTheSystemHolds(_socket, isKnown ? KnownBufferBytes : BufferBytes);
+            _bufferBytes = isKnown ? KnownBufferBytes : BufferBytes;
+            LimitWhatTheSystemHolds(_socket, _bufferBytes);
             _transport = connection.Transport;
             _output = new CountedOutput(_transport.Output);
             connection.Transport = new CountedTransport(_transport.Input, _output);
-            Connection = new ServedConnection(connection, _output);
+            Connection = new ServedConnection(this);
         }
 
         /// <summary>
@@ -196,6 +200,18 @@ namespace VerifiedXCore.P2P
             connection.Abort(why);
         }
 
+        /// <summary>
+        /// The caller has ended its own sending, or the whole connection. The server writes no more then, and would close the
+        /// socket. An answer that is done, or nearly, stays for <see cref="FinishAsync"/> instead. One with more left than the
+        /// buffers hold would not get there whole, and would stay in memory for longer than its request: it is dropped.
+        /// </summary>
+        private void CallerEnded()
+        {
+            if (!TryLook(out var open, out var arrived) || !open) _connection.Abort(null!);
+            else if (_output!.Written - arrived > _bufferBytes + ServersPartBytes) CutOff();
+            else _output.WaitNoMore();
+        }
+
         /// <summary>What was written and not sent on its way goes out, as it would when the server ends the output itself.</summary>
         private void SendWhatWasWritten()
         {
@@ -227,20 +243,19 @@ namespace VerifiedXCore.P2P
 
         /// <summary>
         /// The connection as the server sees it. When a caller has ended its own sending, the server closes the socket at once
-        /// (Abort without a reason), with the end of an answer still on its way: uncounted, or lost. Here the answer it is
-        /// writing ends, and the socket stays open for <see cref="FinishAsync"/>, which closes it when the caller has the rest.
+        /// (Abort without a reason), with the end of an answer still on its way and uncounted: <see cref="CallerEnded"/> decides.
         /// </summary>
         private sealed class ServedConnection : ConnectionContext
         {
+            private readonly ConnectionEnd _end;
             private readonly ConnectionContext _connection;
-            private readonly CountedOutput _output;
 
-            internal ServedConnection(ConnectionContext connection, CountedOutput output) { (_connection, _output) = (connection, output); }
+            internal ServedConnection(ConnectionEnd end) { (_end, _connection) = (end, end._connection); }
 
             public override void Abort(ConnectionAbortedException? abortReason)
             {
                 if (abortReason != null) CutOff(_connection, abortReason);
-                else _output.CancelPendingFlush(); // the server writes no more, and must not wait for a caller that does not read
+                else _end.CallerEnded();
             }
 
             public override string ConnectionId { get => _connection.ConnectionId; set => _connection.ConnectionId = value; }
@@ -260,9 +275,20 @@ namespace VerifiedXCore.P2P
         {
             private readonly PipeWriter _to;
             private long _written;
+            private volatile bool _waitsNoMore;
 
             internal CountedOutput(PipeWriter to) { _to = to; }
             internal long Written => Interlocked.Read(ref _written);
+
+            /// <summary>
+            /// From now on, and for a flush that waits already, the server is not held up by a caller that does not read. It takes
+            /// the output for ended, as when the socket is closed. What it still writes goes out in <see cref="FinishAsync"/>.
+            /// </summary>
+            internal void WaitNoMore()
+            {
+                _waitsNoMore = true;
+                _to.CancelPendingFlush();
+            }
 
             public override void Advance(int bytes)
             {
@@ -272,7 +298,8 @@ namespace VerifiedXCore.P2P
 
             public override Memory<byte> GetMemory(int sizeHint = 0) => _to.GetMemory(sizeHint);
             public override Span<byte> GetSpan(int sizeHint = 0) => _to.GetSpan(sizeHint);
-            public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) => _to.FlushAsync(cancellationToken);
+            public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) =>
+                _waitsNoMore ? new(new FlushResult(isCanceled: false, isCompleted: true)) : _to.FlushAsync(cancellationToken);
             public override void CancelPendingFlush() => _to.CancelPendingFlush();
             public override void Complete(Exception? exception = null) { }
             public override bool CanGetUnflushedBytes => _to.CanGetUnflushedBytes;
