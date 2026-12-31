@@ -290,8 +290,10 @@ namespace VerifiedXCore.Data
         internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
         {
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
-            var db = new LiteDatabase(new StoreRoom(engine, writes), mapper);
+            var headers = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers, byId: true);
+            var db = new LiteDatabase(new StoreRoom(engine, writes, headers), mapper);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+            VerifiedXCore.Bitcoin.Attestation.AttestedHeaderTimes.Watch(db, headers);
             return db;
         }
 

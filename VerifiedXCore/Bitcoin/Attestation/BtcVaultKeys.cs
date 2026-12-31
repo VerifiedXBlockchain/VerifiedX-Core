@@ -1603,17 +1603,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // could be paid to it before: its ceremony ran after that (checked above), and a block mined later is attested later.
             if (siblingOf != null && meta != null)
             {
-                // Read by the write stamp's index: a header is stamped when it is attested and only ever written again
-                // later, so every header attested since the due block is among those stamped since it.
-                var due = siblingOf.RekeyDueSinceVfxHeight;
-                var firstSinceDue = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers)
-                    .Find(x => x.LastModifiedHeight >= due).Where(x => x.AttestedAtVfxHeight >= due).Select(x => x.Height).DefaultIfEmpty(long.MaxValue).Min();
+                var firstSinceDue = AttestedHeaderTimes.FirstSince(siblingOf.RekeyDueSinceVfxHeight, db);
                 watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, firstSinceDue));
                 // From Globals.ReplacedKeyCoinsHeight its ceremony may predate this branch's due block (the key fell due sooner
                 // there): it is watched from the first attested header within four hours before the ceremony's time (a
                 // block's time may lag the clock), and no earlier than the key it replaces was.
                 if (asWhenDue && long.TryParse(KeyUidTime(keyUid), out var ceremonyTime))
-                    watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, FirstHeaderFrom(ceremonyTime - 4 * 3600, watchFrom, siblingOf.WatchFromBitcoinHeight, db)));
+                    watchFrom = Math.Max(meta.CheckpointHeight + 1, Math.Min(watchFrom, AttestedHeaderTimes.FirstTimedFrom(ceremonyTime - 4 * 3600, watchFrom, siblingOf.WatchFromBitcoinHeight, db)));
             }
             newKey = new VaultDepositScriptRow
             {
@@ -1630,26 +1626,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 S3C = vfxHeight >= Globals.KeyClassRecordedHeight ? s3c : null,
             };
             return null;
-        }
-
-        /// <summary>
-        /// The lowest attested height below <paramref name="below"/>, and not below <paramref name="floor"/>, whose header and
-        /// every one above it is timed at or after <paramref name="unixTime"/>: read down from <paramref name="below"/>,
-        /// stopping at the first header timed before. <paramref name="below"/> when there is none.
-        /// </summary>
-        private static long FirstHeaderFrom(long unixTime, long below, long floor, LiteDatabase? db)
-        {
-            var headers = (db ?? BtcAttestStore.Db).GetCollection<AttestedHeaderRow>(BtcAttestStore.Headers);
-            var first = below;
-            for (var h = below - 1; h >= Math.Max(floor, 0); h--)
-            {
-                var row = headers.FindById(h);
-                if (row == null || !row.Active) break;
-                try { if (NBitcoin.BlockHeader.Parse(row.Hex, NBitcoin.Network.Main).BlockTime.ToUnixTimeSeconds() < unixTime) break; }
-                catch (Exception ex) { VerifiedXCore.Data.StateData.IsOutOfMemory(ex); break; }
-                first = h;
-            }
-            return first;
         }
 
         /// <summary>Keys made on other branches recorded for one replaced key, at most.</summary>
