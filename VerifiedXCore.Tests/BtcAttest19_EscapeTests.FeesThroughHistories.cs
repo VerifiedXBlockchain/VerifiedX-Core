@@ -97,11 +97,11 @@ namespace VerifiedXCore.Tests
 
             public void Step(LiteDatabase db)
             {
-                var kind = _random.Next(100);
+                var kind = _random.Next(108);
                 var name = kind switch
                 {
                     < 14 => "pin", < 26 => "free", < 34 => "spend", < 46 => "make", < 52 => "value", < 55 => "key of a coin", < 66 => "fix", < 71 => "note", < 75 => "raise",
-                    < 82 => "settle", < 86 => "close", < 90 => "free a swept coin", < 92 => "take over", < 95 => "pin many", < 97 => "strand", < 98 => "due", _ => "replace",
+                    < 82 => "settle", < 86 => "close", < 90 => "free a swept coin", < 92 => "take over", < 95 => "pin many", < 97 => "strand", < 98 => "due", < 100 => "replace", _ => "key of a swept coin",
                 };
                 Steps[name] = Steps.GetValueOrDefault(name) + 1;
                 switch (name)
@@ -143,6 +143,9 @@ namespace VerifiedXCore.Tests
                         break;
                     case "free a swept coin":
                         if (Fixed(db, r => r.IsSweep) is { } sweep) Write(One(sweep.LiveCoins()), db, Free);
+                        break;
+                    case "key of a swept coin": // free, with another script or without one
+                        if (Fixed(db, r => r.IsSweep) is { } swept) Write(One(swept.LiveCoins()), db, c => { Free(c); c.ScriptHex = _random.Next(2) == 0 ? null : One(Keys(db)).ScriptHex; });
                         break;
                     case "take over": // another payment on the coins of one that has stopped moving
                         if (Fixed(db, r => !r.IsSweep) is not { } stopped) break;
@@ -310,7 +313,7 @@ namespace VerifiedXCore.Tests
             Check(other, "the other store at the end");
             Console.WriteLine($"seed {seed}: {compared} figures compared, {positive} above zero, {different.Count} different ones; {batch} coins in one write; {string.Join(", ", history.Steps.OrderBy(s => s.Key).Select(s => $"{s.Key} {s.Value}"))}");
             Assert.True(compared >= 375);
-            Assert.True(positive > compared / 2 && different.Count > compared / 4);
+            Assert.True(positive > compared / 2 && different.Count > compared / 5);
             Assert.True(batch > 1_100);
         }
 

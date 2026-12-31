@@ -190,5 +190,72 @@ namespace VerifiedXCore.Tests
             Console.WriteLine($"{coins} free coins, sweeps {(noted ? "noted" : "not noted")}, coins {(withoutScript ? "without" : "with")} a script: {figures} figures went through at most {most} free coins each");
             Assert.InRange(most, 0, 8);
         }
+
+        /// <summary>
+        /// A free coin that a fixed sweep spends is written again under another script, or under none, once or a few times between two figures: whichever of
+        /// the scripts comes first, and whether the writes stay or are taken back, the figure is the plain walk's, and the one of totals made anew.
+        /// </summary>
+        [Theory]
+        [InlineData(20)]
+        [InlineData(70)] // more than one sweep takes: the key's values count, not only its totals
+        public async Task AFreeCoinOfAFixedSweep_WrittenUnderAnotherScript_CountsWhereItIsNow(int coins)
+        {
+            using var heights = new FixedRowHeights();
+            await Start();
+            var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
+            string Script() => BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
+            var first = Script();
+            FixedOnOneCoinEach(uid, 2, true, "swept", true, sats: 90_000);
+            SeedCoins(uid, null, 5, i => 6_000 + i, tag: "early");
+            SeedCoins(uid, first, coins, i => 5_000 + 100 * (i % 37), tag: "first");
+            ReplaceTheKey(uid);
+            var second = Script();
+            SeedCoins(uid, second, coins, i => 7_000 + 100 * (i % 31), tag: "second");
+            ReplaceTheKey(uid);
+            var sweep = BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Pinned).OrderBy(r => r.Ref, StringComparer.Ordinal).First();
+            var input = sweep.LiveCoins().Single();
+            const string held = "held", spent = "spent";
+            var db = BtcAttestStore.Db;
+            void Write(string? to)
+            {
+                var (next, was) = (BtcAttestStore.Coin(input)!, BtcAttestStore.Coin(input)!);
+                (next.Status, next.PinnedToRef) = to == held ? (VaultCoinStatus.Pinned, sweep.Ref) : (to == spent ? VaultCoinStatus.Spent : VaultCoinStatus.Unspent, null);
+                if (to is not (held or spent)) next.ScriptHex = to;
+                BtcAttestStore.SaveCoin(next, was, db);
+            }
+            var places = new[] { null, first, second, held, spent };
+            var paths = places.Select(p => new[] { p }).ToList();
+            paths.AddRange(paths.ToList().SelectMany(p => places.Select(next => p.Append(next).ToArray())));
+            if (coins == 20) paths.AddRange(paths.Where(p => p.Length == 2).ToList().SelectMany(p => places.Select(next => p.Append(next).ToArray())));
+
+            var different = new HashSet<long>();
+            foreach (var from in places)
+            {
+                Write(from);
+                var before = FeesAsWalked(uid);
+                different.Add(before);
+                foreach (var path in paths)
+                {
+                    void Same(string when, long? expected = null)
+                    {
+                        var (walked, fees) = (BtcWithdrawals.ReadSweepFeesAhead(uid, db, Tip + 1, useTotals: false), BtcWithdrawals.ReadSweepFeesAhead(uid, db, Tip + 1));
+                        Assert.True(walked == fees && walked == (expected ?? walked), $"{Name(from)} to {string.Join(", ", path.Select(Name))}, {when}: {fees}, by the plain walk {walked}");
+                    }
+                    string Name(string? place) => place == null ? "no script" : place == first ? "the first" : place == second ? "the second" : place;
+                    Assert.True(db.BeginTrans());
+                    foreach (var to in path) Write(to);
+                    Same("before a rollback");
+                    db.Rollback();
+                    Same("after it", before);
+                    foreach (var to in path) Write(to);
+                    Same("written");
+                    Write(from);
+                    Same("written back", before);
+                }
+                BtcAttestStore.RebuildKeyCoins();
+                Assert.Equal(before, FeesAsWalked(uid));
+            }
+            Assert.True(Assert.Single(different) > 0); // wherever it is, it is paid for with the sweep and once
+        }
     }
 }

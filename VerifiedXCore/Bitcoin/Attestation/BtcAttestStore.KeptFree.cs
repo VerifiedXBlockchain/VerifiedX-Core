@@ -207,19 +207,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return freed;
             }
 
+            /// <summary>
+            /// Moves the looked-up inputs to other marks. The steps are kept for each script, and a coin can go under one and come under another in the
+            /// same write or in many. So what they come to is added up for each coin and script first, and only then do the coins go and come:
+            /// neither the order of the scripts nor that of the steps counts. False when a step is missing or what they come to cannot be.
+            /// </summary>
             private static bool Move(KeptVault of, KeptLook looked, Dictionary<string, long> marks)
             {
-                foreach (var script in looked.Marks.Keys.Union(marks.Keys, StringComparer.Ordinal).ToList())
+                var sums = new Dictionary<(VaultFixedRows.PackedCoin Coin, string Script), (int Count, long Sats)>();
+                foreach (var script in looked.Marks.Keys.Union(marks.Keys, StringComparer.Ordinal))
                 {
                     var (from, to) = (looked.Marks.GetValueOrDefault(script), marks.GetValueOrDefault(script));
                     if (from == to) continue;
                     if (to == 0) // no free coin names it
                     {
-                        foreach (var coin in looked.Free.Where(f => f.Value.Script == script).Select(f => f.Key).ToList())
-                        {
-                            looked.Free.Remove(coin);
-                            looked.NotFree.Add(coin);
-                        }
+                        foreach (var (coin, free) in looked.Free)
+                            if (free.Script == script) sums[(coin, script)] = (0, 0);
                         continue;
                     }
                     var path = new List<(FreeStep Step, bool Undo)>();
@@ -227,17 +230,32 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     foreach (var (step, undo) in path)
                     {
                         Interlocked.Add(ref _freeCoinsVisited, step.Changes.Length);
-                        for (var i = 0; i < step.Changes.Length; i++)
+                        foreach (var (coin, change) in step.Changes)
                         {
-                            var (coin, sats) = step.Changes[undo ? step.Changes.Length - 1 - i : i];
-                            if (undo) sats = -sats;
-                            if (sats > 0 ? looked.NotFree.Remove(coin) || looked.Free.ContainsKey(coin) : looked.Free.Remove(coin))
+                            if (!sums.TryGetValue((coin, script), out var sum))
                             {
-                                if (sats > 0) looked.Free[coin] = (script, sats);
-                                else looked.NotFree.Add(coin);
+                                if (looked.Free.TryGetValue(coin, out var free)) sum = free.Script == script ? (1, free.Sats) : (0, 0);
+                                else if (!looked.NotFree.Contains(coin)) continue; // never looked up
                             }
+                            var sats = undo ? -change : change;
+                            sums[(coin, script)] = (sum.Count + Math.Sign(sats), sum.Sats + sats);
                         }
                     }
+                }
+                foreach (var ((coin, script), (count, sats)) in sums)
+                {
+                    if (count is not (0 or 1) || (count == 0) != (sats == 0)) return false;
+                    if (count == 0 && looked.Free.TryGetValue(coin, out var free) && free.Script == script)
+                    {
+                        looked.Free.Remove(coin);
+                        looked.NotFree.Add(coin);
+                    }
+                }
+                foreach (var ((coin, script), (count, sats)) in sums)
+                {
+                    if (count == 0) continue;
+                    if (!looked.NotFree.Remove(coin) && looked.Free[coin].Script != script) return false; // free under two at once
+                    looked.Free[coin] = (script, sats);
                 }
                 looked.Marks = marks;
                 return true;
