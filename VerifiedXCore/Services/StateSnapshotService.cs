@@ -255,12 +255,14 @@ namespace VerifiedXCore.Services
             var manifest = SnapshotManifest.GetManifest();
             foreach (var slot in candidates)
             {
-                if (VerifySlotAnchor(slot))
+                var anchored = VerifySlotAnchor(slot);
+                if (anchored && SlotHoldsItsRows(slot))
                     return slot;
 
-                LogUtility.Log(
-                    $"[Snapshot] Slot {slot.SlotId} (height {slot.Height}) failed block-hash anchor check — " +
-                    $"snapshot was taken on a fork branch. Invalidating and trying an older slot.",
+                LogUtility.Log(anchored
+                    ? $"[Snapshot] Slot {slot.SlotId} (height {slot.Height}) does not hold the rows it was marked valid with: its file lost a write. Invalidating and trying an older slot."
+                    : $"[Snapshot] Slot {slot.SlotId} (height {slot.Height}) failed block-hash anchor check — " +
+                      $"snapshot was taken on a fork branch. Invalidating and trying an older slot.",
                     "StateSnapshotService.PickVerifiedSlotForRestore");
                 slot.Status = SnapshotSlotStatus.Invalid;
                 slot.UpdatedUtc = DateTime.UtcNow;
@@ -469,7 +471,7 @@ namespace VerifiedXCore.Services
                 Roll(new SlotRoll
                 {
                     Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = previousHeight, FullCopy = fullCopy,
-                    WithdrawalRebuildsBefore = rebuildsBefore, Prune = true,
+                    WithdrawalRebuildsBefore = rebuildsBefore, Prune = true, Digests = SlotDigests.Of(slot),
                     Done = ms => $"[Snapshot] Slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {ms} ms.",
                 }, rebuildInBackground);
             }
@@ -631,7 +633,7 @@ namespace VerifiedXCore.Services
                 Roll(new SlotRoll
                 {
                     Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = previousHeight, FullCopy = fullCopy,
-                    WithdrawalRebuildsBefore = rebuildsBefore,
+                    WithdrawalRebuildsBefore = rebuildsBefore, Digests = SlotDigests.Of(slot),
                     Done = ms => $"[Snapshot] ANCHOR slot {slot.SlotId} {(fullCopy ? "full-copied" : $"rolled forward from {previousHeight}")} to height {height} in {ms} ms.",
                 }, rebuildInBackground);
             }
@@ -706,6 +708,8 @@ namespace VerifiedXCore.Services
             public Task<bool> Copy = Task.FromResult(false);
             /// <summary>Caught up in pages by a roll (<see cref="CatchUp"/>): finished at the next block, not the next cycle.</summary>
             public bool CaughtUp;
+            /// <summary>What the slot's tables hold so far; null when not known (a slot marked before the digests).</summary>
+            public SlotDigests? Digests;
         }
 
         private static volatile SlotRebuild? _rebuild;
@@ -732,6 +736,7 @@ namespace VerifiedXCore.Services
             var rebuild = new SlotRebuild
             {
                 SlotId = slot.SlotId,
+                Digests = new SlotDigests(slot.SlotId),
                 BaseHeight = height,
                 Generation = Volatile.Read(ref _stateGeneration),
                 Store = DbContext.DB_Snapshot,
@@ -775,6 +780,7 @@ namespace VerifiedXCore.Services
         private static bool CopyStampedCollections(SlotRebuild rebuild)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
+            _digestsHere = rebuild.Digests;
             try
             {
                 foreach (var spec in Specs.Where(x => x.DiffTracked))
@@ -782,6 +788,7 @@ namespace VerifiedXCore.Services
                     if (!CopyInPages(spec, rebuild))
                         return false;
                 }
+                _digestsHere = null;
                 try { rebuild.Store.Checkpoint(); } catch { }
                 BackgroundCopyDoneForTests?.Invoke(rebuild.SlotId);
                 LogUtility.Log($"[Snapshot] Slot {rebuild.SlotId} copied in the background in {sw.ElapsedMilliseconds} ms; the next cycle finishes it.", "StateSnapshotService");
@@ -793,6 +800,7 @@ namespace VerifiedXCore.Services
                 ErrorLogUtility.LogError($"[Snapshot] Background copy of slot {rebuild.SlotId} failed: {ex}", "StateSnapshotService.CopyStampedCollections");
                 return false;
             }
+            finally { _digestsHere = null; }
         }
 
         /// <summary>A whole collection into the rebuilt slot, a page at a time in the order of its ids, so no transaction holds a lock for long.</summary>
@@ -804,12 +812,18 @@ namespace VerifiedXCore.Services
             bool Stopped() => RebuildIsStale(rebuild);
             var dest = rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, spec.Tag));
             if (!EmptyInPages(dest, Stopped)) return false;
-            if (spec.Tag == ReserveRowsTag && !EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+            DigestsOf(rebuild.SlotId)?.Empty(spec.Tag);
+            if (spec.Tag == ReserveRowsTag)
+            {
+                if (!EmptyInPages(rebuild.Store.GetCollection(SlotCollName(rebuild.SlotId, ReserveStatusTag)), Stopped)) return false;
+                DigestsOf(rebuild.SlotId)?.Empty(ReserveStatusTag);
+            }
             EnsureDeletionIndex(spec, dest);
-            return FillInPages(source, dest, Stopped);
+            return FillInPages(source, dest, Stopped, DigestsOf(rebuild.SlotId), spec.Tag);
         }
 
-        private static bool FillInPages(ILiteCollection<BsonDocument> source, ILiteCollection<BsonDocument> dest, Func<bool> stopped)
+        private static bool FillInPages(ILiteCollection<BsonDocument> source, ILiteCollection<BsonDocument> dest, Func<bool> stopped,
+            SlotDigests? digests = null, string? tag = null)
         {
             BsonValue? after = null;
             while (true)
@@ -818,6 +832,7 @@ namespace VerifiedXCore.Services
                 var page = Page(after == null ? source.Query() : source.Query().Where(DbQuery.GT("_id", after)));
                 if (page.Count == 0) return true;
                 dest.Insert(page);
+                if (digests != null) foreach (var row in page) digests.Add(tag!, row);
                 after = page[^1]["_id"];
             }
         }
@@ -883,7 +898,7 @@ namespace VerifiedXCore.Services
             if (!Roll(new SlotRoll
             {
                 Slot = slot, Manifests = manifests, Height = height, BlockHash = blockHash, SinceHeight = rebuild.BaseHeight,
-                WithdrawalRebuildsBefore = rebuild.WithdrawalRebuildsBefore, Prune = true,
+                WithdrawalRebuildsBefore = rebuild.WithdrawalRebuildsBefore, Prune = true, Digests = rebuild.Digests,
                 Done = ms => $"[Snapshot] Slot {slot.SlotId} retaken from height {rebuild.BaseHeight} and finished at {height} in {ms} ms.",
             }, offTheBlock: true))
                 _rebuild = rebuild; // its copy is kept: a later cycle finishes it
@@ -922,6 +937,8 @@ namespace VerifiedXCore.Services
             public bool CatchingUp;
             /// <summary>Rows copied from the held reads (tests).</summary>
             public long HeldRows;
+            /// <summary>What the slot's tables hold, kept as they are written; null when not known (a slot marked before the digests).</summary>
+            public SlotDigests? Digests;
 
             public bool Stopped => Store != null && (StopAsked || Generation != Volatile.Read(ref _stateGeneration)
                 || !ReferenceEquals(Store, DbContext.DB_Snapshot) || DbBackgroundWork.CloseRequested);
@@ -1045,6 +1062,7 @@ namespace VerifiedXCore.Services
                     try { StoreRoom.EndHeldRead(db); } catch { }
                 }
                 _rollHere = null;
+                _digestsHere = null;
                 if (entered) DbBackgroundWork.Leave();
             }
         }
@@ -1100,6 +1118,7 @@ namespace VerifiedXCore.Services
             var sw = System.Diagnostics.Stopwatch.StartNew();
             MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
             roll.CatchingUp = true;
+            _digestsHere = roll.Digests;
             // The live state is copied, not the one the reads were opened at: so are all the deletion and status records there are. A
             // pass takes every record above the height it copies from, and the next pass takes again those of the blocks applied
             // meanwhile; the finish takes the ones above the height reached.
@@ -1127,7 +1146,7 @@ namespace VerifiedXCore.Services
                 _rebuild = new SlotRebuild
                 {
                     SlotId = slot.SlotId, BaseHeight = since, Generation = roll.Generation, Store = roll.Store!,
-                    WithdrawalRebuildsBefore = roll.WithdrawalRebuildsBefore, Copy = Task.FromResult(true), CaughtUp = true,
+                    WithdrawalRebuildsBefore = roll.WithdrawalRebuildsBefore, Copy = Task.FromResult(true), CaughtUp = true, Digests = roll.Digests,
                 };
             }
             LogUtility.Log($"[Snapshot] Slot {slot.SlotId}: more than {HeldReadRows} rows changed since {roll.SinceHeight}; caught up in {passes} pass(es) in pages in {sw.ElapsedMilliseconds} ms, finished from {since} at the next block.", "StateSnapshotService");
@@ -1183,6 +1202,8 @@ namespace VerifiedXCore.Services
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var slot = roll.Slot;
             StopIfAsked();
+            if (roll.FullCopy) roll.Digests = new SlotDigests(slot.SlotId); // every table is emptied first
+            _digestsHere = roll.Digests;
             MarkSlot(slot, SnapshotSlotStatus.Updating, slot.Height, slot.BlockHash);
 
             for (var i = 0; i < Specs.Length; i++)
@@ -1212,12 +1233,15 @@ namespace VerifiedXCore.Services
                 try { anchorHash = BlockchainData.StoredBlockHashAt(roll.Height); } catch { }
             }
             var status = RebuildOverlapped(roll.Height, roll.WithdrawalRebuildsBefore) ? SnapshotSlotStatus.Invalid : SnapshotSlotStatus.Valid;
+            // A slot marked before the digests is read whole once, its reads ended, from the rows it now holds.
+            var digests = roll.Digests ?? ReadDigests(slot.SlotId);
             if (held != null) RollStepForTests?.Invoke("marking");
             lock (Marking)
             {
                 StopIfAsked();
-                MarkSlot(slot, status, roll.Height, anchorHash);
+                MarkSlot(slot, status, roll.Height, anchorHash, digests);
             }
+            _digestsHere = null;
             if (roll.Prune) PruneTombstones(roll.Manifests);
             LogUtility.Log(roll.Done(sw.ElapsedMilliseconds), "StateSnapshotService");
         }
@@ -1259,6 +1283,114 @@ namespace VerifiedXCore.Services
 
         // ── Copy primitives (raw BSON so schema changes never break the snapshot layer) ──────
 
+        /// <summary>
+        /// What each of a slot's tables holds, by tag: the sum of a hash of each row, the same in whatever order rows were written, and
+        /// kept as rows are added, replaced and taken away. Marked with the slot; a restore uses the slot only if its tables give the same.
+        /// </summary>
+        internal sealed class SlotDigests
+        {
+            public readonly int SlotId;
+            private readonly Dictionary<string, (ulong A, ulong B)> _sums = new(StringComparer.Ordinal);
+            public SlotDigests(int slotId) => SlotId = slotId;
+
+            public void Empty(string tag) => _sums[tag] = default;
+            public void Add(string tag, IEnumerable<BsonDocument> rows) { foreach (var row in rows) Add(tag, row); }
+            public void Add(string tag, BsonDocument row) => Move(tag, row, +1);
+            public void Remove(string tag, IEnumerable<BsonDocument> rows) { foreach (var row in rows.ToList()) Move(tag, row, -1); }
+            public void Replace(string tag, BsonDocument? old, BsonDocument row)
+            {
+                if (old != null) Move(tag, old, -1);
+                Move(tag, row, +1);
+            }
+
+            private void Move(string tag, BsonDocument row, int sign)
+            {
+                var hash = System.Security.Cryptography.SHA256.HashData(BsonSerializer.Serialize(row));
+                var (a, b) = (BitConverter.ToUInt64(hash, 0), BitConverter.ToUInt64(hash, 8));
+                var (x, y) = _sums.GetValueOrDefault(tag);
+                _sums[tag] = sign > 0 ? (unchecked(x + a), unchecked(y + b)) : (unchecked(x - a), unchecked(y - b));
+            }
+
+            public Dictionary<string, string> ToRecord() => SlotTags.ToDictionary(tag => tag, tag => _sums.GetValueOrDefault(tag) is var (a, b) ? $"{a:x16}{b:x16}" : "");
+
+            /// <summary>The digests a usable slot was marked with, to go on from; null for one marked without them.</summary>
+            public static SlotDigests? Of(SnapshotManifest slot)
+            {
+                if (!IsUsable(slot) || slot.RowDigests is not { } record || SlotTags.Any(tag => !record.ContainsKey(tag))) return null;
+                var digests = new SlotDigests(slot.SlotId);
+                foreach (var tag in SlotTags)
+                {
+                    var text = record[tag];
+                    if (text.Length != 32) return null;
+                    digests._sums[tag] = (Convert.ToUInt64(text[..16], 16), Convert.ToUInt64(text[16..], 16));
+                }
+                return digests;
+            }
+        }
+
+        /// <summary>Every table a slot has: one a collection it copies, and the reserve rows' later statuses.</summary>
+        private static readonly string[] SlotTags = Specs.Select(s => s.Tag).Append(ReserveStatusTag).ToArray();
+
+        /// <summary>The digests of the slot being written on this thread, when it is this slot.</summary>
+        [ThreadStatic] private static SlotDigests? _digestsHere;
+        private static SlotDigests? DigestsOf(int slotId) => _digestsHere is { } digests && digests.SlotId == slotId ? digests : null;
+
+        /// <summary>The digests of a slot's tables as they stand, read a page at a time.</summary>
+        private static SlotDigests ReadDigests(int slotId)
+        {
+            var digests = new SlotDigests(slotId);
+            foreach (var tag in SlotTags)
+            {
+                digests.Empty(tag);
+                var table = DbContext.DB_Snapshot!.GetCollection(SlotCollName(slotId, tag));
+                BsonValue? after = null;
+                while (Page(after == null ? table.Query() : table.Query().Where(DbQuery.GT("_id", after))) is { Count: > 0 } page)
+                {
+                    digests.Add(tag, page);
+                    after = page[^1]["_id"];
+                }
+            }
+            return digests;
+        }
+
+        internal static bool SlotHoldsItsRowsForTests(SnapshotManifest slot) => SlotHoldsItsRows(slot);
+
+        /// <summary>
+        /// Whether each slot table that deletion records are applied through reaches every row through its key index as through its ids: a
+        /// key index that lost an entry would let a later deletion miss its row in the table and in the digest alike.
+        /// </summary>
+        private static bool KeyIndexesWhole(int slotId)
+        {
+            foreach (var spec in Specs.Where(s => s.TombstoneTag != null && s.KeyField != null && s.KeyField != "_id"))
+            {
+                var name = SlotCollName(slotId, spec.Tag);
+                var table = DbContext.DB_Snapshot!.GetCollection(name);
+                var key = "$." + spec.KeyField;
+                // Read in the order of the key index only where there is one: otherwise the read would sort the whole table.
+                if (!DbContext.DB_Snapshot.GetCollection("$indexes").Find(DbQuery.EQ("collection", name)).Any(index => index["expression"].AsString == key)) continue;
+                var byIds = table.Query().Select("{ _id }").ToEnumerable().LongCount();
+                var byKey = table.Query().OrderBy(key).Select("{ _id }").ToEnumerable().LongCount();
+                if (byIds != byKey) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Whether a slot's tables hold the rows it was marked valid with. A slot marked without digests is taken as it is.</summary>
+        private static bool SlotHoldsItsRows(SnapshotManifest slot)
+        {
+            if (slot.RowDigests is not { } marked) return true;
+            try
+            {
+                var now = ReadDigests(slot.SlotId).ToRecord();
+                return marked.Count == now.Count && marked.All(kv => now.TryGetValue(kv.Key, out var digest) && digest == kv.Value) && KeyIndexesWhole(slot.SlotId);
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"[Snapshot] Slot {slot.SlotId} could not be read whole: {ex.Message}", "StateSnapshotService.SlotHoldsItsRows");
+                return false;
+            }
+        }
+
         /// <summary>The rows stamped above <paramref name="sinceHeight"/>, from pages of the whole collection in the order of their ids, each page read on its own.</summary>
         private static IEnumerable<BsonDocument> ChangedRowsInPages(ILiteCollection<BsonDocument> source, long sinceHeight)
         {
@@ -1299,11 +1431,14 @@ namespace VerifiedXCore.Services
             if (spec.Tag == VaultRecordsTag)
             {
                 EmptyVaultRecords(dest);
-                FillInPages(source, dest, static () => _rollHere is { Stopped: true });
+                DigestsOf(slotId)?.Empty(spec.Tag);
+                FillInPages(source, dest, static () => _rollHere is { Stopped: true }, DigestsOf(slotId), spec.Tag);
                 return;
             }
 
             dest.DeleteAll();
+            var digests = DigestsOf(slotId);
+            digests?.Empty(spec.Tag);
             EnsureDeletionIndex(spec, dest);
             // Batch inserts keep LiteDB's per-operation memory bounded on the big treis.
             var batch = new List<BsonDocument>(2000);
@@ -1315,16 +1450,21 @@ namespace VerifiedXCore.Services
                     StopIfAsked();
                     dest.Insert(batch);
                     CopiedFromHeldReads(batch.Count);
+                    digests?.Add(spec.Tag, batch);
                     batch.Clear();
                 }
             }
             if (batch.Count > 0)
                 dest.Insert(batch);
             CopiedFromHeldReads(batch.Count);
+            digests?.Add(spec.Tag, batch);
 
             // The rows just copied carry their statuses as they stand.
             if (spec.Tag == ReserveRowsTag)
+            {
                 DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag)).DeleteAll();
+                digests?.Empty(ReserveStatusTag);
+            }
         }
 
         // Upgrade existing slots at store open, before any blocks run. A new or retaken table
@@ -1361,6 +1501,7 @@ namespace VerifiedXCore.Services
 
             var source = sourceDb.GetCollection(spec.SourceColl);
             var dest = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, spec.Tag));
+            var digests = DigestsOf(slotId);
 
             // Deletions first: a key deleted and re-created inside the window has a fresh record
             // in the diff below; applying tombstones after the upsert would wrongly remove it.
@@ -1368,12 +1509,16 @@ namespace VerifiedXCore.Services
             if (tombstones != null && spec.KeyField != null && spec.TombstoneTag != null)
             {
                 foreach (var ts in tombstones.Find(x => x.SourceColl == spec.TombstoneTag && x.Height > sinceHeight))
+                {
+                    if (digests != null) digests.Remove(spec.Tag, dest.Find(DbQuery.EQ("$." + spec.KeyField, ts.Key)));
                     dest.DeleteMany(DbQuery.EQ("$." + spec.KeyField, ts.Key));
+                }
             }
 
             foreach (var doc in _rollHere is { CatchingUp: true } ? ChangedRowsInPages(source, sinceHeight) : source.Find(DbQuery.GT("LastModifiedHeight", sinceHeight)))
             {
                 StopIfAsked();
+                if (digests != null) digests.Replace(spec.Tag, dest.FindById(doc["_id"]), doc);
                 dest.Upsert(doc);
                 CopiedFromHeldReads(1);
             }
@@ -1382,7 +1527,11 @@ namespace VerifiedXCore.Services
             // the lowest target the source still holds was pruned there, so it goes from the slot too. Otherwise each slot
             // kept every vote ever carried and a restore brought them back.
             if (spec.Tag == "fnvotes" && source.Query().OrderBy(nameof(FinalityVoteRow.TargetEpoch)).Limit(1).FirstOrDefault() is { } lowest)
-                dest.DeleteMany(DbQuery.LT(nameof(FinalityVoteRow.TargetEpoch), lowest[nameof(FinalityVoteRow.TargetEpoch)]));
+            {
+                var below = DbQuery.LT(nameof(FinalityVoteRow.TargetEpoch), lowest[nameof(FinalityVoteRow.TargetEpoch)]);
+                if (digests != null) digests.Remove(spec.Tag, dest.Find(below));
+                dest.DeleteMany(below);
+            }
 
             if (spec.Tag == ReserveRowsTag)
                 CopyReserveStatusChanges(slotId, sinceHeight);
@@ -1397,14 +1546,20 @@ namespace VerifiedXCore.Services
                 .Find(DbQuery.GT("Height", sinceHeight)).Where(x => x["_id"].AsInt64 <= through).ToList()
                 .OrderBy(x => x["Height"].AsInt64).ThenBy(x => x["_id"].AsInt64);
             var statuses = DbContext.DB_Snapshot.GetCollection(SlotCollName(slotId, ReserveStatusTag));
+            var digests = DigestsOf(slotId);
             foreach (var change in changes)
-                statuses.Upsert(new BsonDocument { ["_id"] = change["RowId"], ["Status"] = change["Status"] });
+            {
+                var status = new BsonDocument { ["_id"] = change["RowId"], ["Status"] = change["Status"] };
+                if (digests != null) digests.Replace(ReserveStatusTag, statuses.FindById(status["_id"]), status);
+                statuses.Upsert(status);
+            }
         }
 
-        private static void MarkSlot(SnapshotManifest slot, SnapshotSlotStatus status, long height, string? blockHash)
+        private static void MarkSlot(SnapshotManifest slot, SnapshotSlotStatus status, long height, string? blockHash, SlotDigests? digests = null)
         {
             var col = SnapshotManifest.GetManifest();
             if (col == null) return;
+            slot.RowDigests = status == SnapshotSlotStatus.Valid ? digests?.ToRecord() : null;
             slot.Status = status;
             slot.Height = height;
             slot.BlockHash = blockHash;
