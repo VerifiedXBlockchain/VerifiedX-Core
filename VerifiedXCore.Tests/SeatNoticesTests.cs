@@ -199,6 +199,32 @@ namespace VerifiedXCore.Tests
             Assert.Equal((-1L, 0, -1L), (answer["AsOfHeight"]!.Value<long>(), answer["Events"]!.Count(), answer["Alarm"]!["AsOfHeight"]!.Value<long>()));
         }
 
+        /// <summary>
+        /// A state that misses writes stays at its height while blocks go on, until it is repaired. The feed says nothing meanwhile, and
+        /// asks nothing of the stores: the window of a height left behind would be read from the block store at every question.
+        /// </summary>
+        [Fact]
+        public void AStateThatWaitsForItsRepair_TellsNothing_UntilItIsRepaired()
+        {
+            Bond("xA", 1_500);
+            Seat(new ValidatorSeatRow { Address = "xA", State = SeatState.Seat, AgedAtHeight = 1_600, EnteredAtHeight = 1_700 });
+            StateTreiStatusService.SetIncompleteApply("a write of block 2050 is missing");
+            Assert.Equal(2_049, StateData.StateAppliedThrough);
+            Globals.LastBlock = new Block { Height = 9_000 };
+            Bond("xB", 8_000);
+
+            var asked = new List<string>();
+            StoreRoom.OpenForTests = asked.Add;
+            JObject answer;
+            try { using var request = StoreRoom.ForARequest("a"); answer = Route(0); }
+            finally { StoreRoom.OpenForTests = null; }
+            Assert.Equal((-1L, 0, -1L), (answer["AsOfHeight"]!.Value<long>(), answer["Events"]!.Count(), answer["Alarm"]!["AsOfHeight"]!.Value<long>()));
+            Assert.All(asked, collection => Assert.Equal("state_trei_status", collection));    // what says that it waits, and no more
+
+            StateTreiStatusService.SetSynced(9_000);                                          // rebuilt
+            Assert.Equal((9_000L, 4), (Route(0)["AsOfHeight"]!.Value<long>(), Route(0)["Events"]!.Count()));
+        }
+
         /// <summary>Notices are told once the block's state is in: block application drives them.</summary>
         [Fact]
         public async System.Threading.Tasks.Task TheNotices_FollowTheBlocksState_ThroughBlockApplication()

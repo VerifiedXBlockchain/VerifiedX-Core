@@ -33,8 +33,9 @@ namespace VerifiedXCore.Tests
             Assert.Equal(height, Globals.LastBlock.Height);
             ask("tip moved");
             StateData.BlockStartStepForTests = _ => ask("being applied");
+            StateData.TxApplyForTests = _ => ask("before a transaction");                          // the bonds and seats of the block are written
             try { Assert.True(await BlockValidatorService.ApplyStateAsync(block)); }
-            finally { StateData.BlockStartStepForTests = null; }
+            finally { (StateData.BlockStartStepForTests, StateData.TxApplyForTests) = (null, null); }
             ask("applied");
         }
 
@@ -102,6 +103,42 @@ namespace VerifiedXCore.Tests
                 shown.Where(e => e.Kind == SeatNotices.SeatAged).OrderBy(e => e.Address, StringComparer.Ordinal));
             Assert.Equal(_old.Take(8).Select(v => (v.Address, Seats)).Append((back.Address, 1_000L)).OrderBy(e => e.Address, StringComparer.Ordinal).ThenBy(e => e.Item2),
                 shown.Where(e => e.Kind == SeatNotices.EnteredP).Select(e => (e.Address, e.At)).OrderBy(e => e.Address, StringComparer.Ordinal).ThenBy(e => e.At));
+        }
+
+        /// <summary>
+        /// A block writes its bonds and seats before it is applied in full. The alarm asked meanwhile is that of the block before, as its
+        /// height says: without the bonds this one funds, with those it lets go, and with who was S3C then.
+        /// </summary>
+        [Fact]
+        public async Task TheFeedsAlarm_AskedWhileABlockIsApplied_IsThatOfTheBlockBefore()
+        {
+            var last = (AsOf: 300L, N: 10, Waiting: 10);
+            async Task Changes(long height, int n, int waiting, params Transaction[] txs)
+            {
+                var asked = new List<(string When, (long, int, int) Alarm)>();
+                await Take(height, when =>
+                {
+                    var a = JObject.Parse((string)((OkObjectResult)new ValidatorController().GetSeatNotices(0).Result!).Value!)["Alarm"]!;
+                    asked.Add((when, (a["AsOfHeight"]!.Value<long>(), a["N"]!.Value<int>(), a["Waiting"]!.Value<int>())));
+                }, txs);
+                Assert.Equal(txs.Length, asked.Count(a => a.When == "before a transaction"));
+                Assert.All(asked.SkipLast(1), a => Assert.Equal((a.When, last), a));
+                last = (height, n, waiting);
+                Assert.Equal(("applied", last), asked[^1]);
+            }
+            Transaction Beat(V v, bool isS3C = false) => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_HEARTBEAT, isS3C);
+
+            await Apply(BondRule);
+            await Apply(BondRule + 1);
+            await Apply(300, _late.Select(v => LifecycleTx(v, TransactionType.VBTC_V2_VALIDATOR_REGISTER)).ToArray());
+            await Changes(400, 12, 12, Beat(_old[0]));                                              // two bonds funded
+            await Changes(450, 11, 11, LifecycleTx(_old[9], TransactionType.VBTC_V2_VALIDATOR_EXIT), Beat(_old[0]));
+            Globals.SeatSuspendBlocks = 300;
+            await Changes(560, 11, 11, Heartbeats(_old.Take(8)));
+            await Changes(Seats, 8, 3, Beat(_old[0]));                                              // eight sit; the ninth and the two after them wait
+            await Changes(650, 8, 2, Beat(_old[8], isS3C: true), Beat(_old[0]));                    // one goes S3C
+            await Changes(660, 8, 2, Beat(_old[8], isS3C: true), Beat(_old[0]));                    // and says so again
+            await Changes(670, 8, 3, Beat(_old[8]), Beat(_old[0]));                                 // and is public again
         }
 
         /// <summary>While the state is replayed, by a rebuild from the first block or from a snapshot, it is not the chain's yet: no notice and no alarm.</summary>
