@@ -1,4 +1,5 @@
 ﻿using VerifiedXCore.Beacon;
+using VerifiedXCore.Bitcoin.FROST;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Cryptography;
@@ -10,10 +11,13 @@ namespace VerifiedXCore.Arbiter
         /// <summary>The largest request the Arbiter takes: one Bitcoin transaction and the coins it spends.</summary>
         public const int MaxRequestBodyBytes = 1024 * 1024;
 
-        /// <summary>The Arbiter's listener. A body over <see cref="MaxRequestBodyBytes"/> is refused before it is read.</summary>
-        internal static void ConfigureKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port)
+        /// <summary>
+        /// The Arbiter's listener, where a connection is admitted by <paramref name="connectionLimits"/> before anything is read
+        /// from it. A body over <see cref="MaxRequestBodyBytes"/> is refused before it is read.
+        /// </summary>
+        internal static void ConfigureKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port, FrostConnectionLimits connectionLimits)
         {
-            options.ListenAnyIP(port);
+            connectionLimits.Listen(options, port);
             options.Limits.MaxRequestBodySize = MaxRequestBodyBytes;
         }
 
@@ -26,7 +30,7 @@ namespace VerifiedXCore.Arbiter
                     var builder = Host.CreateDefaultBuilder()
                     .ConfigureWebHostDefaults(webBuilder =>
                     {
-                        webBuilder.UseKestrel(options => ConfigureKestrel(options, Globals.ArbiterPort))
+                        webBuilder.UseKestrel(options => ConfigureKestrel(options, Globals.ArbiterPort, FrostConnectionLimits.Arbiter))
                         .UseStartup<ArbiterStartup>()
                         .ConfigureLogging(loggingBuilder => loggingBuilder.ClearProviders());
                     });

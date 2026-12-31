@@ -246,7 +246,7 @@ namespace VerifiedXCore.Tests
             yield return ("arbiter", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, port)), port);
+                return (Build<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, port, FrostConnectionLimits.ForPublicPort())), port);
             });
             yield return ("beacon", () =>
             {

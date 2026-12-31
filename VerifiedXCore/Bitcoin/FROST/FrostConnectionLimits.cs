@@ -106,13 +106,15 @@ namespace VerifiedXCore.Bitcoin.FROST
             || VerifiedXCore.Services.SeedNodeService.GetBootstrapSeedPeers().Any(seed => seed.PeerIP == address);
 
         /// <summary>
-        /// The room on a port that serves everybody alike, whoever they are: a node asks a beacon for one file after the other, on a
-        /// connection each at most.
+        /// The room on a port that serves everybody alike, whoever they are: a node asks a beacon for one file after the other, and an
+        /// arbiter one question after the other, on a connection each at most.
         /// </summary>
         internal static readonly Room PublicRoom = new() { ValidatorTotal = 0, PerOtherSource = 32, OtherTotal = 512 };
 
         /// <summary>The limits the running beacon's file server enforces.</summary>
         internal static readonly FrostConnectionLimits BeaconFiles = ForPublicPort();
+        /// <summary>The limits the running arbiter enforces.</summary>
+        internal static readonly FrostConnectionLimits Arbiter = ForPublicPort();
 
         /// <summary>Limits of their own for one such port: <see cref="PublicRoom"/>.</summary>
         internal static FrostConnectionLimits ForPublicPort(Func<long>? nowMs = null) => new(Array.Empty<string>, nowMs, PublicRoom);

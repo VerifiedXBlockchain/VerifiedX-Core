@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Hosting;
@@ -15,6 +16,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Connections;
+using VerifiedXCore.Arbiter;
 using VerifiedXCore.Beacon;
 using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Data;
@@ -225,20 +227,23 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task Only_a_connection_with_no_request_on_it_is_closed_to_make_room()
+        public Task Only_a_connection_with_no_request_on_it_is_closed_to_make_room() =>
+            OnlyAnIdleConnectionMakesRoom(StartApiAsync, ApiLimits(), Api, "/valapi/validator/BurnAlert", ApiQuestion);
+
+        private async Task OnlyAnIdleConnectionMakesRoom(Func<FrostConnectionLimits, Task<(IHost, int)>> start, FrostConnectionLimits limits, FrostConnectionLimits.Room room,
+            string posts, string question)
         {
-            var limits = ApiLimits();
-            var (host, port) = await StartApiAsync(limits);
+            var (host, port) = await start(limits);
             using var _ = host;
-            var held = await HoldAsync(port, new[] { OutsiderIp }, Api.PerOtherSource);
-            Eventually(() => limits.Counts().Held == Api.PerOtherSource, "The source holds its limit.");
+            var held = await HoldAsync(port, new[] { OutsiderIp }, room.PerOtherSource);
+            Eventually(() => limits.Counts().Held == room.PerOtherSource, "The source holds its limit.");
 
             // The oldest one begins a request, and its body is still coming in.
             await held[0].GetStream().WriteAsync(Encoding.ASCII.GetBytes(
-                "POST /valapi/validator/BurnAlert HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"));
+                $"POST {posts} HTTP/1.1\r\nHost: node\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{"));
             Eventually(() => limits.Counts().Serving == 1, "The request is being served.");
             Wait(IdleLongEnoughMs);
-            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, OutsiderIp));
+            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, OutsiderIp, question));
 
             Eventually(() => held.Count(Closed) == 1, "One connection made room.");
             Assert.False(Closed(held[0]));
@@ -428,6 +433,67 @@ namespace VerifiedXCore.Tests
                 DbContext.CloseDB();
                 (Globals.CustomPath, BeaconStartup.SaveArea) = prior;
                 try { Directory.Delete(root, recursive: true); } catch (IOException) { } // a file still held by the OS is left for the temp cleaner
+            }
+        }
+
+        // ── The arbiter's port ───────────────────────────────────────────────────────────────────
+
+        private Task<(IHost Host, int Port)> StartArbiterAsync(FrostConnectionLimits limits) =>
+            StartAsync<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, 0, limits));
+
+        [Fact]
+        public Task The_arbiters_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartArbiterAsync, "/");
+
+        [Fact]
+        public Task Only_a_connection_with_no_request_on_it_is_closed_to_make_room_at_the_arbiter() =>
+            OnlyAnIdleConnectionMakesRoom(StartArbiterAsync, FrostConnectionLimits.ForPublicPort(Now), Public, "/getsignedmultisig", "/");
+
+        // ── Every port ───────────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Every web host of the node has limits on its connections, and every listener is opened with them. A new host or
+        /// listener without them fails here: give it limits (FrostConnectionLimits.Listen), do not list it. Listed is only the
+        /// wallet API, which listens at the machine itself unless the operator opens it, and the beacon's old file
+        /// server, which nothing starts any more (StartupService.StartBeacon).
+        /// </summary>
+        [Fact]
+        [Trait("Category", "CodeRules")]
+        public void Every_listener_of_the_node_has_connection_limits()
+        {
+            var root = AppContext.BaseDirectory;
+            while (!Directory.Exists(Path.Combine(root, "VerifiedXCore", "Services"))) root = Path.GetDirectoryName(root)!;
+            root = Path.Combine(root, "VerifiedXCore");
+            var sources = Directory.GetFiles(root, "*.cs", SearchOption.AllDirectories)
+                .Select(f => (Name: Path.GetRelativePath(root, f).Replace('\\', '/'), Text: File.ReadAllText(f)))
+                .Where(f => !f.Name.StartsWith("obj/", StringComparison.Ordinal) && !f.Name.StartsWith("bin/", StringComparison.Ordinal)).ToList();
+
+            // What is between the brackets that open where the match ends.
+            static IEnumerable<string> Calls(string text, string call) => Regex.Matches(text, call).Select(m =>
+            {
+                var depth = 1;
+                var at = m.Index + m.Length;
+                while (at < text.Length && depth > 0) depth += text[at++] switch { '(' => 1, ')' => -1, _ => 0 };
+                return text[(m.Index + m.Length)..at];
+            });
+
+            var open = sources.SelectMany(f => Calls(f.Text, @"\.Listen(AnyIP|Localhost|UnixSocket|Handle)\(|options\.Listen\(")
+                .Where(c => !Regex.IsMatch(c, @"\.Use\((\w+\.)?Guard\)")).Select(_ => f.Name)).ToList();
+            Assert.Equal(new[] { "Program.cs", "Program.cs", "Program.cs", "Program.cs" }, open);
+            Assert.Equal(new[] { "Beacon/BeaconServer.cs" }, sources.Where(f => Regex.IsMatch(f.Text, @"new (TcpListener|HttpListener)\(")).Select(f => f.Name));
+
+            var hosts = sources.SelectMany(f => Calls(f.Text, @"\.(ConfigureWebHostDefaults|ConfigureWebHost)\(")).ToList();
+            static string StartupOf(string host) => Regex.Match(host, @"UseStartup<(\w+)>").Groups[1].Value;
+            Assert.Equal(sources.Sum(f => Regex.Matches(f.Text, @"UseStartup<").Count), hosts.Count);
+            Assert.Equal(new[] { "ArbiterStartup", "BeaconStartup", "FrostStartup", "Startup", "StartupP2P", "StartupP2PCaster", "StartupP2PValidator" },
+                hosts.Select(StartupOf).OrderBy(x => x, StringComparer.Ordinal));
+            Assert.Equal(new[] { "Startup" }, hosts.Where(h => !Regex.IsMatch(h, @", (Frost|P2P)ConnectionLimits\.\w+\)")).Select(StartupOf));
+
+            // Where a connection without a request is closed to make room, the pipeline says which have one.
+            foreach (var startup in hosts.Where(h => h.Contains("FrostConnectionLimits.")).Select(StartupOf))
+            {
+                var pipeline = sources.Single(f => f.Name.EndsWith("/" + startup + ".cs", StringComparison.Ordinal) || f.Name == startup + ".cs").Text;
+                var tracked = pipeline.IndexOf("FrostConnectionLimits.TrackRequest", StringComparison.Ordinal);
+                Assert.True(tracked > 0 && tracked < pipeline.IndexOf("app.UseRouting()", StringComparison.Ordinal), startup);
             }
         }
 

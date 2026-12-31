@@ -44,6 +44,7 @@ namespace VerifiedXCore.Arbiter
         public void Configure(IApplicationBuilder app)
         {
             VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
+            app.Use(Bitcoin.FROST.FrostConnectionLimits.TrackRequest); // a connection serving a request is not closed to make room
             app.UseRequestGate(RequestGate.Side.Peers);
             app.Use(VerifiedXCore.Utilities.BoundedJsonBodies.ForPaths(_ => VerifiedXCore.Utilities.BoundedJson.Arbiter, VerifiedXCore.Utilities.BoundedJson.ArbiterBodies));
             app.UseRouting();
