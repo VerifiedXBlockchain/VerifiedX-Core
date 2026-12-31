@@ -495,7 +495,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Nine copies of a web wallet's start, from nine addresses on one /64, arrive before the coordinator's own start, so
+        /// Nine copies of a web wallet's start, from nine networks (an IPv6 /48 each), arrive before the coordinator's own start, so
         /// every place kept for an address that delivered the start is taken before the coordinator's arrives. A neighbour on
         /// the coordinator's /24 then sends large posts with headers for this validator every 100 ms whose signatures do not
         /// verify, from one address or from ten. From one address only its own part of its network's count is checked, so
@@ -516,7 +516,7 @@ namespace VerifiedXCore.Tests
             using var checks = new CountedChecks();
             const string neighbour = "198.51.100.21";
             Assert.Equal(RemoteIp.Group(IPAddress.Parse(StartedFrom)), RemoteIp.Group(IPAddress.Parse(neighbour)));
-            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:9:9::{i:x}").ToList();
+            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:{i:x}::1").ToList();
             var limits = OneValidator();
             var (start, coordinator) = WebWalletStart();
             foreach (var copier in copiers) await SendStart(server, copier, start);
