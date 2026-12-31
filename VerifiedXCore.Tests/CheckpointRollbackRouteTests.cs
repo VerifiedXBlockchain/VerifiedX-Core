@@ -115,5 +115,116 @@ namespace VerifiedXCore.Tests
             Assert.Equal(before, Commitments(tip - 1));
             Assert.True(StateWriteContext.UnstampedWrites == unstampedBefore, $"a state write made with no block height set, at:\n{firstUnstamped}");
         }
+
+        /// <summary>
+        /// A node started below the fold height prepares the value its first checkpoint takes, and that checkpoint takes it. The rollback
+        /// a node asks for then goes back below that checkpoint (a restore and a replay), and the blocks taken back are applied again,
+        /// this time with no prepared value: every checkpoint has the commitment it had.
+        /// </summary>
+        [Fact]
+        public async Task ARollbackBelowTheFirstFoldCheckpoint_ThatTookAPreparedValue_GivesEveryCheckpointTheCommitmentItHad()
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            var fold = (Tip + 17 + 4) / 5 * 5;                       // reached within the blocks below, and above the block the rollback goes back to
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (102, 5, 103, 104, 105, fold);
+            CheckpointAccumulator.FoldBudget = (2) * CheckpointAccumulator.RowUnit;
+            CheckpointAccumulator.ReadAgainBudget = 0;
+            foreach (var b in AppliedBlocks)
+                if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var (prepared, taken) = (CheckpointAccumulator.PreparedBuiltForTests, CheckpointAccumulator.PreparedTakenForTests);
+            CheckpointAccumulator.BuildAtStart();
+            Assert.Equal(prepared + 1, CheckpointAccumulator.PreparedBuiltForTests);
+
+            var blocks = new List<VfxBlock>();
+            for (var i = 0; i < 24; i++)
+            {
+                var block = NextBlock(null, null, Payment(i % 5), Payment((i + 1) % 5), Payment((i + 2) % 5));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height}");
+                blocks.Add(block);
+            }
+            Assert.Equal(taken + 1, CheckpointAccumulator.PreparedTakenForTests);
+            var tip = Tip;
+            var before = Commitments(tip - 1);
+            Assert.DoesNotContain("", before.Values);
+            Assert.True(before.ContainsKey(fold));
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(8));
+            Assert.True(Tip < fold);
+            Assert.Equal(before.Where(c => c.Key < Tip).ToDictionary(c => c.Key, c => c.Value), Commitments(Tip - 1));
+            var built = CheckpointAccumulator.BuiltWholeForTests;
+            foreach (var block in blocks.Where(b => b.Height > Tip))
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height} again");
+            Assert.Equal(tip, Tip);
+            Assert.Equal(taken + 1, CheckpointAccumulator.PreparedTakenForTests);   // none was prepared on the way back
+            Assert.True(CheckpointAccumulator.BuiltWholeForTests > built);
+            Assert.Equal(before, Commitments(tip - 1));
+        }
+
+        /// <summary>
+        /// A node started below the fold height prepares the value its first checkpoint takes and brings it along at a checkpoint. The
+        /// rollback a node asks for then goes back below that checkpoint's block: the prepared value goes, and when the blocks are applied
+        /// again and on past the height, the first checkpoint from it builds the value whole, as a node that never prepared one does, and
+        /// stores the commitment the whole build of that state gives.
+        /// </summary>
+        [Fact]
+        public async Task ARollbackBelowThePreparedValuesBlock_DropsIt_AndTheFoldCheckpointCommitsAsTheWholeBuild()
+        {
+            await Start();
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null)), false));
+            var fold = (Tip + 14 + 4) / 5 * 5;                       // above the blocks applied before the rollback, reached after it
+            (Globals.FinalityVoteHeight, Globals.FinalityEpochBlocks, Globals.CommitmentDefaultFieldsHeight, Globals.CommitmentFormatV3Height,
+             Globals.CommitmentAccumulatorHeight, Globals.CheckpointFoldHeight) = (102, 5, 103, 104, 105, fold);
+            CheckpointAccumulator.FoldBudget = (2) * CheckpointAccumulator.RowUnit;
+            CheckpointAccumulator.ReadAgainBudget = 0;
+            foreach (var b in AppliedBlocks)
+                if (BlockchainData.GetBlockByHeight(b.Height) == null) BlockchainData.GetBlocks().InsertSafe(b);
+            StateTreiStatusService.SetSynced(Tip);
+            await StateSnapshotService.UpdateCycleAsync(Tip, Globals.LastBlock.Hash);
+            var (prepared, brought, taken) = (CheckpointAccumulator.PreparedBuiltForTests, CheckpointAccumulator.PreparedBroughtForTests, CheckpointAccumulator.PreparedTakenForTests);
+            CheckpointAccumulator.BuildAtStart();
+            Assert.Equal(prepared + 1, CheckpointAccumulator.PreparedBuiltForTests);
+
+            var blocks = new List<VfxBlock>();
+            async Task Next(int i)
+            {
+                var block = NextBlock(null, null, Payment(i % 5), Payment((i + 1) % 5), Payment((i + 2) % 5));
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height}");
+                blocks.Add(block);
+            }
+            for (var i = 0; i < 12; i++) await Next(i);
+            Assert.True(Tip < fold);
+            Assert.True(CheckpointAccumulator.PreparedBroughtForTests > brought);
+            var preparedMeta = DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.PreparedMetaCollection);
+            var through = preparedMeta.FindById(1)!["Through"].AsInt64;
+            Assert.True(through > Tip - 8);                                       // brought along to a block the rollback takes back
+
+            Assert.True(await BlockRollbackUtility.RollbackBlocksFast(8));
+            Assert.True(Tip < through);
+            Assert.Null(DbContext.DB_BtcAttest.GetCollection(CheckpointAccumulator.PreparedMetaCollection).FindById(1));
+
+            // At the start of the block after the fold checkpoint, before its own transactions: the stored commitment against the whole build of the same state.
+            bool? sameAsWhole = null;
+            StateData.BlockStartStepForTests = h =>
+            {
+                if (h != fold + 1) return;
+                var row = CheckpointCommitment.At(fold);
+                sameAsWhole = row != null && CheckpointCommitment.Compute(fold, row.Previous).Commitment == row.Commitment;
+            };
+            try
+            {
+                var built = CheckpointAccumulator.BuiltWholeForTests;
+                foreach (var block in blocks.Where(b => b.Height > Tip).ToList())
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), $"block {block.Height} again");
+                for (var i = 12; Tip <= fold; i++) await Next(i);
+                Assert.Equal(taken, CheckpointAccumulator.PreparedTakenForTests);  // none was taken: the fold checkpoint built the value whole
+                Assert.True(CheckpointAccumulator.BuiltWholeForTests > built);
+                Assert.True(sameAsWhole);
+            }
+            finally { StateData.BlockStartStepForTests = null; }
+        }
     }
 }

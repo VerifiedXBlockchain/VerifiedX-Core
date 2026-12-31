@@ -58,6 +58,16 @@ namespace VerifiedXCore.Services
         /// </summary>
         public const string LaterCollection = "finality_commit_later";
         /// <summary>
+        /// The value for the first checkpoint from <see cref="Globals.CheckpointFoldHeight"/>, prepared ahead of it (<see cref="PrepareAtStart"/>):
+        /// its elements, its own record (one row: the checkpoint it is for, the block it was brought to, the value and count) and
+        /// the contracts removed since. Kept beside the value of the format before, which the checkpoints below the height still take.
+        /// </summary>
+        public const string PreparedElementsCollection = "finality_commit_elements_next";
+        public const string PreparedMetaCollection = "finality_commit_meta_next";
+        public const string PreparedRemovedCollection = "finality_commit_removed_next";
+        /// <summary>The elements of the format before, once the prepared value took their place: deleted a part at each block start (<see cref="DeleteRetired"/>).</summary>
+        public const string RetiredElementsCollection = "finality_commit_elements_retired";
+        /// <summary>
         /// The work one block start's fold does (<see cref="FoldTo"/>), the same on every node, from the chain alone: at most this
         /// many units of rows' work folded, a quarter as many more while rows are behind a block that fits, and a row's more
         /// (<see cref="WorkOf"/>; a small row is <see cref="RowUnit"/>), about as many read to choose them, and at most as many again read to find whether the block before fits; the entries of an
@@ -712,13 +722,19 @@ namespace VerifiedXCore.Services
         /// </summary>
         public static (string Digest, long Count) FromScratch(long checkpoint) => Build(keep: null, checkpoint);
 
-        private static (string Digest, long Count) Build(LiteDatabase? keep, long checkpoint)
+        /// <summary>Test seam: the elements built whole and kept (<see cref="Build"/>).</summary>
+        internal static long ElementsKeptForTests;
+
+        private static (string Digest, long Count) Build(LiteDatabase? keep, long checkpoint) => Build(keep, checkpoint, ElementsCollection, out _);
+
+        /// <summary>As above, the elements kept in <paramref name="into"/>; the kept value's record written only for the kept value's own collection.</summary>
+        private static (string Digest, long Count) Build(LiteDatabase? keep, long checkpoint, string into, out BigInteger value)
         {
             var asOne = checkpoint >= Globals.CheckpointFoldHeight;
-            var value = BigInteger.One;
+            value = BigInteger.One;
             long count = 0;
             var batch = new List<BsonDocument>();
-            void Flush() { if (keep != null && batch.Count > 0) { Elements(keep).InsertBulk(batch); batch.Clear(); } }
+            void Flush() { if (keep != null && batch.Count > 0) { keep.GetCollection(into).InsertBulk(batch); batch.Clear(); } }
             foreach (var (tag, sourceDb, collName) in KeptSources)
             {
                 var db = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open, so the checkpoint commitment cannot be built");
@@ -736,22 +752,23 @@ namespace VerifiedXCore.Services
                     value = MulMod(value, Widen(element));
                     count++;
                     if (keep == null) continue;
+                    ElementsKeptForTests++;
                     var id = ElementId(tag, key, keep.Collation, asOne);
                     batch.Add(Element(id, element, tag, key, byPlace: asOne));
                     if (batch.Count >= 5_000) Flush();
                 }
             }
             Flush();
-            if (keep != null) Meta(keep).Upsert(MetaDoc(value, count));
+            if (keep != null && into == ElementsCollection) Meta(keep).Upsert(MetaDoc(value, count));
             return (Digest(value), count);
         }
 
         // ── Kept ────────────────────────────────────────────────────────────────────────────────
 
-        private static BsonDocument MetaDoc(BigInteger value, long count, long through = -1, string throughHash = "", bool updating = true) => new()
+        private static BsonDocument MetaDoc(BigInteger value, long count, long through = -1, string throughHash = "", bool updating = true, int? format = null) => new()
         {
             ["_id"] = 1,
-            ["Format"] = FormatAt(through),
+            ["Format"] = format ?? FormatAt(through),
             ["Through"] = through,
             ["ThroughHash"] = throughHash,
             ["Updating"] = updating,
@@ -807,7 +824,18 @@ namespace VerifiedXCore.Services
             var d = db ?? BtcAttestStore.Db ?? throw new NodeStateFaultException("the attestation database is not open");
             var own = d.Collation;                                              // the set hash's own store's, asked once
             var meta = Meta(d).FindById(1);
-            if ((_rebuildNext ? "the state was taken back since it was kept" : NotUsable(meta, checkpoint)) is { } why)
+            var why = _rebuildNext ? "the state was taken back since it was kept" : NotUsable(meta, checkpoint);
+            // The first checkpoint from the fold height takes the value prepared for it, when it can be shown current, and brings it
+            // to the checkpoint as any kept value: only what was written since it was last brought along is read.
+            if (why != null && TakePrepared(d, checkpoint))
+            {
+                // Built whole after the stores were opened and after every taking back since (each one that could not be told to it
+                // stops it being taken), as the whole build below would be.
+                why = null;
+                _rebuildNext = false;
+                meta = Meta(d).FindById(1);
+            }
+            if (why != null)
             {
                 if (meta != null || checkpoint > Globals.CommitmentAccumulatorHeight)
                     LogUtility.Log($"[CheckpointAccumulator] Building the state's set hash whole at checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
@@ -895,7 +923,7 @@ namespace VerifiedXCore.Services
                     else (old != null ? updates : inserts).Add(element);  // a kept one under the collation's id, or none: as Upsert would
 
                 }
-                else elements.Delete(id);
+                else DeleteElement(elements, id);
                 Wrote();
             }
 
@@ -1880,10 +1908,281 @@ namespace VerifiedXCore.Services
                 if (StateData.IsLiteDbIntegrityFailure(ex) || StateData.IsRowUnreadable(ex))
                 {
                     _rebuildNext = true;
+                    _preparedTrusted = false;
                     try { if ((db ?? BtcAttestStore.Db) is { } kept) Meta(kept).Delete(1); }
                     catch (Exception dropFailed) { ErrorLogUtility.LogError($"Block {height + 1}: the kept set hash could not be dropped after its store failed a check; it is built whole at the next checkpoint all the same (this process): {dropFailed.Message}", "CheckpointAccumulator.FoldTo()"); }
                 }
                 ErrorLogUtility.LogError($"Block {height + 1}: the checkpoint set hash could not be folded to block {height}; the next block tries again, and the checkpoint reads what is left: {ex.Message}", "CheckpointAccumulator.FoldTo()");
+            }
+        }
+
+        // ── Prepared for the fold height ─────────────────────────────────────────────────────────
+
+        private static ILiteCollection<BsonDocument> PreparedMeta(LiteDatabase db) => db.GetCollection(PreparedMetaCollection);
+
+        /// <summary>A kept element deleted: every route that deletes one goes through here.</summary>
+        private static void DeleteElement(ILiteCollection<BsonDocument> elements, BsonValue id) => elements.Delete(id);
+
+        /// <summary>
+        /// Whether the prepared value may be used: set by its build at a node's start, cleared when the stores are opened anew and when
+        /// a taking back or a failed check of the store could not be told to it. A value kept from before the stores were opened is
+        /// not trusted, as the kept value is not (<see cref="EnsureIndexes"/>).
+        /// </summary>
+        private static volatile bool _preparedTrusted;
+
+        /// <summary>Test seams: the times the prepared value was built, brought along, taken by its checkpoint, and dropped.</summary>
+        internal static long PreparedBuiltForTests, PreparedBroughtForTests, PreparedTakenForTests, PreparedDroppedForTests;
+
+        /// <summary>The most elements of the format before deleted at one block start (<see cref="DeleteRetired"/>).</summary>
+        internal static int RetiredPerBlockStart = 4_096;
+
+        /// <summary>
+        /// The first checkpoint from <see cref="Globals.CheckpointFoldHeight"/>, or -1 when that height is not set (from 999,999,999,999,
+        /// "not active yet", up to long.MaxValue).
+        /// </summary>
+        internal static long FirstFoldCheckpoint()
+        {
+            var (fold, epoch) = (Globals.CheckpointFoldHeight, Globals.FinalityEpochBlocks);
+            if (epoch <= 0 || fold <= 0 || fold >= 999_999_999_999) return -1;
+            return (fold + epoch - 1) / epoch * epoch;
+        }
+
+        /// <summary>Drops the prepared value, its record first: its checkpoint then builds the value whole, as with none.</summary>
+        private static void DropPrepared(LiteDatabase d)
+        {
+            Dropped(d, PreparedMetaCollection);
+            Dropped(d, PreparedElementsCollection);
+            Dropped(d, PreparedRemovedCollection);
+        }
+
+        /// <summary>
+        /// As <see cref="DropPrepared"/>, on a block's path: its elements, one a key, are moved aside and deleted a part at each block
+        /// start (<see cref="DeleteRetired"/>) rather than dropped at once; dropped only when the elements moved aside before are still there.
+        /// </summary>
+        private static void RetirePrepared(LiteDatabase d)
+        {
+            Dropped(d, PreparedMetaCollection);
+            if (d.CollectionExists(PreparedElementsCollection) && !d.CollectionExists(RetiredElementsCollection))
+                d.RenameCollection(PreparedElementsCollection, RetiredElementsCollection);
+            Dropped(d, PreparedElementsCollection);
+            Dropped(d, PreparedRemovedCollection);
+            PreparedDroppedForTests++;
+        }
+
+        /// <summary>Test seam: runs as the prepared value takes the kept value's place, once the kept elements were moved aside.</summary>
+        internal static Action? TakeStepForTests;
+
+        private static BsonDocument PreparedDoc(long first, long through, string throughHash, BigInteger value, long count, bool updating) => new()
+        {
+            ["_id"] = 1,
+            ["For"] = first,
+            ["Through"] = through,
+            ["ThroughHash"] = throughHash,
+            ["Updating"] = updating,
+            ["Value"] = value.ToByteArray(isUnsigned: true, isBigEndian: false),
+            ["Count"] = count,
+        };
+
+        /// <summary>
+        /// At a node's start (<see cref="BuildAtStart"/>), below the fold height: the value the first checkpoint from it takes the state
+        /// by, in that checkpoint's format, built whole from the state on disk as of block <paramref name="tip"/> and kept beside the
+        /// value of the format before, which the checkpoints below the height still take. The checkpoints until then bring it along
+        /// (<see cref="BringPreparedTo"/>) and the first one from the height takes it (<see cref="TakePrepared"/>), so that checkpoint
+        /// reads the rows written since the checkpoint before, not every row. This node's own work: the commitment is the one the
+        /// whole build gives, and a value not shown current is not used.
+        /// </summary>
+        private static void PrepareAtStart(LiteDatabase d, long tip, long first)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            DropPrepared(d);
+            d.GetCollection(PreparedElementsCollection).EnsureIndex("Place");
+            var (_, count) = Build(keep: d, first, PreparedElementsCollection, out var value);
+            PreparedMeta(d).Upsert(PreparedDoc(first, tip, BlockHashAt(tip), value, count, updating: false));
+            _preparedTrusted = true;
+            PreparedBuiltForTests++;
+            LogUtility.Log($"[CheckpointAccumulator] Prepared the state's set hash for checkpoint {first}, the first from the fold height, as of block {tip}, in {watch.ElapsedMilliseconds:N0} ms.", "CheckpointAccumulator");
+        }
+
+        /// <summary>The prepared value's record when it may still be taken for its checkpoint; otherwise null, and why when there is one.</summary>
+        private static BsonDocument? PreparedCurrent(LiteDatabase d, out string? why)
+        {
+            why = null;
+            var prepared = PreparedMeta(d).FindById(1);
+            if (prepared == null) return null;
+            var through = prepared["Through"].AsInt64;
+            var first = FirstFoldCheckpoint();
+            why = !_preparedTrusted ? "it was kept from before the stores were opened"
+                : prepared["Updating"].AsBoolean ? "an update of it did not finish"
+                : prepared["For"].AsInt64 != first ? $"it was prepared for checkpoint {prepared["For"].AsInt64}, and the first from the fold height is {first}"
+                : through >= first ? $"it was brought to block {through}"
+                : prepared["ThroughHash"].AsString != BlockHashAt(through) ? $"block {through} it was brought to is no longer on the chain"
+                : null;
+            return why == null ? prepared : null;
+        }
+
+        /// <summary>
+        /// At the start of the block after checkpoint <paramref name="checkpoint"/>, below the first checkpoint from the fold height: the
+        /// prepared value brought to it, by the keys with a row written since it was last brought along and the contracts removed
+        /// since, each read again whole, as the kept value is brought along (the same element, under the same spelling). One that is
+        /// not current any more is dropped. Never throws: what fails drops the prepared value, and the checkpoint builds the value whole.
+        /// </summary>
+        public static void BringPreparedTo(long checkpoint, LiteDatabase? db = null)
+        {
+            var d = db ?? BtcAttestStore.Db;
+            if (d == null) return;
+            using var answered = NodeStateFaultException.ReadingOwnRecord(); // nothing of the state is written here, and what cannot be read is left to the checkpoint
+            try
+            {
+                var prepared = PreparedCurrent(d, out var why);
+                if (prepared == null)
+                {
+                    if (why == null) return;
+                    LogUtility.Log($"[CheckpointAccumulator] Dropped the set hash prepared for the fold height at checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
+                    RetirePrepared(d);
+                    return;
+                }
+                var through = prepared["Through"].AsInt64;
+                if (checkpoint > prepared["For"].AsInt64) { RetirePrepared(d); return; }    // its checkpoint did not take it: of no more use
+                if (checkpoint <= through || checkpoint == prepared["For"].AsInt64) return;  // its own checkpoint takes it (TakePrepared)
+                if (StateData.StateAppliedThrough < checkpoint) return;            // brought along at a checkpoint applied in full
+                prepared["Updating"] = true;
+                PreparedMeta(d).Upsert(prepared);
+                var own = d.Collation;
+                var elements = d.GetCollection(PreparedElementsCollection);
+                var (num, den) = (BigInteger.One, BigInteger.One);
+                var count = prepared["Count"].AsInt64;
+                var writes = 0;
+                var inTransaction = d.BeginTrans();
+                void Take(string tag, ILiteCollection<BsonDocument> coll, BsonValue key, BsonDocument? defaults)
+                {
+                    var rows = RowsUnder(coll, tag, key);
+                    var spelt = SpelledAs(tag, key, rows, defaults);
+                    var id = ElementId(tag, spelt, own, true);
+                    var old = elements.FindById(id)?["Hash"].AsBinary;
+                    var now = ElementOf(tag, spelt, rows, defaults, folded: true);
+                    if (old == null && now == null) return;
+                    if (old != null && now != null && old.AsSpan().SequenceEqual(now)) return;
+                    if (old != null) { den = MulMod(den, Widen(old)); count--; }
+                    if (now != null) { num = MulMod(num, Widen(now)); count++; elements.Upsert(Element(id, now, tag, spelt, byPlace: true)); }
+                    else DeleteElement(elements, id);
+                    if (++writes % WritesPerCommit != 0 || !inTransaction) return;
+                    d.Commit();
+                    inTransaction = d.BeginTrans();
+                }
+                try
+                {
+                    var sources = KeptSources.ToList();
+                    foreach (var (tag, sourceDb, collName) in sources)
+                    {
+                        var sdb = sourceDb() ?? throw new NodeStateFaultException($"the state database of '{tag}' is not open");
+                        var coll = Source(sdb, collName, tag);
+                        var defaults = CheckpointCommitment.DefaultFields(tag, sdb);
+                        // Each key once, as the collation takes keys: one read gives every row it takes as that key.
+                        var keys = new SortedSet<BsonValue>(coll.Find(WrittenAbove(through)).Select(doc => KeyOf(doc, tag)), Comparer<BsonValue>.Create(sdb.Collation.Compare));
+                        foreach (var key in keys) Take(tag, coll, key, defaults);
+                    }
+                    var bySource = sources.ToDictionary(s => s.Tag, s => s, StringComparer.Ordinal);
+                    foreach (var r in d.GetCollection(PreparedRemovedCollection).FindAll().ToList())
+                        if (bySource.TryGetValue(r["Tag"].AsString, out var s) && s.Db() is { } sdb)
+                            Take(s.Tag, Source(sdb, s.Coll, s.Tag), r["Key"], CheckpointCommitment.DefaultFields(s.Tag, sdb));
+                    if (inTransaction) d.Commit();
+                }
+                catch
+                {
+                    if (inTransaction) d.Rollback();
+                    throw;
+                }
+                Dropped(d, PreparedRemovedCollection);                             // every one taken in
+                var value = new BigInteger(prepared["Value"].AsBinary, isUnsigned: true, isBigEndian: false);
+                if (!num.IsOne || !den.IsOne)
+                    value = value * num % Prime * BigInteger.ModPow(den, Prime - 2, Prime) % Prime;
+                PreparedMeta(d).Upsert(PreparedDoc(prepared["For"].AsInt64, checkpoint, BlockHashAt(checkpoint), value, count, updating: false));
+                PreparedBroughtForTests++;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The set hash prepared for the fold height could not be brought to checkpoint {checkpoint}; dropped, and the first checkpoint from the height builds it whole: {ex.Message}", "CheckpointAccumulator.BringPreparedTo()");
+                try { RetirePrepared(d); }
+                catch (Exception dropFailed) { _preparedTrusted = false; ErrorLogUtility.LogError($"It could not be dropped either, and is not used in this process: {dropFailed.Message}", "CheckpointAccumulator.BringPreparedTo()"); }
+            }
+        }
+
+        /// <summary>
+        /// At <paramref name="checkpoint"/>, the first from the fold height, when the kept value is not usable for it: the prepared value,
+        /// when current (<see cref="PreparedCurrent"/>), takes the place of the kept one, whose elements are deleted a part at a time from
+        /// the next block start on (<see cref="DeleteRetired"/>). The caller then brings it to the checkpoint as any kept value. False
+        /// when there is none to take, or the taking failed: the checkpoint builds the value whole, as without one.
+        /// </summary>
+        private static bool TakePrepared(LiteDatabase d, long checkpoint)
+        {
+            if (checkpoint < Globals.CheckpointFoldHeight || checkpoint != FirstFoldCheckpoint()) return false;
+            using var answered = NodeStateFaultException.ReadingOwnRecord();   // only the set hash's own records are read here
+            try
+            {
+                var prepared = PreparedCurrent(d, out var why);
+                if (prepared == null)
+                {
+                    if (why == null) return false;
+                    LogUtility.Log($"[CheckpointAccumulator] Not taking the set hash prepared for checkpoint {checkpoint}: {why}.", "CheckpointAccumulator");
+                    RetirePrepared(d);
+                    return false;
+                }
+                if (d.CollectionExists(RetiredElementsCollection)) return false;   // the elements of an earlier taking are still being deleted
+                var (through, throughHash) = (prepared["Through"].AsInt64, prepared["ThroughHash"].AsString);
+                var removed = d.GetCollection(PreparedRemovedCollection).FindAll().Select(r => new BsonDocument { ["Tag"] = r["Tag"], ["Key"] = r["Key"] }).ToList();
+                // The kept value goes first: a stop part way leaves no record of a kept value, so the checkpoint is built whole.
+                WipeKept(d, dropElements: false);
+                if (d.CollectionExists(ElementsCollection)) d.RenameCollection(ElementsCollection, RetiredElementsCollection);
+                TakeStepForTests?.Invoke();
+                d.RenameCollection(PreparedElementsCollection, ElementsCollection);
+                if (removed.Count > 0) Removed(d).InsertBulk(removed);
+                Meta(d).Upsert(MetaDoc(new BigInteger(prepared["Value"].AsBinary, isUnsigned: true, isBigEndian: false), prepared["Count"].AsInt64,
+                    through, throughHash, updating: false, format: FormatAt(checkpoint)));
+                DropPrepared(d);
+                _through = (d, through);
+                PreparedTakenForTests++;
+                LogUtility.Log($"[CheckpointAccumulator] Checkpoint {checkpoint} takes the set hash prepared for it, brought to block {through}.", "CheckpointAccumulator");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"Checkpoint {checkpoint} could not take the set hash prepared for it; it is built whole: {ex.Message}", "CheckpointAccumulator.TakePrepared()");
+                try { RetirePrepared(d); } catch { _preparedTrusted = false; }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// At each block start: the elements of the format before, which the prepared value replaced, deleted a part at a time
+        /// (<see cref="RetiredPerBlockStart"/>), and their collection once fewer are left. Never throws: what is left is deleted at a
+        /// later block start.
+        /// </summary>
+        public static void DeleteRetired(LiteDatabase? db = null)
+        {
+            var d = db ?? BtcAttestStore.Db;
+            if (d == null) return;
+            using var answered = NodeStateFaultException.ReadingOwnRecord();
+            try
+            {
+                if (!d.CollectionExists(RetiredElementsCollection)) return;
+                var retired = d.GetCollection(RetiredElementsCollection);
+                var ids = retired.Find(Query.All(), limit: RetiredPerBlockStart).Select(e => e["_id"]).ToList();
+                if (ids.Count < RetiredPerBlockStart) { Dropped(d, RetiredElementsCollection); return; }
+                var began = d.BeginTrans();
+                try
+                {
+                    foreach (var id in ids) DeleteElement(retired, id);
+                    if (began) d.Commit();
+                }
+                catch
+                {
+                    if (began) d.Rollback();
+                    throw;
+                }
+            }
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError($"The set hash's elements of the format before could not be deleted at this block start; a later one goes on: {ex.Message}", "CheckpointAccumulator.DeleteRetired()");
             }
         }
 
@@ -1940,6 +2239,8 @@ namespace VerifiedXCore.Services
                     marker["UndoTo"] = undoTo;
                     Meta(d).Upsert(marker);
                 }
+                // The value prepared for the fold height, brought to a block above it, goes too (its checkpoint builds the value whole).
+                if (PreparedMeta(d).FindById(1) is { } prepared && prepared["Through"].AsInt64 > height) RetirePrepared(d);
                 if (through <= height) return;
                 Meta(d).Delete(1);
                 _through = (d, -1);
@@ -1948,6 +2249,7 @@ namespace VerifiedXCore.Services
             {
                 // Never stops the rollback or restore it is part of: this process builds the value whole at its next checkpoint.
                 _rebuildNext = true;
+                _preparedTrusted = false;
                 ErrorLogUtility.LogError($"The checkpoint set hash could not be marked for a rebuild after the state was taken back to {height}: {ex.Message}", "CheckpointAccumulator.StateTakenBackTo()");
             }
         }
@@ -1959,25 +2261,37 @@ namespace VerifiedXCore.Services
         public static void NoteRemoved(string tag, BsonValue key)
         {
             var d = BtcAttestStore.Db;
-            if (d == null || Meta(d).FindById(1) == null) return;
-            Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
+            if (d == null) return;
+            if (Meta(d).FindById(1) != null) Removed(d).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
+            if (PreparedMeta(d).FindById(1) != null) d.GetCollection(PreparedRemovedCollection).Insert(new BsonDocument { ["Tag"] = tag, ["Key"] = key });
         }
 
         // A state repair clears and checks these tables with the other attestation tables.
         // Ordinary checkpoint changes still choose their indexes at the new height.
         internal static void WipeForReplay(LiteDatabase d, Action<string> clear)
         {
-            foreach (var name in new[] { MetaCollection, ElementsCollection, UndoCollection, FoldsCollection, LaterCollection, RemovedCollection })
+            foreach (var name in new[] { MetaCollection, ElementsCollection, UndoCollection, FoldsCollection, LaterCollection, RemovedCollection,
+                         PreparedMetaCollection, PreparedElementsCollection, PreparedRemovedCollection, RetiredElementsCollection })
                 clear(name);
             IndexedSources.Remove(d);
             _through = (d, -1);
+            _preparedTrusted = false;
         }
 
-        /// <summary>Drops the kept value, its elements and the noted removals (a wipe of the chain-derived state).</summary>
+        /// <summary>Drops the kept value, its elements and the noted removals, and the value prepared for the fold height (a wipe of the chain-derived state).</summary>
         public static void Wipe(LiteDatabase d)
         {
+            WipeKept(d, dropElements: true);
+            DropPrepared(d);
+            Dropped(d, RetiredElementsCollection);
+            _preparedTrusted = false;
+        }
+
+        /// <summary>Drops the kept value and the noted removals, and its elements unless they are moved aside first (<see cref="TakePrepared"/>).</summary>
+        private static void WipeKept(LiteDatabase d, bool dropElements)
+        {
             Meta(d).DeleteAll();
-            Dropped(d, ElementsCollection);
+            if (dropElements) Dropped(d, ElementsCollection);
             Dropped(d, UndoCollection);
             Dropped(d, FoldsCollection);
             Dropped(d, LaterCollection);
@@ -1991,7 +2305,7 @@ namespace VerifiedXCore.Services
         /// </summary>
         private static void WipeFor(LiteDatabase d, long height)
         {
-            Wipe(d);
+            WipeKept(d, dropElements: true);
             Elements(d).EnsureIndex(height >= Globals.CheckpointFoldHeight ? "Place" : "Bucket");
         }
 
@@ -2012,15 +2326,28 @@ namespace VerifiedXCore.Services
                 if (StateData.StateAppliedThrough < tip) return;                        // held for a repair, or not applied
                 if (Services.StateTreiStatusService.GetStatus() is not { IsSynced: true }) return;
                 var next = (tip / Globals.FinalityEpochBlocks + 1) * Globals.FinalityEpochBlocks;
-                if (!Active(next)) return;
-                var watch = System.Diagnostics.Stopwatch.StartNew();
-                BuiltWholeForTests++;
-                BuiltAtStartForTests++;
-                WipeFor(d, tip);
-                Build(keep: d, tip);
-                Finish(d, Meta(d).FindById(1)!, BigInteger.One, BigInteger.One, tip);
-                _rebuildNext = false;
-                LogUtility.Log($"[CheckpointAccumulator] Built the state's set hash whole at start, as of block {tip}, in {watch.ElapsedMilliseconds:N0} ms.", "CheckpointAccumulator");
+                // Below the fold height, the value its first checkpoint takes is prepared too (PrepareAtStart); otherwise one left from before goes.
+                var first = FirstFoldCheckpoint();
+                var prepare = tip < Globals.CheckpointFoldHeight && first > tip && Active(first);
+                if (!prepare) DropPrepared(d);
+                if (Active(next))
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    BuiltWholeForTests++;
+                    BuiltAtStartForTests++;
+                    WipeFor(d, tip);
+                    Build(keep: d, tip);
+                    Finish(d, Meta(d).FindById(1)!, BigInteger.One, BigInteger.One, tip);
+                    _rebuildNext = false;
+                    LogUtility.Log($"[CheckpointAccumulator] Built the state's set hash whole at start, as of block {tip}, in {watch.ElapsedMilliseconds:N0} ms.", "CheckpointAccumulator");
+                }
+                if (!prepare) return;
+                try { PrepareAtStart(d, tip, first); }
+                catch (Exception ex)
+                {
+                    ErrorLogUtility.LogError($"The checkpoint set hash could not be prepared for checkpoint {first} at start; that checkpoint builds it whole: {ex.Message}", "CheckpointAccumulator.BuildAtStart()");
+                    try { DropPrepared(d); } catch { _preparedTrusted = false; }
+                }
             }
             catch (Exception ex)
             {
@@ -2047,6 +2374,7 @@ namespace VerifiedXCore.Services
             // state as it is, at the node's start (BuildAtStart) or else at the next checkpoint: marked so before the kept
             // value is dropped, and cleared only by a whole build, so a drop that fails changes nothing.
             _rebuildNext = true;
+            _preparedTrusted = false;
             try
             {
                 UndoEntries(db);
