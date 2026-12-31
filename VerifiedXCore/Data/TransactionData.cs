@@ -2595,7 +2595,7 @@ namespace VerifiedXCore.Data
                 {
                     // A holder set that cannot be read leaves the request out of this block; it must not cost the block.
                     bool holder;
-                    try { holder = LedgerIntegrityRules.WithdrawalKeyHolders(tx).Contains(self); }
+                    try { holder = LedgerIntegrityRules.HoldsWithdrawalKey(tx, self); }
                     catch (Exception ex) { holder = false; ErrorLogUtility.LogError($"Key holders of aged withdrawal request {tx.Hash} could not be read: {ex.Message}", "TransactionData.ProcessTxPool()"); }
                     if (!holder)
                     {
