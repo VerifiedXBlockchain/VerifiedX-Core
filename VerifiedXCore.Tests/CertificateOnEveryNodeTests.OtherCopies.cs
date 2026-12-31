@@ -65,20 +65,28 @@ namespace VerifiedXCore.Tests
             BlockDownloadService.BlockDict.TryGetValue(height, out var staged) ? Assert.Single(staged).block : null;
 
         /// <summary>
-        /// A block that waits for the validation lock is staged under its hash, which does not cover how its payments are written. One whose
-        /// transactions do not give its root is not staged. So the producer's block is staged and taken beside another copy of it.
+        /// A block that waits for the validation lock is staged under its hash, which covers neither how its payments are written nor its certificate.
+        /// A copy whose transactions do not give its root is not staged. One whose certificate or producer's signature does not hold gives
+        /// its place to one where both do. So the producer's block is staged and taken while another copy of it was there first.
         /// </summary>
         [Theory]
         [InlineData("hub", "signature")]
         [InlineData("hub", "fee")]
         [InlineData("hub", "payment twice")]
+        [InlineData("hub", "certificate")]
+        [InlineData("hub", "certificate's block")]
         [InlineData("validators' hub", "signature")]
         [InlineData("validators' hub", "fee")]
         [InlineData("validators' hub", "payment twice")]
+        [InlineData("validators' hub", "certificate")]
+        [InlineData("validators' hub", "certificate's block")]
         [InlineData("casters' hub", "signature")]
+        [InlineData("casters' hub", "certificate")]
         [InlineData("download", "signature")]
         [InlineData("download", "fee")]
         [InlineData("download", "payment twice")]
+        [InlineData("download", "certificate")]
+        [InlineData("download", "producer's signature")]
         public async Task TheProducersBlockIsStaged_AndTaken_WhileAnotherCopyOfItWaits(string route, string written)
         {
             await StartTheChain();
@@ -140,6 +148,100 @@ namespace VerifiedXCore.Tests
                 await Send(route, good, NextPeer);
                 Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
                 Assert.Empty(Globals.BannedIPs);
+            });
+        }
+
+        /// <summary>
+        /// Each field of a block that its hash does not cover, with another value in it: the copy is there first, waiting for the validation
+        /// lock or refused before it, and the producer's block is taken all the same.
+        /// </summary>
+        [Theory]
+        [InlineData("hub")]
+        [InlineData("validators' hub")]
+        [InlineData("download")]
+        public async Task WhateverFieldOfACopyIsAnother_ItsBlockIsTaken(string route)
+        {
+            await StartTheChain();
+            await WithTheNextBlocksRules(async () =>
+            {
+                var tried = new System.Collections.Generic.List<string>();
+                foreach (var field in typeof(Block).GetProperties().Where(p => p.CanWrite && p.GetSetMethod() != null))
+                {
+                    var payment = PaymentFrom(Minter);
+                    payment.Nonce = AccountStateTrei.GetNextNonce(Minter.Address);
+                    payment.Build();
+                    payment.Signature = SignatureService.CreateSignature(payment.Hash, Minter.Key, Minter.Pub);
+                    var good = NextBlock(Committee.Take(3), null, payment);
+                    var copy = Relayed(good);
+                    field.SetValue(copy, field.GetValue(copy) switch
+                    {
+                        long value => value + 1_000_000_000, int value => value + 1_000_000, decimal value => value + 7M, bool value => !value,
+                        string value => value + "0", System.Collections.Generic.IList<Transaction> => new System.Collections.Generic.List<Transaction>(),
+                        _ when field.PropertyType == typeof(string) => "0", _ => null,
+                    });
+                    if (field.Name == nameof(Block.MembershipRecord)) copy.MembershipRecord = Record(9, copy.Height, "prev", Committee, "Promotion", Committee.Last().Address);
+                    bool sameHash;
+                    try { sameHash = copy.Hash == good.Hash && copy.GetBlockHash() == good.Hash; } catch { sameHash = false; }
+                    if (!sameHash || copy.Height != good.Height) continue;
+                    tried.Add(field.Name);
+
+                    Task first = Task.CompletedTask, second;
+                    await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
+                    try
+                    {
+                        if (route == "download")
+                        {
+                            BlockStaging.Stage(copy, Peer);
+                            BlockStaging.Stage(Relayed(good), NextPeer);
+                            second = BlockValidatorService.ValidateBlocks(true);
+                        }
+                        else
+                        {
+                            first = Send(route, copy, Peer);
+                            await Until(() => first.IsCompleted || Waiting(good.Height) != null);
+                            second = Send(route, good, NextPeer);
+                            await Task.WhenAny(second, Task.Delay(300));
+                        }
+                    }
+                    finally { BlockValidatorService.ValidateBlocksSemaphore.Release(); }
+                    await Task.WhenAll(first, second);
+                    Assert.True(good.Hash == Globals.LastBlock.Hash, $"{field.Name}: {BlockDiagnostics.MostRecentRollbackTag()}");
+                }
+                Assert.Superset(new System.Collections.Generic.HashSet<string>
+                {
+                    nameof(Block.TotalReward), nameof(Block.TotalAmount), nameof(Block.Size), nameof(Block.BCraftTime), nameof(Block.StateRoot), nameof(Block.AdjudicatorSignature),
+                    nameof(Block.ConsensusCertificate), nameof(Block.MembershipRecord), nameof(Block.ValidatorSignature), nameof(Block.VrfProof), nameof(Block.Transactions),
+                }, tried.ToHashSet());
+            });
+        }
+
+        /// <summary>The copy a caster's round agreed on stays, whatever comes under its hash and by whatever way.</summary>
+        [Theory]
+        [InlineData("hub")]
+        [InlineData("validators' hub")]
+        [InlineData("casters' hub")]
+        [InlineData("download")]
+        public async Task TheCopyARoundAgreedOn_KeepsItsPlace(string route)
+        {
+            await StartTheChain();
+            await WithTheNextBlocksRules(async () =>
+            {
+                var (good, agreed) = BlockAndCopy("certificate"); // one this node cannot read as certified, where the other is
+                await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
+                Task sent;
+                try
+                {
+                    BlockStaging.StageAgreed(agreed, Peer);
+                    if (route == "download")
+                    {
+                        Assert.False(BlockStaging.Stage(Relayed(good), NextPeer));
+                        sent = Task.CompletedTask;
+                    }
+                    else await (sent = Send(route, good, NextPeer)); // turned away: it waits for nothing
+                    Assert.Same(agreed, Waiting(good.Height));
+                }
+                finally { BlockValidatorService.ValidateBlocksSemaphore.Release(); }
+                Assert.Same(agreed, Waiting(good.Height));
             });
         }
 

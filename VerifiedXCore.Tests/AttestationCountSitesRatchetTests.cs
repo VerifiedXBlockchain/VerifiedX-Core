@@ -63,7 +63,7 @@ namespace VerifiedXCore.Tests
             ("Services/EvidenceWatcher.cs", "VerifySignature(", 1, "the evidence watcher: a text against the signer it names before it or a pair is kept, not a certificate count"),
             ("Services/OwnKeyAlarm.cs", "VerifySignature(", 1, "the own-key alarm: a block certificate's entry by this node's own key, before it silences the node, not a certificate count"),
             ("Services/ReleaseProof.cs", "VerifySignature(", 1, "IsAgainst: a release proof's witness, another member's signed text at the height read against a given-up block; it counts no entry of a certificate"),
-            ("Services/BlockStaging.cs", "VerifySignature(", 1, "the producer's block signature"),
+            ("Services/BlockStaging.cs", "VerifySignature(", 2, "the producer's block signature, before a pushed block is staged and where a copy of a staged one arrives"),
             ("Services/VreeService.cs", "VerifySignature(", 4, "electors' and validators' answers, their reports of who is down and a collector's request, not attestations"),
         };
 
