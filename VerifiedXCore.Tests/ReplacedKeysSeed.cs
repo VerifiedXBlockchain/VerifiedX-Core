@@ -35,6 +35,7 @@ namespace VerifiedXCore.Tests
                 ScriptHex = Script(uid, i), SmartContractUID = uid, KeyUID = $"{uid}-g{i}", Generation = i, Holders = holders.ToList(),
                 HealthyHolders = holders.Count, MinSigners = 2, S3C = s3c[uid], RetiredAtVfxHeight = height, LastModifiedHeight = height,
             })).ToList());
+            BtcAttestStore.RebuildKeyCoins(); // bulk insertion bypasses SaveScript
             BtcAttestStore.NoteScriptsWritten();
         }
 

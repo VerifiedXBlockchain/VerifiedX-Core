@@ -177,6 +177,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
+            RebuildRekeyTargets(d); // of the same key rows
             var sums = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
             foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1, keepChanges: false);
             var rows = d.GetCollection<KeyCoinRow>(KeyCoins);

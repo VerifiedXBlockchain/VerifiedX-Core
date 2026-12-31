@@ -1466,7 +1466,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // with no way back. Each needs a ceremony two thirds of the eligible validators attested, naming this key, and is
             // recorded retired, so what is paid to it is swept to the current key.
             var asWhenDue = siblingOf != null && vfxHeight >= Globals.ReplacedKeyCoinsHeight;
-            if (siblingOf != null && !asWhenDue && BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db)
+            if (siblingOf != null && !asWhenDue && BtcAttestStore.SiblingsOf(siblingOf.ScriptHex, rekey.ContractUID, db)
                     .Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex) >= MaxSiblingsPerKey)
                 return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches for its key of generation {siblingOf.Generation}";
             var vault = VBTCChainView.GetVault(rekey.ContractUID);
@@ -1488,7 +1488,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (s3c && siblingOf != null)
             {
                 var set = FrostDkgAttestation.Canonical(proof.Participants);
-                if (BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex
+                if (BtcAttestStore.SiblingsOf(siblingOf.ScriptHex, rekey.ContractUID, db).Count(k => k.SiblingOfScriptHex == siblingOf.ScriptHex
                         && FrostDkgAttestation.Canonical(k.Holders).SequenceEqual(set, StringComparer.Ordinal)) >= MaxSiblingsPerKey)
                     return $"vault {rekey.ContractUID} already records {MaxSiblingsPerKey} keys made on other branches by this set for its key of generation {siblingOf.Generation}";
             }
@@ -1664,14 +1664,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// UID names the key it was made for (<see cref="NextKeyHex"/> of that key, fixed when it fell due), so the key is
         /// recorded beside the current one. Null for a re-key of the current key, and below the height.
         /// </summary>
-        private static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
+        internal static VaultDepositScriptRow? SiblingTarget(BtcRekey rekey, VaultDepositScriptRow current, long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.SiblingKeyHeight) return null;
             var uid = FrostDkgAttestation.ParseProof(rekey.DKGProof)?.ContractUID ?? "";
             if (uid.IndexOf(':') != 32) return null;
             var hex = uid[..32];
             if (current.RekeyDueSinceVfxHeight > 0 && current.RekeyDueSinceVfxHeight <= vfxHeight && NextKeyHex(current) == hex) return null;
-            return BtcAttestStore.ScriptRowsForVault(rekey.ContractUID, db).FirstOrDefault(k =>
+            return BtcAttestStore.ReplacedKeysNamed(hex, rekey.ContractUID, db).FirstOrDefault(k =>
                 k.RetiredAtVfxHeight > 0 && k.SiblingOfScriptHex == null && k.RekeyDueSinceVfxHeight > 0 && k.RekeyDueSinceVfxHeight <= vfxHeight
                 && NextKeyHex(k) == hex);
         }
@@ -1746,9 +1746,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static string NextKeyHex(VaultDepositScriptRow key, long dueSince) => KeyHex(key.SmartContractUID, key.Generation + 1, dueSince);
 
+        /// <summary>Both names <see cref="NextKeyHex(VaultDepositScriptRow)"/> can give a key's successor, to look the key up by either (BtcAttestStore.ReplacedKeysNamed).</summary>
+        internal static (string ByGeneration, string ByBlock) SuccessorNames(VaultDepositScriptRow key) =>
+            (KeyHex(key.SmartContractUID, key.Generation + 1, key.RekeyDueSinceVfxHeight, byGeneration: true),
+             KeyHex(key.SmartContractUID, key.Generation + 1, key.RekeyDueSinceVfxHeight, byGeneration: false));
+
         private static string KeyHex(string vaultUid, int generation, long dueSince) =>
+            KeyHex(vaultUid, generation, dueSince, byGeneration: dueSince >= Globals.ReplacedKeyCoinsHeight);
+
+        private static string KeyHex(string vaultUid, int generation, long dueSince, bool byGeneration) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-                dueSince >= Globals.ReplacedKeyCoinsHeight
+                byGeneration
                     ? $"VFX-VAULT-REKEY|{vaultUid}|{generation}"
                     : $"VFX-VAULT-REKEY|{vaultUid}|{generation}|{dueSince}")))[..32].ToLowerInvariant();
 

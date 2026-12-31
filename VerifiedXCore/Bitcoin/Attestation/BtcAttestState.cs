@@ -2815,6 +2815,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 clear(KeptFixedRows.Marks);
                 clearCheckpoint();
                 clear(KeyCoins);
+                clear(RekeyTargets);
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); KeptFixedRows.Forget(); }
         }
