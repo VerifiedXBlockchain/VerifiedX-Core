@@ -34,6 +34,9 @@ namespace VerifiedXCore.P2P
         /// </summary>
         public static IApplicationBuilder UseWebSocketOnlyHubs(this IApplicationBuilder app) => app.Use(async (context, next) =>
         {
+            var place = PlaceOf(context)?.Place;
+            var isFirst = place is { Asked: false };
+            if (place != null) place.Asked = true;
             var endpoint = context.GetEndpoint();
             if (endpoint?.Metadata.GetMetadata<HubMetadata>() == null)
             {
@@ -42,7 +45,7 @@ namespace VerifiedXCore.P2P
             }
             if (endpoint.Metadata.GetMetadata<NegotiateMetadata>() != null)
             {
-                await AnswerNegotiateAsync(context);
+                await AnswerNegotiateAsync(context, isFirst);
                 return;
             }
             if (!OpensAWebSocket(context))
@@ -68,7 +71,7 @@ namespace VerifiedXCore.P2P
         /// go on and which opens nothing. The connection the request came over closes with the answer, and its place goes
         /// to the client's socket if the port has no other (<see cref="P2PConnectionLimits.TryAdmit"/>).
         /// </summary>
-        private static async Task AnswerNegotiateAsync(HttpContext context)
+        private static async Task AnswerNegotiateAsync(HttpContext context, bool isFirst)
         {
             context.Response.Headers.Connection = "close";
             if (!HttpMethods.IsPost(context.Request.Method))
@@ -102,9 +105,18 @@ namespace VerifiedXCore.P2P
             context.Response.ContentType = "application/json";
             context.Response.ContentLength = answer.WrittenCount;
             // Before the answer goes out: the client's socket may arrive the moment it has it.
-            if (understood && PlaceOf(context) is { } held) held.Limits.NegotiatedOn(held.Place);
+            if (understood && EndsWithItsAnswer(context, isFirst) && PlaceOf(context) is { } held) held.Limits.NegotiatedOn(held.Place);
             await context.Response.Body.WriteAsync(answer.WrittenMemory, context.RequestAborted);
         }
+
+        /// <summary>
+        /// Whether the connection ends as soon as this request is answered, whatever its sender does. One whose request has a
+        /// body does not, as the server waits for the rest of it, nor may one with earlier answers that its sender has not
+        /// read. A hub client's own negotiate has neither. Any other keeps its place until it has closed, so that nobody
+        /// fills the room for closing connections (<see cref="P2PConnectionLimits.Closing"/>) with them.
+        /// </summary>
+        private static bool EndsWithItsAnswer(HttpContext context, bool isFirst) =>
+            isFirst && context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == false;
 
         /// <summary>
         /// Whether a hub connection's place went to a newcomer (<see cref="P2PConnectionLimits.TryAdmit"/>). It is closed, but

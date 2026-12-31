@@ -657,7 +657,144 @@ namespace VerifiedXCore.Tests
             }
         }
 
-        private static IHost Host(int port, P2PConnectionLimits limits) =>
+        /// <summary>
+        /// Two nodes behind one address reconnect together with the port full. The second connection arrives while the first
+        /// one's negotiate is being answered, and takes its place: the first node still gets its whole answer, and its
+        /// connection, counted as closing until then, ends by itself.
+        /// </summary>
+        [Fact]
+        public async Task A_negotiate_whose_place_is_taken_while_it_is_answered_still_gets_its_answer()
+        {
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 1, knownTotal: 8);
+            var answers = new HeldAnswers();
+            var (host, port) = await StartAsync(limits, services => services.AddSingleton<IStartupFilter>(answers));
+            try
+            {
+                using var first = await IdleSocketAsync(port, IPAddress.Loopback);
+                await first.Client.SendAsync(Request("POST /blockchain/negotiate?negotiateVersion=1", "Content-Length: 0"), SocketFlags.None);
+                await answers.Begun.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                var place = Assert.Single(limits.PlacesOf(IPAddress.Loopback));
+
+                using var second = await IdleSocketAsync(port, IPAddress.Loopback);
+                await second.Client.SendAsync(Request("GET /nothing-here", "Content-Length: 0"), SocketFlags.None);
+                Assert.StartsWith("HTTP/1.1 404", await ReadAnswerAsync(second)); // served: whatever it closed is closed by now
+                Assert.False(limits.IsHeld(place));
+                Assert.Equal((1, 1), (limits.HeldCount(), limits.ClosingCount()));
+
+                answers.GoOn.SetResult();
+                var answer = await ReadToEndAsync(first);
+                Assert.StartsWith("HTTP/1.1 200", answer);
+                var body = System.Text.Encoding.ASCII.GetBytes(answer[(answer.IndexOf("\r\n\r\n") + 4)..]);
+                Assert.NotNull(NegotiateProtocol.ParseResponse(body).ConnectionToken);
+                Assert.True(SpinWait.SpinUntil(() => limits.ClosingCount() == 0, TimeSpan.FromSeconds(5)));
+                Assert.Equal(1, limits.HeldCount()); // the second connection's
+            }
+            finally
+            {
+                answers.GoOn.TrySetResult();
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        /// <summary>
+        /// Only a connection that ends with its answer, whatever its client does, gives its place to its source's next one.
+        /// One that its client can keep open after the answer keeps its place until it has closed, so no source fills the
+        /// room for closing connections with them.
+        /// </summary>
+        [Theory]
+        [InlineData("nothing", true)]
+        [InlineData("a request before it", false)]
+        [InlineData("a body that does not come", false)]
+        [InlineData("chunks that do not come", false)]
+        public async Task Only_a_connection_that_ends_with_its_answer_gives_its_place_to_its_sources_next_one(string keptOpenBy, bool gives)
+        {
+            var limits = new P2PConnectionLimits(P2PConnectionLimits.PerSource, P2PConnectionLimits.PerIPv6Site, total: 1, knownTotal: 8);
+            var (host, port) = await StartAsync(limits);
+            try
+            {
+                using var first = await IdleSocketAsync(port, IPAddress.Loopback);
+                Assert.True(SpinWait.SpinUntil(() => limits.HeldCount() == 1, TimeSpan.FromSeconds(5)));
+                var place = Assert.Single(limits.PlacesOf(IPAddress.Loopback));
+                if (keptOpenBy == "a request before it")
+                {
+                    await first.Client.SendAsync(Request("GET /nothing-here", "Content-Length: 0"), SocketFlags.None);
+                    Assert.StartsWith("HTTP/1.1 404", await ReadAnswerAsync(first));
+                }
+                await first.Client.SendAsync(Request("POST /blockchain/negotiate?negotiateVersion=1", keptOpenBy switch
+                {
+                    "a body that does not come" => "Content-Length: 1000",
+                    "chunks that do not come" => "Transfer-Encoding: chunked",
+                    _ => "Content-Length: 0",
+                }), SocketFlags.None);
+                Assert.StartsWith("HTTP/1.1 200", await ReadAnswerAsync(first));
+                Assert.Equal(gives, place.Negotiated);
+
+                // Still open: the source's next connection finds no room, and nothing is closing.
+                if (keptOpenBy is "nothing" or "a request before it") return;
+                Assert.True(limits.IsHeld(place));
+                using var next = await IdleSocketAsync(port, IPAddress.Loopback);
+                Assert.True(await ClosedByServerAsync(next));
+                Assert.True(limits.IsHeld(place));
+                Assert.Equal((1, 0), (limits.HeldCount(), limits.ClosingCount()));
+            }
+            finally
+            {
+                await host.StopAsync(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        private static byte[] Request(string line, string header) =>
+            System.Text.Encoding.ASCII.GetBytes($"{line} HTTP/1.1\r\nHost: node\r\n{header}\r\n\r\n");
+
+        /// <summary>What the server sends until it ends the connection.</summary>
+        private static async Task<string> ReadToEndAsync(TcpClient socket)
+        {
+            using var reader = new StreamReader(socket.GetStream(), System.Text.Encoding.ASCII, false, 1024, leaveOpen: true);
+            return await reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        /// <summary>The start of the server's next answer.</summary>
+        private static async Task<string> ReadAnswerAsync(TcpClient socket)
+        {
+            var buffer = new byte[4096];
+            var read = await socket.GetStream().ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            return System.Text.Encoding.ASCII.GetString(buffer, 0, read);
+        }
+
+        /// <summary>Holds each answer's first bytes back until it may go on.</summary>
+        private sealed class HeldAnswers : IStartupFilter
+        {
+            public readonly TaskCompletionSource Begun = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource GoOn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next) => app =>
+            {
+                Microsoft.AspNetCore.Builder.UseExtensions.Use(app, async (context, go) =>
+                {
+                    context.Response.Body = new Body(this, context.Response.Body);
+                    await go(context);
+                });
+                next(app);
+            };
+
+            private sealed class Body : MemoryStream
+            {
+                private readonly HeldAnswers _answers;
+                private readonly Stream _inner;
+                public Body(HeldAnswers answers, Stream inner) { _answers = answers; _inner = inner; }
+
+                public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancel = default)
+                {
+                    _answers.Begun.TrySetResult();
+                    await _answers.GoOn.Task;
+                    await _inner.WriteAsync(buffer, cancel);
+                }
+
+                public override Task FlushAsync(CancellationToken cancel) => _inner.FlushAsync(cancel);
+            }
+        }
+
+        private static IHost Host(int port, P2PConnectionLimits limits, Action<IServiceCollection>? addServices = null) =>
             new HostBuilder()
                 .ConfigureWebHost(web => web
                     .UseKestrel(options => P2PConnectionLimits.ConfigureKestrel(options, port, limits))
@@ -666,15 +803,16 @@ namespace VerifiedXCore.Tests
                     {
                         foreach (var hosted in services.Where(d => d.ServiceType == typeof(IHostedService)).ToList())
                             services.Remove(hosted);
+                        addServices?.Invoke(services);
                     }))
                 .Build();
 
-        private async Task<(IHost Host, int Port)> StartAsync(P2PConnectionLimits limits)
+        private async Task<(IHost Host, int Port)> StartAsync(P2PConnectionLimits limits, Action<IServiceCollection>? addServices = null)
         {
             for (var attempt = 1; ; attempt++)
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                var host = Host(port, limits);
+                var host = Host(port, limits, addServices);
                 try { await host.StartAsync(); Globals.Port = port; return (host, port); }
                 catch (IOException) when (attempt < 5) { host.Dispose(); }
             }

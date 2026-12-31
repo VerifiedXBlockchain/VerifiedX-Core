@@ -130,8 +130,13 @@ namespace VerifiedXCore.P2P
             public long Since;
             /// <summary>Whether a hub connection has opened on this connection (its WebSocket answered 101).</summary>
             public bool HubOpened;
-            /// <summary>Whether a negotiate was answered over this connection: it is closing, and its client opens another for its socket.</summary>
+            /// <summary>
+            /// Whether this connection ends with the negotiate being answered over it: its client opens another for its socket.
+            /// Nothing the client does keeps it open longer (<see cref="HubTransports"/> marks no other).
+            /// </summary>
             public bool Negotiated;
+            /// <summary>Whether a request has come over this connection.</summary>
+            public volatile bool Asked;
         }
 
         /// <param name="perSource">Connections one source may hold.</param>
@@ -211,7 +216,8 @@ namespace VerifiedXCore.P2P
         /// validator's or caster's place is never taken, and a newcomer still needs room under its own source's limit.
         /// Where there is no room under any of these limits, a newcomer first takes the place of a connection of its own
         /// source that has had its negotiate answered. A client opens its socket on a second connection while the port may
-        /// still be closing the first, so connecting takes one place, not two.
+        /// still be closing the first, so connecting takes one place, not two. That connection is not cut off: its answer may
+        /// still be on its way, to this client or to another behind the same address, and it ends with it.
         /// </summary>
         internal Held? TryAdmit(IPAddress? remote, ConnectionContext? connection = null)
         {
@@ -223,6 +229,7 @@ namespace VerifiedXCore.P2P
             var network = budget == _others ? NetworkOf(remote) : null;
             var provider = budget == _others ? ProviderOf(remote) : null;
             Held? givenUp = null;
+            ConnectionContext? toClose = null;
             Held held;
             lock (_gate)
             {
@@ -244,6 +251,7 @@ namespace VerifiedXCore.P2P
                     {
                         givenUp.GivenUp = true;
                         budget.Closing++;
+                        if (!givenUp.Negotiated) toClose = givenUp.Connection;
                     }
                 }
                 if (!_bySource.TryGetValue(source, out places)) _bySource[source] = places = new List<Held>();
@@ -258,7 +266,7 @@ namespace VerifiedXCore.P2P
                 budget.Held++;
             }
             // Outside the gate: closing runs the closed connection's own release, which takes it.
-            if (givenUp?.Connection != null) Close(givenUp.Connection, "Its place was given to a newcomer.");
+            if (toClose != null) Close(toClose, "Its place was given to a newcomer.");
             return held;
         }
 
@@ -339,7 +347,7 @@ namespace VerifiedXCore.P2P
             lock (_gate) place.HubOpened = true;
         }
 
-        /// <summary>Marks a connection's place as one whose negotiate is answered: its source's next connection may take it.</summary>
+        /// <summary>Marks a connection's place as one that ends with the negotiate being answered: its source's next connection may take it.</summary>
         internal void NegotiatedOn(Held place)
         {
             lock (_gate) place.Negotiated = true;
