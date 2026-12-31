@@ -374,6 +374,7 @@ namespace VerifiedXCore.P2P
         #region Receive Block
         public async Task<bool> ReceiveBlock(Block nextBlock)
         {
+            var arrived = Environment.TickCount64;
             try
             {
                 // HAL-16 Fix: Use Block semaphore to ensure blocks are NEVER blocked by TXs
@@ -408,7 +409,8 @@ namespace VerifiedXCore.P2P
                             if (!BlockcasterNode.StageGossipOrWithdrawPin(nextBlock, IP))
                                 return false;
 
-                            await BlockValidatorService.ValidateBlocks();
+                            using (StagedBlockArrival.Count(nextBlock, IP, arrived))
+                                await BlockValidatorService.ValidateBlocks();
 
                             string data = "";
                             data = JsonConvert.SerializeObject(nextBlock);

@@ -101,11 +101,12 @@ namespace VerifiedXCore.Tests
             var sender = Funded();
             var good = Enumerable.Range(1, 25).Select(i => Payment(sender, i * 0.01M)).ToArray();
             await Task.Delay(AtOnceBesideABlock * NextAfterMs); // an earlier test may have used up what begins at once
-            using var together = new Barrier(AtOnceBesideABlock);
+            var first = Math.Min(AtOnceBesideABlock, PeerTransactionTurns.AtOnce);
+            using var together = new Barrier(first);
             var judged = 0;
             TransactionData.BeforeReceivedComparedForTests = () => // each time one is judged
             {
-                if (Interlocked.Increment(ref judged) <= AtOnceBesideABlock) together.SignalAndWait(5_000); // the first ones are all under way before one gets in
+                if (Interlocked.Increment(ref judged) <= first) together.SignalAndWait(5_000); // the first ones are all under way before one gets in
             };
             var calls = Array.Empty<Task<string>>();
             try
