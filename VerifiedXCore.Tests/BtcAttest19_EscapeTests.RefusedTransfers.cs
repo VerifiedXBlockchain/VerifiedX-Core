@@ -14,8 +14,9 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest19_EscapeTests
     {
         /// <summary>
-        /// A send its owner's waiting ones leave nothing for is refused once the vault's figure is known. A write to another vault makes that figure
-        /// be worked out again: from what is kept of the vault's keys, not from their coins, with a sweep fixed on the key as well.
+        /// A send its owner's waiting ones leave nothing for is refused once the vault's figure is known. A write to another vault leaves that figure
+        /// as it is known. One to the vault itself makes it be worked out again: from what is kept of the vault's keys, not from their coins, with a
+        /// sweep fixed on the key as well.
         /// </summary>
         [Fact]
         public async Task SendsRefusedForWhatWaits_GoThroughTheVaultsFreeCoinsOnce()
@@ -45,18 +46,29 @@ namespace VerifiedXCore.Tests
             using var counts = CountedAttestStore.Install(DbContext.OpenAttestation); // nothing kept yet
             var visited = new List<long>();
             var rows = new List<long>();
-            for (var i = 0; i < sends; i++)
+            void Refused()
             {
-                var (coin, was) = (BtcAttestStore.CoinsOf(other.Uid).Single(), BtcAttestStore.CoinsOf(other.Uid).Single());
-                coin.CreatedInHeight--;
-                BtcAttestStore.SaveCoin(coin, was);
-                counts.Reset();
-                var (before, reads) = (BtcAttestStore.FreeCoinsVisitedForTests, VaultFigureReads.ReadsForTests);
                 var send = Transfer(uid, balance * 0.6M, _other);
                 Assert.Equal(waiting, SameBlockDebitGuard.StillCovered(waiting, pool));
                 var (ok, why) = SameBlockDebitGuard.CheckAgainstPending(send, waiting.Select(w => w.WithoutData()), x => pool.FindById(x.Id));
                 Assert.False(ok);
                 Assert.Contains(SameBlockDebitGuard.ReasonPrefix, why);
+            }
+            for (var i = 0; i < sends; i++)
+            {
+                var (coin, was) = (BtcAttestStore.CoinsOf(other.Uid).Single(), BtcAttestStore.CoinsOf(other.Uid).Single());
+                coin.CreatedInHeight--;
+                BtcAttestStore.SaveCoin(coin, was);
+                if (i > 0)
+                {
+                    var known = VaultFigureReads.ReadsForTests;
+                    Refused();
+                    Assert.Equal(known, VaultFigureReads.ReadsForTests);
+                }
+                BtcAttestStore.SaveScript(BtcAttestStore.ScriptRowForVault(uid)!);
+                counts.Reset();
+                var (before, reads) = (BtcAttestStore.FreeCoinsVisitedForTests, VaultFigureReads.ReadsForTests);
+                Refused();
                 Assert.True(VaultFigureReads.ReadsForTests > reads); // worked out again
                 visited.Add(BtcAttestStore.FreeCoinsVisitedForTests - before);
                 rows.Add(counts.Documents(BtcAttestStore.Coins));
