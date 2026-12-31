@@ -739,9 +739,12 @@ namespace VerifiedXCore
 
         /// <summary>
         /// From this height a payment booking of a withdrawal request (versions 1 and 2) spells the id of its payment exactly as
-        /// the chain does, as one of a bridge exit (version 3) always does (BtcPaymentBooking.PaymentRefusal). A mempool and a
-        /// proposal apply the rule at every height; below this one a block is judged as before. On mainnet it starts no later than
-        /// bookings do (OrphanedPaymentBookingHeight). Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
+        /// the chain does, as one of a bridge exit (version 3) always does (BtcPaymentBooking.PaymentRefusal), and a fee raise it
+        /// carries names the withdrawal by the hash of its request and the UID of its vault, in capitals or not
+        /// (BtcPaymentBooking.SignedRaiseRefusal). A mempool and a proposal apply the rule at every height; below this one a block is
+        /// judged as before. On mainnet it starts no later than bookings do (OrphanedPaymentBookingHeight); on testnet, which took
+        /// bookings before this rule, set it no later than SignedPaymentSettlesHeight, from which a booking can carry a raise.
+        /// Unset (long.MaxValue) on mainnet and testnet until the release that activates it.
         /// </summary>
         public static long PaymentNamedExactlyHeight = long.MaxValue;
         public const long PaymentNamedExactlyTestnetHeight = long.MaxValue;
@@ -1277,13 +1280,22 @@ namespace VerifiedXCore
         public const long SeatPopulationTestnetHeight = 420_700L;
 
         /// <summary>
-        /// The first seats are the bonds funded at or before this block (Services.ValidatorSeats). On mainnet the first block
-        /// of 3 December 2026 (US Eastern), already mined when the rule was published, so nobody could bond for it once it was
-        /// known. 0 (nobody seated at the start; every seat enters through the queue) until a network's release sets it.
+        /// The first seats use bonds whose recorded funding height is at or before this block (Services.ValidatorSeats).
+        /// On a new chain put the anchor at or before the grandfather height, before an ordinary bond can be funded.
+        /// Elections, report signers and public key ceremonies read seats directly and rely on their two-day bond age.
         /// </summary>
         public static long SeatAnchorHeight = 7_841_361L;
         /// <summary>The same block on testnet (GlobalsNetworkHeights): set on the release day, from a block already mined.</summary>
         public const long SeatAnchorTestnetHeight = 357_115L;
+
+        /// <summary>
+        /// From this height a bond funded by <see cref="SeatAnchorHeight"/> is aged for a seat at once, where that anchor is before
+        /// <see cref="SeatPopulationHeight"/>; every bond funded later waits <see cref="SeatAgeBlocks"/>. Without it a chain that starts
+        /// with the seats has none before it is that long. 0 on mainnet: it acts only once a release starts the seats there.
+        /// </summary>
+        public static long SeatAnchorAgeHeight = 0;
+        /// <summary>The same height on testnet (GlobalsNetworkHeights): unset, as the seats started there without it.</summary>
+        public const long SeatAnchorAgeTestnetHeight = long.MaxValue;
 
         /// <summary>Blocks a bond's stake must have been funded before it can be a seat: 30 days at the measured 12.7 seconds a block.</summary>
         public static long SeatAgeBlocks = 204_000L;
@@ -1613,7 +1625,10 @@ namespace VerifiedXCore
         /// (version 3) names the burn, whose exit is on the chain and not paid by it. Its fee is held to what the chain's own
         /// raises could have reached from the exit's rate, or from the highest rate the burn's holder signed
         /// (BtcWithdrawals.MostExitFeeRate). And an exit's part and a withdrawal of one vault that pay the same address the
-        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead). No
+        /// same amount are settled by each other's payments, as two such withdrawals are (BtcWithdrawals.OwedInstead); where the other one is not
+        /// open, a booking writes down whose the payment is, and the other is then charged for it (BtcWithdrawals.NoteSignedFor). Where a payment
+        /// signed on a chain that was left paid one part of an exit, a part the chain never fixed waits 7,200 blocks for its own
+        /// instead of 360 before it is refunded (BtcWithdrawals.NeverFixedPartWaits). No
         /// earlier than SignedPaymentSettlesHeight, ExitPartTakeoverHeight (a part whose coins a payment took waits, and its exit is
         /// not failed at once) and BridgeExitFullReferenceHeight (an exit is signed under its whole burn id); on mainnet
         /// TakeoverPayoutBoundHeight starts no earlier than this.

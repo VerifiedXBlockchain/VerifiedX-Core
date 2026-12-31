@@ -131,6 +131,7 @@ namespace VerifiedXCore
             Globals.ValidatorBondGrandfatherHeight = Globals.IsTestNet ? Globals.BitcoinAttestationObserveTestnetHeight : Globals.ValidatorBondGrandfatherHeight;
             Globals.SeatPopulationHeight = Globals.IsTestNet ? Globals.SeatPopulationTestnetHeight : Globals.SeatPopulationHeight;
             Globals.SeatAnchorHeight = Globals.IsTestNet ? Globals.SeatAnchorTestnetHeight : Globals.SeatAnchorHeight;
+            Globals.SeatAnchorAgeHeight = Globals.IsTestNet ? Globals.SeatAnchorAgeTestnetHeight : Globals.SeatAnchorAgeHeight;
             Globals.SeatRolesHeight = Globals.IsTestNet ? Globals.SeatRolesTestnetHeight : Globals.SeatRolesHeight;
             Globals.CeremonyStartSignedHeight = Globals.IsTestNet ? Globals.CeremonyStartSignedTestnetHeight : Globals.CeremonyStartSignedHeight;
             Globals.SlashableMessageV2Height = Globals.IsTestNet ? Globals.SlashableMessageV2TestnetHeight : Globals.SlashableMessageV2Height;
@@ -554,6 +555,12 @@ namespace VerifiedXCore
         /// </summary>
         public const long CustomTestNetSeatAnchorHeight = 106_536;
         /// <summary>
+        /// Marigold's height for bonds funded by its seat anchor counting as aged (Globals.SeatAnchorAgeHeight): that of
+        /// <see cref="CustomTestNetFinalityVotersRenewedHeight"/>, a seat change point after its first seats, for the same reason. Move it with
+        /// the tip on the day the build rolls out.
+        /// </summary>
+        public const long CustomTestNetSeatAnchorAgeHeight = 259_300;
+        /// <summary>
         /// Marigold's heights for the seats and the rules built on them (Globals.SeatPopulationHeight and the five beside
         /// it). Set to Marigold's trust-model height.
         /// </summary>
@@ -870,6 +877,7 @@ namespace VerifiedXCore
             Globals.MembershipAnchorRecordHash = CustomTestNetMembershipAnchorRecordHash;
             Globals.MembershipAnchorRecordJson = "";                                // none shipped on the custom testnet
             Globals.SeatAnchorHeight = CustomTestNetSeatAnchorHeight;
+            Globals.SeatAnchorAgeHeight = CustomTestNetSeatAnchorAgeHeight;
             Globals.SeatPopulationHeight = CustomTestNetSeatPopulationHeight;
             Globals.SeatRolesHeight = CustomTestNetSeatRolesHeight;
             Globals.CeremonyStartSignedHeight = CustomTestNetCeremonyStartSignedHeight;

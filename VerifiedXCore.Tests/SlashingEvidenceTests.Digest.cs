@@ -801,6 +801,8 @@ namespace VerifiedXCore.Tests
             var manifest = StateSnapshotService.PickVerifiedSlotForRestore(slot);
             Assert.Equal(slot, manifest?.Height);
             DbContext.DB_Snapshot.GetCollection($"s{manifest!.SlotId}_slashdig").DeleteAll();
+            manifest.RowDigests = null; // as an older build marked it: no digests of its tables, so the restore uses it
+            SnapshotManifest.GetManifest()!.Upsert(manifest);
             Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(slot));
             Assert.Equal(2, SlashingEvidence.AllRows().Count);
             Assert.Empty(SlashDigest.AllEntries());
@@ -823,6 +825,36 @@ namespace VerifiedXCore.Tests
             Assert.Null(SlashDigest.MismatchWithEvidence());
             SlashDigest.Append(DbContext.DB_BtcAttest, SlashingEvidence.AttestationKind, Signers[3].Address, Tip, 0M, "not-the-chains");
             Assert.Contains("not-the-chains", SlashDigest.MismatchWithEvidence());
+        }
+
+        /// <summary>
+        /// A slot marked with the digests of its tables, whose digest entries are then missing, is not restored: the restore finds it does
+        /// not hold the rows it was marked with before anything is wiped, and the state stays as it was.
+        /// </summary>
+        [Fact]
+        public async Task ASlotThatLostItsDigestEntries_IsNotRestored_AndTheStateIsLeftAsItWas()
+        {
+            await StartTheChain(3);
+            await Advance(3);
+            Assert.True(await Take(Next(Offence(Signers[0], _members[^1], Tip - 1))));
+            Assert.True(await Take(Next(Offence(Signers[2], _members[0], Tip - 1))));
+            StateTreiStatusService.SetSynced(Tip);
+            var slot = Tip;
+            await StateSnapshotService.UpdateCycleAsync(slot, Globals.LastBlock.Hash);
+            var manifest = StateSnapshotService.PickVerifiedSlotForRestore(slot);
+            Assert.Equal(slot, manifest?.Height);
+            Assert.NotNull(manifest!.RowDigests);
+            var entries = SlashDigest.AllEntries().Count;
+            Assert.True(entries > 0);
+            DbContext.DB_Snapshot.GetCollection($"s{manifest.SlotId}_slashdig").DeleteAll();
+
+            Assert.False(await SnapshotRestoreUtility.TryRestoreAsync(slot));
+            Assert.Null(StateSnapshotService.PickVerifiedSlotForRestore(slot)); // passed over and marked invalid
+            Assert.Equal(2, SlashingEvidence.AllRows().Count);
+            Assert.Equal(entries, SlashDigest.AllEntries().Count);           // nothing was wiped
+            Assert.Null(SlashDigest.MismatchWithEvidence());
+            Assert.False(SnapshotRestoreUtility.StateDestroyedByFailedRestore);
+            Assert.True(StateTreiStatusService.IsSynced());
         }
 
         /// <summary>

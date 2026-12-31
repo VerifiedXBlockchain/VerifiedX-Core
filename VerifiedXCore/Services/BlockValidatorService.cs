@@ -24,8 +24,8 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
-        /// <summary>A staged block on its way to validation, or the block lock held for any work.</summary>
-        internal static bool BlockUnderWay => ValidateBlockSemaphore.CurrentCount == 0 || StagedBlockArrival.Waiting;
+        /// <summary>A staged arrival with priority, or the lock held for other work than a producer's retry.</summary>
+        internal static bool BlockUnderWay => StagedBlockArrival.Waiting || (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
 
         private static readonly object CheckpointBeforeBlock = new();
         private static bool _inCheckpointBeforeBlock, _lockKeptForExit;
@@ -667,6 +667,7 @@ namespace VerifiedXCore.Services
                         stopwatch1.Start();
                         var result = await ValidateBlock(block, false, startupDownload, false, false, skipCasterCheck, source: CarriedRecordCompletion.DownloadSource(ipAddress));
                         stopwatch1.Stop();
+                        for (var i = 0; i < competingBlocks.Count; i++) StagedBlockArrival.Decided(competingBlocks[i].block);
                         if (!result && block.Height == Globals.LastBlock.Height + 1)
                         {
                             // A pin naming the block just refused at our tip is withdrawn, whichever path pinned it (the
@@ -1022,6 +1023,7 @@ namespace VerifiedXCore.Services
 
             try
             {
+                StagedBlockArrival.Judging(block);
                 BlockLockTakenForTests?.Invoke();
                 // Double-check after acquiring semaphore (recovery may have started while waiting, or a withdrawal-store
                 // rebuild held the lock and did not finish)
@@ -2525,6 +2527,7 @@ namespace VerifiedXCore.Services
                     try { undoCarriedRecord(); }
                     catch (Exception ex) { ErrorLogUtility.LogError($"[ValidateBlock] Could not undo the record of refused block {block.Height}: {ex.Message}", "BlockValidatorService.ValidateBlock()"); }
                 }
+                StagedBlockArrival.Judged();
                 if (!lockKeptForExit) try { ValidateBlockSemaphore.Release(); } catch { }
             }
                         

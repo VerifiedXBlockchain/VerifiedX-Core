@@ -100,8 +100,11 @@ namespace VerifiedXCore.Tests
                 await Verify(booking, Tip + 1);
                 var reads = BtcWithdrawals.OwnerFigureReads;
                 var rows = counts.Documents(BtcAttestStore.Withdrawals);
-                Assert.Contains("nothing equal to it is open", (await Verify(booking, Tip + 1)).Why);
-                return (BtcWithdrawals.OwnerFigureReads - reads, counts.Documents(BtcAttestStore.Withdrawals) - rows);
+                var (ok, why) = await Verify(booking, Tip + 1);
+                var read = (BtcWithdrawals.OwnerFigureReads - reads, counts.Documents(BtcAttestStore.Withdrawals) - rows);
+                Assert.True(ok, why);                                                                    // written down as signed for the exit
+                Assert.Null(BtcWithdrawals.OwedInstead(Part(burn, vault), BtcAttestStore.Payment(second.GetHash().ToString(), vault)!, Tip + 1, null));
+                return read;
             }
             var one = await ReadsWith(1);
             var sixty = await ReadsWith(60);
@@ -290,7 +293,7 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Two payments of one exit are vouched for: a block takes one booking of a payment and one of an exit's part, applied together
-        /// anyway the first stands, and the other payment stays made for nothing.
+        /// anyway the first stands, and the other payment is written down as signed for the exit and stays made for nothing.
         /// </summary>
         [Fact]
         public async Task AnExitIsBookedOnce_InABlockAndAfterIt()
@@ -313,7 +316,9 @@ namespace VerifiedXCore.Tests
             await Apply(Tip + 1, one, again, other);
             Assert.Equal((VaultWithdrawalState.Settled, paid), (Part(burn, vault).State, Part(burn, vault).SettledTxid));
             Assert.Null(BtcAttestStore.Payment(second.GetHash().ToString(), vault)!.ClaimedByRef);
-            await RefusedInBlock(other, "already closed (Settled)");
+            Assert.Equal((second.GetHash().ToString(), Part(burn, vault).Ref), Assert.Single(BtcAttestStore.Payment(second.GetHash().ToString(), vault)!.SignedFor!.Select(s => (s.Txid, s.Ref))));
+            await RefusedInBlock(other, "is not valid");                                                 // it stands for the first one now, which is the exit's too
+            await RefusedInBlock(ExitBooking(burn, vault, second.GetHash().ToString(), signedTxid: paid), "already closed (Settled)");
         }
 
         /// <summary>
