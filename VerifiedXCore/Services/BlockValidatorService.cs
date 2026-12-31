@@ -1242,8 +1242,8 @@ namespace VerifiedXCore.Services
                 // A block carrying an election record has no such exemption: it is the record's first block, and its certificate is what ties the two.
                 // Nor, from DownloadCertificateHeight, has a block whose committee the membership chain gives (DownloadNeedsCertificate).
                 var heldBeforeCertificate = HeldRecord(); // before the committee is read: a record that arrives after this is a newer one
-                if (!validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block))
-                    && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
+                var checkCertificate = !validateOnly && (!blockDownloads || AtSyncedTip(block) || block.MembershipRecord != null || DownloadNeedsCertificate(block));
+                if (checkCertificate && !ConsensusCertificateVerifier.VerifyOrNotRequired(block))
                 {
                     // From the evidence height: refused because a quorum signed a slashing digest other than this node's as of
                     // the tip the block extends. This node is the odd one out: it stops here, naming both digests, records it
@@ -1592,7 +1592,7 @@ namespace VerifiedXCore.Services
                     return result;//block rejected
                 }
 
-                if (!validateOnly && block.Height != 0 && arrived is long atLock)
+                if (checkCertificate && block.Height != 0 && arrived is long atLock)
                     StagedBlockArrival.HeaderChecked(block, atLock);
 
                 // The membership records the block carries, under its hash and its producer's signature.

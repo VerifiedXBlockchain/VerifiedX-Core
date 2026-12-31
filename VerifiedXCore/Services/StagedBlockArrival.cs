@@ -3,23 +3,26 @@ using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Services
 {
-    /// <summary>One allowance per producer, shared by copies of the same block. A copy's certificate
+    /// <summary>One allowance per producer at the next height, shared by copies of the same block. A copy's certificate
     /// and transaction signatures can differ without changing its hash. Only peer transaction pacing
     /// depends on this allowance, never whether a block is judged or taken.</summary>
     internal sealed class StagedBlockArrival : IDisposable
     {
         internal const int ForMs = 4_000;
         private const int CopiesForMs = 20_000; // allow another poll for the block
+        private const int CertifiedForMs = 60_000; // allow time to finish judging earlier copies
         private const int RetryAfterMs = 5 * 60 * 1_000;
-        private sealed record Allowance(string Hash, long Opened, long Order)
+        private sealed record Allowance(long Height, string Hash, bool Certified, long Opened, long Order)
         {
-            public long Until => Opened + CopiesForMs;
+            public long Until => Opened + (Certified ? CertifiedForMs : CopiesForMs);
         }
 
         private static readonly Dictionary<string, Allowance> BySigner = new();
         private static readonly Dictionary<string, StagedBlockArrival> BySource = new();
         private static readonly Dictionary<Block, StagedBlockArrival> ByCopy = new(ReferenceEqualityComparer.Instance);
-        private static long _latest, _order;
+        private static volatile StagedBlockArrival? _latest;
+        private static long _order;
+        private static int _reported;
         private static volatile bool _lockCounts = true;
         private readonly string _source;
         private readonly Block _copy;
@@ -29,18 +32,42 @@ namespace VerifiedXCore.Services
 
         internal static Func<long>? ClockForTests;
         private static long Now => ClockForTests?.Invoke() ?? Environment.TickCount64;
-        internal static bool Waiting => Now < Volatile.Read(ref _latest);
+        internal static bool Waiting => _latest is { } last && Now < last._until && Next(last._copy, Globals.LastBlock);
 
-        // Under BySigner. The five minutes start at the end of the original window,
-        // not the arrival or the verdict of the last copy.
-        private static Allowance? Current(string signer, long now) =>
-            BySigner.TryGetValue(signer, out var prior) && now < prior.Until + RetryAfterMs ? prior : null;
+        // The older header format does not bind the height. A block must extend this tip.
+        private static bool Next(Block block, Block? tip) => tip != null &&
+            block.Height == tip.Height + 1 && !string.IsNullOrEmpty(tip.Hash) && block.PrevHash == tip.Hash;
 
-        private static Allowance Open(Block block, long arrived)
+        // Under BySigner. A new height starts afresh. Another hash at the same height
+        // waits five minutes after the original window. A certificate cannot renew itself.
+        private static Allowance? Current(Block block, long now) =>
+            BySigner.TryGetValue(block.Validator, out var prior) && prior.Height == block.Height &&
+            (now < prior.Until + RetryAfterMs || prior.Certified && prior.Hash == block.Hash) ? prior : null;
+
+        private static Allowance Open(Block block, long arrived, bool certified)
         {
             if (BySigner.Count >= BlockStaging.MaxStagedBlocks && !BySigner.ContainsKey(block.Validator))
                 BySigner.Remove(BySigner.MinBy(pair => (pair.Value.Opened, pair.Value.Order)).Key);
-            return BySigner[block.Validator] = new Allowance(block.Hash, arrived, ++_order);
+            return BySigner[block.Validator] = new Allowance(block.Height, block.Hash, certified, arrived, ++_order);
+        }
+
+        // The check is only for priority. A block already staged must still reach validation
+        // if the committee cannot be read. A null answer grants no allowance.
+        private static bool? Certified(Block block, bool checkedInValidation)
+        {
+            try
+            {
+                if (!ConsensusCertificateVerifier.Required(block)) return false;
+                if (checkedInValidation) return true;
+                if (block.ConsensusCertificate == null) return null;
+                return ConsensusCertificateVerifier.HasValidCertificate(block.ForCertificateCheck()) ? true : null;
+            }
+            catch (Exception ex)
+            {
+                if (Interlocked.Exchange(ref _reported, 1) == 0)
+                    ErrorLogUtility.LogError($"Could not check block priority at height {block.Height}: {ex.Message}", nameof(StagedBlockArrival));
+                return null;
+            }
         }
 
         // Gossip has checked the header hash and producer's signature and staged this copy.
@@ -50,55 +77,93 @@ namespace VerifiedXCore.Services
             lock (BySigner)
             {
                 var now = Now;
-                if (arrived + ForMs <= now || block.Height != Globals.LastBlock.Height + 1 ||
-                    string.IsNullOrEmpty(block.Validator) || string.IsNullOrEmpty(block.Hash)) return null;
-                if (BySource.TryGetValue(source, out var waiting))
-                {
-                    if (now < waiting._until) return null;
-                    waiting.End();
-                }
-                if (ByCopy.TryGetValue(block, out var copy))
-                {
-                    if (now < copy._until) return null;
-                    copy.End();
-                }
-                if (BySource.Count >= BlockStaging.MaxStagedBlocks)
-                {
-                    var first = BySource.Values.MinBy(a => a._until)!;
-                    if (now < first._until) return null;
-                    first.End();
-                }
+                if (!MayCount(block, source, arrived, now)) return null;
+                if (Current(block, now) is { } prior) return Start(prior, now);
+            }
 
-                var allowance = Current(block.Validator, now) ?? Open(block, arrived);
+            // Neither committee reads nor signature checks hold up other producers. A copy
+            // could have opened the window, the source been used or the tip moved meanwhile.
+            var certified = Certified(block, checkedInValidation: false);
+            lock (BySigner)
+            {
+                var now = Now;
+                if (!MayCount(block, source, arrived, now)) return null;
+                if (Current(block, now) is { } prior) return Start(prior, now);
+                return certified.HasValue ? Start(Open(block, arrived, certified.Value), now) : null;
+            }
+
+            StagedBlockArrival? Start(Allowance allowance, long now)
+            {
                 if (allowance.Hash != block.Hash || now >= allowance.Until) return null;
-                var deadline = Math.Min(arrived + ForMs, allowance.Until);
-                var arrival = new StagedBlockArrival(source, block, deadline);
+                var arrival = new StagedBlockArrival(source, block, Math.Min(arrived + ForMs, allowance.Until));
                 BySource.Add(source, arrival);
                 ByCopy.Add(block, arrival);
-                if (deadline > _latest) Volatile.Write(ref _latest, deadline);
+                if (_latest == null || arrival._until > _latest._until) _latest = arrival;
                 return arrival;
             }
         }
 
-        // Decide once for the entire time this validation holds the lock. A direct arrival
-        // with no allowance must first prove the hash and signature before opening one.
+        private static bool MayCount(Block block, string source, long arrived, long now)
+        {
+            var tip = Globals.LastBlock;
+            if (arrived + ForMs <= now || !Next(block, tip) ||
+                string.IsNullOrEmpty(block.Validator) || string.IsNullOrEmpty(block.Hash)) return false;
+            if (_latest is { } last && !Next(last._copy, tip))
+            {
+                // Even an arrival between Taken and the tip moving belongs to the old height.
+                BySource.Clear();
+                ByCopy.Clear();
+                _latest = null;
+            }
+            if (BySource.TryGetValue(source, out var waiting))
+            {
+                if (now < waiting._until) return false;
+                waiting.End();
+            }
+            if (ByCopy.TryGetValue(block, out var copy))
+            {
+                if (now < copy._until) return false;
+                copy.End();
+            }
+            if (BySource.Count >= BlockStaging.MaxStagedBlocks)
+            {
+                var first = BySource.Values.MinBy(a => a._until)!;
+                if (now < first._until) return false;
+                first.End();
+            }
+            return true;
+        }
+
+        // The decision for a known hash lasts until this validation ends. A direct arrival
+        // or a block whose certificate is completed later can qualify at HeaderChecked.
         internal static long? Judging(Block? block)
         {
             if (string.IsNullOrEmpty(block?.Validator)) return null;
             lock (BySigner)
             {
                 var now = Now;
-                if (Current(block.Validator, now) is not { } prior) return now;
-                _lockCounts = prior.Hash == block.Hash && now < prior.Until;
-                return null;
+                var prior = Current(block, now);
+                if (prior != null && prior.Hash == block.Hash)
+                {
+                    _lockCounts = now < prior.Until;
+                    return null;
+                }
+                _lockCounts = prior == null;
+                return now;
             }
         }
 
+        // Validation already passed VerifyOrNotRequired. Keep its exemption for catch-up:
+        // a download that skipped that check does not come here.
         internal static void HeaderChecked(Block block, long arrived)
         {
+            if (!Next(block, Globals.LastBlock) || Certified(block, checkedInValidation: true) is not { } certified) return;
             lock (BySigner)
-                if (block.Height == Globals.LastBlock.Height + 1 && Current(block.Validator, Now) == null)
-                    Open(block, arrived);
+            {
+                if (!Next(block, Globals.LastBlock)) return;
+                var allowance = Current(block, Now) ?? Open(block, arrived, certified);
+                if (allowance.Hash == block.Hash && arrived < allowance.Until) _lockCounts = true;
+            }
         }
 
         internal static bool LockCounts => _lockCounts;
@@ -130,8 +195,7 @@ namespace VerifiedXCore.Services
             if (!BySource.TryGetValue(_source, out var arrival) || arrival != this) return;
             BySource.Remove(_source);
             ByCopy.Remove(_copy);
-            if (_until == _latest)
-                Volatile.Write(ref _latest, BySource.Count == 0 ? 0 : BySource.Values.Max(a => a._until));
+            if (_latest == this) _latest = BySource.Values.MaxBy(a => a._until);
         }
     }
 }

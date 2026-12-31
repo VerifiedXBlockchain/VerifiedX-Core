@@ -17,7 +17,7 @@ namespace VerifiedXCore.Tests
     /// taken only through the full path, which asks for the certificate. Driven through BlockValidatorService.ValidateBlock.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class CertificateOnEveryNodeTests : MembershipChainTestBase
+    public partial class CertificateOnEveryNodeTests : MembershipChainTestBase
     {
         private readonly long _priorDownloadHeight = Globals.DownloadCertificateHeight;
 
@@ -101,17 +101,33 @@ namespace VerifiedXCore.Tests
             Assert.Equal(tip, Tip);
         }
 
-        private Block WithPayment()
+        private Block WithPayment() => NextBlock(Committee.Take(3), null, PaymentFrom(Minter));
+
+        private Transaction PaymentFrom(V from)
         {
             var tx = new Transaction
             {
-                Timestamp = Utilities.TimeUtil.GetTime(), FromAddress = Minter.Address, ToAddress = Producer.Address,
+                Timestamp = Utilities.TimeUtil.GetTime(), FromAddress = from.Address, ToAddress = Producer.Address,
                 TransactionType = TransactionType.TX, Amount = 1.0M, Nonce = 0
             };
             tx.Fee = FeeCalcService.CalculateTXFee(tx);
             tx.Build();
-            tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
-            return NextBlock(Committee.Take(3), null, tx);
+            tx.Signature = SignatureService.CreateSignature(tx.Hash, from.Key, from.Pub);
+            return tx;
+        }
+
+        [Theory]
+        [InlineData("hub", true)]
+        [InlineData("hub", false)]
+        [InlineData("message 7", true)]
+        [InlineData("message 7", false)]
+        [InlineData("download", true)]
+        [InlineData("download", false)]
+        public async Task AProducersUnchosenBlockLeavesPriorityForTheChosenOne(string route, bool earlierHeight)
+        {
+            await StartTheChain();
+            var unchosen = NextBlock(null, null);
+            await CheckPriority(route, unchosen, CertStep, earlierHeight: earlierHeight);
         }
 
         // A block keeps its hash when the certificate or a transaction's signature differs.
@@ -128,27 +144,41 @@ namespace VerifiedXCore.Tests
             if (certificate) first.ConsensusCertificate!.Attestations.RemoveAt(0);
             else first.Transactions.Last().Signature = first.ValidatorSignature;
             Assert.Equal(block.Hash, first.GetBlockHash());
+            await CheckPriority(route, first, certificate ? CertStep : TxStep, good: block);
+        }
 
-            const string peer = "172.28.11.1";
+        private async Task CheckPriority(string route, Block first, string refusal, bool earlierHeight = false, Block? good = null)
+        {
             var before = Tip;
             var counted = new List<bool>();
             var prior = Globals.CertEnforceHeight;
-            var clients = new Moq.Mock<Microsoft.AspNetCore.SignalR.IHubCallerClients>();
-            clients.Setup(c => c.All).Returns(Moq.Mock.Of<Microsoft.AspNetCore.SignalR.IClientProxy>());
-            var hub = new P2P.P2PServer { Context = RefusedTransactionPlacesTests.Caller(peer), Clients = clients.Object };
-            Globals.NetworkValidators[Producer.Address] = new NetworkValidator { Address = Producer.Address, PublicKey = Producer.Pub, IPAddress = peer };
+            var hub = Sender(Peer);
+            Globals.NetworkValidators[Producer.Address] = new NetworkValidator { Address = Producer.Address, PublicKey = Producer.Pub, IPAddress = Peer };
             try
             {
-                Globals.CertEnforceHeight = block.Height;
+                Globals.CertEnforceHeight = first.Height;
                 BlockValidatorService.ScheduleTransactionRecoveryForTests = _ => { };
                 BlockValidatorService.BlockLockTakenForTests = () => counted.Add(BlockValidatorService.BlockUnderWay);
-                var since = DateTime.UtcNow;
-                Assert.True(await hub.ReceiveBlock(first));
-                Assert.Contains(certificate ? CertStep : TxStep, StepsSince(since));
-                Assert.Equal(before, Tip);
-                Assert.Equal(new[] { true }, counted);
-                Assert.False(BlockValidatorService.BlockUnderWay);
+                var copies = refusal == TxStep ? 3 : 1;
+                for (var i = 0; i < copies; i++)
+                {
+                    var since = DateTime.UtcNow;
+                    Assert.True(await hub.ReceiveBlock(Relayed(first)));
+                    Assert.Contains(refusal, StepsSince(since));
+                    Assert.Equal(before, Tip);
+                    Assert.True(counted[i]);
+                    Assert.False(BlockValidatorService.BlockUnderWay);
+                }
 
+                if (earlierHeight)
+                {
+                    var winner = NextBlockBy(NewKey(), Committee.Take(3), null);
+                    Assert.True(await BlockValidatorService.ValidateBlock(Relayed(winner), false), BlockDiagnostics.MostRecentRollbackTag());
+                    before++;
+                    Assert.True(counted[copies]);
+                }
+                var block = good ?? WithPayment();
+                Assert.Equal(good != null, first.Hash == block.Hash);
                 bool? atPayment = null;
                 BlockValidatorService.BlockGuardForTests = tx =>
                 {
@@ -157,19 +187,20 @@ namespace VerifiedXCore.Tests
                 };
                 if (route == "hub") Assert.True(await hub.ReceiveBlock(Relayed(block)));
                 else if (route == "message 7")
-                    await Nodes.ValidatorNode.ReceiveConfirmedBlock(Newtonsoft.Json.JsonConvert.SerializeObject(block), peer);
+                    await Nodes.ValidatorNode.ReceiveConfirmedBlock(Newtonsoft.Json.JsonConvert.SerializeObject(block), Peer);
                 else
                 {
                     await Globals.BlocksDownloadSlim.WaitAsync();
                     try
                     {
-                        Assert.True(BlockStaging.Stage(Relayed(block), peer));
+                        Assert.True(BlockStaging.Stage(Relayed(block), Peer));
                         await BlockValidatorService.ValidateBlocks();
                     }
                     finally { Globals.BlocksDownloadSlim.Release(); }
                 }
                 Assert.Equal(before + 1, Tip);
-                Assert.Equal(new[] { true, true }, counted);
+                Assert.Equal(copies + (earlierHeight ? 2 : 1), counted.Count);
+                Assert.All(counted, value => Assert.True(value));
                 Assert.True(atPayment);
             }
             finally
@@ -234,13 +265,14 @@ namespace VerifiedXCore.Tests
             await StartTheChain();
             var good = WithPayment();
             var first = Relayed(good);
-            first.ConsensusCertificate!.Attestations.RemoveAt(0);
+            first.Transactions.Last().Signature = first.ValidatorSignature;
             using var initial = StagedBlockArrival.Count(first, "172.28.12.1", Environment.TickCount64);
             Assert.NotNull(initial);
             StagedBlockArrival? waiting = null;
             void Next() => waiting = StagedBlockArrival.Count(good, "172.28.12.2", Environment.TickCount64);
             try
             {
+                BlockValidatorService.ScheduleTransactionRecoveryForTests = _ => { };
                 if (whileJudging) BlockValidatorService.BlockLockTakenForTests = Next;
                 else Next();
                 Assert.False(await BlockValidatorService.ValidateBlock(first, false));
@@ -259,8 +291,33 @@ namespace VerifiedXCore.Tests
             finally
             {
                 waiting?.Dispose();
+                BlockValidatorService.ScheduleTransactionRecoveryForTests = null;
                 BlockValidatorService.BlockLockTakenForTests = null;
             }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CatchUpChecksOnlyTheRequiredCommitteesSignatures(bool atDownloadHeight)
+        {
+            await StartTheChain();
+            Globals.IsChainSynced = false;
+            Globals.DownloadCertificateHeight = atDownloadHeight ? Tip + 1 : long.MaxValue;
+            var block = NextBlock(Committee.Take(3), null);
+            Assert.True(ConsensusCertificateVerifier.Required(block));
+            Assert.Equal(atDownloadHeight, BlockValidatorService.DownloadNeedsCertificate(block));
+            var members = Committee.Select(c => c.Address).ToHashSet();
+            var signatures = 0;
+            void Count(string address)
+            {
+                if (members.Contains(address)) System.Threading.Interlocked.Increment(ref signatures);
+            }
+            SignatureService.BeforeVerifyOfForTests += Count;
+            try { Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false, blockDownloads: true)); }
+            finally { SignatureService.BeforeVerifyOfForTests -= Count; }
+            Console.WriteLine($"Catch-up, certificate check {atDownloadHeight}, attestor signatures {signatures}");
+            Assert.Equal(atDownloadHeight ? 3 : 0, signatures);
         }
     }
 }

@@ -29,6 +29,15 @@ namespace VerifiedXCore.Models
 		/// <summary>Optional caster quorum certificate; not included in <see cref="GetBlockHash"/>.</summary>
 		public ConsensusCertificate? ConsensusCertificate { get; set; }
 
+		// The verifier trims text and proof fields on the attestations it counts. A priority
+		// check runs alongside validation, so give it its own entries. Witnesses are read only.
+		internal Block ForCertificateCheck()
+		{
+			var copy = (Block)MemberwiseClone();
+			copy.ConsensusCertificate = copy.ConsensusCertificate?.CopyForCheck();
+			return copy;
+		}
+
 		/// <summary>The ratified election or rotation record this block is the first block under (VreeElection); not included in
 		/// <see cref="GetBlockHash"/>. Left out of the JSON when null, so every other block serializes as it always did.</summary>
 		[Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]

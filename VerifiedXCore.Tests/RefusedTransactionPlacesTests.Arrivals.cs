@@ -14,7 +14,7 @@ namespace VerifiedXCore.Tests
         // Count runs after staging has checked the producer's signature.
         private static Block NextFrom(string signer) => new()
         {
-            Validator = signer, Height = Globals.LastBlock.Height + 1, Hash = Guid.NewGuid().ToString("N")
+            Validator = signer, Height = Globals.LastBlock.Height + 1, PrevHash = Globals.LastBlock.Hash, Hash = Guid.NewGuid().ToString("N")
         };
 
         [Fact]
@@ -96,12 +96,12 @@ namespace VerifiedXCore.Tests
             var count = BlockStaging.MaxStagedBlocks;
             try
             {
-                Globals.LastBlock = new Block { Height = 600_000 };
+                Globals.LastBlock = new Block { Height = 600_000, Hash = "first" };
                 using var pending = StagedBlockArrival.Count(NextFrom("pending"), AddressOf(1), Environment.TickCount64 - 500);
                 Assert.NotNull(pending);
                 for (var i = 0; i < count + 10; i++)
                 {
-                    if (i == count / 2) Globals.LastBlock = new Block { Height = 600_001 };
+                    if (i == count / 2) Globals.LastBlock = new Block { Height = 600_001, Hash = "second" };
                     using var one = StagedBlockArrival.Count(NextFrom($"signer-{i}"), AddressOf(2), Environment.TickCount64);
                     Assert.NotNull(one);
                 }

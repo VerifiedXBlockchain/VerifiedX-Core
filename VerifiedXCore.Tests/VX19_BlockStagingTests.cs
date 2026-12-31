@@ -136,7 +136,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
-        public async Task WithCertificatesAndTwoCasters_AValidatorsNextBlockStillReachesTheLockWithoutRenewingPriority()
+        public async Task WithCertificatesAndTwoCasters_UncertifiedBlocksReachTheLockWithoutAnArrivalAllowance()
         {
             var prior = (Globals.IsBlockCaster, Globals.IsChainSynced, Globals.V4Height, Globals.CertEnforceHeight,
                 Globals.BlockCasters, Globals.BlockProcessingDelayMs);
@@ -161,7 +161,7 @@ namespace VerifiedXCore.Tests
                     {
                         received = hub.ReceiveBlockVal(block);
                         Assert.True(BlockStaging.IsStaged(block));
-                        Assert.Equal(attempt == 0, BlockValidatorService.BlockUnderWay);
+                        Assert.False(BlockValidatorService.BlockUnderWay);
                     }
                     finally
                     {
@@ -169,7 +169,7 @@ namespace VerifiedXCore.Tests
                         if (received != null) Assert.False(await received.WaitAsync(TimeSpan.FromSeconds(10)));
                     }
                 }
-                Assert.Equal(new[] { true, false }, counted);
+                Assert.Equal(new[] { true, true }, counted);
             }
             finally
             {
@@ -221,6 +221,84 @@ namespace VerifiedXCore.Tests
             {
                 BlockValidatorService.BlockLockTakenForTests = null;
                 foreach (var turn in turns) turn.Dispose();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AHeaderFromThePreviousHeightCannotReserveTheNextOne(bool validatorHub)
+        {
+            var prior = (Globals.BlockHashV2Height, Globals.IsBlockCaster, Globals.CertEnforceHeight);
+            var caller = HubCaller("10.9.9.9");
+            try
+            {
+                Globals.IsBlockCaster = false;
+                Globals.BlockHashV2Height = Globals.CertEnforceHeight = long.MaxValue;
+                var earlier = Genuine(1, -2);
+                Globals.LastBlock = Genuine(1, -1);
+                earlier.Height++;
+                Assert.Equal(earlier.Hash, earlier.GetBlockHash());
+                Assert.True(BlockStaging.PassesGossipPreChecks(earlier, out var why), why);
+                Assert.NotEqual(Globals.LastBlock.Hash, earlier.PrevHash);
+                Assert.False(ConsensusCertificateVerifier.Required(earlier));
+
+                await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync();
+                Task<bool>? received = null;
+                try
+                {
+                    var hub = new P2PValidatorServer { Context = caller.Context, Clients = caller.Clients };
+                    received = validatorHub ? hub.ReceiveBlockVal(earlier) : caller.ReceiveBlock(earlier);
+                    // The validator hub already checks the parent. General gossip stages a
+                    // different parent so that normal validation can check for a fork.
+                    Assert.Equal(!validatorHub, BlockStaging.IsStaged(earlier));
+                    Assert.False(StagedBlockArrival.Waiting);
+                }
+                finally
+                {
+                    BlockValidatorService.ValidateBlocksSemaphore.Release();
+                    if (received != null) await received.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+
+                var next = Genuine(2);
+                using var arrival = StagedBlockArrival.Count(next, "10.9.9.9", Environment.TickCount64);
+                Assert.NotNull(arrival);
+            }
+            finally
+            {
+                StagedBlockArrival.Taken(new Block { Validator = _producer.Address });
+                (Globals.BlockHashV2Height, Globals.IsBlockCaster, Globals.CertEnforceHeight) = prior;
+            }
+        }
+
+        [Fact]
+        public void ACopyBetweenStorageAndTheTipChangeDoesNotCountAtTheNextHeight()
+        {
+            const string source = "172.28.1.20";
+            var first = Genuine(1);
+            var copy = Newtonsoft.Json.JsonConvert.DeserializeObject<Block>(Newtonsoft.Json.JsonConvert.SerializeObject(first))!;
+            Assert.False(ConsensusCertificateVerifier.Required(first));
+            try
+            {
+                using (var initial = StagedBlockArrival.Count(first, source, Environment.TickCount64))
+                    Assert.NotNull(initial);
+                StagedBlockArrival.Taken(first);
+                using var pending = StagedBlockArrival.Count(copy, source, Environment.TickCount64);
+                Assert.NotNull(pending);
+                Globals.LastBlock = first;
+                Assert.False(StagedBlockArrival.Waiting);
+                var next = Genuine(2);
+                StagedBlockArrival.Judging(next);
+                Assert.True(StagedBlockArrival.LockCounts);
+                using var arrival = StagedBlockArrival.Count(next, source, Environment.TickCount64);
+                Assert.NotNull(arrival);
+                StagedBlockArrival.Decided(copy);
+                Assert.True(StagedBlockArrival.Waiting);
+            }
+            finally
+            {
+                StagedBlockArrival.Judged();
+                StagedBlockArrival.Taken(first);
             }
         }
 
