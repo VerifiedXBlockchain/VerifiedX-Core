@@ -1168,6 +1168,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // saved and the revision that made. A save that leaves all the index keeps of a key as it was moves on the revision alone.
                 // By the script as SaveScript writes it, always in lower case: a key the store has once is in here once.
                 private readonly Dictionary<string, (long At, Kept Key)> _saved = new(StringComparer.Ordinal);
+                private readonly HashSet<string> _names = new(StringComparer.Ordinal); // one copy of each name in them: many keys have the same holders
                 private long _from, _to;
                 private int _saving; // saves under way
                 private long _saves; // saves noted, ever
@@ -1208,6 +1209,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (key == null) return;
                         var most = Math.Max(MostSavedApart, (Volatile.Read(ref Index)?._keys.Length ?? 0) / 4);
                         if (_saved.Count >= 2 * most) Restart(before); // nobody could bring the index up to date for as long again
+                        for (var i = 0; i < key.Names?.Length; i++) key.Names[i] = One(key.Names[i], _names); // nobody else has this key yet
                         _saved[script] = (after, key);
                         _full = _saved.Count >= most;
                     }
@@ -1216,6 +1218,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private void Restart(long at)
                 {
                     _saved.Clear();
+                    _names.Clear();
                     _full = false;
                     _from = at;
                 }
@@ -1250,6 +1253,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                 }
 
+                /// <summary>Tests only: the holders of each key noted, and how many names are kept for them.</summary>
+                public (List<string[]?> Holders, int Names) NotedForTests() { lock (_saved) return (_saved.Values.Select(s => s.Key.Names).ToList(), _names.Count); }
+
                 /// <summary>An index of this revision is the one kept from now on: what was saved up to it is in it.</summary>
                 public void Published(long revision)
                 {
@@ -1258,6 +1264,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (revision < _from || revision > _to) return;
                         foreach (var (script, saved) in _saved)
                             if (saved.At <= revision) _saved.Remove(script);
+                        if (_saved.Count == 0) _names.Clear();
                         _full = false;
                         _from = revision;
                     }
@@ -1341,6 +1348,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
             private static int _failed;
+
+            /// <summary>Tests only: the holders of each key saved since the index was made, and how many names are kept for them.</summary>
+            internal static (List<string[]?> Holders, int Names) NotedForTests(LiteDatabase db) => Slots.TryGetValue(db, out var slot) ? slot.NotedForTests() : (new(), 0);
 
             /// <summary>Test seam: runs before saved keys are taken over.</summary>
             internal static Action? TakingOverForTests;

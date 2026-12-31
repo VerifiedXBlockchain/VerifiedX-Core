@@ -49,6 +49,35 @@ namespace VerifiedXCore.Tests
             AssertAsBuiltWhole(BtcAttestStore.Db);
         }
 
+        /// <summary>Many keys with the same holders, each read from its row and saved again: a name is kept once for all of them, and none when they are taken over.</summary>
+        [Fact]
+        public void KeysSavedAgain_ShareTheNamesOfTheirHolders()
+        {
+            const int keys = 1_000;
+            var holders = Enumerable.Range(0, 100).Select(i => "holder" + i.ToString("d3")).ToArray();
+            var db = BtcAttestStore.Db;
+            var scripts = Enumerable.Range(1, keys).Select(i => i.ToString("x4")).ToList();
+            db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).InsertBulk(scripts.Select((s, i) => Key(s, "v" + i, 10, 0, holders)));
+            BtcVaultKeys.KeyHolderIndex.Of(db);
+            for (var round = 0; round < 2; round++)
+            {
+                foreach (var script in scripts)
+                {
+                    var key = BtcAttestStore.ScriptRow(script)!;
+                    key.RekeyDueSinceVfxHeight = 50 + round;
+                    BtcAttestStore.SaveScript(key);
+                }
+                var (noted, names) = BtcVaultKeys.KeyHolderIndex.NotedForTests(db);
+                Assert.Equal((keys, holders.Length), (noted.Count, names));
+                Assert.All(noted, key => Assert.Equal(holders, key));
+                Assert.Equal(holders.Length, noted.SelectMany(key => key!).Distinct(ReferenceEqualityComparer.Instance).Count());
+                BtcVaultKeys.KeyHolderIndex.Of(db);
+                (noted, names) = BtcVaultKeys.KeyHolderIndex.NotedForTests(db);
+                Assert.Equal((0, 0), (noted.Count, names));
+            }
+            AssertAsBuiltWhole(db);
+        }
+
         /// <summary>Keys that all differ from the index afterwards: it is brought up to date with a part of them as they are saved.</summary>
         [Theory]
         [InlineData(2)]
