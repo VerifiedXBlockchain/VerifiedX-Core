@@ -28,13 +28,14 @@ namespace VerifiedXCore.Tests
     /// in flight. Driven through the real route, with the leader's signatures and real FROST commitments.
     /// </summary>
     [Collection("DbContextSequential")]
-    public class FrostRound2ManifestGateTests : IDisposable
+    public partial class FrostRound2ManifestGateTests : IDisposable
     {
         private readonly ITestOutputHelper _out;
         private readonly long _now = TimeUtil.GetTime();
         private readonly bool _priorLibrary = Globals.FrostFFIAvailable;
         private readonly string? _priorValidator = Globals.ValidatorAddress;
         private readonly bool _priorSynced = Globals.IsChainSynced;
+        private readonly long _priorStartSigned = Globals.CeremonyStartSignedHeight;
         private readonly TimeSpan _priorWait = FrostRound2Delivery.PerOriginWait;
         private readonly TimeSpan _priorBudget = FrostRound2Delivery.PullBudget;
         private readonly List<string> _sessions = new();
@@ -51,6 +52,7 @@ namespace VerifiedXCore.Tests
         {
             _stopStalling.TrySetResult();
             foreach (var id in _sessions) FrostSessionStorage.DKGSessions.TryRemove(id, out _);
+            Globals.CeremonyStartSignedHeight = _priorStartSigned;
             Globals.FrostFFIAvailable = _priorLibrary;
             Globals.ValidatorAddress = _priorValidator;
             Globals.IsChainSynced = _priorSynced;
@@ -79,10 +81,10 @@ namespace VerifiedXCore.Tests
             public Dictionary<string, string> Set => Enumerable.Range(0, Addresses.Count).ToDictionary(i => Addresses[i], i => Commitments[i], StringComparer.Ordinal);
         }
 
-        private Ceremony NewCeremony()
+        private Ceremony NewCeremony(int n = 3, int threshold = 2)
         {
-            var keys = Enumerable.Range(0, 3).Select(_ => NewKey()).OrderBy(k => k.Address, StringComparer.Ordinal).ToList();
-            var r1 = Enumerable.Range(1, 3).Select(i => FrostNative.DKGRound1Generate((ushort)i, 3, 2)).ToList();
+            var keys = Enumerable.Range(0, n).Select(_ => NewKey()).OrderBy(k => k.Address, StringComparer.Ordinal).ToList();
+            var r1 = Enumerable.Range(1, n).Select(i => FrostNative.DKGRound1Generate((ushort)i, (ushort)n, (ushort)threshold)).ToList();
             Assert.All(r1, r => Assert.Equal(FrostNative.SUCCESS, r.Item3));
             return new Ceremony
             {
