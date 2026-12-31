@@ -20,8 +20,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         ///
         /// <para>A step of a block's apply keeps them with the block's budget (<see cref="ApplyingPins"/>), where no reader on another thread
         /// reaches, not one the step started either, until the block's apply ends. Elsewhere such a reader may share the operation's: whoever
-        /// comes while another thread is at them reads for itself (<see cref="Enter"/>). Admissions share one another's
-        /// (<see cref="VaultFigureReads.PayoutRows"/>): a booking that is only sent to a node costs it no reading of its own.</para>
+        /// comes while another thread is at them reads for itself (<see cref="Enter"/>). Admissions share one another's, vault by vault, whatever
+        /// is written of others (<see cref="AdmissionRows"/>): a booking that is only sent to a node costs it no reading of its own.</para>
         ///
         /// <para>What the held rows wait for changes with nearly every booking. What that is worked out from does not, and is kept with them (<see cref="HeldMatch"/>).</para>
         ///
@@ -39,6 +39,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private LiteDatabase? _store;
             private int _kept;
             private readonly Dictionary<string, OfVault> _vaults = new(StringComparer.Ordinal); // by VaultKeyOf
+            private readonly AdmissionRows? _of;
+
+            public PayoutRows() { }
+
+            /// <summary>Of one vault, as admissions keep them between them (<paramref name="of"/>): they stand until they are let go there, whatever is written meanwhile.</summary>
+            internal PayoutRows(AdmissionRows of) => _of = of;
 
             internal sealed class OfVault
             {
@@ -91,7 +97,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private static readonly Comparer<(long Height, string Ref)> ByAge = Comparer<(long Height, string Ref)>.Create((a, b) =>
                 a.Height != b.Height ? a.Height.CompareTo(b.Height) : string.CompareOrdinal(a.Ref, b.Ref));
 
-            /// <summary>The rows kept for the operation this flow is in; null outside one.</summary>
+            /// <summary>The rows kept for the operation this flow is in; null outside one, and for an admission (<see cref="AdmissionRows"/>).</summary>
             private static PayoutRows? Kept(long vfxHeight, LiteDatabase? db) =>
                 VaultFigureReads.OffForTests || PaymentIndexOffForTests ? null
                 : _pinBudget is { } budget && budget.Height == vfxHeight && ReferenceEquals(budget.Db, db) ? budget.Payouts
@@ -114,31 +120,34 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
 
             /// <summary>What <paramref name="ask"/> says of the rows kept for the operation; of none kept, outside one or while another thread is at them.</summary>
-            private static T Ask<T>(long vfxHeight, LiteDatabase? db, Func<PayoutRows, T> ask)
+            private static T Ask<T>(string vault, long vfxHeight, LiteDatabase? db, Func<PayoutRows, T> ask)
             {
+                if (AdmissionRows.Of(vault, db) is { } admissions) return admissions.Ask(ask);
                 if (Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return ask(new PayoutRows());
                 try { return ask(rows); }
                 finally { rows.Leave(); }
             }
 
             /// <summary>The vault's withdrawals held for a booking (<see cref="HeldRows(string, long, LiteDatabase?)"/>).</summary>
-            public static IReadOnlyCollection<VaultWithdrawalRow> HeldOf(string vault, long vfxHeight, LiteDatabase? db) => Ask(vfxHeight, db, rows => rows.Held(vault, vfxHeight, db));
+            public static IReadOnlyCollection<VaultWithdrawalRow> HeldOf(string vault, long vfxHeight, LiteDatabase? db) => Ask(vault, vfxHeight, db, rows => rows.Held(vault, vfxHeight, db));
 
             /// <summary>
             /// What the vault's held withdrawals wait for, as the operation keeps it: it stands across the writes that cannot change it. And where
             /// it is kept, asked for before it is worked out: if another flow writes meanwhile, that place is no longer looked in.
             /// </summary>
-            public static (AwaitedRead? Read, OfVault? Place) AwaitedOf(string vault, long vfxHeight, LiteDatabase? db)
+            public static (AwaitedRead? Read, object? Place) AwaitedOf(string vault, long vfxHeight, LiteDatabase? db)
             {
+                if (AdmissionRows.Of(vault, db) is { } admissions) return (admissions.Awaited(vault, vfxHeight), admissions);
                 if (Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return default;
                 try { return rows.Of(vault, vfxHeight, db) is { } place ? (place.Awaited.GetValueOrDefault(vault), place) : default; }
                 finally { rows.Leave(); }
             }
 
-            public static void Keep(string vault, AwaitedRead read, OfVault? place, long vfxHeight, LiteDatabase? db)
+            public static void Keep(string vault, AwaitedRead read, object? place, long vfxHeight, LiteDatabase? db)
             {
-                if (place == null || Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return;
-                try { place.Awaited[vault] = read; }
+                if (place is AdmissionRows admissions) admissions.Keep(vault, vfxHeight, read);
+                if (place is not OfVault kept || Kept(vfxHeight, db) is not { } rows || !rows.Enter()) return;
+                try { kept.Awaited[vault] = read; }
                 finally { rows.Leave(); }
             }
 
@@ -155,7 +164,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         if (rows.Of(vault, vfxHeight, db) is { } kept && ReferenceEquals(kept.HeldNow, held)) return ask(rows.MatchOf(kept, held, set, vault));
                     }
                     finally { rows.Leave(); }
-                return ask(new HeldMatch(vault, held, set, vfxHeight, db));
+                return ask(new HeldMatch(vault, held, set, vfxHeight, db)); // an admission's is made once for each height, and what it gives is kept
             }
 
             // A claim or a drop changes a payment within its set; any other write of one makes another set.
@@ -181,7 +190,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var store = db ?? BtcAttestStore.Db;
                 // A commit too: rows read before one were another thread's as they stood before its writes.
                 var (writes, commits, places) = (BtcAttestStore.PayoutWrites, BtcAttestStore.Commits, BtcAttestStore.PlacesToCloseWrites);
-                if (writes != _seen || commits != _commits || places != _places || vfxHeight != _height || !ReferenceEquals(store, _store))
+                if (_of != null) _store = store; // what they are kept with goes by the vault's writes; and by the height where it counts (OpenAsOf)
+                else if (writes != _seen || commits != _commits || places != _places || vfxHeight != _height || !ReferenceEquals(store, _store))
                 {
                     Forget();
                     (_seen, _commits, _places, _height, _store) = (writes, commits, places, vfxHeight, store);
@@ -214,17 +224,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            /// <summary>The block's apply ended (StateData.UpdateTreis): what it kept, and what admissions keep between them, is let go.</summary>
+            /// <summary>The block's apply ended (StateData.UpdateTreis): what it kept is let go.</summary>
             internal static void BlockEnded()
             {
                 if (_blockPins?.Payouts is { } kept && kept.Enter())
                     try { kept.Forget(); }
                     finally { kept.Leave(); }
-                VaultFigureReads.ForgetAdmissionRows();
             }
 
-            /// <summary>Tests only: how much is kept.</summary>
-            internal int KeptForTests => _kept;
+            /// <summary>How much is kept, in rows; four of the coins that were looked at count as one.</summary>
+            internal int Units => _kept + (_waiting?.Known ?? 0) / 4;
             internal static PayoutRows? OfBlockForTests => _blockPins?.Payouts;
 
             // ── What held withdrawals wait for ────────────────────────────────────────────────────────────
@@ -233,6 +242,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 if (vfxHeight < Globals.SignedPaymentSettlesHeight) return Array.Empty<VaultWithdrawalRow>();
                 if (Of(vault, vfxHeight, db) is not { } kept) return HeldRows(vault, vfxHeight, db);
+                if (_of != null)
+                {
+                    if (kept.HeldNow != null) return kept.HeldNow;
+                    kept.HeldNow = HeldRows(vault, vfxHeight, db).Select(WithoutTransactions).OrderBy(r => r.Ref, StringComparer.Ordinal).ToArray();
+                    Count(kept, kept.HeldNow.Length);
+                    return kept.HeldNow;
+                }
                 if (kept.Held == null)
                 {
                     var held = HeldRows(vault, vfxHeight, db);
@@ -267,13 +283,22 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>
             /// Of the vault's open rows at the addresses the payment pays, the one it is owed to: of those <paramref name="pays"/> takes,
             /// one whose own payment is not kept before one whose is, then the oldest, then by reference; none that is only still to be closed. <paramref name="pays"/> is given a
-            /// copy it may change, and the vault's own scripts among the row's destination. <paramref name="again"/>: of rows read now.
+            /// copy it may change, and the vault's own scripts among the row's destination. <paramref name="lookedIn"/>: the rows it was looked for
+            /// in, none to begin with. Asked for a second time, that one was not in the store as it is in those: of rows read now.
             /// </summary>
-            public static string? OwedTo(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays, bool again) =>
-                again ? new PayoutRows().FirstOwed(vault, payment, vfxHeight, db, pays) : Ask(vfxHeight, db, rows => rows.FirstOwed(vault, payment, vfxHeight, db, pays));
+            public static string? OwedTo(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays, ref PayoutRows? lookedIn)
+            {
+                PayoutRows? asked = null;
+                string? Owed(PayoutRows rows) => (asked = rows).FirstOwed(vault, payment, vfxHeight, db, pays);
+                var owed = lookedIn == null ? Ask(vault, vfxHeight, db, Owed)
+                    : AdmissionRows.Of(vault, db) is { } admissions ? admissions.AskAnew(lookedIn, Owed) : Owed(new PayoutRows());
+                lookedIn = asked;
+                return owed;
+            }
 
             private string? FirstOwed(string vault, VaultPaymentRow payment, long vfxHeight, LiteDatabase? db, Func<VaultWithdrawalRow, HashSet<string>, bool> pays)
             {
+                if (_of != null) OpenAsOf(vfxHeight);
                 if (Of(vault, vfxHeight, db) is not { } kept) return null;
                 var paid = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 foreach (var output in payment.Outputs)
@@ -302,6 +327,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     }
                 }
                 return (other ?? itsOwn)?.Row.Ref;
+            }
+
+            /// <summary>
+            /// The open rows admissions keep are the same at every height, but for the rules that hold from one on. So they outlast the tip, and only
+            /// whether their own payments are kept for them is asked again. Beside a block that writes the vault they stay as they were before it.
+            /// </summary>
+            private void OpenAsOf(long vfxHeight)
+            {
+                static (bool, bool) Rules(long height) => (height >= Globals.SignedPaymentSettlesHeight, height >= Globals.WithdrawalWorkInTurnsHeight);
+                if (vfxHeight == _height || _of!.BeingWritten && _vaults.Values.Any(v => v.Open.Count > 0)) return;
+                if (_height > 0 && Rules(vfxHeight) != Rules(_height)) Forget();
+                _height = vfxHeight;
+                foreach (var row in _vaults.Values.SelectMany(v => v.ByPayment.Values).SelectMany(held => held)) row.ItsPaymentIsKept = null;
             }
 
             private static readonly HashSet<string> NoScripts = new();
@@ -395,9 +433,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var texts = _height < Globals.WithdrawalWorkInTurnsHeight || WaitingOf(db).AllKnown ? null : new Dictionary<string, string>(StringComparer.Ordinal);
                 Func<VaultWithdrawalRow, VaultWithdrawalRow> cut = texts == null ? row => AsKept(row, db) : row => WithCoins(row, texts);
                 // Those held for a booking are kept already, as a rule.
-                if (BtcAttestStore.OpenPayoutsOf(vault, includeHeld && kept.Held == null, RowsPerLookUp * kept.LookUps, cut, db) is not { } rows) return;
+                IEnumerable<VaultWithdrawalRow>? held = _of != null ? kept.HeldNow : kept.Held?.Values;
+                if (BtcAttestStore.OpenPayoutsOf(vault, includeHeld && held == null, RowsPerLookUp * kept.LookUps, cut, db) is not { } rows) return;
                 if (texts != null) rows.ForEach(row => KeepThoseWaiting(row, db));
-                if (includeHeld && kept.Held != null) rows.AddRange(kept.Held.Values.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex)));
+                if (includeHeld && held != null) rows.AddRange(held.Where(r => !string.IsNullOrEmpty(r.DestinationScriptHex)));
                 kept.OpenWhole = true;
                 foreach (var row in rows)
                     if (!kept.ByRef.ContainsKey(row.Ref)) Put(kept, OpenAt(kept, BtcAttestStore.OpenPayoutKeyOf(row.DestinationScriptHex)), row);
@@ -447,13 +486,27 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // ── The operation's own writes ────────────────────────────────────────────────────────────────
 
             /// <summary>This flow saved withdrawal rows, as they stand now: what it keeps follows.</summary>
-            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, IReadOnlyCollection<VaultWithdrawalRow> rows) => Note(kept => kept.Saved(write, store, rows));
+            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, IReadOnlyCollection<VaultWithdrawalRow> rows)
+            {
+                string? last = null;
+                foreach (var row in rows)
+                    if (row.SmartContractUID != last) VaultFigureReads.PayoutRowsChanged(store, last = row.SmartContractUID);
+                Note(kept => kept.Saved(write, store, rows));
+            }
 
             /// <summary>This flow saved a kept payment (<see cref="Saved(ValueTuple{long, long}, LiteDatabase, VaultPaymentRow, bool)"/>).</summary>
-            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, VaultPaymentRow payment, bool sameWindow) => Note(kept => kept.Saved(write, store, payment, sameWindow));
+            public static void NoteSaved((long Began, long Ended) write, LiteDatabase store, VaultPaymentRow payment, bool sameWindow)
+            {
+                VaultFigureReads.PayoutRowsChanged(store, payment.SmartContractUID);
+                Note(kept => kept.Saved(write, store, payment, sameWindow));
+            }
 
             /// <summary>This flow saved a key of the vault.</summary>
-            public static void NoteKeySaved(long written, LiteDatabase store, string vault) => Note(kept => kept.KeySaved((written, written), store, vault));
+            public static void NoteKeySaved(long written, LiteDatabase store, string vault)
+            {
+                VaultFigureReads.PayoutRowsChanged(store, vault);
+                Note(kept => kept.KeySaved((written, written), store, vault));
+            }
 
             // The block's follow every write, also of a step that counts nothing against the block's budget (a request's own row, a new key):
             // the chain's state has one writer at a time (StateWriteContext), so while a block is applied it is its apply that writes.

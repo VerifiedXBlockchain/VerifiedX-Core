@@ -374,11 +374,11 @@ namespace VerifiedXCore.Tests
                         BtcAttestStore.SavePayment(BookingPayment(uid, 5_000 + n, 100, Tip, (BookingAddress(77), 14_000)));
                     }
                 var kept = 0;
-                BtcWithdrawals.BookingChosenForTests = (_, _) => kept = Math.Max(kept, BtcWithdrawals.PayoutRows.OfBlockForTests?.KeptForTests ?? 0);
+                BtcWithdrawals.BookingChosenForTests = (_, _) => kept = Math.Max(kept, BtcWithdrawals.PayoutRows.OfBlockForTests?.Units ?? 0);
                 try { await ValidThenApply(Next(retry: false), books); }
                 finally { BtcWithdrawals.BookingChosenForTests = null; }
                 Assert.InRange(kept, 20, int.MaxValue);
-                Assert.Equal(0, BtcWithdrawals.PayoutRows.OfBlockForTests!.KeptForTests);
+                Assert.Equal(0, BtcWithdrawals.PayoutRows.OfBlockForTests!.Units);
             }
             finally { RestoreBudgetHeights(limits); }
         }

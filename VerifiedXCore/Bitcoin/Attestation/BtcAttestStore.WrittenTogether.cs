@@ -80,6 +80,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         VaultFigureReads.TransferInputsChanged(_db, coin.SmartContractUID);
                         if (previous != null && previous.SmartContractUID != coin.SmartContractUID)
                             VaultFigureReads.TransferInputsChanged(_db, previous.SmartContractUID);
+                        if (coin.HoldersToClose != previous?.HoldersToClose) VaultFigureReads.PayoutRowsChanged(_db, coin.SmartContractUID);
                     }
                 }
                 _written.Clear();
