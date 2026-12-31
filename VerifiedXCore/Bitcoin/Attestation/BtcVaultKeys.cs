@@ -1166,6 +1166,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
                 // The keys saved one at a time from one revision of the rows to another, with no other write between, as each was last
                 // saved and the revision that made. A save that leaves all the index keeps of a key as it was moves on the revision alone.
+                // By the script as SaveScript writes it, always in lower case: a key the store has once is in here once.
                 private readonly Dictionary<string, (long At, Kept Key)> _saved = new(StringComparer.Ordinal);
                 private long _from, _to;
                 private int _saving; // saves under way
@@ -1330,8 +1331,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
             internal static void SaveEnded(LiteDatabase? db, long? before)
             {
-                if (before != null && Slots.TryGetValue(db!, out var slot) && slot.SaveEnded()) Shared(db!, readRows: false);
+                if (before == null || !Slots.TryGetValue(db!, out var slot) || !slot.SaveEnded()) return;
+                try { Shared(db!, readRows: false); }
+                catch (Exception ex)
+                {
+                    // No save fails for an index of the node's own: the next question reads every row.
+                    Volatile.Write(ref slot.Index, null);
+                    if (Interlocked.Exchange(ref _failed, 1) == 0) ErrorLogUtility.LogError(ex.ToString(), "BtcVaultKeys.KeyHolderIndex.SaveEnded()");
+                }
             }
+            private static int _failed;
+
+            /// <summary>Test seam: runs before saved keys are taken over.</summary>
+            internal static Action? TakingOverForTests;
 
             /// <summary>
             /// Notes a key saved in place of <paramref name="prior"/>, unless any other write moved the rows on meanwhile. The save itself moves
@@ -1438,6 +1450,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     same._version = version;
                     return same;
                 }
+                TakingOverForTests?.Invoke();
                 var keys = (Kept[])_keys.Clone();
                 var order = ByScript(db);
                 var changed = new HashSet<string>(StringComparer.Ordinal);

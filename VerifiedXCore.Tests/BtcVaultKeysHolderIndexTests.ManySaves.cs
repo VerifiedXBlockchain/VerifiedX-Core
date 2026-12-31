@@ -73,6 +73,27 @@ namespace VerifiedXCore.Tests
             AssertAsBuiltWhole(BtcAttestStore.Db);
         }
 
+        /// <summary>The saves go on when the index can't be brought up to date by one of them, and the next question reads every key once.</summary>
+        [Fact]
+        public void AnIndexThatCannotTakeTheKeysOver_FailsNoSave_AndIsReadAnew()
+        {
+            using var few = new FewApart(2);
+            using var counts = WithTheIndexBuilt();
+            var tried = 0;
+            try
+            {
+                BtcVaultKeys.KeyHolderIndex.TakingOverForTests = () => { tried++; throw new InvalidOperationException("no index"); };
+                for (var i = 1; i <= OtherKeys; i++) Save(Key(i.ToString("x4"), "v" + i, 10, 40, "holder" + i));
+            }
+            finally { BtcVaultKeys.KeyHolderIndex.TakingOverForTests = null; }
+            Assert.Equal(1, tried);
+            Assert.Equal(0, counts.AllScriptReads);
+            Assert.Equal(41, BtcVaultKeys.FirstBlockNotListing("holder9", 11, 60));
+            Assert.Equal(41, BtcVaultKeys.FirstBlockNotListing("holder64", 11, 60));
+            Assert.Equal(1, counts.AllScriptReads);
+            AssertAsBuiltWhole(BtcAttestStore.Db);
+        }
+
         /// <summary>A save that comes to an end while a question waits: the question is answered with it, and reads nothing.</summary>
         [Fact]
         public void AQuestionBesideASave_WaitsForIt_AndReadsNoKey()
