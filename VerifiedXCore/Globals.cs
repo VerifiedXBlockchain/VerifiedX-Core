@@ -131,6 +131,7 @@ namespace VerifiedXCore
         public static int BlockLock = 1079488;
 
         // Both startup paths select these mainnet values in ApplyNetworkHeights.
+        internal const string MainnetGenesisValidator = "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH";
         internal const long MainnetV4Height = 3_074_181;
         internal const long MainnetV2ValHeight = 3_074_180;
         internal const long MainnetSpecialBlockHeight = 3_074_185;

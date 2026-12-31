@@ -12,7 +12,7 @@ namespace VerifiedXCore
             Globals.V4Height = Globals.IsTestNet ? 1 : MainnetV4Height;
             Globals.V2ValHeight = Globals.IsTestNet ? 0 : MainnetV2ValHeight;
             Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : MainnetSpecialBlockHeight;
-            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH";
+            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : MainnetGenesisValidator;
             Globals.TXHeightRule5 = Globals.IsTestNet ? 1 : Globals.TXHeightRule5;
             Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : MainnetVbtcPrivacyDisableHeight;
             Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalExpiryFixHeight;

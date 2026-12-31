@@ -67,7 +67,8 @@ namespace VerifiedXCore.Tests
             Globals.IsTestNet = Globals.IsCustomTestNet = false;
             Globals.ApplyNetworkHeights();
             var heights = MainnetHeights();
-            Assert.Empty(LateStarts(Globals.MainnetGenesisHash, heights));
+            var late = LateStarts(Globals.MainnetGenesisHash, heights).Select(name => $"{name} = {heights[name]}").ToList();
+            Assert.True(late.Count == 0, "Mainnet settings after the first block" + Environment.NewLine + string.Join(Environment.NewLine, late));
             Assert.Empty(LateRules(Globals.MainnetGenesisHash, heights));
         }
 
@@ -80,6 +81,7 @@ namespace VerifiedXCore.Tests
             Globals.IsTestNet = false;
             Globals.ApplyNetworkHeights();
             var heights = MainnetHeights();
+            Assert.Equal(Globals.MainnetGenesisValidator, Globals.GenesisValidator);
             Assert.Equal(Globals.MainnetV4Height, heights[nameof(Globals.V4Height)]);
             Assert.Equal(Globals.MainnetV2ValHeight, heights[nameof(Globals.V2ValHeight)]);
             Assert.Equal(Globals.MainnetSpecialBlockHeight, heights[nameof(Globals.SpecialBlockHeight)]);
