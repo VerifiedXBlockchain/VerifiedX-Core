@@ -53,7 +53,7 @@ namespace VerifiedXCore.Tests
                     Assert.Contains(Id(count), refusal);
                     Assert.Contains("holders", refusal);
                     Assert.Equal(ask + 1, BtcAttestStore.WithdrawalReadsForTests - before); // only the booked request
-                    Assert.Equal(count + 1, BtcWithdrawals.SignedLinksReadForTests - links);
+                    Assert.Equal(admission ? 2 : count + 1, BtcWithdrawals.SignedLinksReadForTests - links);
                 }
                 // A new first step on the same payment must be visible to the next reader.
                 BtcAttestStore.SaveWithdrawal(rows[0]);
@@ -69,7 +69,99 @@ namespace VerifiedXCore.Tests
             var start = BtcWithdrawals.SignedLinksReadForTests;
             var (taken, why) = await InPeerBlock(NewKey(), signed);
             Assert.True(taken, why);
-            Assert.Equal(count + 1, BtcWithdrawals.SignedLinksReadForTests - start);
+            Assert.Equal(2, BtcWithdrawals.SignedLinksReadForTests - start); // the two ids on the edited row
+        }
+
+        [Fact]
+        public async Task StartingAtEachPaymentReadsEachStepOnlyOnce()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const int count = 4000;
+            const string vault = "shared";
+            string Id(int i) => i.ToString("x64");
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, count).Select(i =>
+                PaidInstead(vault, $"row{i}", Id(i), Id(i + 1), "coin")).ToArray(), null);
+            string End(int i) => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = Id(i) }, Tip + 1).Txid;
+            var before = BtcWithdrawals.SignedLinksReadForTests;
+            for (int i = 0; i <= count; i++)
+            {
+                Assert.Equal(Id(count), End(i));
+                Assert.Equal(count + 1, BtcWithdrawals.SignedLinksReadForTests - before); // including the end
+            }
+            var again = BtcWithdrawals.SignedLinksReadForTests;
+            BtcAttestStore.SaveWithdrawal(PaidInstead(vault, "row500", Id(500), Id(count + 1), "other"));
+            Assert.Equal(Id(count + 1), End(0));
+            Assert.Equal(Id(count), End(501));
+            Assert.InRange(BtcWithdrawals.SignedLinksReadForTests - again, 1, 3);
+        }
+
+        [Fact]
+        public async Task ARecentChainStaysWhenTheOlderOnesMakeRoom()
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string vault = "few";
+            BtcAttestStore.SaveWithdrawals(Enumerable.Range(0, 20).Select(i =>
+                PaidInstead(vault, $"r{i}", $"a{i}", $"b{i}", "coin")).ToArray(), null);
+            BtcWithdrawals.SignedWalk.CapacityForTests = 9; // three links and their ends
+            try
+            {
+                string End(int i) => BtcWithdrawals.AsSigned(new VaultPaymentRow { SmartContractUID = vault, Txid = $"a{i}" }, Tip + 1).Txid;
+                for (int i = 0; i < 20; i++)
+                {
+                    Assert.Equal($"b{i}", End(i));
+                    var before = BtcWithdrawals.SignedLinksReadForTests;
+                    Assert.Equal("b0", End(0));
+                    Assert.Equal(before, BtcWithdrawals.SignedLinksReadForTests);
+                }
+                var last = BtcWithdrawals.SignedLinksReadForTests;
+                Assert.Equal("b1", End(1));
+                Assert.Equal(last + 2, BtcWithdrawals.SignedLinksReadForTests);
+            }
+            finally { BtcWithdrawals.SignedWalk.CapacityForTests = null; }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task EachReaderFollowsTheCommittedStepUntilTheWriterEnds(bool commit)
+        {
+            using var heights = new BookingHeights();
+            await Start();
+            const string uid = "same";
+            var payment = new VaultPaymentRow { SmartContractUID = uid, Txid = "a" };
+            BtcAttestStore.SaveWithdrawal(PaidInstead(uid, "row", "a", "b", "before"));
+            using var other = new ArrivingBookings();
+            string Ask() => BtcWithdrawals.AsSigned(payment, Tip + 1).Txid;
+            Assert.Equal("b", other.Admitted(Ask).Said);
+            var db = BtcAttestStore.Db;
+            Assert.True(db.BeginTrans());
+            string? asItEnded = null;
+            try
+            {
+                BtcAttestStore.SaveWithdrawal(PaidInstead(uid, "row", "a", "c", "after"));
+                Assert.Equal("c", Ask());
+                var reads = BtcWithdrawals.SignedLinksReadForTests;
+                Assert.Equal("b", other.Admitted(Ask).Said);
+                Assert.Equal(reads, BtcWithdrawals.SignedLinksReadForTests);
+                Data.StoreRoom.TransactionEndedForTests = () =>
+                {
+                    Data.StoreRoom.TransactionEndedForTests = null;
+                    asItEnded = other.Admitted(Ask).Said;
+                };
+                if (commit) db.Commit();
+                else db.Rollback();
+            }
+            finally
+            {
+                Data.StoreRoom.TransactionEndedForTests = null;
+                db.Rollback();
+            }
+            var expected = commit ? "c" : "b";
+            Assert.Equal(expected, asItEnded);
+            Assert.Equal(expected, other.Admitted(Ask).Said);
+            Assert.Equal(expected, Ask());
         }
 
         [Fact]
@@ -149,27 +241,30 @@ namespace VerifiedXCore.Tests
                 row.SettledTxid = row.Pins[1].Txid = random.Next(14).ToString();
                 row.Pins[1].FeeSats = step;
                 BtcAttestStore.SaveWithdrawal(row);
-                var payment = new VaultPaymentRow { SmartContractUID = uid.ToLowerInvariant(), Txid = random.Next(6).ToString(), SignedFor = new() };
-                payment.SignedFor.Add(new PaymentSignedFor { Txid = random.Next(14).ToString(), Ref = rows[random.Next(rows.Length)].Ref });
-                Globals.SignedExitPaymentSettlesHeight = step % 2 == 0 ? 1 : long.MaxValue;
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                var id = payment.Txid;
-                VaultPin? last = null;
-                while (seen.Add(id))
+                for (int start = 0; start < 14; start++)
                 {
-                    var pin = BtcAttestStore.WithdrawalsPinnedBy(payment.SmartContractUID, id)
-                        .Where(r => r.Pins.Any(p => p.Txid == id && p.ByUnfixedPayment != true))
-                        .OrderBy(r => r.Ref, StringComparer.Ordinal)
-                        .Concat(payment.SignedFor.Where(t => t.Txid == id).Select(t => BtcAttestStore.Withdrawal(t.Ref)!))
-                        .Where(r => !r.IsSweep && r.State == VaultWithdrawalState.Settled && r.SettledTxid != id && (!r.IsBridgeExit || step % 2 == 0))
-                        .SelectMany(r => r.Pins.Where(p => p.Txid == r.SettledTxid && p.ByUnfixedPayment == true)).FirstOrDefault();
-                    if (pin == null) break;
-                    id = (last = pin).Txid;
+                    var payment = new VaultPaymentRow { SmartContractUID = uid.ToLowerInvariant(), Txid = start.ToString(), SignedFor = new() };
+                    if (step % 3 != 0) payment.SignedFor.Add(new PaymentSignedFor { Txid = random.Next(14).ToString(), Ref = rows[random.Next(rows.Length)].Ref });
+                    Globals.SignedExitPaymentSettlesHeight = step % 2 == 0 ? 1 : long.MaxValue;
+                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    var id = payment.Txid;
+                    VaultPin? last = null;
+                    while (seen.Add(id))
+                    {
+                        var pin = BtcAttestStore.WithdrawalsPinnedBy(payment.SmartContractUID, id)
+                            .Where(r => r.Pins.Any(p => p.Txid == id && p.ByUnfixedPayment != true))
+                            .OrderBy(r => r.Ref, StringComparer.Ordinal)
+                            .Concat(payment.SignedFor.Where(t => t.Txid == id).Select(t => BtcAttestStore.Withdrawal(t.Ref)!))
+                            .Where(r => !r.IsSweep && r.State == VaultWithdrawalState.Settled && r.SettledTxid != id && (!r.IsBridgeExit || step % 2 == 0))
+                            .SelectMany(r => r.Pins.Where(p => p.Txid == r.SettledTxid && p.ByUnfixedPayment == true)).FirstOrDefault();
+                        if (pin == null) break;
+                        id = (last = pin).Txid;
+                    }
+                    var found = BtcWithdrawals.AsSigned(payment, Tip + 1);
+                    Assert.Equal(id, found.Txid);
+                    Assert.Equal(last?.Inputs ?? payment.Inputs, found.Inputs);
+                    Assert.Equal(last?.FeeSats ?? 0, found.InputSats - found.Outputs.Sum(o => o.Sats));
                 }
-                var found = BtcWithdrawals.AsSigned(payment, Tip + 1);
-                Assert.Equal(id, found.Txid);
-                Assert.Equal(last?.Inputs ?? payment.Inputs, found.Inputs);
-                Assert.Equal(last?.FeeSats ?? 0, found.InputSats - found.Outputs.Sum(o => o.Sats));
             }
         }
 
@@ -200,6 +295,15 @@ namespace VerifiedXCore.Tests
             var refusal = Ask();
             Assert.Contains(Id(100), refusal);
             var before = BtcWithdrawals.SignedLinksReadForTests;
+            var db = BtcAttestStore.Db;
+            Assert.True(db.BeginTrans());
+            try
+            {
+                BtcAttestStore.SaveWithdrawal(PaidInstead(other.Uid, "other", "x", "y", "coin"));
+                for (int i = 0; i < 3; i++) Assert.Equal(refusal, Ask());
+                Assert.Equal(before, BtcWithdrawals.SignedLinksReadForTests);
+            }
+            finally { db.Rollback(); }
             var replies = new List<string?>();
             VaultFigureReads.NotedForTests = touched =>
             {

@@ -214,7 +214,32 @@ namespace VerifiedXCore.Data
                     return (Version, version < _from ? null : _written.Where(w => w.Value > version).Select(w => w.Key).ToArray());
             }
 
-            public void BeginWrite() => Interlocked.Increment(ref _pending);
+            // A different reader still sees the committed collection while one explicit writer
+            // is editing it. Stop offering that version *before* entering the engine to commit.
+            // A standalone write commits inside the write call, so has no such interval.
+            private long? _beforeWrite;
+            internal long? CommittedVersion
+            {
+                get
+                {
+                    if (_written == null || TransactionWrite.Value.HasValue) return null;
+                    lock (_written) return Pending ? _beforeWrite : Version;
+                }
+            }
+
+            public void BeginWrite()
+            {
+                if (_written == null) { Interlocked.Increment(ref _pending); return; }
+                lock (_written)
+                    _beforeWrite = Interlocked.Increment(ref _pending) == 1 && TransactionWrite.Value == false ? Version : null;
+            }
+
+            internal void EndingTransaction()
+            {
+                if (_written != null && TransactionWrite.Value == true)
+                    lock (_written) _beforeWrite = null;
+            }
+
             public void EndWrite()
             {
                 // A standalone write already moved the version after committing. Only an
@@ -705,6 +730,7 @@ namespace VerifiedXCore.Data
                 bool ended;
                 try
                 {
+                    foreach (var revision in _watched) revision.EndingTransaction();
                     ended = transaction();
                     TransactionEndedForTests?.Invoke();
                 }
