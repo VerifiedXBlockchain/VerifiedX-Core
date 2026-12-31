@@ -142,7 +142,7 @@ namespace VerifiedXCore.Tests
             static IEnumerable<string> All(IEnumerable<VaultWithdrawalRow> of) => of.OrderBy(r => r.Ref, StringComparer.Ordinal).Select(Says);
             foreach (var asked in uids.Append("nobody"))
             {
-                var whole = BtcAttestStore.WithdrawalsOf(asked, VaultWithdrawalState.Waiting).Concat(BtcAttestStore.WithdrawalsOf(asked, VaultWithdrawalState.Pinned)).Concat(BtcAttestStore.SharesStillOwed(asked)).ToList();
+                var whole = BtcAttestStore.WithdrawalsOf(asked, VaultWithdrawalState.Waiting).Concat(BtcAttestStore.WithdrawalsOf(asked, VaultWithdrawalState.Pinned)).Concat(BtcAttestStore.WithdrawalsOf(asked, VaultWithdrawalState.Held)).Concat(BtcAttestStore.SharesStillOwed(asked)).ToList();
                 Assert.Equal(asked != "nobody", whole.Count > 0);
                 Assert.Equal(string.Join("\n", All(whole.Where(r => r.IsBridgeExit))), string.Join("\n", All(WithdrawalsInShort.OpenExitPartsOf(asked))));
                 Assert.Equal(string.Join("\n", All(whole.Where(r => !r.IsBridgeExit && !r.IsSweep))), string.Join("\n", All(WithdrawalsInShort.OpenRequestsOf(asked))));

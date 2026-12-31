@@ -104,8 +104,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The node's real server, this process its validator. Its sockets have no send buffer: Windows takes an answer of any size into one at
-        /// once, the server is done with it, and the one asking still gets it whole long after. Without one an answer goes as fast as it is read.
+        /// The node's real server, this process its validator. Keep the send buffer small so the server cannot finish
+        /// writing a whole answer while the client is still waiting to read it. Windows needs zero, which macOS refuses.
         /// </summary>
         private static IHost RealServer(int port)
         {
@@ -116,7 +116,7 @@ namespace VerifiedXCore.Tests
                     .UseSockets(sockets => sockets.CreateBoundListenSocket = at =>
                     {
                         var listener = Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportOptions.CreateDefaultBoundListenSocket(at);
-                        listener.SendBufferSize = 0;
+                        listener.SendBufferSize = OperatingSystem.IsMacOS() ? 8 * 1024 : 0;
                         return listener;
                     }).UseStartup<FrostStartup>())
                 .Build();

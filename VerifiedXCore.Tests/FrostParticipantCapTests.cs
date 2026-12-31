@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
         [InlineData(513, false)]
         public async Task AKeyCeremonyStart_TakesUpToTheConsensusMaximum(int participants, bool withinCap)
         {
-            var body = await Start("/frost/dkg/start", new { SessionId = Guid.NewGuid().ToString("N"), ParticipantAddresses = Addresses(participants) });
+            var body = await Start("/frost/dkg/start", new { SessionId = Guid.NewGuid().ToString("N"), SmartContractUID = Guid.NewGuid().ToString("N") + ":1", ParticipantAddresses = Addresses(participants) });
             Assert.Equal(!withinCap, body.Contains("ParticipantAddresses must be 1-512"));
         }
 

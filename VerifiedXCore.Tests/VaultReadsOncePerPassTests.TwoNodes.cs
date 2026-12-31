@@ -85,6 +85,7 @@ namespace VerifiedXCore.Tests
             foreach (var who in Signers.Take(3)) await ValidThenApply(Tip + 1, TransferTo(s3c.Uid, 0.009M, who));
             await MineAndReport(Spending(BtcAttestStore.FreeCoinsOf(s3c.Uid).Single(), (Elsewhere(), 2_999_000L)));
             await BeginRecording();
+            BtcWithdrawals.PinOrderForTests = new();
             // Shares of a short vault left out: the S3C vault's coins are gone (so it may be moved and re-keyed by turns), and with shares its
             // rows' would be all they ask for, no payment paying them.
             (Globals.VaultShortfallSharedFromStartHeight, Globals.TakeoverPayoutBoundHeight) = (long.MaxValue, 1);
@@ -287,10 +288,24 @@ namespace VerifiedXCore.Tests
             try
             {
                 (BtcWithdrawals.PassRowsForTests, BtcWithdrawals.TurnUnitsForTests, BtcWithdrawals.TurnWorkForTests, BtcWithdrawals.MarkUnitsForTests) = (2, 2, 40, 4);
+                BtcWithdrawals.ReadTurnEachTimeForTests = false;
+                var before = BtcAttestStore.TurnLookupsForTests;
                 await LargeVaultTurnsHistory(seed);
-                var blocks = RecordedBlocks;
+                var liveReads = BtcAttestStore.TurnLookupsForTests - before;
+                var blocks = RecordedBlocks!;
                 RecordedBlocks = null;
-                var plain = await ApplyAgain(blocks, RecordedTipBefore, CancelsAndRaisesJudged, null);
+                var fixedInOrder = BtcWithdrawals.PinOrderForTests!;
+                BtcWithdrawals.PinOrderForTests = new();
+                // ApplyAgain restores the switches before every block. Keep the original recording
+                // for the node that forgets its in-memory answers.
+                var plainBlocks = blocks.Select(b => (b.Block, ReadingTurnsEachTime(b.Settings))).ToList();
+                before = BtcAttestStore.TurnLookupsForTests;
+                var plain = await ApplyAgain(plainBlocks, RecordedTipBefore, CancelsAndRaisesJudged, null);
+                var plainReads = BtcAttestStore.TurnLookupsForTests - before;
+                Assert.True(plainReads > liveReads, $"seed {seed}: {plainReads} plain turn reads, {liveReads} live");
+                BtcWithdrawals.ReadTurnEachTimeForTests = false;
+                Assert.Equal(fixedInOrder, BtcWithdrawals.PinOrderForTests);
+                BtcWithdrawals.PinOrderForTests = null;
                 // Applied again by a plain node from the recording's first state, the blocks leave what the test's own run left.
                 var unlike = FirstDifference(blocks, RecordedStates, plain.States);
                 Assert.True(unlike == null, $"seed {seed}: applied again, the blocks do not leave what they did in the run that made them, at {unlike}");
@@ -298,10 +313,10 @@ namespace VerifiedXCore.Tests
                 var found = FirstDifference(blocks, plain.AfterEach, little.AfterEach);
                 var turns = blocks.Count(b => b.Block.Height % BtcAttestRules.TakeRetryBlocks == 0);
                 System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "two-node-seeds.log"),
-                    $"seed {seed}: {blocks.Count} blocks ({turns} 30th), S3C settled {HistoryFigures.Settled} re-keys {HistoryFigures.Rekeys} kept {HistoryFigures.Kept}, pair rows paid so far {PairsPaid}, {(found == null ? "alike" : "differ")}; {little.Steps.Count(x => x.Contains("other order"))} reorders, {little.Steps.Count(x => x.Contains("back to"))} restores: {string.Join("; ", little.Steps.Where(x => x.Contains("back to")))}\n");
+                    $"seed {seed}: {blocks.Count} blocks ({turns} 30th), turn reads {liveReads} live and {plainReads} plain, S3C settled {HistoryFigures.Settled} re-keys {HistoryFigures.Rekeys} kept {HistoryFigures.Kept}, pair rows paid so far {PairsPaid}, {(found == null ? "alike" : "differ")}; {little.Steps.Count(x => x.Contains("other order"))} reorders, {little.Steps.Count(x => x.Contains("back to"))} restores: {string.Join("; ", little.Steps.Where(x => x.Contains("back to")))}\n");
                 Assert.True(found == null, $"seed {seed} ({blocks.Count} blocks): the node that knows little differs at {found}\n  its steps: {string.Join("; ", little.Steps)}");
             }
-            finally { RecordedBlocks = null; Use(prior); RestoreMatchHeights(priorMatch); (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null); }
+            finally { BtcWithdrawals.PinOrderForTests = null; BtcWithdrawals.ReadTurnEachTimeForTests = false; RecordedBlocks = null; Use(prior); RestoreMatchHeights(priorMatch); (BtcWithdrawals.ReportBudgetForTests, BtcWithdrawals.PinBudgetStartsUsedForTests) = (null, null); }
         }
     }
 }
