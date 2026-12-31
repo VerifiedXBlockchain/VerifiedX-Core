@@ -1,4 +1,5 @@
-using System.Collections.Concurrent;
+using VerifiedXCore.Services;
+using VerifiedXCore.Utilities;
 using System.Text;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
@@ -7,16 +8,8 @@ using VerifiedXCore.Models;
 namespace VerifiedXCore.P2P
 {
     /// <summary>
-    /// VX-09: bounds for serving blocks to unauthenticated peers on the general hub.
-    ///
-    /// SendBlockList materialised whatever height range the caller named (0..long.MaxValue = the whole
-    /// chain) and then built a JSON copy, a compressed copy and a base64 copy of it; nothing bounded the
-    /// range, the bytes, or how many such requests one connection could run at once (the hub allows 200
-    /// parallel invocations per client).
-    ///
-    /// The generic SignalRQueue is deliberately NOT used here: it adds an exponential delay to requests that
-    /// arrive less than a second apart, which is exactly how block download works, so it would throttle
-    /// legitimate sync (the likely reason SendBlock's queue wrapper was left commented out).
+    /// Block downloads on both hubs and HTTP share the same places. Normal sync asks
+    /// for the next block immediately, so it does not use the transaction queue's delay.
     /// </summary>
     public static class BlockServeLimits
     {
@@ -27,9 +20,9 @@ namespace VerifiedXCore.P2P
         /// spans; matches the 8 MB batch planned for block streaming V3).</summary>
         public const long MaxListBytes = 8L * 1024 * 1024;
 
-        /// <summary>Concurrent block-serving requests allowed per peer IP, and in total.</summary>
+        /// <summary>Concurrent block replies per source (IPv4 address or IPv6 /64), and in total while idle.</summary>
         public const int MaxConcurrentPerIp = 2;
-        public const int MaxConcurrentGlobal = 16;
+        public static int MaxConcurrentGlobal => Math.Clamp(Environment.ProcessorCount, 3, 6);
 
         /// <summary>
         /// One entry per peer address that is being served or waiting; removed when its last user leaves. Kept forever,
@@ -65,7 +58,6 @@ namespace VerifiedXCore.P2P
                     _perIp.Remove(key);
             }
         }
-        private static readonly SemaphoreSlim _global = new(MaxConcurrentGlobal, MaxConcurrentGlobal);
 
         /// <summary>
         /// Validates and clamps a requested height range. Returns null when the request is malformed
@@ -106,17 +98,58 @@ namespace VerifiedXCore.P2P
             return (sb.ToString(), count);
         }
 
-        /// <summary>
-        /// Takes a per-IP and a global slot without waiting long. Returns a releaser, or null when the peer
-        /// (or the node) is already serving its limit — the caller answers "nothing" and the peer retries.
-        /// </summary>
+        // Only the next caller waits on the global count. Other callers wait off-thread
+        // in arrival order, after taking their source's place. A busy node can always
+        // hand a block to a syncing peer, with a short gap between replies.
+        private static readonly SemaphoreSlim Next = new(1, 1);
+        private static int _serving;
+        private const int BetweenBusyRepliesMs = 20;
+        internal static readonly TimeSpan WaitForPlace = TimeSpan.FromSeconds(2);
+        private static long _lastReply;
+
         public static async Task<IDisposable?> TryEnterAsync(string ip, TimeSpan wait)
         {
-            var key = ip ?? "";
+            var key = RemoteIp.Source(ip ?? "");
             var slot = EnterSlot(key);
-            if (!await slot.Semaphore.WaitAsync(wait)) { LeaveSlot(key, slot); return null; }
-            if (!await _global.WaitAsync(wait)) { slot.Semaphore.Release(); LeaveSlot(key, slot); return null; }
-            return new Releaser(key, slot);
+            var until = Environment.TickCount64 + (long)wait.TotalMilliseconds;
+            int Left() => (int)Math.Clamp(until - Environment.TickCount64, 0, int.MaxValue);
+            var source = false;
+            var serving = false;
+            try
+            {
+                source = await slot.Semaphore.WaitAsync(Left());
+                if (!source || !await Next.WaitAsync(Left())) return null;
+                try
+                {
+                    do
+                    {
+                        lock (_perIpLock)
+                        {
+                            var room = BlockValidatorService.BlockUnderWay
+                                ? _serving == 0 && Environment.TickCount64 - _lastReply >= BetweenBusyRepliesMs
+                                : _serving < MaxConcurrentGlobal;
+                            if (room)
+                            {
+                                _serving++;
+                                serving = true;
+                                return new Releaser(key, slot);
+                            }
+                        }
+                        var left = Left();
+                        if (left == 0) return null;
+                        await Task.Delay(Math.Min(10, left));
+                    } while (true);
+                }
+                finally { Next.Release(); }
+            }
+            finally
+            {
+                if (!serving)
+                {
+                    if (source) slot.Semaphore.Release();
+                    LeaveSlot(key, slot);
+                }
+            }
         }
 
         private sealed class Releaser : IDisposable
@@ -128,7 +161,11 @@ namespace VerifiedXCore.P2P
             {
                 var slot = Interlocked.Exchange(ref _slot, null);
                 if (slot == null) return;
-                _global.Release();
+                lock (_perIpLock)
+                {
+                    _lastReply = Environment.TickCount64;
+                    _serving--;
+                }
                 slot.Semaphore.Release();
                 LeaveSlot(_key, slot);
             }

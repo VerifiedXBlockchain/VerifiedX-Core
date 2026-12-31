@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using VerifiedXCore.Data;
 using VerifiedXCore.Models;
@@ -504,17 +505,36 @@ namespace VerifiedXCore.P2P
 
         #endregion
 
+        // SignalR creates a hub per invocation and releases it after writing the completion.
+        // Returning from the method is too early to give the place back.
+        private IDisposable? _blockPlace;
+
+        protected async Task<bool> TakeBlockPlace()
+        {
+            if (Context.ConnectionAborted.IsCancellationRequested) return false;
+            _blockPlace = await BlockServeLimits.TryEnterAsync(GetIP(Context), BlockServeLimits.WaitForPlace);
+            return _blockPlace != null && !Context.ConnectionAborted.IsCancellationRequested;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Interlocked.Exchange(ref _blockPlace, null)?.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private static readonly JsonHubProtocolOptions Defaults = new();
+        protected System.Text.Json.JsonSerializerOptions BlockOptions =>
+            (Context.GetHttpContext()?.RequestServices.GetService<Microsoft.Extensions.Options.IOptions<JsonHubProtocolOptions>>()?.Value
+                ?? Defaults).PayloadSerializerOptions;
+
         #region Send Block Span
 
         public async Task<long?> SendBlockSpan(long startHeight, long cumulativeBuffer)
         {
             // VX-09: the byte budget is caller-supplied; clamp it so the span it produces is one this node
             // will actually serve from SendBlockList.
-            // VX-09 (follow-up): the span query walks block documents, so it takes a serve slot like its siblings
-            // (2 per IP, 16 in total); it was the one block-serving hub method without a concurrency cap.
-            using var slot = await BlockServeLimits.TryEnterAsync(GetIP(Context), TimeSpan.FromSeconds(2));
-            if (slot == null)
-                return null;
+            if (!await TakeBlockPlace()) return null;
+
             var blockSpan = await Blockchain.GetBlockSpan(startHeight, BlockServeLimits.ClampByteBudget(cumulativeBuffer));
 
             if (blockSpan == null)
@@ -528,82 +548,32 @@ namespace VerifiedXCore.P2P
         #region Send Block List
         public async Task<string> SendBlockList(long startHeight, long endHeight)
         {
-            var peerIP = GetIP(Context);
-
-            // VX-09: validate and clamp the range (end >= start, at most MaxBlocksPerList, never past the tip),
-            // bound the reply bytes while building it, and cap concurrent builds per peer and in total. It used
-            // to materialise any caller-named range — 0..long.MaxValue returned the whole chain.
             var range = BlockServeLimits.ClampRange(startHeight, endHeight, Globals.LastBlock.Height);
-            if (range == null)
-                return "0";
-
-            using var slot = await BlockServeLimits.TryEnterAsync(peerIP, TimeSpan.FromSeconds(2));
-            if (slot == null)
-                return "0";
-
-            var (json, count) = BlockServeLimits.BuildListJson(range.Value.Start, range.Value.End, BlockchainData.GetBlockByHeight);
-            if (count > 0)
+            if (range == null || !await TakeBlockPlace()) return "0";
+            var (start, end) = range.Value;
+            return BlockReplies.List(start, end, () =>
             {
-                var blockListJsonCompressed = json.ToCompress();
-                return blockListJsonCompressed;
-            }
-            else
-            {
-                return "0";
-            }
+                var (json, count) = BlockServeLimits.BuildListJson(start, end, BlockchainData.GetBlockByHeight);
+                return count > 0 ? json.ToCompress() : null;
+            }) ?? "0";
         }
 
         #endregion
 
         #region Send Block
         //Send Block to client from p2p server
-        public async Task<Block?> SendBlock(long currentBlock)
+        public async Task<WrittenBlock?> SendBlock(long currentBlock)
         {
             try
             {
-                //return await SignalRQueue(Context, 1179648, async () =>
-                //{
-                //    var peerIP = GetIP(Context);
-
-                //    var message = "";
-                //    var nextBlockHeight = currentBlock + 1;
-                //    var nextBlock = BlockchainData.GetBlockByHeight(nextBlockHeight);
-
-                //    if (nextBlock != null)
-                //    {
-                //        return nextBlock;
-                //    }
-                //    else
-                //    {
-                //        return null;
-                //    }
-                //});
-                var peerIP = GetIP(Context);
-
-                // VX-09: cap concurrent block serving per peer and in total (the hub allows 200 parallel
-                // invocations per connection). Not the SignalRQueue: its sub-second delay escalation would
-                // throttle the one-block-at-a-time V1 downloader.
-                using var slot = await BlockServeLimits.TryEnterAsync(peerIP, TimeSpan.FromSeconds(2));
-                if (slot == null)
-                    return null;
-
-                var message = "";
-                var nextBlockHeight = currentBlock + 1;
-                var nextBlock = BlockchainData.GetBlockByHeight(nextBlockHeight);
-
-                if (nextBlock != null)
-                {
-                    return nextBlock;
-                }
-                else
-                {
-                    return null;
-                }
+                if (!await TakeBlockPlace()) return null;
+                return BlockReplies.ForHub(currentBlock + 1, BlockOptions);
             }
-            catch { }
-
-            return null;
-            
+            catch (Exception ex)
+            {
+                ErrorLogUtility.LogError(ex.Message, "P2PServer.SendBlock()");
+                return null;
+            }
         }
 
         #endregion

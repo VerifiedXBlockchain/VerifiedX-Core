@@ -275,6 +275,14 @@ namespace VerifiedXCore.Data
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
             Named(new(new StoreRoom(OpenEngine(file)), mapper), file);
 
+        private static LiteDatabase OpenBlocks(string file, BsonMapper? mapper = null)
+        {
+            var blocks = new StoreRoom.CollectionRevision(RSRV_BLOCKS);
+            var db = Named(new LiteDatabase(new StoreRoom(OpenEngine(file), blocks), mapper), file);
+            P2P.BlockReplies.Watch(db, blocks);
+            return db;
+        }
+
         internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, StoreRoom.CollectionRevision> ReserveWrites = new();
         private static LiteDatabase OpenReserve(string file)
         {
@@ -321,7 +329,7 @@ namespace VerifiedXCore.Data
 
             var mapper = CreateDbMapper();
 
-            DB = Open(path + RSRV_DB_NAME, mapper);
+            DB = OpenBlocks(path + RSRV_DB_NAME, mapper);
             if (Services.GenesisRules.StoreRefusal(allowEmpty: true) is { } why)
             {
                 DB.Dispose();
@@ -645,7 +653,7 @@ namespace VerifiedXCore.Data
 
             File.Delete(path + RSRV_DB_NAME);
 
-            DB = Open(path + RSRV_DB_NAME);
+            DB = OpenBlocks(path + RSRV_DB_NAME);
 
         }
 
@@ -750,7 +758,7 @@ namespace VerifiedXCore.Data
             var mapper = CreateDbMapper();
 
             //recreate DBs
-            DB = Open(path + RSRV_DB_NAME, mapper);
+            DB = OpenBlocks(path + RSRV_DB_NAME, mapper);
             DB_Mempool = Open(path + RSRV_DB_MEMPOOL, mapper);
             EnsureMempoolIndexes();
             DB_Assets = Open(path + RSRV_DB_ASSETS);
