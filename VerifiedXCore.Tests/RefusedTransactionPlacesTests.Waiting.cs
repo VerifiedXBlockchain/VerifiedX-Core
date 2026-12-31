@@ -87,6 +87,31 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData("pushed to a validator")]
+        [InlineData("pushed to a caster")]
+        public async Task APeerPushingPaymentsAlreadyHere_StillGetsItsNewPaymentsIn(string way)
+        {
+            await Start();
+            var known = Enumerable.Range(0, 500).Select(i => Payment(Funded(), 1M + i / 1000M)).ToArray();
+            var fresh = Enumerable.Range(0, 50).Select(i => Payment(Funded(), 2M + i / 1000M)).ToArray();
+            var pool = TransactionData.GetPool();
+            pool.InsertBulk(known);
+            const string ip = "172.29.4.7";
+            var before = Globals.PeerRequestBytes;
+            await Bring(way, ip, known[0]);
+            var peer = Globals.MessageLocks[ip];
+            var afterFirst = peer.TxSemaphore.CurrentCount;
+            foreach (var payment in known.Skip(1).Concat(fresh))
+                await Bring(way, ip, payment);
+
+            await Until(() => peer.BufferCost == 0 && peer.TxSemaphore.CurrentCount == Places, 15);
+            Assert.Equal(before, Globals.PeerRequestBytes);
+            Assert.False(Globals.BannedIPs.ContainsKey(ip));
+            Assert.Equal(fresh.Length, fresh.Count(tx => pool.Exists(x => x.Hash == tx.Hash)));
+            Assert.Equal(Places - 1, afterFirst);
+        }
+
+        [Theory]
         [InlineData("node")]
         [InlineData("validator")]
         public async Task APeerPassingOnKnownAndNewPayments_HasEveryOneAnswered(string hub)

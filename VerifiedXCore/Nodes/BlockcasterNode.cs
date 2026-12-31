@@ -3730,8 +3730,6 @@ namespace VerifiedXCore.Nodes
                         }
                         else
                         {
-                            taken = true;
-                            //TODO Add this to also check in-mem blocks
                             var isCraftedIntoBlock = await TransactionData.HasTxBeenCraftedIntoBlock(transaction);
                             if (isCraftedIntoBlock)
                             {
@@ -3745,6 +3743,7 @@ namespace VerifiedXCore.Nodes
                                     //delete failed
                                 }
                             }
+                            return "AIMP";
                         }
                     }
                     else
