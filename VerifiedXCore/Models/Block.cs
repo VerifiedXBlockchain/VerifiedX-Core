@@ -286,17 +286,22 @@ namespace VerifiedXCore.Models
 
 		/// <summary>
 		/// A transaction's leaf from Globals.TransactionsAsWrittenHeight: SHA-256 over <see cref="TransactionText"/>, lower-case hex.
-		/// The text goes in as its UTF-16 units, low byte first: UTF-8 writes half of a surrogate pair as the replacement
-		/// character, and two transactions would have one leaf. A transaction whose hash is missing or not hex has no leaf (null);
-		/// below that height the tree throws on such a hash.
+		/// The text goes in as its UTF-16 units, low byte first. A transaction has no leaf (null) when one of its texts holds half
+		/// of a surrogate pair, which UTF-8 cannot write (a store or a relay gives back another text), or when its hash is missing or
+		/// not hex; below that height the tree throws on such a hash. One without a leaf is not admitted to a pool either
+		/// (TransactionValidatorService), so no producer builds a block over it.
 		/// </summary>
-		private static string? TransactionLeaf(Transaction? tx)
+		internal static string? TransactionLeaf(Transaction? tx)
 		{
 			if (string.IsNullOrEmpty(tx?.Hash) || tx.Hash.Length % 2 != 0 || !tx.Hash.All(Uri.IsHexDigit)) return null;
 			var text = TransactionText(tx);
 			var bytes = new byte[text.Length * 2];
 			for (var i = 0; i < text.Length; i++)
+			{
+				if (char.IsSurrogate(text[i]) && !(char.IsHighSurrogate(text[i]) ? i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) : i > 0 && char.IsHighSurrogate(text[i - 1])))
+					return null;
 				(bytes[2 * i], bytes[2 * i + 1]) = ((byte)text[i], (byte)(text[i] >> 8));
+			}
 			return HashingService.BytesToHex(System.Security.Cryptography.SHA256.HashData(bytes));
 		}
 

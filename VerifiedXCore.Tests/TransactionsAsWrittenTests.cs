@@ -317,6 +317,128 @@ namespace VerifiedXCore.Tests
             Assert.True(await BlockValidatorService.ValidateBlock(NextBlock(null, null, Payment(0)), false), BlockDiagnostics.MostRecentRollbackTag());
         }
 
+        private static readonly string[] HalfPairs = { "\uD83D", "\uDE00", "a\uD83Db", "\uDE00\uD83D", "\uD83D\uD83D\uDE00", "\uD83D\uDE00\uDE00", "x\uDBFF", "\uDC00x" };
+
+        /// <summary>
+        /// A text holding half of a surrogate pair is no text a store or the wire gives back, so a transaction with one has no leaf,
+        /// whichever of its texts it is in: each text field is taken here, a new one with them. Whole pairs have a leaf, and two
+        /// halves in two fields are no pair. What a reward's signature field holds is outside the root, and below the height the
+        /// root is the one it was.
+        /// </summary>
+        [Fact]
+        public void ATextWithHalfASurrogatePair_HasNoLeaf_InAnyFieldOfATransaction()
+        {
+            Globals.TransactionsAsWrittenHeight = 1_000;
+            var texts = typeof(Transaction).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(f => f.PropertyType == typeof(string)).ToList();
+            Assert.Equal(new[] { "Data", "FromAddress", "Hash", "Signature", "ToAddress" }, texts.Select(f => f.Name).OrderBy(n => n, StringComparer.Ordinal));
+            string? Root(long height, Action<Transaction> edit)
+            {
+                var txs = Fixed();
+                edit(txs[1]);
+                return Block.MerkleRootOf(height, txs);
+            }
+            foreach (var field in texts)
+            {
+                foreach (var half in HalfPairs) Assert.True(Root(1_000, tx => field.SetValue(tx, half)) == null, $"{field.Name} with {half.Length} characters has a leaf");
+                if (field.Name == nameof(Transaction.Hash)) continue;
+                foreach (var whole in new[] { "\uD83D\uDE00", "a\U0001F600\U00010000\U0010FFFFb", "\uFFFD", "\uD7FF\uE000" }) Assert.NotNull(Root(1_000, tx => field.SetValue(tx, whole)));
+                foreach (var half in HalfPairs) Assert.Equal(Root(999, _ => { }), Root(999, tx => field.SetValue(tx, half)));
+            }
+            Assert.Null(Root(1_000, tx => (tx.FromAddress, tx.ToAddress) = ("x\uD83D", "\uDE00x")));
+
+            var reward = Fixed();
+            reward[0].Signature = "\uD83D";
+            Assert.Equal(Block.MerkleRootOf(1_000, Fixed()), Block.MerkleRootOf(1_000, reward));
+        }
+
+        /// <summary>
+        /// A block over such a transaction has no root that fits, the one over the text's own units included: it is refused at its root
+        /// and none of its transactions is judged, wherever its root is asked for. The next producer's block at the height is taken.
+        /// </summary>
+        [Theory]
+        [InlineData("Data")]
+        [InlineData("ToAddress")]
+        [InlineData("Signature")]
+        public async Task ABlockWithHalfASurrogatePairInATransaction_IsRefusedAtItsRoot_BeforeAnyTransactionIsJudged(string field)
+        {
+            await Start();
+            Globals.TransactionsAsWrittenHeight = Tip + 1;
+            var judged = new List<string>();
+            var prior = BlockValidatorService.BlockGuardForTests;
+            BlockValidatorService.BlockGuardForTests = tx => { judged.Add(tx.Hash); return null; };
+            try
+            {
+                foreach (var half in HalfPairs)
+                {
+                    var tx = Payment(1, field == "Data" ? half : null);
+                    if (field == "ToAddress")
+                    {
+                        tx.ToAddress = half;
+                        tx.Build();
+                        tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);
+                    }
+                    if (field == "Signature") tx.Signature += half;
+                    var block = NextBlock(null, null, Payment(0), tx);
+                    block.MerkleRoot = MerkleService.CreateMerkleRoot(block.Transactions.Select(t =>
+                        HashingService.BytesToHex(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(Block.TransactionText(t).AsSpan())))).ToArray());
+                    block.Hash = block.GetBlockHash();
+                    block.ValidatorSignature = SignatureService.CreateSignature(block.Hash, Producer.Key, Producer.Pub);
+
+                    Assert.Null(block.MerkleRootOf());
+                    Assert.False(block.HasItsRoot());
+                    Assert.False(ProofUtility.IsWholeCopy(block, out _));
+                    Assert.False(AttestationGuard.TimeIsBound(block));
+                    Assert.NotNull(ForkRecoveryUtility.ReplacementRefusal(block, block.Height, block.Hash));
+                    Assert.False(await BlockValidatorService.ValidateBlockForTask(Relayed(block), false));
+                    var since = DateTime.UtcNow;
+                    Assert.False(await BlockValidatorService.ValidateBlock(Relayed(block), false));
+                    Assert.Equal(HashStep, Assert.Single(StepsSince(since)));
+                    Assert.Empty(judged);
+                }
+            }
+            finally { BlockValidatorService.BlockGuardForTests = prior; }
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(NextBlock(null, null, Payment(0), Payment(1))), false), BlockDiagnostics.MostRecentRollbackTag());
+        }
+
+        /// <summary>
+        /// Such a transaction is not admitted from the height on, so none is in a pool or in a block. One admitted below the height is
+        /// kept by the pool's store with the replacement character in the half's place: a whole text under the same hash, which
+        /// every node takes in a block. The producer goes on making blocks over both kinds and the other payments.
+        /// </summary>
+        [Fact]
+        public async Task AProducer_LeavesATransactionWithHalfASurrogatePairOutOfItsBlock_AndGoesOnMakingBlocks()
+        {
+            await Start();
+            AccountData.GetAccounts().InsertSafe(new Account { Address = Producer.Address, PublicKey = Producer.Pub, PrivateKey = "0" + Producer.Key.secret.ToString("x") });
+            Globals.ValidatorAddress = Producer.Address;
+            var pool = TransactionData.GetPool();
+            var earlier = Payment(0, "a\uD83Db");
+            Assert.True((await TransactionData.AdmitReceived(earlier, pool)).Admitted);
+            var row = Assert.Single(pool.FindAll());
+            Assert.Equal((earlier.Hash, earlier.Hash, "a\uFFFDb"), (row.Hash, row.GetHash(), row.Data));
+
+            Globals.TransactionsAsWrittenHeight = Tip + 1;
+            for (var i = 0; i < 3; i++)
+            {
+                var half = Payment(i == 0 ? 0 : 1, HalfPairs[i]);
+                Assert.False((await TransactionValidatorService.VerifyTX(half)).Item1);
+                Assert.False((await TransactionData.AdmitReceived(half, pool)).Admitted);
+
+                var other = Payment(0);
+                other.FromAddress = Casters[i].Address;
+                other.Build();
+                other.Signature = SignatureService.CreateSignature(other.Hash, Casters[i].Key, Casters[i].Pub);
+                Assert.True((await TransactionData.AdmitReceived(other, pool)).Admitted);
+                var height = Tip + 1;
+                var answer = ProofUtility.ComputeVrf(Producer.Pub, height, VrfSeed.ThirdInput(height, Globals.LastBlock.Hash) ?? Globals.LastBlock.Hash).ProofHash;
+                var block = (await BlockchainData.CraftBlock_V5(Producer.Address, 1, answer, height, false, true))!;
+                Assert.Equal((i == 0 ? new[] { earlier.Hash, other.Hash } : new[] { other.Hash }).OrderBy(h => h), block.Transactions.Skip(1).Select(t => t.Hash).OrderBy(h => h));
+                Assert.True(block.HasItsRoot());
+                Assert.True(await BlockValidatorService.ValidateBlock(Relayed(block), false), BlockDiagnostics.MostRecentRollbackTag());
+                Assert.Empty(pool.FindAll());
+            }
+        }
+
         /// <summary>
         /// A block states how many transactions it has, and its hash covers the number. One that carries another number is not whole wherever
         /// its root is asked for, with its last payment twice as well: it is refused at each of these places, and the producer's is taken.
