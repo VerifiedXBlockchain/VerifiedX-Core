@@ -339,7 +339,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     // transaction's votes wrapped anew, or some of them, carried a signature check each.
                     if (admission && votes != null && FinalityVotesInMempool(votes, tx.Hash))
                         return (false, "A vote this transaction carries is already in the mempool.");
-                    if (VerifiedXCore.Services.Finality.Refusal(votes, height) is { } refusal)
+                    if (VerifiedXCore.Services.Finality.Refusal(votes, height, admission: admission) is { } refusal)
                         return (false, $"Finality votes refused: {refusal}");
                     return (true, "Transaction has been verified.");
                 }

@@ -1,6 +1,7 @@
 using LiteDB;
 using System.Text;
 using VerifiedXCore.Data;
+using VerifiedXCore.Utilities;
 
 namespace VerifiedXCore.Bitcoin.Attestation
 {
@@ -23,7 +24,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool Due { get; set; }
             public long FreeCount { get; set; }
             public long FreeMark { get; set; }
+            // Not stored. As CoinsByKey reads them, the marks of the coins that name the script and of those that name none.
+            internal long NamedMark, EarlyMark;
+            // And of a change being written: whether free coins came or went, which, and what it adds for the coins sweeps hold.
             internal bool FreeChanged;
+            internal List<FreeChange>? Changes;
+            internal long Swept;
             public long FreeSats { get; set; }
             public long HeldCount { get; set; }
 
@@ -45,6 +51,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 FreeCount += other.FreeCount;
                 FreeSats += other.FreeSats;
                 HeldCount += other.HeldCount;
+                NamedMark = Math.Max(NamedMark, other.NamedMark);
+                EarlyMark = Math.Max(EarlyMark, other.EarlyMark);
             }
         }
 
@@ -64,22 +72,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static string KeyLookup(LiteDatabase db, string vault, string? script) =>
             HeightPrefix(db, vault) + (script == null ? "0" : "1" + KeyCoinPart(script));
 
-        private static void CountKeyCoin(Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultCoinRow? coin, int sign)
+        private static void CountKeyCoin(Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultCoinRow? coin, int sign, bool keepChanges = true)
         {
             if (coin == null || string.IsNullOrEmpty(coin.SmartContractUID)) return;
             static bool Payment(string? r) => !string.IsNullOrEmpty(r) && !BtcWithdrawals.IsSweepReference(r);
             var free = coin.Status == VaultCoinStatus.Unspent && BtcCanonicalWithdrawal.WorthItsInput(coin.ValueSats, BtcWithdrawals.SweepFeeRate);
             var held = coin.Status == VaultCoinStatus.Pinned && (Payment(coin.PinnedToRef) || coin.AlsoPinnedTo?.Any(Payment) == true);
-            if (!free && !held) return;
+            var swept = HeldBySweep(coin);
+            if (!free && !held && !swept) return;
             var at = (coin.SmartContractUID, coin.ScriptHex);
             if (!changes.TryGetValue(at, out var row)) changes[at] = row = new KeyCoinRow();
             if (free)
             {
                 row.FreeChanged = true; // two coins can trade places without changing either total
+                if (keepChanges && (row.Changes ??= new(1)).Count <= MostChanges)
+                    row.Changes.Add(new FreeChange(VaultFixedRows.PackedCoin.TryPack(coin.Outpoint, out var point) ? point : NoPoint, sign * coin.ValueSats));
                 row.FreeCount += sign;
                 row.FreeSats += sign * coin.ValueSats;
             }
             if (held) row.HeldCount += sign;
+            if (swept) row.Swept = unchecked(row.Swept + sign * SweptNumber(coin.Outpoint));
         }
 
         // A coin without a script follows the vault's first key, which can change when a sibling
@@ -87,6 +99,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static void ApplyKeyCoins(LiteDatabase db, Dictionary<(string Vault, string? Script), KeyCoinRow> changes, VaultDepositScriptRow? depositKey = null)
         {
             var rows = db.GetCollection<KeyCoinRow>(KeyCoins);
+            foreach (var of in changes.GroupBy(c => c.Key.Vault, c => c.Value.Swept, StringComparer.Ordinal))
+                AddSwept(db, of.Key, of.Aggregate(0L, (sum, one) => unchecked(sum + one)));
             foreach (var ((vault, script), delta) in changes)
             {
                 if (!delta.FreeChanged && delta.HeldCount == 0) continue;
@@ -102,7 +116,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         row.SetKey(key);
                 }
                 row.Add(delta);
-                if (delta.FreeChanged) row.FreeMark = Interlocked.Increment(ref _nextFreeMark);
+                if (delta.FreeChanged)
+                {
+                    var before = row.FreeMark;
+                    row.FreeMark = Interlocked.Increment(ref _nextFreeMark);
+                    if (delta.Changes is { Count: <= MostChanges } batch && _keptFree.TryGetValue(db, out var kept))
+                        kept.Step(vault, new FreeStep(script, row.FreeMark, before, batch.ToArray(), VfxNow));
+                }
                 if (row.FreeCount < 0 || row.FreeSats < 0 || row.HeldCount < 0 || (row.FreeCount == 0 && row.FreeSats != 0))
                     throw new InvalidOperationException("The stored coin count of a vault key disagrees with its coins.");
                 if (row.FreeCount == 0 && row.HeldCount == 0) rows.Delete(id);
@@ -115,79 +135,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _nextFreeMark;
         private static long _freeCoinsVisited;
         internal static long FreeCoinsVisitedForTests => Interlocked.Read(ref _freeCoinsVisited);
-
-        internal sealed class FreeSet
-        {
-            internal readonly long Named, Early;
-            private readonly IReadOnlyList<VaultCoinRow> _coins;
-            private readonly HashSet<VaultFixedRows.PackedCoin> _outpoints;
-            private readonly HashSet<string>? _other;
-            private volatile WeakReference<VaultFixedRows>? _disjoint;
-            internal readonly VaultFixedRows.ByKey Values = new();
-            internal int Count => _coins.Count;
-
-            internal FreeSet(long named, long early, IReadOnlyList<VaultCoinRow> coins)
-            {
-                (Named, Early, _coins) = (named, early, coins);
-                _outpoints = new(coins.Count);
-                BtcCanonicalWithdrawal.NoteSweepWalk();
-                foreach (var coin in Coins)
-                {
-                    Values.AppendSorted(coin.ValueSats);
-                    if (VaultFixedRows.PackedCoin.TryPack(coin.Outpoint, out var packed)) _outpoints.Add(packed);
-                    else (_other ??= new(StringComparer.Ordinal)).Add(coin.Outpoint);
-                }
-            }
-
-            // Both building the sums and the fallback walk take every coin in the list.
-            internal IReadOnlyList<VaultCoinRow> Coins
-            {
-                get
-                {
-                    Interlocked.Add(ref _freeCoinsVisited, Count);
-                    return _coins;
-                }
-            }
-
-            internal bool Overlaps(HashSet<string> fixedFor, VaultFixedRows? rows)
-            {
-                foreach (var point in fixedFor)
-                    if (VaultFixedRows.PackedCoin.TryPack(point, out var packed) ? _outpoints.Contains(packed) : _other?.Contains(point) == true) return true;
-                // Both sets are immutable once handed out. Check the summed sweeps just once
-                // for this pair, without keeping the fixed rows alive after the next write.
-                if (rows == null || rows.SweptKeys.Count == 0) return false;
-                if (_disjoint?.TryGetTarget(out var prior) == true && ReferenceEquals(prior, rows)) return false;
-                if (rows.SweepsAny(_outpoints)) return true;
-                _disjoint = new(rows);
-                return false;
-            }
-        }
-
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase,
-            VerifiedXCore.Utilities.TwoGenerationCache<(string Vault, string Script, bool First), FreeSet>> _freeSets = new();
-
-        internal static FreeSet FreeForSweep(string vault, string script, bool first, LiteDatabase? db)
-        {
-            var d = db ?? Db;
-            var cache = _freeSets.GetValue(d, _ => new(4_096, 262_144, entry => Math.Min(entry.Count, 262_144)));
-            var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
-            long Mark(string? of) => rows.FindById(KeyCoinId(vault, of))?.FreeMark ?? 0;
-            var named = Mark(script);
-            var early = first ? Mark(null) : 0;
-            var id = (vault, script, first);
-            if (!VaultFigureReads.OffForTests && cache.TryGet(id, out var kept) && kept.Named == named && kept.Early == early)
-                return kept;
-            // LiteDB gives each collection its own snapshot. Even a caller that writes may
-            // have opened Coins before the mark changed. Keep only a load in a fresh view.
-            FreeSet Load() => new(named, early, FreeCoinsWorth(vault, script, first, 115L * BtcWithdrawals.SweepFeeRate / 2 + 1, d));
-            if (!d.BeginTrans()) return Load();
-            FreeSet set;
-            try { set = Load(); }
-            finally { d.Commit(); }
-            if (!VaultFigureReads.OffForTests && named == Mark(script) && (!first || early == Mark(null)))
-                cache.Set(id, set);
-            return set;
-        }
 
         private static void RefreshKeyCoins(LiteDatabase db, VaultDepositScriptRow key)
         {
@@ -231,7 +178,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var d = db ?? Db;
             if (d == null) return;
             var sums = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
-            foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1);
+            foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1, keepChanges: false);
             var rows = d.GetCollection<KeyCoinRow>(KeyCoins);
             rows.DeleteAll();
             rows.EnsureIndex(r => r.KeyLookup);
@@ -289,6 +236,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             foreach (var row in d.GetCollection<KeyCoinRow>(KeyCoins).Find(DbQuery.Between("_id", prefix, prefix + "2")))
             {
                 if (row.Vault != vault || string.IsNullOrEmpty(row.ScriptHex)) continue;
+                if (row.Id == prefix + "0") row.EarlyMark = row.FreeMark;
+                else row.NamedMark = row.FreeMark;
                 if (byScript.TryGetValue(row.ScriptHex, out var named)) named.Add(row);
                 else byScript.Add(row.ScriptHex, row);
             }

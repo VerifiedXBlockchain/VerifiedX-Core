@@ -521,6 +521,8 @@ namespace VerifiedXCore.Tests
             /// node that answers some nodes and not others.
             /// </summary>
             public Func<string, string, bool>? Refuses;
+            /// <summary>Told each request a node has answered: the asking node's VFX address, the answering node's IP and the request's body.</summary>
+            public Action<string, string, string>? Answered;
             /// <summary>One node answers at a time: each answers as Globals.ValidatorAddress, which the process has one of.</summary>
             private readonly System.Threading.SemaphoreSlim _oneAnswering = new(1, 1);
             /// <summary>
@@ -587,6 +589,7 @@ namespace VerifiedXCore.Tests
                                 text = answer.ToString(Formatting.None);
                             }
                         }
+                        _net.Answered?.Invoke(caller, ip, body);
                         return new System.Net.Http.HttpResponseMessage((HttpStatusCode)ctx.Response.StatusCode) { Content = new System.Net.Http.StringContent(text) };
                     }
                     finally { Globals.ValidatorAddress = caller; System.Threading.Interlocked.Decrement(ref _answeringCount); turn.Release(); }

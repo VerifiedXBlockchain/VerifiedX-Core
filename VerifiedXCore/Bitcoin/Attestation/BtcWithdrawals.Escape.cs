@@ -327,16 +327,19 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// At a block's start, from Globals.CoinsInValueOrderHeight: what the coins of each fixed withdrawal, exit part and sweep are worth is
         /// written on its row (<see cref="VaultWithdrawalRow.CoinSats"/>), once for as long as it is fixed on them. The oldest
-        /// first, <see cref="NotedPerBlock"/> a block: long before any fixed from the height on stops moving, and those fixed before it
+        /// first, <see cref="NotedPerBlock"/> a block, and from Globals.SweepsInTurnHeight as many as a block can fix (<see cref="NotedPerBlockInTurns"/>):
+        /// long before any fixed from the height on stops moving, and those fixed before it
         /// in the blocks after it, their coins read from the store until then (<see cref="CoinsOfFixed"/>). What a coin is worth, and the script it pays, never change; the
         /// Bitcoin height it was made at can, and is written again with the coin (BtcAttestStore.NoteCoinHeights).
         /// </summary>
         private static void NoteCoins(long vfxHeight, LiteDatabase? db)
         {
             if (vfxHeight < Globals.CoinsInValueOrderHeight) return;
-            var (noted, most) = (0, NotedPerBlockForTests ?? NotedPerBlock);
+            var inTurns = vfxHeight >= Globals.SweepsInTurnHeight;
+            var (noted, most) = (0, NotedPerBlockForTests ?? (inTurns ? NotedPerBlockInTurns : NotedPerBlock));
+            var (rowCharge, coinCharge) = inTurns ? (PinFixCharge, PinCoinWriteCharge) : (NotedRowCharge, 1);
             var keyOf = new Dictionary<string, string?>(StringComparer.Ordinal); // each coin's key, once per script
-            foreach (var row in BtcAttestStore.WithdrawalsWithCoinsToNote(most / NotedRowCharge + 1, db)) // no more rows than that fit in a block's share
+            foreach (var row in BtcAttestStore.WithdrawalsWithCoinsToNote(most / rowCharge + 1, db)) // no more rows than that fit in a block's share
             {
                 if (noted >= most) return;
                 var live = row.LiveCoins();
@@ -347,7 +350,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var keys = coins.Values.Select(c => KeyScriptOf(c, keyOf, db)).Distinct(StringComparer.Ordinal).ToList();
                 row.CoinsKeyScriptHex = keys.Count == 1 ? keys[0] : null;
                 BtcAttestStore.SaveWithdrawal(row, db);
-                noted += NotedRowCharge + live.Count;
+                noted += rowCharge + coinCharge * live.Count;
             }
         }
 

@@ -14,10 +14,10 @@ namespace VerifiedXCore.Tests
             await Start();
             var uid = (await CreateVault(H1 + 1, keyHolders: Signers)).Uid;
             var script = BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
-            SeedCoins(uid, script, 3, i => 100_000 + i);
+            SeedCoins(uid, null, 3, i => 100_000 + i);
             using var reads = CountedAttestStore.Install(DbContext.OpenAttestation);
             var db = BtcAttestStore.Db;
-            BtcAttestStore.FreeSet Read() => BtcAttestStore.FreeForSweep(uid, script, true, db);
+            VaultFixedRows.ByKey Read() => BtcAttestStore.FreeValues(uid, script, true, db);
 
             Assert.True(db.BeginTrans());
             try

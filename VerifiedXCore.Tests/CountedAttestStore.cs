@@ -31,6 +31,9 @@ namespace VerifiedXCore.Tests
         private int _overlaps;
         public int OpenReaders => Volatile.Read(ref _openReaders);
         public int OverlappingQueries => Volatile.Read(ref _overlaps);
+        private long _transactions;
+        /// <summary>The transactions begun by a caller of the store, not those the store opens around a single read or write.</summary>
+        public long Transactions => Interlocked.Read(ref _transactions);
         private readonly ConcurrentDictionary<string, int> _scriptReads = new(StringComparer.Ordinal);
         public int DistinctScripts => _scriptReads.Count;
         internal string? LastKeyLinkEnd;
@@ -71,6 +74,7 @@ namespace VerifiedXCore.Tests
             Interlocked.Exchange(ref _keyPaymentQueries, 0);
             Interlocked.Exchange(ref _keyLinksWritten, 0);
             Interlocked.Exchange(ref _overlaps, 0);
+            Interlocked.Exchange(ref _transactions, 0);
             LastKeyLinkEnd = null;
             _scriptReads.Clear();
             Interlocked.Exchange(ref _allScripts, 0);
@@ -104,7 +108,11 @@ namespace VerifiedXCore.Tests
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                     throw;
                 }
-                if (method.Name == nameof(ILiteEngine.BeginTrans)) _inTransaction = true;
+                if (method.Name == nameof(ILiteEngine.BeginTrans))
+                {
+                    _inTransaction = true;
+                    if (result is true) Interlocked.Increment(ref _counts._transactions);
+                }
                 if (method.Name is nameof(ILiteEngine.Commit) or nameof(ILiteEngine.Rollback)) _inTransaction = false;
                 if (!_inTransaction && args is { Length: > 0 } && args[0] is string written && method.Name is nameof(ILiteEngine.Insert) or nameof(ILiteEngine.Upsert) or nameof(ILiteEngine.Update))
                     _counts._alone.AddOrUpdate(written, 1, (_, n) => n + 1);

@@ -60,7 +60,7 @@ namespace VerifiedXCore.Tests
             Assert.Null(BtcVaultKeys.HealthRowsPerBlockForTests);
             Assert.DoesNotContain(VBTCValidatorRegistry.GetActiveValidatorsAt(first - 1), v => holders.Contains(v.ValidatorAddress) && v.IsActive);
             var turns = CountedIn(first, 1_000);
-            var warm = new[] { OutputKey(1), OutputKey(retired) }.ToDictionary(s => s, s => BtcAttestStore.FreeForSweep(vault, s, false, db));
+            var warm = new[] { OutputKey(1), OutputKey(retired) }.ToDictionary(s => s, s => BtcAttestStore.FreeValues(vault, s, false, db));
             for (long height = first; height <= first + 1; height++)
             {
                 var before = BtcAttestStore.ScriptsVersion;
@@ -93,8 +93,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(stranded.Where(c => c.BacksNothing).Sum(c => c.ValueSats), BtcAttestStore.StrandedAmount(vault, true, db));
                 foreach (var (script, kept) in warm)
                 {
-                    Assert.Same(kept, BtcAttestStore.FreeForSweep(vault, script, false, db));
-                    Assert.Equal(coins[script].Outpoint, Assert.Single(kept.Coins).Outpoint);
+                    Assert.Same(kept, BtcAttestStore.FreeValues(vault, script, false, db));
+                    Assert.Equal((1, coins[script].ValueSats), (kept.Count, kept.Value(1)));
                 }
                 Assert.Equal(BtcWithdrawals.ReadSweepFeesAhead(vault, db, height, useTotals: false),
                     BtcWithdrawals.ReadSweepFeesAhead(vault, db, height));

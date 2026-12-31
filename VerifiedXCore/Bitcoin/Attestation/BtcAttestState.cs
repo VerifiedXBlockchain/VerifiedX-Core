@@ -296,6 +296,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? CoinTurnsAfter { get; set; }
         /// <summary>The same for the round of the vaults with exits held so, which have one of their own (BtcWithdrawals.TurnsForCoinReads).</summary>
         public string? ExitCoinTurnsAfter { get; set; }
+        /// <summary>
+        /// Where the vaults with few kept payments have got to that go on in the requests' round when one with many took a block's turns
+        /// (BtcWithdrawals.TurnsForCoinReads): the tag of the last one looked at. Null until that has happened.
+        /// </summary>
+        public string? CoinTurnsAheadAfter { get; set; }
         /// <summary>From ExitFeeWorkHeight, the last fee raise tried in an unfinished pass. Null between passes.</summary>
         public FeeRaisePass? FeeRaises { get; set; }
 
@@ -1035,7 +1040,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
             finally
             {
-                if (changedStranding) Interlocked.Increment(ref _strandedKeysVersion);
+                if (changedStranding)
+                {
+                    Interlocked.Increment(ref _strandedKeysVersion);
+                    _coinWritesOnThisThread++;
+                }
                 NoteScriptsWritten(row.SmartContractUID, db);
             }
         }
@@ -1163,6 +1172,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         internal static long WritesOnThisThread => _writesOnThisThread;
         [ThreadStatic] private static long _writesOnThisThread;
 
+        /// <summary>How many times this thread has moved <see cref="CoinsVersion"/> or <see cref="StrandedKeysVersion"/>. Node-local; never stored.</summary>
+        internal static long CoinWritesOnThisThread => _coinWritesOnThisThread;
+        [ThreadStatic] private static long _coinWritesOnThisThread;
+
         // Both counters only increase. A pin changes the coins available to a sweep.
         // An open bridge lock changes the fee ceiling, even without a coin or key write.
         private static long _sweepWrites;
@@ -1176,7 +1189,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         private static void NoteWritten(bool keepsHeldCoins, bool ofCoins = true)
         {
-            if (!keepsHeldCoins && ofCoins) Interlocked.Increment(ref _coinsVersion);
+            if (!keepsHeldCoins && ofCoins)
+            {
+                Interlocked.Increment(ref _coinsVersion);
+                _coinWritesOnThisThread++;
+            }
             if (!keepsHeldCoins) Interlocked.Increment(ref _heldCoinsVersion);
             Interlocked.Increment(ref _sweepWrites);
             NoteAccountingWrite();
@@ -1284,7 +1301,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// A vault's free coins of at least <paramref name="fromSats"/> under one script, the largest first, and no smaller one read.
         /// <paramref name="withScriptless"/>: also the coins recorded without a script, which are its first key's.
         /// </summary>
-        public static List<VaultCoinRow> FreeCoinsWorth(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db = null)
+        public static List<VaultCoinRow> FreeCoinsWorth(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db = null) =>
+            FreeCoinsFrom(scUID, scriptHex, withScriptless, fromSats, db)
+                .OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+
+        // The same coins one after the other, for a caller that needs only something of each: a key can have a million.
+        private static IEnumerable<VaultCoinRow> FreeCoinsFrom(string scUID, string scriptHex, bool withScriptless, long fromSats, LiteDatabase? db)
         {
             var col = (db ?? Db).GetCollection<VaultCoinRow>(Coins);
             var last = (9_000_000_000_000_000_000 - Math.Max(1, fromSats)).ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
@@ -1292,8 +1314,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 col.Find(DbQuery.Between(FreeCoinsLargestIndexExpression, key + "|", key + "|" + last + "|" + new string('9', 20)))
                     .Where(c => c.Status == VaultCoinStatus.Unspent && c.ValueSats >= fromSats && c.SmartContractUID == scUID && string.Equals(c.ScriptHex, script, StringComparison.Ordinal));
             var found = Of(scriptHex.Length <= 200 ? scriptHex : "|long", scriptHex);
-            if (withScriptless) found = found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null));
-            return found.OrderByDescending(c => c.ValueSats).ThenBy(c => c.CreatedInHeight).ThenBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+            return withScriptless ? found.Concat(Of(scUID.Length <= 200 ? "?" + scUID : "?|long", null)) : found;
         }
 
         /// <summary>
@@ -2145,17 +2166,18 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <paramref name="after"/> on and round to it, each once, at most <paramref name="most"/>: each one's tag, and of its
         /// <paramref name="looked"/> such rows held longest the first that <paramref name="take"/> accepts. Tags are digits alone, which every
         /// node's store orders alike; the UIDs are not: a creator chooses their length, and where ':' comes among digits is up to the machine.
+        /// Each is looked up when it is asked for: a caller that stops reads no further.
         /// </summary>
-        internal static List<(string Tag, VaultWithdrawalRow? Row)> CoinTurns(bool exits, string? after, int most, int looked, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
+        internal static IEnumerable<(string Tag, VaultWithdrawalRow? Row)> CoinTurns(bool exits, string? after, int most, int looked, Func<VaultWithdrawalRow, bool> take, LiteDatabase? db)
         {
             var col = (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals);
             IEnumerable<VaultWithdrawalRow> Rows(string from, string to) =>
                 InKeyOrder(col, CoinTurnIndexExpression, from, to, x => x.CoinTurnKey is { } key ? (key, key) : null, null, () => { });
-            var turns = new List<(string Tag, VaultWithdrawalRow? Row)>();
+            var turns = 0;
             var round = RoundOf(exits);
             var (from, to) = (round + (after == null ? "0" : AboveAll(after)), round + "2"); // a tag begins with 0 or 1
             var wrapped = after == null;
-            while (turns.Count < most)
+            while (turns < most)
             {
                 if (Rows(from, to).FirstOrDefault() is not { } first)
                 {
@@ -2164,10 +2186,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     continue;
                 }
                 var tag = OrderTagOf(first.SmartContractUID);
-                turns.Add((tag, Rows(round + tag, round + AboveAll(tag)).Take(looked).FirstOrDefault(take)));
+                turns++;
+                yield return (tag, Rows(round + tag, round + AboveAll(tag)).Take(looked).FirstOrDefault(take));
                 from = round + AboveAll(tag);
             }
-            return turns;
         }
 
         /// <summary>The next shares owed back after the place <paramref name="after"/> (null: from the first), at most <paramref name="most"/>.</summary>

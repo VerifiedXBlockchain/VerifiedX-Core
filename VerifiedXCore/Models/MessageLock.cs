@@ -46,6 +46,20 @@
         // Block processing has highest priority - never wait for TXs
         public readonly SemaphoreSlim BlockSemaphore = new SemaphoreSlim(1, 1);
         
+        /// <summary>
+        /// How long a transaction that was not taken keeps its place among its address's <see cref="TxSemaphore"/>, from when it was begun: as long
+        /// as an answer is held at most. That hold runs from a call's arrival, so of many calls open at once the later ones had waited theirs out
+        /// when they got a place, and the places passed from one refused transaction to the next without a pause. A transaction that is taken, or
+        /// that waits here already, gives its place back at once. No call is turned away or answered later for this: the others wait, as before.
+        /// </summary>
+        public static readonly int RefusedPlaceMs = DelayFor(MaxDelayLevel);
+
+        /// <summary>
+        /// Such a place is not given back while a block is judged or applied either, so beside a block no more of an address's refused transactions
+        /// are judged than it has places. For at most so long: other work can hold the block lock too, and an honest peer's places come back then.
+        /// </summary>
+        public const int RefusedPlaceBlockMs = 30_000;
+
         // Allow 25 concurrent TX validations for better throughput (increased from 3 to handle batch broadcasts)
         public readonly SemaphoreSlim TxSemaphore = new SemaphoreSlim(25, 25);
         

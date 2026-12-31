@@ -113,12 +113,15 @@ namespace VerifiedXCore.Tests
             Signed(_holder, _holder.Address, TransactionType.VBTC_V2_WITHDRAWAL_REQUEST,
                 new { Function = VBTCService.MultiWithdrawalFunction, RequestorAddress = _holder.Address, BTCAddress = BtcDest, Inputs = new[] { new { SCUID = V2, Amount = amount } }, TotalAmount = amount, FeeRate = 10, UniqueId = Guid.NewGuid().ToString(), Note = note }, nonce);
 
-        private Transaction Recover(string note)
+        /// <summary>A Recover() as a wallet writes it, or with a field more (<paramref name="note"/>).</summary>
+        private Transaction Recover(string? note)
         {
             var now = TimeUtil.GetTime();
             var sig = SignatureService.CreateSignature($"{now}{_recovery.Address}", _recovery.Key, _recovery.Pub);
-            return Signed(_reserve, "Reserve_Base", TransactionType.RESERVE,
-                new { Function = "Recover()", RecoveryAddress = _recovery.Address, RecoverySigScript = sig, SignatureTime = now, Note = note });
+            object data = note == null
+                ? new { Function = "Recover()", RecoveryAddress = _recovery.Address, RecoverySigScript = sig, SignatureTime = now }
+                : new { Function = "Recover()", RecoveryAddress = _recovery.Address, RecoverySigScript = sig, SignatureTime = now, Note = note };
+            return Signed(_reserve, "Reserve_Base", TransactionType.RESERVE, data);
         }
 
         private Transaction ReserveSend(decimal amount) =>
@@ -193,7 +196,16 @@ namespace VerifiedXCore.Tests
             Assert.False(Guard(null, odd).Ok);
             Assert.True(SameBlockDebitGuard.DropSameBlockOverspends(odd.ToList()).Count < 2);
 
-            foreach (var tx in Pair(pair, "x"))
+            var plain = Pair(pair, "x");
+            if (pair == "recover and send")
+            {
+                // Taken only as a wallet writes it: one with a field more is refused, though it can be read. A block may hold it (the test above).
+                var (taken, why) = await Verify(plain[0], blockHeight: null);
+                Assert.False(taken);
+                Assert.StartsWith("A Recover() names nothing but what a wallet writes in one: ", why);
+                plain[0] = Recover(null);
+            }
+            foreach (var tx in plain)
                 Assert.True((await Verify(tx, blockHeight: null)).Ok, (await Verify(tx, blockHeight: null)).Reason);
         }
 

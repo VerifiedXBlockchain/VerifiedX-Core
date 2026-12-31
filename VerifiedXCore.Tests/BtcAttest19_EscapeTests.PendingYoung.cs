@@ -41,7 +41,7 @@ namespace VerifiedXCore.Tests
             reads.Reset();
             Assert.Equal(expected, Compare());
             var once = reads.Documents(BtcAttestStore.Coins);
-            using (VaultFigureReads.Open(admission: true, transfer: true))
+            using (VaultFigureReads.Open(admission: true))
                 BtcDepositMaturity.YoungSats(vault.Uid);
             Assert.Equal(once, reads.Documents(BtcAttestStore.Coins));
             Assert.InRange(once, 4, 5);
@@ -54,7 +54,7 @@ namespace VerifiedXCore.Tests
             var after = Fresh();
             Assert.True(after.Ok, after.Why);
             reads.Reset();
-            using (VaultFigureReads.Open(admission: true, transfer: true))
+            using (VaultFigureReads.Open(admission: true))
                 BtcDepositMaturity.YoungSats(vault.Uid);
             Assert.True(reads.Documents(BtcAttestStore.Coins) > 0);
             reads.Reset();

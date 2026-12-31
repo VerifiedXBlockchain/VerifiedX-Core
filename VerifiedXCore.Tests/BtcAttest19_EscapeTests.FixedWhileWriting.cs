@@ -28,10 +28,9 @@ namespace VerifiedXCore.Tests
                 var expected = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other), rate).ToArray();
                 Assert.Equal(expected, key.Sweeps(other).ToArray());
 
-                var free = new VaultFixedRows.ByKey();
                 var coins = Enumerable.Range(0, additions.Next(201)).Select(_ => Value(additions))
                     .Where(s => BtcCanonicalWithdrawal.WorthItsInput(s, rate)).OrderByDescending(s => s).ToArray();
-                foreach (var sats in coins) free.AppendSorted(sats);
+                var free = VaultFixedRows.ByKey.OfFree(coins.ToList());
                 var together = BtcCanonicalWithdrawal.MovableSweeps(noted.Concat(other).Concat(coins), rate);
                 Assert.Equal(together.ToArray(), free.Sweeps(other, key).ToArray());
             }
