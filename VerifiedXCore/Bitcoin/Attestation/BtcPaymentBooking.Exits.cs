@@ -87,7 +87,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             {
                 // Paid already, by what may be the payment of an equal one: that one is owed this.
                 if (BtcWithdrawals.OwedInstead(part, payment!, vfxHeight, db) is not { } instead)
+                {
+                    if (BtcWithdrawals.MayBeNotedFor(part, payment!, signed, vfxHeight, db))
+                    {
+                        plan = new Plan { Payment = payment!, Draft = part, OnChain = true, NotedTxid = signed.Txid };
+                        return null;
+                    }
                     return $"the part of burn {booking.Burn}'s exit on vault {scUID} is already closed ({part.State}), and nothing equal to it is open";
+                }
                 owed = instead;
             }
             else if (!BtcWithdrawals.PaidWhateverItsFee(part, payment!, vfxHeight, db))

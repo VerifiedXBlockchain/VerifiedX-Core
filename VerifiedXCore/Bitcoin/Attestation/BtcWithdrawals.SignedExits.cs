@@ -95,6 +95,24 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
+        /// <summary>
+        /// Whether it is written down that key holders signed <paramref name="payment"/>, or the one it stands for (<paramref name="signed"/>, <see cref="AsSigned"/>), for a settled row
+        /// (<see cref="NoteSignedFor"/>): the payment pays the row, and another that the chain never fixed settled it, which then was signed for an equal withdrawal. Each once.
+        /// </summary>
+        internal static bool MayBeNotedFor(VaultWithdrawalRow settled, VaultPaymentRow payment, VaultPaymentRow signed, long vfxHeight, LiteDatabase? db) =>
+            MayBeOwedInstead(settled, vfxHeight) && settled.SettledTxid != signed.Txid && settled.Pins.Any(p => p.Txid == settled.SettledTxid && p.ByUnfixedPayment == true)
+                && (payment.SignedFor == null || payment.SignedFor.All(s => s.Txid != signed.Txid)) && PaidWhateverItsFee(settled, payment, vfxHeight, db);
+
+        /// <summary>
+        /// Writes down on a kept payment that <paramref name="signedTxid"/> was signed for a settled row: <see cref="AsSigned"/> then reads the payment as the one that settled the
+        /// row, and the withdrawal that one was signed for is booked with it. Nothing is settled, debited or freed, and no row changes: what they are paid by is Bitcoin's to say.
+        /// </summary>
+        internal static void NoteSignedFor(VaultPaymentRow payment, string signedTxid, VaultWithdrawalRow settled, LiteDatabase? db = null)
+        {
+            (payment.SignedFor ??= new List<PaymentSignedFor>()).Add(new PaymentSignedFor { Txid = signedTxid, Ref = settled.Ref });
+            BtcAttestStore.SavePayment(payment, db);
+        }
+
         // ── For the node's own rules (SignedRequestCarry, FrostStartup): who a payment was signed for, and whom it paid ─────────────────
 
         /// <summary>The withdrawal or exit part of the vault that a Bitcoin transaction settled, or null.</summary>
