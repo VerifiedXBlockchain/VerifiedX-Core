@@ -17,9 +17,13 @@ namespace VerifiedXCore.Tests
     /// </summary>
     public partial class BtcVaultKeysHolderIndexTests
     {
+        /// <summary>The keys that list one of these addresses, once for each address they list.</summary>
+        private static List<(string Holder, string Vault, string Script, bool Retired)> KeysOfEach(IReadOnlyCollection<string> asked, LiteDatabase db) =>
+            BtcVaultKeys.KeyHolderIndex.Of(db).KeysOf(asked.ToHashSet()).SelectMany(k => k.Holders.Where(asked.Contains).Distinct().Select(h => (h, k.Vault, k.Script, k.Retired))).ToList();
+
         private static HashSet<string> UnsweptByTheCoins(IReadOnlyCollection<string> asked, LiteDatabase db)
         {
-            var keys = BtcVaultKeys.KeyHolderIndex.Of(db).KeysOf(asked);
+            var keys = KeysOfEach(asked, db);
             var holders = keys.Where(k => !k.Retired).Select(k => k.Holder).ToHashSet(StringComparer.Ordinal);
             foreach (var vault in keys.Where(k => k.Retired && !holders.Contains(k.Holder)).GroupBy(k => k.Vault).ToList())
             {
@@ -47,7 +51,7 @@ namespace VerifiedXCore.Tests
                 var (byCoins, kept) = (UnsweptByTheCoins(asked, db), BtcVaultKeys.HoldersOfUnswept(asked, db));
                 Assert.True(byCoins.SetEquals(kept), $"asked {string.Join(",", asked)}: the coins give {string.Join(",", byCoins)}, the amounts {string.Join(",", kept)}");
             }
-            var current = BtcVaultKeys.KeyHolderIndex.Of(db).KeysOf(Seats).Where(k => !k.Retired).Select(k => k.Holder).ToHashSet();
+            var current = KeysOfEach(Seats, db).Where(k => !k.Retired).Select(k => k.Holder).ToHashSet();
             return BtcVaultKeys.HoldersOfUnswept(Seats, db).Count(h => !current.Contains(h));
         }
 
@@ -58,6 +62,26 @@ namespace VerifiedXCore.Tests
             var db = DbContext.OpenAttestation(new LiteEngine(settings), DbContext.DB_BtcAttest.Mapper);
             BtcAttestStore.EnsureIndexes(db);
             return db;
+        }
+
+        /// <summary>A key is looked at once, not once for each seat that asks to leave and holds a share of it.</summary>
+        [Fact]
+        public void SeatsThatLeaveTogether_CostNoMoreForEachKey()
+        {
+            var seats = Enumerable.Range(0, 40).Select(i => "leaving" + i).ToArray();
+            var db = BtcAttestStore.Db;
+            db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).InsertBulk(Enumerable.Range(0, 3_000).Select(i => Key(i.ToString("x8"), "v" + i % 30, 10, 50, seats)));
+            BtcAttestStore.NoteScriptsWritten();
+            BtcVaultKeys.HoldersOfUnswept(new[] { "nobody" }); // the index is made
+            long Allocated(string[] asked)
+            {
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Empty(BtcVaultKeys.HoldersOfUnswept(asked));
+                return GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            Allocated(seats); // compiled
+            var (one, all) = (Allocated(seats[..1]), Allocated(seats));
+            Assert.True(all < 2 * one, $"{one} bytes for one seat, {all} for {seats.Length}");
         }
 
         /// <summary>

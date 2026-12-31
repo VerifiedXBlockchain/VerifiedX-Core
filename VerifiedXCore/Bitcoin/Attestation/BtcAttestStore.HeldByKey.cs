@@ -191,24 +191,29 @@ namespace VerifiedXCore.Bitcoin.Attestation
         }
 
         /// <summary>
-        /// The holders of those of these keys that coins lie under, free or pinned and however small. Coins without a script lie under the
-        /// first key of their vault as it is now. Read in one pass over the ids of the amounts kept per key, whatever the number of coins.
+        /// Those of these addresses that hold a share of one of these keys that coins lie under, free or pinned and however small. Coins
+        /// without a script lie under the first key of their vault as it is now. Read in one pass over the ids of the amounts kept per
+        /// key, whatever the number of coins, and each key is looked at once, whatever the number of addresses.
         /// </summary>
-        internal static HashSet<string> HoldersWithCoins(IReadOnlyCollection<(string Holder, string Vault, string Script)> keys, LiteDatabase d)
+        internal static HashSet<string> HoldersWithCoins(HashSet<string> addresses, IReadOnlyCollection<BtcVaultKeys.ListedKey> keys, LiteDatabase d)
         {
             var found = new HashSet<string>(StringComparer.Ordinal);
-            if (keys.Count == 0) return found;
-            var all = keys.Select(k => k.Holder).Distinct(StringComparer.Ordinal).Count();
-            var byId = keys.ToLookup(k => HeldId(d, k.Vault, k.Script), k => k.Holder, StringComparer.Ordinal);
+            var listed = keys.SelectMany(k => k.Holders).Where(addresses.Contains).ToHashSet(StringComparer.Ordinal);
+            if (listed.Count == 0) return found;
+            var byId = keys.ToLookup(k => HeldId(d, k.Vault, k.Script), k => k.Holders, StringComparer.Ordinal);
+            void Add(string id)
+            {
+                foreach (var holders in byId[id]) found.UnionWith(holders.Where(listed.Contains));
+            }
             var vaults = keys.Select(k => k.Vault).ToHashSet(StringComparer.Ordinal);
             var rows = d.GetCollection<HeldRow>(HeldByKey);
             // The first letter is looked at too: a store's own order can put other ids in a range.
             foreach (var early in rows.Find(DbQuery.Between("_id", "E", "F")).Where(r => r.Id[0] == 'E' && vaults.Contains(r.Vault!)).ToList())
-                if (FirstScriptRowForVault(early.Vault, d) is { } first) found.UnionWith(byId[HeldId(d, early.Vault!, first.ScriptHex)]);
+                if (FirstScriptRowForVault(early.Vault, d) is { } first) Add(HeldId(d, early.Vault!, first.ScriptHex));
             foreach (var row in rows.Query().Where(DbQuery.Between("_id", "K", "L")).Select("_id").ToEnumerable())
             {
-                if (found.Count == all) break;
-                found.UnionWith(byId[row["_id"].AsString]);
+                if (found.Count == listed.Count) break;
+                Add(row["_id"].AsString);
             }
             return found;
         }

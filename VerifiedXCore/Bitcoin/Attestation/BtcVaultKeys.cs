@@ -871,11 +871,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public static HashSet<string> HoldersOfUnswept(IReadOnlyCollection<string> asked, LiteDatabase? db = null)
         {
             var store = db ?? BtcAttestStore.Db;
-            var keys = KeyHolderIndex.Of(store).KeysOf(asked);
-            var holders = keys.Where(k => !k.Retired).Select(k => k.Holder).ToHashSet(StringComparer.Ordinal);
-            holders.UnionWith(BtcAttestStore.HoldersWithCoins(keys.Where(k => k.Retired && !holders.Contains(k.Holder)).Select(k => (k.Holder, k.Vault, k.Script)).ToList(), store));
+            var left = asked.ToHashSet(StringComparer.Ordinal);
+            var keys = KeyHolderIndex.Of(store).KeysOf(left);
+            var holders = keys.Where(k => !k.Retired).SelectMany(k => k.Holders).Where(left.Contains).ToHashSet(StringComparer.Ordinal);
+            left.ExceptWith(holders);
+            holders.UnionWith(BtcAttestStore.HoldersWithCoins(left, keys.Where(k => k.Retired && k.Holders.Any(left.Contains)).ToList(), store));
             return holders;
         }
+
+        /// <summary>A key and all its holders, as the index keeps them.</summary>
+        internal readonly record struct ListedKey(string Vault, string Script, bool Retired, IReadOnlyCollection<string> Holders);
 
         /// <summary>
         /// The first block at or above <paramref name="from"/> as of whose parent no vault's current key lists
@@ -1062,13 +1067,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     key.Holders?.Count > FrostDkgAttestation.MaxParticipants);
             }
 
-            /// <summary>The keys, current or retired, that list one of <paramref name="addresses"/>, once for each address they list.</summary>
-            internal List<(string Holder, string Vault, string Script, bool Retired)> KeysOf(IReadOnlyCollection<string> addresses)
-            {
-                var asked = addresses.ToHashSet(StringComparer.Ordinal);
-                return _keys.SelectMany(k => k.HoldersNow.Where(asked.Contains).Distinct(StringComparer.Ordinal)
-                    .Select(h => (h, k.Vault, k.Script, k.Last != long.MaxValue))).ToList();
-            }
+            /// <summary>The keys, current or retired, that list one of <paramref name="addresses"/>, each once with all its holders.</summary>
+            internal List<ListedKey> KeysOf(HashSet<string> addresses) =>
+                _keys.Select(k => new ListedKey(k.Vault, k.Script, k.Last != long.MaxValue, k.Names ?? k.HoldersNow.ToArray()))
+                    .Where(k => k.Holders.Any(addresses.Contains)).ToList();
 
             /// <summary>The holders of every key, current or retired, also of one that was current for no block.</summary>
             internal HashSet<string> Everyone()
