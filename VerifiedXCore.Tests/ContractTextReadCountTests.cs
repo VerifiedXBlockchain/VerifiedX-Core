@@ -1174,7 +1174,7 @@ namespace VerifiedXCore.Tests
                 using (closing ? DbBackgroundWork.BeginClose() : default(IDisposable))
                 {
                     ahead = Task.Run(BtcLegacyFreeze.KeepReadAheadAsync);
-                    bool Passes(int i) => missed == "fault" ? Volatile.Read(ref faults) >= 3 : i > 20 && Volatile.Read(ref reads) >= readMeanwhile;
+                    bool Passes(int i) => missed == "fault" ? Volatile.Read(ref faults) >= 3 && Volatile.Read(ref reads) >= readMeanwhile : i > 20 && Volatile.Read(ref reads) >= readMeanwhile;
                     for (var i = 0; i < 1_000 && !Passes(i) && !ahead.IsCompleted; i++) await Task.Delay(10);
                     Assert.Equal((false, readMeanwhile), (ahead.IsCompleted, Volatile.Read(ref reads)));
                 }
