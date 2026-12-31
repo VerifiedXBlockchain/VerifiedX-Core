@@ -45,6 +45,31 @@ namespace VerifiedXCore.Models
 
         #endregion
 
+        #region Votes By Voter
+        /// <summary>
+        /// The index on <see cref="Address"/>. An address over 200 characters is under '|long': LiteDB refuses a key over 1,023 bytes,
+        /// and the vote's write with it. A changed expression needs a new name: under this one LiteDB keeps the index it has.
+        /// </summary>
+        internal const string VoterIndexExpression = "IIF(LENGTH($.Address) <= 200, $.Address, '|long')";
+        internal const string VoterIndexName = "VoterShort";
+
+        /// <summary>Indexes the store wherever its database is opened, over the votes it already holds.</summary>
+        internal static void EnsureIndexes(LiteDB.LiteDatabase db)
+        {
+            try { db.GetCollection(DbContext.RSRV_VOTE).EnsureIndex(VoterIndexName, LiteDB.BsonExpression.Create(VoterIndexExpression)); }
+            catch (Exception ex) { ErrorLogUtility.LogError($"Voter index: {ex.Message}", "Vote.EnsureIndexes()"); }
+        }
+
+        /// <summary>
+        /// The votes to look through for one of <paramref name="address"/>: those the index has under it, and those with an address too long
+        /// for a key. The look-up's own condition decides which of them it is, so the answer is that of a read of all votes, also
+        /// on a node that could not make the index.
+        /// </summary>
+        private static LiteDB.ILiteQueryable<Vote> ByVoter(LiteDB.ILiteCollection<Vote> votes, string? address) =>
+            votes.Query().Where(DbQuery.In(VoterIndexExpression, new LiteDB.BsonValue[] { address, "|long" }));
+
+        #endregion
+
         #region Get Specific Topic Votes
         public static IEnumerable<Vote>? GetSpecificTopicVotes(string tUID)
         {
@@ -108,7 +133,7 @@ namespace VerifiedXCore.Models
         {
             var votes = GetVotes();
             if (votes == null) return false;
-            var alike = votes.Query().Where(x => x.Address == address && x.TopicUID == topicUID);
+            var alike = ByVoter(votes, address).Where(x => x.Address == address && x.TopicUID == topicUID);
             return height < Globals.VoteIsTopicVoteHeight ? alike.FirstOrDefault() != null : alike.ToEnumerable().Any(x => x.Address == address);
         }
         #endregion
