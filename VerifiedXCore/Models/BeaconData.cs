@@ -43,11 +43,46 @@ namespace VerifiedXCore.Models
             public string Reference { get; set; }
         }
 
+        /// <summary>
+        /// The most files one call may name. A contract has fewer: each is in its mint with its checksum (MD5Utility.MD5ListCreator, 37 characters
+        /// and more), and a transaction holds 30 KB.
+        /// </summary>
+        internal const int MostNamesInACall = 1_000;
+        /// <summary>The most rows a contract may have open here, from all addresses. A call reads its contract's rows once.</summary>
+        internal const int MostRowsOfAContract = 4_000;
+        /// <summary>The longest text of a caller that a row keeps: a file's name, an address, a contract's id, a client's reference.</summary>
+        internal const int LongestText = 256;
+        /// <summary>The longest list of checksums: a contract's fits in a transaction.</summary>
+        internal const int LongestChecksums = 64 * 1024;
+
+        /// <summary>Whether a call names few enough files, with texts short enough to be kept. Asked before anything is read for it.</summary>
+        internal static bool IsWithinLimits(List<string>? files, string? checksums, params string?[] texts) =>
+            files != null && files.Count <= MostNamesInACall && (checksums?.Length ?? 0) <= LongestChecksums
+            && texts.Concat(files).All(text => (text?.Length ?? 0) <= LongestText);
+
+        private static LiteDB.LiteDatabase? _indexed;
+
         public static LiteDB.ILiteCollection<BeaconData>? GetBeacon()
         {
             try
             {
-                var beacon = DbContext.DB_Beacon.GetCollection<BeaconData>(DbContext.RSRV_BEACON_DATA);
+                var store = DbContext.DB_Beacon;
+                var beacon = store.GetCollection<BeaconData>(DbContext.RSRV_BEACON_DATA);
+                if (!ReferenceEquals(_indexed, store))
+                {
+                    _indexed = store;
+                    try
+                    {
+                        beacon.EnsureIndexSafe(x => x.SmartContractUID);
+                        beacon.EnsureIndexSafe(x => x.Reference);
+                        beacon.EnsureIndexSafe(x => x.NextOwnerReference);
+                    }
+                    catch (Exception ex)
+                    {
+                        // An older row with a text too long for an index: the rows are read one by one, as before.
+                        ErrorLogUtility.LogError(ex.ToString(), "BeaconData.GetBeacon()");
+                    }
+                }
                 return beacon;
             }
             catch (Exception ex)
@@ -57,6 +92,10 @@ namespace VerifiedXCore.Models
             }
 
         }
+
+        /// <summary>The rows of one contract, found by index.</summary>
+        internal static List<BeaconData> OfContract(LiteDB.ILiteCollection<BeaconData> beacon, string smartContractUID) =>
+            beacon.Find(x => x.SmartContractUID == smartContractUID).ToList();
 
         public static List<BeaconData>? GetBeaconData()
         {
@@ -76,31 +115,6 @@ namespace VerifiedXCore.Models
                 ErrorLogUtility.LogError(ex.ToString(), "BeaconData.GetBeaconData()");
                 return null;
             }
-
-        }
-
-        public static bool SaveBeaconData(BeaconData beaconData)
-        {
-            var beacon = GetBeacon();
-            if (beacon == null)
-            {
-                ErrorLogUtility.LogError("GetBeacon() returned a null value.", "BeaconData.SaveBeaconInfo()");
-            }
-            else
-            {
-                var beaconDataRec = beacon.FindOne(x => x.AssetName == beaconData.AssetName && x.SmartContractUID == beaconData.SmartContractUID && x.IPAdress == beaconData.IPAdress);
-                if(beaconDataRec != null)
-                {
-                    return false;
-                }
-                else
-                {
-                    beacon.InsertSafe(beaconData);
-                    return true;
-                }
-            }
-
-            return false;
 
         }
 
