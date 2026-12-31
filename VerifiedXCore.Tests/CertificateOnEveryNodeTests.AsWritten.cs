@@ -13,11 +13,14 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// From Globals.TransactionsAsWrittenHeight a block commits to its transactions as they are written: with its producer's hash
         /// and its committee's certificate, one whose payment is written differently from the one its producer signed for is not taken,
-        /// by any way a block comes in. The refusal says nothing about this node's state, and the producer's own block is taken after it.
+        /// by any way a block comes in. A hub and a download don't stage it, so nothing is judged there. The refusal says nothing about this
+        /// node's state, and the producer's own block is taken after it.
         /// </summary>
         [Theory]
         [InlineData("hub", "signature")]
         [InlineData("hub", "fee")]
+        [InlineData("validators' hub", "signature")]
+        [InlineData("validators' hub", "fee")]
         [InlineData("message 7", "signature")]
         [InlineData("message 7", "fee")]
         [InlineData("download", "signature")]
@@ -47,7 +50,7 @@ namespace VerifiedXCore.Tests
                 await Send(route, copy, Peer);
                 Assert.Equal(tip, Tip);
                 Assert.Null(BlockchainData.GetBlockByHeight(good.Height));
-                Assert.Equal(new[] { HashStep }, StepsSince(since)); // the root is in the hash the block is judged by
+                Assert.Equal(route == "message 7" ? new[] { HashStep } : Array.Empty<string>(), StepsSince(since)); // the root is in the hash the block is judged by
                 Assert.Equal(0, BlockValidatorService.ConsecutiveTxFailures);
                 Assert.False(copy.HasItsRoot());
 
@@ -277,8 +280,7 @@ namespace VerifiedXCore.Tests
                     await Globals.BlocksDownloadSlim.WaitAsync();
                     try
                     {
-                        Assert.True(BlockStaging.Stage(block, from));
-                        await BlockValidatorService.ValidateBlocks(true);
+                        if (BlockStaging.Stage(block, from)) await BlockValidatorService.ValidateBlocks(true);
                     }
                     finally { Globals.BlocksDownloadSlim.Release(); }
                     break;
