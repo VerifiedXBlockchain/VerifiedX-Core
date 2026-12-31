@@ -15,7 +15,10 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Connections;
+using VerifiedXCore.Beacon;
 using VerifiedXCore.Bitcoin.FROST;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Services;
 using VerifiedXCore.Utilities;
@@ -331,6 +334,101 @@ namespace VerifiedXCore.Tests
             for (var i = 0; i < Api.PerCaster; i++) limits.TryAdmit(IPAddress.Parse(CasterIp));
             Assert.Equal(before + 2, Lines().Count);
             Assert.Contains("(20 such", Lines().Last());
+        }
+
+        // ── The beacon's file port ───────────────────────────────────────────────────────────────
+
+        private static readonly FrostConnectionLimits.Room Public = FrostConnectionLimits.PublicRoom;
+
+        private Task<(IHost Host, int Port)> StartBeaconAsync(FrostConnectionLimits limits) =>
+            StartAsync<BeaconStartup>(options => BeaconServerFast.ConfigureKestrel(options, 0, limits));
+
+        /// <summary>One source has a small part of the port, and others are answered; once every place is held, one that has not become a request makes room.</summary>
+        private async Task OneSourceHasAPart_AndAFullPortMakesRoom(Func<FrostConnectionLimits, Task<(IHost, int)>> start, string question)
+        {
+            var limits = FrostConnectionLimits.ForPublicPort(Now);
+            var (host, port) = await start(limits);
+            using var _ = host;
+
+            var held = await HoldAsync(port, new[] { OutsiderIp }, 2 * Public.PerOtherSource);
+            Eventually(() => held.Count(c => !Closed(c)) == Public.PerOtherSource, "One source holds its limit, and the rest of its connections are closed.");
+            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, ValidatorIp, question));
+
+            await HoldAsync(port, Networks(Public.OtherTotal / Public.PerOtherSource), Public.PerOtherSource, HalfAHead);
+            Eventually(() => limits.Counts().Held == Public.OtherTotal, "Every place is held.");
+            Assert.Equal("", await AskAsync(port, "192.0.2.4", question));
+            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, "127.0.0.1", question));
+            Wait(IdleLongEnoughMs);
+            Assert.StartsWith("HTTP/1.1 200", await AskAsync(port, "192.0.2.4", question));
+            await StopAsync(host);
+        }
+
+        [Fact]
+        public Task The_beacons_port_holds_a_bounded_number_of_connections() => OneSourceHasAPart_AndAFullPortMakesRoom(StartBeaconAsync, "/data");
+
+        /// <summary>A long upload and a long download, the oldest connections of a source that then opens more than it may hold, both arrive whole.</summary>
+        [Fact]
+        public async Task A_file_on_its_way_is_not_cut_off_by_a_full_port()
+        {
+            const string uid = "aa:1", up = "up.bin", down = "down.bin";
+            var prior = (Globals.CustomPath, BeaconStartup.SaveArea);
+            var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"beaconfiles_{Guid.NewGuid():N}")).FullName + Path.DirectorySeparatorChar;
+            Globals.CustomPath = root;
+            DbContext.Initialize();
+            try
+            {
+                BeaconStartup.SaveArea = Directory.CreateDirectory(Path.Combine(root, "beacon")).FullName + Path.DirectorySeparatorChar;
+                var file = new byte[24 * 1024 * 1024];
+                new Random(1).NextBytes(file);
+                Assert.True(BeaconPaths.TryResolve(BeaconStartup.SaveArea, uid, down, out var stored));
+                Directory.CreateDirectory(Path.GetDirectoryName(stored)!);
+                File.WriteAllBytes(stored, file);
+                foreach (var name in new[] { up, down })
+                    BeaconData.GetBeacon()!.InsertSafe(new BeaconData
+                    {
+                        SmartContractUID = uid, AssetName = name, IPAdress = OutsiderIp, DownloadIPAddress = OutsiderIp, AssetExpireDate = TimeUtil.GetTimeForBeaconRelease(),
+                    });
+                var limits = FrostConnectionLimits.ForPublicPort(Now);
+                var (host, port) = await StartBeaconAsync(limits);
+                using var _ = host;
+
+                // Half of the upload is sent, and nothing of the download is read yet.
+                var form = Encoding.ASCII.GetBytes($"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{up}\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+                var end = Encoding.ASCII.GetBytes("\r\n--b--\r\n");
+                var upload = await ConnectAsync(port, OutsiderIp);
+                await upload.GetStream().WriteAsync(Encoding.ASCII.GetBytes(
+                    $"POST /upload/{uid} HTTP/1.1\r\nHost: beacon\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {form.Length + file.Length + end.Length}\r\n\r\n"));
+                await upload.GetStream().WriteAsync(form);
+                await upload.GetStream().WriteAsync(file.AsMemory(0, file.Length / 2));
+                var download = await ConnectAsync(port, OutsiderIp);
+                await download.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"GET /download/{uid}/{down} HTTP/1.0\r\nHost: beacon\r\n\r\n")); // (1.0: the file as it is, not in chunks)
+                Eventually(() => limits.Counts().Serving == 2, "Both are under way.");
+
+                // The same source opens all it may, and then as many again: each takes the place of one of the idle ones.
+                for (var round = 0; round < 2; round++)
+                {
+                    await HoldAsync(port, new[] { OutsiderIp }, Public.PerOtherSource);
+                    Eventually(() => limits.Counts().Held == Public.PerOtherSource, "The source is at its limit.");
+                    Wait(IdleLongEnoughMs);
+                }
+                Assert.Equal((Public.PerOtherSource, 2), limits.Counts());
+
+                using var got = new MemoryStream();
+                await download.GetStream().CopyToAsync(got);
+                Assert.True(got.ToArray().AsSpan().IndexOf(file) > 0, "The download arrived whole.");
+                await upload.GetStream().WriteAsync(file.AsMemory(file.Length / 2));
+                await upload.GetStream().WriteAsync(end);
+                Assert.StartsWith("HTTP/1.1 200", await FrostConnectionLimitsTests.ReadAsync(upload));
+                Assert.True(BeaconPaths.TryResolve(BeaconStartup.SaveArea, uid, up, out var taken));
+                Assert.Equal(file, File.ReadAllBytes(taken));
+                await StopAsync(host);
+            }
+            finally
+            {
+                DbContext.CloseDB();
+                (Globals.CustomPath, BeaconStartup.SaveArea) = prior;
+                try { Directory.Delete(root, recursive: true); } catch (IOException) { } // a file still held by the OS is left for the temp cleaner
+            }
         }
 
         [Fact]

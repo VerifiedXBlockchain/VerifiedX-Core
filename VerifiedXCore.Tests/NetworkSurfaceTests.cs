@@ -248,11 +248,10 @@ namespace VerifiedXCore.Tests
                 var port = FrostConnectionLimitsTests.FreePortPair();
                 return (Build<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, port)), port);
             });
-            // The Beacon server sets nothing on Kestrel beyond the port (BeaconServerFast).
             yield return ("beacon", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<BeaconStartup>(options => options.ListenAnyIP(port)), port);
+                return (Build<BeaconStartup>(options => BeaconServerFast.ConfigureKestrel(options, port, FrostConnectionLimits.ForPublicPort())), port);
             });
         }
 
