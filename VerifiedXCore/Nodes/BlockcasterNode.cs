@@ -4761,6 +4761,9 @@ namespace VerifiedXCore.Nodes
             // Nor is the approval of this caster's own round withdrawn for a copy of its block that was not staged.
             if (RoundHoldsAnotherCopyOf(block))
                 return false;
+            // Nor while a block is judged: it can be the one the pin names, and validation asks for its pin.
+            if (BlockValidatorService.JudgingABlock)
+                return false;
             if (_gossipPins.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash))
                 && Globals.CasterApprovedBlockHashDict.TryRemove(new KeyValuePair<long, string>(block.Height, block.Hash)))
                 CasterLogUtility.Log($"GOSSIP-GATE: h={block.Height} pin {block.Hash[..Math.Min(16, block.Hash.Length)]} withdrawn — the block was not staged.", "GOSSIP-GATE");

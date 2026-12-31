@@ -219,8 +219,11 @@ namespace VerifiedXCore.Utilities
                     return result;
                 }
 
-                // 5. Duplicate block detection
-                if (IsRecentlySeenBlock(block.Hash))
+                // 5. Duplicate detection: a sender brings a block once. The block's hash alone does not tell two copies apart (it covers
+                // neither how the transactions are written nor the certificate), so the next sender's is looked at too. A block
+                // taken is not above the tip any more (3).
+                var brought = string.IsNullOrWhiteSpace(block.Hash) ? block.Hash : $"{block.Hash}@{RemoteIp.Source(sourceIP)}";
+                if (IsRecentlySeenBlock(brought))
                 {
                     result.IsValid = false;
                     result.IsDuplicate = true;
@@ -230,7 +233,7 @@ namespace VerifiedXCore.Utilities
                 }
 
                 // Add to recently seen cache only if valid
-                AddToRecentlySeenBlocks(block.Hash);
+                AddToRecentlySeenBlocks(brought);
 
                 // Cleanup old cache entries periodically
                 CleanupRecentlySeenBlocksCache();

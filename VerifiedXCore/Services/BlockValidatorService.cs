@@ -33,6 +33,8 @@ namespace VerifiedXCore.Services
             Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RewritingStore ||
             ((Globals.IsResyncing || ForkRecoveryUtility.IsRecoveryInProgress) && !ForkRecoveryUtility.IsInDownloadPhase);
 
+        /// <summary>Whether a block is being judged now, or waits its turn at the lock.</summary>
+        internal static bool JudgingABlock => ValidateBlocksSemaphore.CurrentCount == 0 || ValidateBlockSemaphore.CurrentCount == 0;
         internal static bool BlockUnderWay => RecoveryHoldsBlocks || StagedBlockArrival.Waiting ||
             (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
 

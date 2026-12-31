@@ -183,6 +183,133 @@ namespace VerifiedXCore.Bitcoin.FROST
             return (set.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal), need);
         }
 
+        /// <summary>
+        /// Most origin reads one key ceremony session has in flight at once, however many Round 2 requests are being
+        /// assembled for it: the same as one request may have (<see cref="ParallelPulls"/>).
+        /// </summary>
+        public const int MaxReadsInFlightPerSession = ParallelPulls;
+
+        /// <summary>
+        /// The origin reads of one key ceremony session's Round 2, shared by every request assembled for it at the same
+        /// time. An origin is read once at a time for each hash the leader signed for it, and a commitment read and found
+        /// to match is used by every request being assembled meanwhile, so requests sent again add no reads and hold no
+        /// further copy of the set. At most <see cref="MaxReadsInFlightPerSession"/> reads are in flight. A request that
+        /// joins a read waits for what that read has left of its time; a read no request waits for any more is stopped.
+        /// A read that got nothing is not kept, and nothing is kept once no request is being assembled: a request
+        /// assembled after that reads afresh.
+        /// </summary>
+        public sealed class SessionReads
+        {
+            private sealed class Read
+            {
+                public readonly TaskCompletionSource<string?> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                public readonly CancellationTokenSource Unwanted = new();
+                public int Waiting;
+                public bool Stopped;
+            }
+
+            private readonly object _lock = new();
+            private readonly Dictionary<string, Read> _reads = new(StringComparer.Ordinal);
+            private readonly SemaphoreSlim _slots = new(MaxReadsInFlightPerSession, MaxReadsInFlightPerSession);
+            private int _assembling;
+
+            /// <summary>Tests only: the reads held, in flight or kept for the requests being assembled.</summary>
+            internal int HeldForTests { get { lock (_lock) return _reads.Count; } }
+
+            /// <summary>Counts a request as being assembled until the result is disposed.</summary>
+            public IDisposable Assembling()
+            {
+                lock (_lock) _assembling++;
+                return new Done(this);
+            }
+
+            private sealed class Done : IDisposable
+            {
+                private SessionReads? _of;
+                public Done(SessionReads of) { _of = of; }
+                public void Dispose()
+                {
+                    if (Interlocked.Exchange(ref _of, null) is not { } of) return;
+                    lock (of._lock)
+                    {
+                        if (--of._assembling > 0) return;
+                        foreach (var key in of._reads.Where(kv => kv.Value.Result.Task.IsCompleted).Select(kv => kv.Key).ToList()) of._reads.Remove(key);
+                    }
+                }
+            }
+
+            /// <summary>
+            /// <paramref name="member"/>'s commitment when it matches <paramref name="hash"/>, else null: the read in flight
+            /// or kept for a request being assembled now, or a new one by <paramref name="pull"/>, given
+            /// <paramref name="perOrigin"/> in all. <paramref name="cancel"/> ends this caller's wait; the read ends with it
+            /// only when no other caller waits for it.
+            /// </summary>
+            public async Task<string?> ReadAsync(string member, string hash, Func<CancellationToken, Task<string?>> pull, TimeSpan perOrigin, CancellationToken cancel)
+            {
+                var key = member + "|" + hash;
+                while (true)
+                {
+                    Read? stopping = null;
+                    Read? read = null;
+                    var start = false;
+                    lock (_lock)
+                    {
+                        _reads.TryGetValue(key, out var held);
+                        if (held != null && held.Stopped && !held.Result.Task.IsCompleted) stopping = held;
+                        else
+                        {
+                            if (held == null)
+                            {
+                                held = new Read();
+                                _reads[key] = held;
+                                start = true;
+                            }
+                            held.Waiting++;
+                            read = held;
+                        }
+                    }
+                    // A read being stopped ends at once; the origin is then read afresh, so it is never read twice at a time.
+                    if (stopping != null) { await stopping.Result.Task.WaitAsync(cancel); continue; }
+                    if (start) _ = ReadOnceAsync(key, read!, hash, pull, perOrigin);
+                    try { return await read!.Result.Task.WaitAsync(cancel); }
+                    finally
+                    {
+                        var unwanted = false;
+                        lock (_lock)
+                            if (--read!.Waiting == 0 && !read.Result.Task.IsCompleted) unwanted = read.Stopped = true;
+                        if (unwanted) read.Unwanted.Cancel(); // nobody waits for it any more
+                    }
+                }
+            }
+
+            private async Task ReadOnceAsync(string key, Read read, string hash, Func<CancellationToken, Task<string?>> pull, TimeSpan perOrigin)
+            {
+                string? taken = null;
+                try
+                {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(read.Unwanted.Token);
+                    deadline.CancelAfter(perOrigin);
+                    await _slots.WaitAsync(deadline.Token);
+                    try
+                    {
+                        var pulled = await pull(deadline.Token);
+                        if (pulled != null && Hash(pulled) == hash) taken = pulled;
+                    }
+                    finally { _slots.Release(); }
+                }
+                catch (OperationCanceledException) { } // the origin took too long, or nobody waits for it: needed of the leader
+                catch (Exception) { } // an origin that fails is needed of the leader, never a reason to fail
+                finally
+                {
+                    lock (_lock)
+                    {
+                        if ((taken == null || _assembling == 0) && _reads.TryGetValue(key, out var held) && held == read) _reads.Remove(key);
+                        read.Result.TrySetResult(taken);
+                    }
+                }
+            }
+        }
+
         /// <summary>Tests only: the client origin reads are sent with, in place of the network's.</summary>
         internal static HttpClient? PullHttpForTests;
         /// <summary>Tests only: where an origin is reached, in place of the validator registry.</summary>
@@ -215,10 +342,16 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private static async Task<string?> PullOwnAsync(string origin, string sessionId, string route, string op, string field, string? me, CancellationToken cancel)
         {
-            var ip = OriginIp(origin);
-            if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
-            FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
+            using var request = new HttpRequestMessage { Method = HttpMethod.Get };
+            // A shared read can outlive its caller. Only the validator lookup and signing need the stores.
+            using (var work = VerifiedXCore.Data.DbBackgroundWork.Enter())
+            {
+                if (!work.Entered) return null;
+                var ip = OriginIp(origin);
+                if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(me)) return null;
+                request.RequestUri = new Uri($"http://{ip}:{Globals.FrostValidatorPort}{route}{sessionId}?{OwnOnlyQuery}=1");
+                FrostReadAuth.Sign(request, op, sessionId, me, message => ReadSignature(me, message));
+            }
             using var response = await (PullHttpForTests ?? _client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
             if (!response.IsSuccessStatusCode) return null;
             var text = await ReadAtMostAsync(response, MaxOriginAnswerChars, cancel);

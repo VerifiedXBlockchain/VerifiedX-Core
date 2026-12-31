@@ -61,6 +61,9 @@ namespace VerifiedXCore.Bitcoin.FROST.Models
         /// </summary>
         [Newtonsoft.Json.JsonIgnore]
         public SemaphoreSlim Gate { get; } = new(1, 1);
+        /// <summary>The origin reads of this session's Round 2 manifests, shared by the requests assembled at the same time.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public FrostRound2Delivery.SessionReads Round2Reads { get; } = new();
         /// <summary>Held while the ceremony's step is moved on, and while it is judged and given up for a newcomer (FrostSessionStorage.EvictDkg).</summary>
         internal readonly object StageGate = new();
         /// <summary>While its start is settled (FrostSessionStorage.SettleKept): the ceremonies, and kept places, whose place it takes. They end with the others it replaces, once it is kept. Null at any other time.</summary>

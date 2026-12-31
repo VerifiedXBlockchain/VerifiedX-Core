@@ -2951,6 +2951,36 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// Every peer answers with the record and with a copy of it that has two of its signatures written as one entry, or lists an empty name among
+        /// the replaced members. The record is kept, whichever of the two comes first, and completes the copy of the block without it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task AnotherCopyOfTheRecord_DoesNotStandInForIt(bool copyFirst, bool emptyName)
+        {
+            var record = Ratified(0);
+            var copy = JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(record))!;
+            if (emptyName) copy.Replaced = new List<string> { "" };
+            else
+            {
+                var (one, two) = (copy.Signatures![0], copy.Signatures[1]);
+                one.Signature = $"{one.Signature},{two.SignerAddress}:{two.Signature}";
+                copy.Signatures.RemoveAt(1);
+            }
+            Assert.Equal(record.RecordHash, CasterMembershipStore.ComputeRecordHash(copy));
+            await PeersAnswerWhileBehind(_ => copyFirst ? new List<CasterMembershipRecord> { copy, record } : new List<CasterMembershipRecord> { record, copy });
+            var block = Served(Members(record).Take(3), record);
+
+            await Download(PassedOn(block, record: false, certificate: true), "10.0.0.201");
+
+            Assert.Equal(H + 1, Globals.LastBlock.Height);
+            Assert.Equal(record.RecordHash, CasterMembershipStore.GetCurrent()!.RecordHash);
+        }
+
+        /// <summary>
         /// One peer answers with eight copies, each with good signatures from two electors (too few to ratify it, which only
         /// the block can show): it takes two places at the height, and the record another peer holds still finds one.
         /// </summary>

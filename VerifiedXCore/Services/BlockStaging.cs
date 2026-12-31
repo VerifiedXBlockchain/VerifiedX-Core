@@ -34,8 +34,8 @@ namespace VerifiedXCore.Services
         public const long StaleSeconds = 600;
 
         private static readonly object _lock = new();
-        // hash -> (added unix time, locally measured size, source)
-        private static readonly ConcurrentDictionary<string, (long AddedAt, long Size, string Source)> _meta = new(StringComparer.Ordinal);
+        // hash -> (added unix time, locally measured size, source, whether this copy keeps its place: StaysStaged)
+        private static readonly ConcurrentDictionary<string, (long AddedAt, long Size, string Source, bool Stays)> _meta = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Locally measured serialized size — never the wire Size field. The bytes are counted as they are written and
@@ -174,6 +174,7 @@ namespace VerifiedXCore.Services
             if (block.ChainRefId != BlockchainData.ChainRef) { reason = "wrong chain"; return false; }
             if (GenesisRules.Refusal(block) is { } why) { reason = why; return false; }
             if (block.Size < 0) { reason = "negative size"; return false; }
+            if (StaysStaged(block, out _)) { reason = "already staged"; return false; } // many peers push the same block
             TrimCertificate(block);   // measured as it would be kept
             var size = LocalSize(block);
             var maxSize = Globals.MaxBlockSizeBytes > 0 ? Globals.MaxBlockSizeBytes : 10_485_760; // unset → config default (10 MB)
@@ -187,7 +188,18 @@ namespace VerifiedXCore.Services
             try { sigOk = SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature); } catch { sigOk = false; }
             if (!sigOk) { reason = "bad validator signature"; return false; }
             if (!IsKnownProducer(block.Validator)) { reason = "producer not a known validator or caster"; return false; }
+            if (!IsWhole(block)) { reason = "merkle root does not match its transactions"; return false; }
             return true;
+        }
+
+        /// <summary>
+        /// Whether a block's root is that of its transactions (<see cref="Block.HasItsRoot"/>), as validation asks. Blocks are staged by their hash,
+        /// which covers the root and not the transactions. One whose transactions cannot be read is not whole.
+        /// </summary>
+        private static bool IsWhole(Block block)
+        {
+            try { return block.HasItsRoot(); }
+            catch { return false; }
         }
 
         /// <summary>
@@ -329,10 +341,11 @@ namespace VerifiedXCore.Services
             if (GenesisRules.Refusal(block) != null) return false;
             TrimCertificate(block);
             var size = LocalSize(block);
+            var gives = CopyGivingWayTo(block);
             lock (_lock)
             {
                 EvictStaleLocked();
-                if (IsStagedLocked(block)) return false;
+                if (StagedLocked(block) is { } staged && staged != gives) return false;
                 var (count, bytes, fromSource) = TotalsLocked(sourceIp);
                 if (count >= MaxStagedBlocks || bytes + size > MaxStagedBytes || fromSource >= MaxStagedPerSource)
                     return false;
@@ -341,18 +354,69 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>Stages a block this node asked for (or produced). De-duplicated; no gossip caps.</summary>
+        /// <summary>Stages a block this node asked for (or produced), when it is whole. De-duplicated; no gossip caps.</summary>
         public static bool Stage(Block block, string sourceIp)
         {
-            if (block == null || string.IsNullOrEmpty(block.Hash) || GenesisRules.Refusal(block) != null) return false;
+            if (block == null || string.IsNullOrEmpty(block.Hash) || GenesisRules.Refusal(block) != null || !IsWhole(block)) return false;
             TrimCertificate(block);
+            var gives = CopyGivingWayTo(block);
             lock (_lock)
             {
                 EvictStaleLocked();
-                if (IsStagedLocked(block)) return false;
+                if (StagedLocked(block) is { } staged && staged != gives) return false;
                 AddLocked(block, sourceIp, LocalSize(block));
                 return true;
             }
+        }
+
+        /// <summary>
+        /// The staged copy of <paramref name="block"/> that gives its place to it, or null. The block's hash covers neither its producer's signature nor
+        /// its certificate, nor every field of the membership records it carries: of two copies, one where these hold takes the place of one where they don't.
+        /// </summary>
+        private static Block? CopyGivingWayTo(Block block) =>
+            !StaysStaged(block, out var staged) && staged != null && Holds(block, out _) ? staged : null;
+
+        /// <summary>
+        /// Whether a copy of the block is staged and keeps its place whatever other copy comes: the one a caster's round agreed on
+        /// (<see cref="StageAgreed"/>), or one that <see cref="Holds"/>. That is checked once it is settled, and not under the lock: it checks signatures.
+        /// </summary>
+        private static bool StaysStaged(Block block, out Block? staged)
+        {
+            staged = null;
+            if (string.IsNullOrEmpty(block.Hash)) return false;
+            lock (_lock)
+            {
+                staged = StagedLocked(block);
+                if (staged == null) return false;
+                if (_meta.TryGetValue(block.Hash, out var kept) && kept.Stays) return true;
+            }
+            if (!Holds(staged, out var settled)) return false;
+            if (settled) lock (_lock)
+                if (StagedLocked(block) == staged && _meta.TryGetValue(block.Hash, out var kept)) _meta[block.Hash] = kept with { Stays = true };
+            return true;
+        }
+
+        /// <summary>
+        /// Whether the producer's signature and the certificate of the block hold, under the election it carries where it is the first block of one,
+        /// as validation asks for it: a node need not hold that election yet. And whether the run of membership records it carries does. Both are read
+        /// as validation reads them where this node can judge the block's records (<see cref="MembershipChain.CanJudge"/>). Where it cannot yet, a run
+        /// is not asked about, and the answer is not <paramref name="settled"/> where it can be another then: it is asked again.
+        /// </summary>
+        private static bool Holds(Block block, out bool settled)
+        {
+            settled = true;
+            try
+            {
+                var judged = MembershipChain.CanJudge(block);
+                // From the V2 height a certificate names the committee it is made under, so only a run is left to ask about.
+                settled = judged || block.Height < Globals.MembershipChainHeight
+                    || ConsensusMessageFormatter.NamesTheChainAt(block.Height) && block.MembershipRun is not { Count: > 0 };
+                using var judging = judged ? MembershipChain.Judging(block) : null;
+                return SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature)
+                    && ConsensusCertificateVerifier.HasValidCertificate(block.ForCertificateCheck())
+                    && (!judged || MembershipChain.RunRefusal(block) == null);
+            }
+            catch { return false; }
         }
 
         /// <summary>
@@ -370,7 +434,7 @@ namespace VerifiedXCore.Services
                 if (BlockDownloadService.BlockDict.TryRemove(block.Height, out var others))
                     foreach (var (other, _) in others)
                         if (other?.Hash != null) _meta.TryRemove(other.Hash, out _);
-                AddLocked(block, sourceIp, size);
+                AddLocked(block, sourceIp, size, stays: true);
             }
         }
 
@@ -386,21 +450,19 @@ namespace VerifiedXCore.Services
             lock (_lock) return IsStagedLocked(block);
         }
 
-        private static bool IsStagedLocked(Block block) =>
-            BlockDownloadService.BlockDict.TryGetValue(block.Height, out var list) && list.Any(b => b.block?.Hash == block.Hash);
+        private static bool IsStagedLocked(Block block) => StagedLocked(block) != null;
 
-        private static void AddLocked(Block block, string sourceIp, long size)
+        private static Block? StagedLocked(Block block) =>
+            BlockDownloadService.BlockDict.TryGetValue(block.Height, out var list) ? list.Find(b => b.block?.Hash == block.Hash).block : null;
+
+        /// <summary>Stages the block as the one copy with its hash. The list is made anew: validation may be reading the one it took.</summary>
+        private static void AddLocked(Block block, string sourceIp, long size, bool stays = false)
         {
             BlockDownloadService.BlockDict.AddOrUpdate(
                 block.Height,
                 _ => new List<(Block, string)> { (block, sourceIp) },
-                (_, existing) =>
-                {
-                    if (!existing.Any(b => b.block?.Hash == block.Hash))
-                        existing.Add((block, sourceIp));
-                    return existing;
-                });
-            _meta[block.Hash] = (TimeUtil.GetTime(), size, sourceIp ?? "");
+                (_, existing) => existing.Where(b => b.block?.Hash != block.Hash).Append((block, sourceIp)).ToList());
+            _meta[block.Hash] = (TimeUtil.GetTime(), size, sourceIp ?? "", stays);
         }
 
         private static (int Count, long Bytes, int FromSource) TotalsLocked(string sourceIp)
@@ -465,7 +527,7 @@ namespace VerifiedXCore.Services
         /// <summary>Test hook: age a staged entry.</summary>
         internal static void Backdate(string hash, long seconds)
         {
-            if (_meta.TryGetValue(hash, out var m)) _meta[hash] = (m.AddedAt - seconds, m.Size, m.Source);
+            if (_meta.TryGetValue(hash, out var m)) _meta[hash] = m with { AddedAt = m.AddedAt - seconds };
         }
     }
 }

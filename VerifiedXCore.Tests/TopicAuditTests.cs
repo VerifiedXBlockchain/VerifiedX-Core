@@ -43,7 +43,7 @@ namespace VerifiedXCore.Tests
         private static Transaction VoteTx(string topicUid, VoteType type, int n) => new()
         {
             Hash = "vote-" + n, TransactionType = TransactionType.VOTE,
-            Data = JsonConvert.SerializeObject(new { Function = "TopicVote()", Vote = new { TopicUID = topicUid, VoteType = type } }),
+            Data = JsonConvert.SerializeObject(new { Function = "TopicVote()", Vote = new { TopicUID = topicUid, Address = "xVoter" + n, VoteType = type } }),
         };
 
         [Fact]

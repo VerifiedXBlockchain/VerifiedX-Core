@@ -507,6 +507,46 @@ namespace VerifiedXCore.Tests
             Assert.Equal(height, Globals.LastBlock.Height);
         }
 
+        /// <summary>
+        /// While that block is judged, another copy of it is pushed that the staging checks refuse: for its producer's signature, or for
+        /// transactions that do not give its root. The approval the gate gave the block stays, and the block is committed.
+        /// </summary>
+        [Theory]
+        [InlineData("signature")]
+        [InlineData("transactions")]
+        public async Task ACopyRefusedWhileItsBlockIsJudged_LeavesTheApprovalTheGateGaveTheBlock(string other)
+        {
+            await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var block = Draft();
+            var asFetched = JsonConvert.SerializeObject(block);
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+            };
+            Globals.HttpClientFactory = new Node(asFetched, (peer, hash) => hash == block.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, asFetched) }) : "[]");
+            var pushes = 0;
+            BlockValidatorService.BlockLockTakenForTests = () =>
+            {
+                if (Interlocked.Exchange(ref pushes, 1) != 0) return;
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(asFetched)!;
+                if (other == "signature") copy.ValidatorSignature = SignatureService.CreateSignature(copy.Hash, _peers[0].Key, _peers[0].Pub);
+                else copy.Transactions.Clear();
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+                Assert.True(BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(copy, "a peer").GetAwaiter().GetResult());
+                Assert.False(BlockcasterNode.StageGossipOrWithdrawPin(copy, "10.9.0.2"));
+            };
+            try
+            {
+                Assert.True(await BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(block, "a peer"));
+                Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+            }
+            finally { BlockValidatorService.BlockLockTakenForTests = null; }
+            Assert.Equal((1, height), (pushes, Globals.LastBlock.Height));
+        }
+
         /// <summary>The refusal of a block pushed to a caster with no round at the height still withdraws the approval the gate gave it.</summary>
         [Fact]
         public async Task ARefusedBlockPushedToACasterWithNoRoundAtTheHeight_LosesTheApprovalTheGateGaveIt()
@@ -526,6 +566,263 @@ namespace VerifiedXCore.Tests
 
             Assert.Equal(height - 1, Globals.LastBlock.Height);
             Assert.False(Globals.CasterApprovedBlockHashDict.ContainsKey(height));
+        }
+
+        /// <summary>
+        /// A node that does not hold the election yet is sent its first block while another copy of it waits: one without a certificate that holds,
+        /// without the election, or with one that is not ratified. The block takes the place of that copy, and is committed.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "certificate")]
+        [InlineData(true, "election")]
+        [InlineData(true, "election's signatures")]
+        [InlineData(true, "certificate and election")]
+        [InlineData(true, "two signatures as one")]
+        [InlineData(false, "certificate")]
+        [InlineData(false, "election")]
+        [InlineData(false, "election's signatures")]
+        [InlineData(false, "certificate and election")]
+        [InlineData(false, "two signatures as one")]
+        public async Task TheFirstBlockOfAnElection_TakesThePlaceOfAnotherCopyOfIt_OnANodeThatDoesNotHoldTheElection(bool namedCommittee, string another)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
+            {
+                var block = FirstBlockOfTheElection();
+                VfxBlock Copy() => JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                var copy = Copy();
+                if (another.StartsWith("certificate")) copy.ConsensusCertificate!.Attestations = copy.ConsensusCertificate.Attestations.Take(1).ToList();
+                if (another.EndsWith("election")) copy.MembershipRecord = null;
+                if (another == "election's signatures") copy.MembershipRecord!.Signatures[^1].Signature = copy.MembershipRecord.Signatures[0].Signature;
+                if (another == "two signatures as one") WriteTwoSignaturesAsOne(copy.MembershipRecord!);
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+
+                Assert.True(BlockStaging.TryStageGossip(copy, "10.9.0.2"));
+                Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(Copy(), "10.9.0.1"));
+                // It stays, whatever comes after it.
+                Assert.False(BlockcasterNode.StageGossipOrWithdrawPin(copy, "10.9.0.2"));
+                await BlockValidatorService.ValidateBlocks();
+
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.RecordHash, Globals.LastBlock.MembershipRecord?.RecordHash);
+            }
+            finally { Globals.IsBlockCaster = caster; }
+        }
+
+        /// <summary>
+        /// The same on a node that holds the election already, whichever copy comes first: one without the election, or with a record that extends
+        /// another, is judged as validation judges it, not under the election the node holds. While the state below the block is not complete the
+        /// first copy keeps its place, and the block takes it once it is.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "none", true, true)]
+        [InlineData(true, "none", false, true)]
+        [InlineData(false, "none", true, true)]
+        [InlineData(false, "none", false, true)]
+        [InlineData(false, "none", true, false)]
+        [InlineData(false, "none", false, false)]
+        [InlineData(true, "another", true, true)]
+        [InlineData(true, "another", false, true)]
+        [InlineData(false, "another", true, true)]
+        [InlineData(false, "another", false, true)]
+        [InlineData(false, "another", true, false)]
+        [InlineData(false, "another", false, false)]
+        public async Task OfTwoCopiesOfTheFirstBlockOfAnElection_TheOneWithTheElectionIsStaged_OnANodeThatHoldsIt(bool namedCommittee, string record, bool copyFirst, bool complete)
+        {
+            await StartAtAnElection(chain: true, namedCommittee);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            var (tip, applied) = (Globals.LastBlock.Height, StateData.StateAppliedThrough);
+            try
+            {
+                var block = FirstBlockOfTheElection();
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                if (record == "none") copy.MembershipRecord = null;
+                else
+                {
+                    copy.MembershipRecord!.PrevRecordHash = Sha("another");
+                    copy.MembershipRecord.RecordHash = CasterMembershipStore.ComputeRecordHash(copy.MembershipRecord);
+                }
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+                StateData.NoteStateAppliedThrough(complete ? tip : tip - 1);
+
+                Assert.True(BlockStaging.TryStageGossip(copyFirst ? copy : block, "10.9.0.2"));
+                var takesThePlace = BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.1");
+                if (complete) Assert.Equal(copyFirst, takesThePlace);
+                else
+                {
+                    Assert.False(takesThePlace);
+                    StateData.NoteStateAppliedThrough(tip);
+                    Assert.Equal(copyFirst, BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.3"));
+                }
+                await BlockValidatorService.ValidateBlocks();
+
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.RecordHash, BlockchainData.GetBlockByHeight(block.Height)!.MembershipRecord?.RecordHash);
+            }
+            finally { Globals.IsBlockCaster = caster; if (Globals.LastBlock.Height == tip) StateData.NoteStateAppliedThrough(applied); }
+        }
+
+        /// <summary>
+        /// The verdict on an election a block carries is remembered for that election as it is signed: a copy with two of its signatures written as
+        /// one entry is refused whichever of the two was judged first, and the block is committed after it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task TheVerdictOnACopysElection_IsNotTheOneOnItsBlocks(bool namedCommittee, bool blockFirst)
+        {
+            await StartAtAnElection(chain: true, namedCommittee, held: false);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
+            {
+                var block = FirstBlockOfTheElection();
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                WriteTwoSignaturesAsOne(copy.MembershipRecord!);
+                VreeElection.ClearCachesForTests();
+                if (blockFirst) Assert.Equal(VreeElection.CarriedVerdict.Valid, VreeElection.JudgeCarried(block));
+
+                Assert.True(BlockStaging.TryStageGossip(copy, "10.9.0.2"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal(block.Height - 1, Globals.LastBlock.Height);
+
+                Assert.True(BlockStaging.TryStageGossip(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.Signatures.Select(s => s.Signature),
+                    BlockchainData.GetBlockByHeight(block.Height)!.MembershipRecord!.Signatures.Select(s => s.Signature));
+            }
+            finally { Globals.IsBlockCaster = caster; }
+        }
+
+        /// <summary>
+        /// The same for the members an election replaces: a copy that lists one, or an empty name, where the block's own election lists none is
+        /// refused, and the block is committed after it.
+        /// </summary>
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task TheVerdictOnACopyThatListsReplacedMembers_IsNotTheOneOnItsBlock(bool replacesUnreachable, bool emptyName)
+        {
+            var priorReplace = Globals.VreeRungReplaceHeight;
+            Globals.VreeRungReplaceHeight = replacesUnreachable ? 1 : long.MaxValue;
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            try
+            {
+                await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+                var block = FirstBlockOfTheElection();
+                Assert.Equal(replacesUnreachable ? VreeElection.SchemeVersionV2 : VreeElection.SchemeVersionV1, block.MembershipRecord!.SchemeVersion);
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                copy.MembershipRecord!.Replaced = new List<string> { emptyName ? "" : _elected.Casters[0].Address };
+                VreeElection.ClearCachesForTests();
+
+                BlockStaging.TryStageGossip(copy, "10.9.0.2");
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal(block.Height - 1, Globals.LastBlock.Height);
+
+                Assert.True(BlockStaging.TryStageGossip(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+            }
+            finally { Globals.IsBlockCaster = caster; Globals.VreeRungReplaceHeight = priorReplace; }
+        }
+
+        /// <summary>
+        /// Two copies of a record are told apart by every field a record has, found by reflection: by a number, a text (none and empty apart), the
+        /// entries of a list (their order, how many, a missing one and an empty one apart) and each field of an entry.
+        /// </summary>
+        [Fact]
+        public void CopiesOfARecord_AreToldApartByEveryField()
+        {
+            static CasterMembershipRecord Copy() => new()
+            {
+                RecordSeq = 1, EffectiveFromHeight = 2, PrevRecordHash = "p", RecordHash = "r", ChangeType = "t", ChangedAddress = "c", EpochHash = "e", Rung = 3, SchemeVersion = 4,
+                LapseHeight = 5, HoldSeconds = 6, Replaced = new() { "x", "y" },
+                Signatures = new() { new() { SignerAddress = "a", Signature = "1" }, new() { SignerAddress = "b", Signature = "2" } },
+                Casters = new() { new() { Address = "m", PeerIP = "i", PublicKey = "k" }, new() { Address = "n", PeerIP = "j", PublicKey = "l" } },
+            };
+            var seen = new Dictionary<string, string> { [CasterMembershipStore.ComputeCopyHash(Copy())] = "unchanged" };
+            void Differs(string what, Action<CasterMembershipRecord> change)
+            {
+                var copy = Copy();
+                change(copy);
+                var hash = CasterMembershipStore.ComputeCopyHash(copy);
+                Assert.False(seen.TryGetValue(hash, out var other), $"{what} reads as {other}");
+                seen[hash] = what;
+            }
+            static object?[] Others(object? value) => value switch
+            {
+                long n => new object?[] { n + 1 },
+                int n => new object?[] { n + 1 },
+                string s => new object?[] { null, "", s + "|", s + ",", s + "\"", "\uD800", "\uFFFD" },
+                _ => throw new InvalidOperationException($"a {value?.GetType()} is not changed here"),
+            };
+            foreach (var p in typeof(CasterMembershipRecord).GetProperties())
+            {
+                if (p.GetValue(Copy()) is not System.Collections.IList list)
+                {
+                    foreach (var other in Others(p.GetValue(Copy()))) Differs($"{p.Name} = {other ?? "none"}", r => p.SetValue(r, other));
+                    continue;
+                }
+                System.Collections.IList Of(CasterMembershipRecord r) => (System.Collections.IList)p.GetValue(r)!;
+                Differs($"no {p.Name}", r => p.SetValue(r, null));
+                Differs($"empty {p.Name}", r => Of(r).Clear());
+                Differs($"one of {p.Name} fewer", r => Of(r).RemoveAt(1));
+                Differs($"one of {p.Name} missing", r => Of(r)[1] = null);
+                Differs($"{p.Name} in another order", r => { var first = Of(r)[0]; Of(r).RemoveAt(0); Of(r).Add(first); });
+                if (list[0] is string)
+                {
+                    foreach (var other in new[] { "", "y,", "y\",\"" }) Differs($"{p.Name} with {other}", r => Of(r)[1] = other);
+                    Differs($"{p.Name} in one text", r => { Of(r)[0] = "x,y"; Of(r).RemoveAt(1); });
+                    continue;
+                }
+                Differs($"one of {p.Name} empty", r => Of(r)[1] = Activator.CreateInstance(list[1]!.GetType()));
+                foreach (var field in list[1]!.GetType().GetProperties())
+                    foreach (var other in Others(field.GetValue(list[1]))) Differs($"{p.Name}.{field.Name} = {other ?? "none"}", r => field.SetValue(Of(r)[1], other));
+            }
+            Assert.Equal(CasterMembershipStore.ComputeCopyHash(Copy()), CasterMembershipStore.ComputeCopyHash(JsonConvert.DeserializeObject<CasterMembershipRecord>(JsonConvert.SerializeObject(Copy()))!));
+        }
+
+        /// <summary>The next block, carrying the election and certified by the committee it seats.</summary>
+        private VfxBlock FirstBlockOfTheElection()
+        {
+            var block = Draft();
+            block.MembershipRecord = _elected;
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = block.Height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = _elected.Casters.Select(c => ElectedSigns(_candidates.First(v => v.Address == c.Address), block)).ToList(),
+            };
+            return block;
+        }
+
+        private static void WriteTwoSignaturesAsOne(CasterMembershipRecord r)
+        {
+            var (one, two) = (r.Signatures[0], r.Signatures[1]);
+            one.Signature = $"{one.Signature},{two.SignerAddress}:{two.Signature}";
+            r.Signatures.RemoveAt(1);
+        }
+
+        /// <summary>What a member of the elected committee signs for the first block, which carries the election.</summary>
+        private static CasterAttestation ElectedSigns(V member, VfxBlock block)
+        {
+            string? text = null;
+            if (ConsensusMessageFormatter.NamesTheChainAt(block.Height))
+            {
+                Assert.True(MembershipChain.TryCommitteeField(block, out var committee));
+                text = AttestationV2.Build(new AttestationV2Fields(ConsensusMessageFormatter.ChainIdAt(block.Height), block.Height, block.Hash, block.Validator, block.PrevHash, block.Timestamp,
+                    committee, new List<GaveUpEntry>(), AttestationV2.None));
+            }
+            var signed = text ?? ConsensusMessageFormatter.FormatAttestationV1(block.Height, block.Hash, block.Validator, block.PrevHash);
+            return new CasterAttestation { CasterAddress = member.Address, Signature = SignatureService.CreateSignature(signed, member.Key, member.Pub), Text = text! };
         }
 
         // ── A copy got from another caster ─────────────────────────────────────────────────────────────────────

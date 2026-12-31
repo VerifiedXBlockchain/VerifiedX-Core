@@ -167,7 +167,8 @@ namespace VerifiedXCore.Tests
                 claimed.ClaimedByRef = "taken";
                 BtcAttestStore.SavePayment(claimed);
                 if (draw.Next(4) == 0) continue;
-                var paid = One(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).ToArray());
+                // The seed chooses a position, so give each reference the same place regardless of store order.
+                var paid = One(BtcAttestStore.WithdrawalsOf(uid, VaultWithdrawalState.Held).OrderBy(r => r.Ref, StringComparer.Ordinal).ToArray());
                 paid.State = VaultWithdrawalState.Settled;
                 BtcAttestStore.SaveWithdrawal(paid);
             }
