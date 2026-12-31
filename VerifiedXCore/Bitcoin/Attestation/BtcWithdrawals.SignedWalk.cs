@@ -23,7 +23,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 // The marks a write drops this step by: of the row that decided it, and of the payment, which another row can come
                 // to decide. What a note says hangs on its row alone. Two that share a mark only cost a read.
                 public readonly int? Row, Payment;
-                public Step? SameRow, SamePayment, Older, Newer;
+                public Step? NextOfRow, NextOfPayment, PriorOfRow, PriorOfPayment, Older, Newer;
                 // A walk without notes that reached a miss can skip this suffix until a write.
                 public volatile Tail? Through;
 
@@ -33,8 +33,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Book> Books = new();
             internal static void Watch(LiteDatabase db, StoreRoom.CollectionRevision rows) => Books.Add(db, new Book(rows));
 
-            /// <summary>The most steps kept: about 90 MB, a step with the id of its payment takes 330 bytes.</summary>
-            private const int MostSteps = 270_000;
+            /// <summary>The most steps kept: about 93 MB, a step with the id of its payment takes 343 bytes.</summary>
+            private const int MostSteps = 260_000;
             internal static int? CapacityForTests;
 
             // The mark of a row's id is the same for each spelling the store takes for one.
@@ -52,7 +52,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 public Book(StoreRoom.CollectionRevision rows) => (_rows, _at) = (rows, rows.Version);
 
                 private ref Step? First(int mark, bool row) => ref (row ? _byRow : _byPayment)![mark & (_byRow!.Length - 1)];
-                private static ref Step? Same(Step step, bool row) => ref row ? ref step.SameRow : ref step.SamePayment;
+                private static ref Step? Next(Step step, bool row) => ref row ? ref step.NextOfRow : ref step.NextOfPayment;
+                private static ref Step? Prior(Step step, bool row) => ref row ? ref step.PriorOfRow : ref step.PriorOfPayment;
 
                 // No store reads under the book lock. A changed row may have lost its old
                 // pin, or become the first choice for any of the payments it now names.
@@ -134,24 +135,26 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private void Mark(Step step, int? mark, bool row)
                 {
                     if (mark is not int own) return;
-                    Same(step, row) = First(own, row);
-                    First(own, row) = step;
+                    ref var first = ref First(own, row);
+                    if (first != null) Prior(first, row) = step;
+                    Next(step, row) = first;
+                    first = step;
                 }
 
                 private void Unmark(Step step, int? mark, bool row)
                 {
                     if (mark is not int own) return;
-                    ref var at = ref First(own, row);
-                    while (at != step) at = ref Same(at!, row);
-                    at = Same(step, row);
-                    Same(step, row) = null;
+                    var (prior, next) = (Prior(step, row), Next(step, row));
+                    if (prior != null) Next(prior, row) = next; else First(own, row) = next;
+                    if (next != null) Prior(next, row) = prior;
+                    Prior(step, row) = Next(step, row) = null;
                 }
 
                 private void Drop(int mark, bool row)
                 {
                     for (var step = First(mark, row); step != null;)
                     {
-                        var next = Same(step, row);
+                        var next = Next(step, row);
                         if ((row ? step.Row : step.Payment) == mark) Remove(step);
                         step = next;
                     }
