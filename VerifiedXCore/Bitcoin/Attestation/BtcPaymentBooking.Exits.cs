@@ -65,10 +65,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (paid ? !BtcWithdrawals.MayBeOwedInstead(part, vfxHeight) : part.State is not (VaultWithdrawalState.Waiting or VaultWithdrawalState.Pinned))
                 return $"the part of burn {booking.Burn}'s exit on vault {scUID} is already closed ({part.State})";
 
-            if (PaymentRefusal(booking, vfxHeight, out var payment, db) is { } notKept) return notKept;
-            // Its look-up passes over the case of its letters: spelled one way only, a booking has no copies beside it in a mempool.
-            if (!string.Equals(payment!.Txid, booking.Txid, StringComparison.Ordinal)) return $"a booking names its payment as the chain does ({payment.Txid})";
-            var signed = BtcWithdrawals.AsSigned(payment, vfxHeight, db);
+            if (PaymentRefusal(booking, vfxHeight, exactly: true, out var payment, db) is { } notKept) return notKept;
+            var signed = BtcWithdrawals.AsSigned(payment!, vfxHeight, db);
             if (requireAttestations && BtcPaymentBookingAttest.Refusal(signed, BtcWithdrawals.ExitSigningReference(exit, scUID), booking.Attestations, db, strict: true) is { } unvouched)
                 return unvouched;
 
