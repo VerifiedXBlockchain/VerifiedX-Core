@@ -371,14 +371,14 @@ namespace VerifiedXCore.Services
 
         /// <summary>
         /// The staged copy of <paramref name="block"/> that gives its place to it, or null. The block's hash covers neither its producer's signature nor
-        /// its certificate: of two copies, one where both hold takes the place of one where they don't.
+        /// its certificate, nor every field of the membership records it carries: of two copies, one where these hold takes the place of one where they don't.
         /// </summary>
         private static Block? CopyGivingWayTo(Block block) =>
-            !StaysStaged(block, out var staged) && staged != null && Holds(block) ? staged : null;
+            !StaysStaged(block, out var staged) && staged != null && Holds(block, out _) ? staged : null;
 
         /// <summary>
         /// Whether a copy of the block is staged and keeps its place whatever other copy comes: the one a caster's round agreed on
-        /// (<see cref="StageAgreed"/>), or one that <see cref="Holds"/>. That is checked once, and not under the lock: it checks signatures.
+        /// (<see cref="StageAgreed"/>), or one that <see cref="Holds"/>. That is checked once it is settled, and not under the lock: it checks signatures.
         /// </summary>
         private static bool StaysStaged(Block block, out Block? staged)
         {
@@ -390,22 +390,31 @@ namespace VerifiedXCore.Services
                 if (staged == null) return false;
                 if (_meta.TryGetValue(block.Hash, out var kept) && kept.Stays) return true;
             }
-            if (!Holds(staged)) return false;
-            lock (_lock)
+            if (!Holds(staged, out var settled)) return false;
+            if (settled) lock (_lock)
                 if (StagedLocked(block) == staged && _meta.TryGetValue(block.Hash, out var kept)) _meta[block.Hash] = kept with { Stays = true };
             return true;
         }
 
         /// <summary>
         /// Whether the producer's signature and the certificate of the block hold, under the election it carries where it is the first block of one,
-        /// as validation asks for it: a node need not hold that election yet.
+        /// as validation asks for it: a node need not hold that election yet. And whether the run of membership records it carries does. Both are read
+        /// as validation reads them where this node can judge the block's records (<see cref="MembershipChain.CanJudge"/>). Where it cannot yet, a run
+        /// is not asked about, and the answer is not <paramref name="settled"/> where it can be another then: it is asked again.
         /// </summary>
-        private static bool Holds(Block block)
+        private static bool Holds(Block block, out bool settled)
         {
+            settled = true;
             try
             {
+                var judged = MembershipChain.CanJudge(block);
+                // From the V2 height a certificate names the committee it is made under, so only a run is left to ask about.
+                settled = judged || block.Height < Globals.MembershipChainHeight
+                    || ConsensusMessageFormatter.NamesTheChainAt(block.Height) && block.MembershipRun is not { Count: > 0 };
+                using var judging = judged ? MembershipChain.Judging(block) : null;
                 return SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature)
-                    && ConsensusCertificateVerifier.HasValidCertificate(block.ForCertificateCheck());
+                    && ConsensusCertificateVerifier.HasValidCertificate(block.ForCertificateCheck())
+                    && (!judged || MembershipChain.RunRefusal(block) == null);
             }
             catch { return false; }
         }

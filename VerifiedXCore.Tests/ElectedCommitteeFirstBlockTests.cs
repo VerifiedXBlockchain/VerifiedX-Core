@@ -612,6 +612,60 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
+        /// The same on a node that holds the election already, whichever copy comes first: one without the election, or with a record that extends
+        /// another, is judged as validation judges it, not under the election the node holds. While the state below the block is not complete the
+        /// first copy keeps its place, and the block takes it once it is.
+        /// </summary>
+        [Theory]
+        [InlineData(true, "none", true, true)]
+        [InlineData(true, "none", false, true)]
+        [InlineData(false, "none", true, true)]
+        [InlineData(false, "none", false, true)]
+        [InlineData(false, "none", true, false)]
+        [InlineData(false, "none", false, false)]
+        [InlineData(true, "another", true, true)]
+        [InlineData(true, "another", false, true)]
+        [InlineData(false, "another", true, true)]
+        [InlineData(false, "another", false, true)]
+        [InlineData(false, "another", true, false)]
+        [InlineData(false, "another", false, false)]
+        public async Task OfTwoCopiesOfTheFirstBlockOfAnElection_TheOneWithTheElectionIsStaged_OnANodeThatHoldsIt(bool namedCommittee, string record, bool copyFirst, bool complete)
+        {
+            await StartAtAnElection(chain: true, namedCommittee);
+            var caster = Globals.IsBlockCaster;
+            Globals.IsBlockCaster = false;
+            var (tip, applied) = (Globals.LastBlock.Height, StateData.StateAppliedThrough);
+            try
+            {
+                var block = FirstBlockOfTheElection();
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(JsonConvert.SerializeObject(block))!;
+                if (record == "none") copy.MembershipRecord = null;
+                else
+                {
+                    copy.MembershipRecord!.PrevRecordHash = Sha("another");
+                    copy.MembershipRecord.RecordHash = CasterMembershipStore.ComputeRecordHash(copy.MembershipRecord);
+                }
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+                StateData.NoteStateAppliedThrough(complete ? tip : tip - 1);
+
+                Assert.True(BlockStaging.TryStageGossip(copyFirst ? copy : block, "10.9.0.2"));
+                var takesThePlace = BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.1");
+                if (complete) Assert.Equal(copyFirst, takesThePlace);
+                else
+                {
+                    Assert.False(takesThePlace);
+                    StateData.NoteStateAppliedThrough(tip);
+                    Assert.Equal(copyFirst, BlockStaging.TryStageGossip(copyFirst ? block : copy, "10.9.0.3"));
+                }
+                await BlockValidatorService.ValidateBlocks();
+
+                Assert.Equal((block.Height, block.Hash), (Globals.LastBlock.Height, Globals.LastBlock.Hash));
+                Assert.Equal(_elected.RecordHash, BlockchainData.GetBlockByHeight(block.Height)!.MembershipRecord?.RecordHash);
+            }
+            finally { Globals.IsBlockCaster = caster; if (Globals.LastBlock.Height == tip) StateData.NoteStateAppliedThrough(applied); }
+        }
+
+        /// <summary>
         /// The verdict on an election a block carries is remembered for that election as it is signed: a copy with two of its signatures written as
         /// one entry is refused whichever of the two was judged first, and the block is committed after it.
         /// </summary>
