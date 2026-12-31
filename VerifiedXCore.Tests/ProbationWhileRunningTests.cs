@@ -154,8 +154,10 @@ namespace VerifiedXCore.Tests
 
         private async Task RefuseTransactionsUntilRecovery()
         {
+            using var clock = new RecoveryClock(capture: false);
             for (var i = 0; i < BlockValidatorService.TX_FAIL_RECOVERY_THRESHOLD; i++)
             {
+                if (i == BlockValidatorService.TX_FAIL_RECOVERY_THRESHOLD - 1) clock.Now = 60_000;
                 var tx = new VfxTx { FromAddress = Minter.Address, ToAddress = Signers[0].Address, TransactionType = TransactionType.TX, Timestamp = TimeUtil.GetTime(), Amount = 1_000M + i, Fee = 0.01M, Nonce = 0 };
                 tx.Build();
                 tx.Signature = SignatureService.CreateSignature(tx.Hash, Minter.Key, Minter.Pub);

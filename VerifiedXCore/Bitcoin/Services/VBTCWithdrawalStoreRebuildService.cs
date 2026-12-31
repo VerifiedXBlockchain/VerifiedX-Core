@@ -44,7 +44,10 @@ namespace VerifiedXCore.Bitcoin.Services
         /// it put back may not yet show how their withdrawals ended. Until a rebuild finishes, block validation refuses
         /// withdrawal transactions, nothing is signed from the store and no snapshot is taken of it.
         /// </summary>
-        public static bool IsRunning => _running == 1 || Unfinished();
+        public static bool IsRunning => RewritingStore || Unfinished();
+
+        // A live rewrite only. Checking for a previous unfinished attempt reads the store.
+        internal static bool RewritingStore => Volatile.Read(ref _running) == 1;
 
         private static long _lastRetry = 0;
         private static long _lastReadErrorLog = 0;

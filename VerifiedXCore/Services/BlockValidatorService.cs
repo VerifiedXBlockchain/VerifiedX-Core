@@ -24,8 +24,17 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
-        /// <summary>A staged arrival with priority, a validation that began with priority or other work under the lock.</summary>
-        internal static bool BlockUnderWay => StagedBlockArrival.Waiting || (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
+        // Peers ask for every turn. Read flags only, never the withdrawal store's unfinished marker.
+        // During the download phase of fork recovery, blocks must be allowed through. These are the
+        // blocks downloaded to replace the rolled-back ones. IsInDownloadPhase signals that GetAllBlocks()
+        // is running inside RecoverAsync() and those blocks should be validated normally.
+        private static bool RecoveryHoldsBlocks =>
+            BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning ||
+            Bitcoin.Services.VBTCWithdrawalStoreRebuildService.RewritingStore ||
+            ((Globals.IsResyncing || ForkRecoveryUtility.IsRecoveryInProgress) && !ForkRecoveryUtility.IsInDownloadPhase);
+
+        internal static bool BlockUnderWay => RecoveryHoldsBlocks || StagedBlockArrival.Waiting ||
+            (ValidateBlockSemaphore.CurrentCount == 0 && StagedBlockArrival.LockCounts);
 
         private static readonly object CheckpointBeforeBlock = new();
         private static bool _inCheckpointBeforeBlock, _lockKeptForExit;
@@ -72,7 +81,10 @@ namespace VerifiedXCore.Services
         private static int _txFailCount = 0;
         /// <summary>The consecutive transaction refusals counted towards a state restore so far.</summary>
         internal static int ConsecutiveTxFailures => _txFailCount;
-        /// <summary>After this many consecutive TX-validation failures (any height), trigger full state rebuild.</summary>
+        internal static long? FirstTxFailureAt { get; private set; }
+        internal static Func<long>? TxFailureClockForTests;
+        // A node making progress can receive several refused copies before the block it will accept.
+        private const int TxFailureWaitMs = 60_000;
         public const int TX_FAIL_RECOVERY_THRESHOLD = 10;
         /// <summary>Height of the last TX-fail-triggered snapshot restore. A repeat trigger near the
         /// same height means the snapshot carries the corruption — recovery is exhausted (manual
@@ -188,6 +200,34 @@ namespace VerifiedXCore.Services
             Nodes.BlockcasterNode.ClearWinnerFailures(validatorAddress);
             Utilities.ProofUtility.ClearProofGenerationCache();
             LogUtility.Log($"VALIDATOR-REJOIN: Hydrated NetworkValidators from HEARTBEAT TX for {validatorAddress} (IP: {cleanIP}) at block {height}", "BlockValidatorService");
+        }
+
+        private static void ClearTransactionFailures()
+        {
+            _txFailCount = 0;
+            FirstTxFailureAt = null;
+        }
+
+        // Only the refused transaction is examined here. An incomplete or unreadable copy tells
+        // the node nothing about its state. Private transfers and attestations have their own forms.
+        private static bool HasTransactionEvidence(Transaction tx, long height)
+        {
+            try
+            {
+                if (PrivateTransactionTypes.IsPrivateTransaction(tx.TransactionType))
+                    return PrivateTransactionValidatorService.VerifyPrivateHash(tx, height);
+                if (!TransactionValidatorService.StandardHashMatches(tx, height)) // as the block's own check reads it
+                    return false;
+                if (Bitcoin.Attestation.BtcAttestTx.IsAttestationType(tx.TransactionType))
+                    return tx.Signature == Bitcoin.Attestation.BtcAttestRules.SignatureSentinel;
+                using var spelling = SignatureSpelling.Judging(height);
+                return SignatureService.VerifySignature(tx.FromAddress, tx.Hash, tx.Signature);
+            }
+            catch (Exception)
+            {
+                // The block is already refused. Failure to check the copy must not start a restore.
+                return false;
+            }
         }
 
         /// <summary>
@@ -963,47 +1003,11 @@ namespace VerifiedXCore.Services
             // The read work of the contract bodies the block's transactions carry, summed as each is judged (from
             // ContractBlockReadBudgetHeight a block holds at most Globals.MaxBlockContractReadWork).
             using var blockReadWork = VerifiedXCore.Trillium.ContractReadWork.BeginBlock();
-            // ═══════════════════════════════════════════════════════════════
-            // RECOVERY GUARD: Silently drop ALL incoming blocks when a recovery
-            // operation is in progress. Without this, hundreds of blocks per second
-            // flood through validation during fork recovery / ResetTreis, generating
-            // thousands of log lines, triggering cascading recovery attempts, and
-            // corrupting the state trie during rebuild.
-            //
-            // EXCEPTION: During the download phase of fork recovery, blocks MUST be
-            // allowed through — these are the blocks we just downloaded to replace
-            // the rolled-back ones. ForkRecoveryUtility.IsInDownloadPhase signals
-            // that GetAllBlocks() is running inside RecoverAsync() and blocks should
-            // be validated normally.
-            // ═══════════════════════════════════════════════════════════════
-            if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning)
-            {
-                return false; // Always block during full state rebuild / snapshot restore — no exceptions
-            }
-
-            // A restore that failed after wiping the state leaves state that matches no chain: no block is judged on it.
-            if (SnapshotRestoreUtility.StateDestroyedByFailedRestore)
-            {
+            // A failed restore or damaged block store can stop validation until restart. Neither is work
+            // that needs peer turns held back. Only validation reads the unfinished withdrawal marker.
+            if (RecoveryHoldsBlocks || SnapshotRestoreUtility.StateDestroyedByFailedRestore
+                || Globals.DatabaseCorruptionDetected || Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
                 return false;
-            }
-
-            // Nor by a node whose block store misses blocks: rules that read older blocks would judge from what it lacks.
-            if (Globals.DatabaseCorruptionDetected)
-            {
-                return false;
-            }
-
-            // Nor on a withdrawal store a rebuild left unfinished (it is rebuilt again meanwhile).
-            if (VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks())
-            {
-                return false;
-            }
-
-            if ((Globals.IsResyncing || ForkRecoveryUtility.IsRecoveryInProgress)
-                && !ForkRecoveryUtility.IsInDownloadPhase)
-            {
-                return false; // Silent drop — recovery is in rollback phase, not download phase
-            }
 
             // A request that brings the block is not waited for by an exit while it waits for the lock or holds it in the checkpoint
             // before a block: the exit waits for the lock itself, and takes it over from that checkpoint.
@@ -1027,20 +1031,11 @@ namespace VerifiedXCore.Services
                 BlockLockTakenForTests?.Invoke();
                 // Double-check after acquiring semaphore (recovery may have started while waiting, or a withdrawal-store
                 // rebuild held the lock and did not finish)
-                if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning
-                    || SnapshotRestoreUtility.StateDestroyedByFailedRestore
-                    || VerifiedXCore.Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks()
-                    // Nor while a burn a stop cut off owes its debit and cannot be completed (no block is applied here now).
+                if (RecoveryHoldsBlocks || SnapshotRestoreUtility.StateDestroyedByFailedRestore
+                    || Globals.DatabaseCorruptionDetected || Bitcoin.Services.VBTCWithdrawalStoreRebuildService.HoldsBlocks()
+                    // Nor while a burn a stop cut off owes its debit and cannot be completed.
                     || SlashingEvidence.HoldsBlocks())
-                {
                     return false;
-                }
-
-                if ((Globals.IsResyncing || ForkRecoveryUtility.IsRecoveryInProgress) 
-                    && !ForkRecoveryUtility.IsInDownloadPhase)
-                {
-                    return false;
-                }
 
                 if (block?.Height <= Globals.LastBlock.Height)
                     return block.Hash == Globals.LastBlock.Hash;
@@ -1666,7 +1661,7 @@ namespace VerifiedXCore.Services
                         //validate transactions.
                         bool rejectBlock = false;
                         string rejectBlockReason = "";
-                        string rejectBlockTxHash = "";
+                        Transaction? refusedTransaction = null;
                         // HAL-067 Fix: Track nonces per address during block validation to support multiple TXs from same sender
                         // Initialize dictionary with current state nonces for all addresses in block
                         var processedNonces = new Dictionary<string, long>();
@@ -1793,7 +1788,6 @@ namespace VerifiedXCore.Services
                                 if(effectiveTxResult.Item1 == false)
                                 {
                                     rejectBlockReason = effectiveTxResult.Item2 ?? "Unknown validation failure";
-                                    rejectBlockTxHash = blkTransaction.Hash;
                                     ErrorLogUtility.LogError($"TX validation failed in block {block.Height}. TX: {blkTransaction.Hash}, Type: {blkTransaction.TransactionType}, From: {blkTransaction.FromAddress}, Nonce: {blkTransaction.Nonce}, Reason: {rejectBlockReason}",
                                         "BlockValidatorService.ValidateBlock()");
                                 }
@@ -2024,31 +2018,30 @@ namespace VerifiedXCore.Services
                             }
 
                             if (rejectBlock)
+                            {
+                                refusedTransaction = blkTransaction;
                                 break;
+                            }
                         }
 
-                        if (rejectBlock)
+                        if (refusedTransaction != null)
                         {
+                            var rejectBlockTxHash = refusedTransaction.Hash;
                             // A record the block carried that replaced others here is put back when this attempt ends.
                             if (Bitcoin.Services.BridgeCasterConsensus.IsCommitteeRefusal(rejectBlockReason))
                                 NoteCommitteeRefusal(committeeRefusal, undoCarriedRecord == null ? heldBeforeTransactions : null);
 
-                            // FORK-FIX: Track consecutive TX-validation failures across ALL heights.
-                            // When the state trie is corrupted/wiped, EVERY block fails TX validation
-                            // with "new account with no balance". Blocks at different heights interleave
-                            // (6610256, 6610258, 6610259...) so we must count ALL failures, not per-height.
-                            // Repeated failures schedule snapshot recovery for this tip.
-                            // STATE-CORRUPTION-SIGNAL: replay-guard / in-block-duplicate rejections say
-                            // nothing about the state trie and must not drive a rebuild.
-                            if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch)
+                            // Blocks at several heights can arrive out of order. Count across heights, but
+                            // allow time for a good copy to arrive and clear the count before starting a restore.
+                            if (!validateOnly && IsStateCorruptionSignal(rejectBlockReason) && !NodeStateFaultException.SeenInCurrentWatch
+                                && HasTransactionEvidence(refusedTransaction, block.Height))
                             {
+                                var now = TxFailureClockForTests?.Invoke() ?? Environment.TickCount64;
+                                FirstTxFailureAt ??= now;
                                 _txFailCount++;
 
-                                if (_txFailCount >= TX_FAIL_RECOVERY_THRESHOLD)
+                                if (_txFailCount >= TX_FAIL_RECOVERY_THRESHOLD && now - FirstTxFailureAt.Value >= TxFailureWaitMs)
                                 {
-                                    // Reset counter before recovery
-                                    _txFailCount = 0;
-
                                     // RECOVERY-SPAM-FIX: if recovery is already exhausted near this height
                                     // and we flagged it recently, there is nothing new to do — stay quiet.
                                     var alreadyExhausted = _lastTxFailRestoreHeight >= 0
@@ -2058,8 +2051,10 @@ namespace VerifiedXCore.Services
 
                                     if (!throttled)
                                     {
+                                        var failures = _txFailCount;
+                                        ClearTransactionFailures();
                                         LogUtility.Log(
-                                            $"[ValidateBlock] STATE-REBUILD-TRIGGER: {TX_FAIL_RECOVERY_THRESHOLD} consecutive TX-validation failures " +
+                                            $"[ValidateBlock] STATE-REBUILD-TRIGGER: {failures} consecutive TX-validation failures " +
                                             $"(latest at block {block.Height}). Bad TX: {rejectBlockTxHash}. Reason: {rejectBlockReason}. " +
                                             $"Scheduling snapshot recovery for the current tip.",
                                             "BlockValidatorService");
@@ -2105,11 +2100,11 @@ namespace VerifiedXCore.Services
                         result = true;
                         judgingContents = false; // from here the block is written: a failure is this node's
 
-                        // Block accepted — reset TX failure counter since state trie is working
-                        _txFailCount = 0;
-
                         if (validateOnly)
                             return result;
+
+                        // Checking a proposal leaves the tip where it was. Only taking a block ends the wait.
+                        ClearTransactionFailures();
 
                         //For testing purposes
                         //if (block.Height == 272333)
