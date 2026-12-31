@@ -14,18 +14,40 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// <see cref="ValidatorTotal"/> connections, one address at most <see cref="PerValidator"/>, so validators reach
     /// each other for signing, key ceremonies, backups and Bitcoin reports whatever other callers do;</item>
     /// <item>every other source shares <see cref="OtherTotal"/> connections, one network
-    /// (<see cref="RemoteIp.Group"/>) at most <see cref="PerOtherSource"/>;</item>
+    /// (<see cref="RemoteIp.Group"/>) at most <see cref="PerOtherSource"/>, and one IPv6 site, which has many such networks
+    /// (<see cref="RemoteIp.Site(IPAddress)"/>), at most <see cref="PerOtherIPv6Site"/>;</item>
     /// <item>the node's own operator (loopback) has <see cref="Loopback"/>.</item>
     /// </list>
     /// A connection kept open with no request on it does not keep a caller out: when a source or a budget is full, a
     /// connection that has been idle for <see cref="IdleSecondsBeforeMakingRoom"/> is closed to make room (see
     /// <see cref="TryAdmit"/>). Only when nothing is idle is the new connection closed unanswered. A request counts as
-    /// one only while its body arrives at <see cref="MinRequestBodyBytesPerSecond"/> or faster; the server drops a
-    /// slower one.
+    /// one only while its body arrives at <see cref="MinRequestBodyBytesPerSecond"/> or faster (on the beacon's and the
+    /// arbiter's port at Kestrel's own, lower rate); the server drops a slower one.
     /// <see cref="FrostPeerHttp"/> keeps this node's own requests to a validator inside one source's limit.
+    /// The node's other HTTP ports count their connections the same way, each with numbers of its own (<see cref="Room"/>).
     /// </summary>
     public sealed class FrostConnectionLimits
     {
+        /// <summary>
+        /// The connections each kind of caller may hold on one port: the FROST server's, unless given. A port that names
+        /// casters (the validators' API) has a budget for them too, apart from everybody else's.
+        /// </summary>
+        internal sealed class Room
+        {
+            /// <summary>What the port is called where a caster or validator it turned away is logged; null: it is not logged.</summary>
+            public string? LoggedAs { get; init; }
+            public int PerCaster { get; init; }
+            public int CasterTotal { get; init; }
+            public int PerValidator { get; init; } = FrostConnectionLimits.PerValidator;
+            public int ValidatorTotal { get; init; } = FrostConnectionLimits.ValidatorTotal;
+            public int PerOtherSource { get; init; } = FrostConnectionLimits.PerOtherSource;
+            public int PerOtherIPv6Site { get; init; } = FrostConnectionLimits.PerOtherIPv6Site;
+            public int OtherTotal { get; init; } = FrostConnectionLimits.OtherTotal;
+            public int Loopback { get; init; } = FrostConnectionLimits.Loopback;
+            /// <summary>Kestrel's own ceiling for the port (<see cref="FrostConnectionLimits.ServerTotal"/>): above every budget, so that these decide first.</summary>
+            public int ServerTotal => CasterTotal + ValidatorTotal + OtherTotal + Loopback + 224;
+        }
+
         /// <summary>Connections one registered validator's address may hold.</summary>
         public const int PerValidator = 16;
         /// <summary>
@@ -37,6 +59,11 @@ namespace VerifiedXCore.Bitcoin.FROST
         public const int ValidatorTotal = PerValidator * FrostDkgAttestation.MaxParticipants;
         /// <summary>Connections one network that is not a registered validator's address may hold.</summary>
         public const int PerOtherSource = 16;
+        /// <summary>
+        /// Connections the networks of one IPv6 /48 may hold together that are not registered validators' addresses: a site is
+        /// handed a /48 and can use every /64 in it.
+        /// </summary>
+        public const int PerOtherIPv6Site = 4 * PerOtherSource;
         /// <summary>Connections all sources that are not registered validators may hold together.</summary>
         public const int OtherTotal = 256;
         /// <summary>Connections the node's own operator (loopback) may hold.</summary>
@@ -58,7 +85,53 @@ namespace VerifiedXCore.Bitcoin.FROST
         private const long ValidatorsReadGivenUpAfterMs = 60_000;
 
         /// <summary>The limits the running FROST server enforces.</summary>
-        public static readonly FrostConnectionLimits Server = new(FundedValidatorAddresses);
+        public static readonly FrostConnectionLimits Server = new(SharedValidatorAddresses);
+
+        /// <summary>
+        /// The room on the validators' API port. A caster runs up to sixteen burn rounds at once, each of which posts to every other
+        /// caster, beside the calls of the block round, so it has 64; sixteen casters' worth is several committees. A validator
+        /// and any other network have what they have on the FROST port, for 512 validators and for twice the others.
+        /// Measured with every place held by the head of a request that is not finished: the process has 950 MB, 55 MB of them for
+        /// the 512 others, and 80 MB with none held.
+        /// </summary>
+        internal static readonly Room CasterApiRoom = new()
+        {
+            LoggedAs = "validator API", PerCaster = 64, CasterTotal = 16 * 64, ValidatorTotal = 512 * PerValidator, OtherTotal = 512,
+        };
+
+        /// <summary>The limits the running validators' API port enforces.</summary>
+        internal static readonly FrostConnectionLimits CasterApi = ForCasterApi(SharedValidatorAddresses);
+
+        /// <summary>The validators' API port's limits: <see cref="CasterApiRoom"/>, and its casters.</summary>
+        internal static FrostConnectionLimits ForCasterApi(Func<IReadOnlyCollection<string>?> readValidators, Func<long>? nowMs = null) =>
+            new(readValidators, nowMs, CasterApiRoom, IsCasterOrSeed);
+
+        /// <summary>
+        /// Whether <paramref name="address"/> (<see cref="RemoteIp.Text"/> form) is a caster's, or a bootstrap seed's: both are
+        /// in memory, and the seeds are known before this node has learned of any caster.
+        /// </summary>
+        private static bool IsCasterOrSeed(string address) =>
+            VerifiedXCore.Services.BanService.IsCasterIP(address)
+            || VerifiedXCore.Services.SeedNodeService.GetBootstrapSeedPeers().Any(seed => seed.PeerIP == address);
+
+        /// <summary>
+        /// The room on the arbiter's port, which serves everybody alike: a node asks it one question after the other.
+        /// </summary>
+        internal static readonly Room ArbiterRoom = new() { ValidatorTotal = 0, PerOtherSource = 32, OtherTotal = 512 };
+
+        /// <summary>
+        /// The room on a beacon's file port, which serves everybody alike. A node sends the files of one transfer one after the other,
+        /// but of every transfer under way at once: 128 of them. It fetches one file at a time.
+        /// </summary>
+        internal static readonly Room BeaconRoom = new() { ValidatorTotal = 0, PerOtherSource = 128, PerOtherIPv6Site = 256, OtherTotal = 1024 };
+
+        /// <summary>The limits the running beacon's file server enforces.</summary>
+        internal static readonly FrostConnectionLimits BeaconFiles = ForPublicPort(BeaconRoom);
+        /// <summary>The limits the running arbiter enforces.</summary>
+        internal static readonly FrostConnectionLimits Arbiter = ForPublicPort(ArbiterRoom);
+
+        /// <summary>The limits of a port that serves everybody alike, whoever they are.</summary>
+        internal static FrostConnectionLimits ForPublicPort(Room room, Func<long>? nowMs = null) => new(Array.Empty<string>, nowMs, room);
 
         /// <summary>The request bodies counted for the callers these limits place.</summary>
         internal readonly FrostRequestBodyLimits Bodies = new();
@@ -72,21 +145,113 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         private readonly Func<IReadOnlyCollection<string>?> _readValidators;
         private readonly Func<long> _nowMs;
+        private readonly Room _room;
+        private readonly Func<string, bool>? _isCaster;
         private readonly object _gate = new();
         private readonly Dictionary<string, List<Place>> _bySource = new(StringComparer.Ordinal);
-        private readonly Budget _validatorBudget = new(ValidatorTotal);
-        private readonly Budget _otherBudget = new(OtherTotal);
+        private readonly Dictionary<string, List<Place>> _bySite = new(StringComparer.Ordinal);
+        private readonly Budget _casterBudget;
+        private readonly Budget _validatorBudget;
+        private readonly Budget _otherBudget;
         private IReadOnlyCollection<string> _validators = Array.Empty<string>();
         private long? _validatorsReadAt;
         private long? _readingValidatorsSince;
+        private long? _turnedAwayLoggedAt;
+        private int _turnedAway;
 
         /// <param name="readValidators">The addresses (<see cref="RemoteIp.Text"/> form) that have a validator's room; null when they cannot be known now.</param>
         /// <param name="nowMs">Tests only: the clock, in milliseconds.</param>
-        internal FrostConnectionLimits(Func<IReadOnlyCollection<string>?> readValidators, Func<long>? nowMs = null)
+        /// <param name="room">The connections each kind of caller may hold; the FROST server's when none is given.</param>
+        /// <param name="isCaster">Whether an address (<see cref="RemoteIp.Text"/> form) has a caster's room; null on a port that has none.</param>
+        internal FrostConnectionLimits(Func<IReadOnlyCollection<string>?> readValidators, Func<long>? nowMs = null, Room? room = null, Func<string, bool>? isCaster = null)
         {
             _readValidators = readValidators;
             _nowMs = nowMs ?? (() => Environment.TickCount64);
+            _room = room ?? new Room();
+            _isCaster = isCaster;
+            _casterBudget = new(_room.CasterTotal);
+            _validatorBudget = new(_room.ValidatorTotal);
+            _otherBudget = new(_room.OtherTotal);
         }
+
+        /// <summary>
+        /// The listener of an HTTP port these limits decide for: HTTP/1.1 on every interface, where a connection carries one
+        /// request at a time, so that these are limits on requests too. Its pipeline has <see cref="TrackRequest"/>.
+        /// </summary>
+        internal void Listen(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port)
+        {
+            options.Limits.MaxConcurrentConnections = _room.ServerTotal;
+            options.ListenAnyIP(port, listen =>
+            {
+                listen.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
+                listen.Use(Guard);
+            });
+        }
+
+        /// <summary>
+        /// One read for every port that asks: an answer is used for <see cref="ValidatorsFreshForMs"/>, and a port that asks
+        /// while another's read runs takes that one's answer. A read that has not returned for
+        /// <see cref="ValidatorsReadGivenUpAfterMs"/> holds up nobody: the next to ask starts another.
+        /// </summary>
+        internal sealed class SharedRead
+        {
+            private sealed class Running
+            {
+                internal readonly long Since;
+                internal readonly TaskCompletionSource<IReadOnlyCollection<string>?> Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                internal Running(long since) { Since = since; }
+            }
+
+            private readonly Func<IReadOnlyCollection<string>?> _read;
+            private readonly Func<long> _nowMs;
+            private readonly object _gate = new();
+            private (IReadOnlyCollection<string> Addresses, long At)? _last;
+            private Running? _running;
+
+            internal SharedRead(Func<IReadOnlyCollection<string>?> read, Func<long>? nowMs = null)
+            {
+                _read = read;
+                _nowMs = nowMs ?? (() => Environment.TickCount64);
+            }
+
+            /// <summary>The addresses; null when they cannot be known now, or when the read waited for failed. Throws when this caller's own read does.</summary>
+            internal IReadOnlyCollection<string>? Get()
+            {
+                Running? others;
+                Running own;
+                lock (_gate)
+                {
+                    var now = _nowMs();
+                    if (_last is { } last && now - last.At < ValidatorsFreshForMs) return last.Addresses;
+                    others = _running != null && now - _running.Since < ValidatorsReadGivenUpAfterMs ? _running : null;
+                    own = new Running(now);
+                    if (others == null) _running = own;
+                }
+                // Asked in the background only (Validators()), never by a connection.
+                if (others != null) return others.Answer.Task.Wait((int)ValidatorsReadGivenUpAfterMs) ? others.Answer.Task.Result : null;
+
+                IReadOnlyCollection<string>? read = null;
+                try { return read = _read(); }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        // One that was given up on does not replace what a later read found.
+                        if (_running == own)
+                        {
+                            _running = null;
+                            if (read != null) _last = (read, _nowMs());
+                        }
+                    }
+                    own.Answer.SetResult(read);
+                }
+            }
+        }
+
+        private static readonly SharedRead _shared = new(FundedValidatorAddresses);
+
+        /// <summary><see cref="FundedValidatorAddresses"/> for the ports that ask for it, read once for all of them (<see cref="SharedRead"/>).</summary>
+        private static IReadOnlyCollection<string>? SharedValidatorAddresses() => _shared.Get();
 
         /// <summary>
         /// Whether <paramref name="address"/> is a validator wherever the FROST port gives a validator a slice of its own: it
@@ -265,7 +430,7 @@ namespace VerifiedXCore.Bitcoin.FROST
 
         /// <summary>
         /// A place for a new connection from <paramref name="remote"/>, given back when disposed; null when it has none.
-        /// When the source is at its own limit, its connection that has been idle longest gives up its place. When the
+        /// When the source, or the IPv6 site it is in, is at its own limit, its connection that has been idle longest gives up its place. When the
         /// source's budget is full, the place comes from the source holding the most, if that is more than this source
         /// holds: again the connection idle longest; failing that, from this source's own connection idle longest. A connection serving a request is not chosen; one whose request
         /// arrives in the instant after it was chosen is closed with it, and its caller connects again.
@@ -277,55 +442,99 @@ namespace VerifiedXCore.Bitcoin.FROST
             Budget? budget;
             string? validatorAddress = null;
             string? other = null;
+            string? caster = null;
+            string? site = null;
             if (remote != null && IPAddress.IsLoopback(remote))
             {
                 source = "loopback";
-                limit = Loopback;
+                limit = _room.Loopback;
                 budget = null;
             }
             else
             {
                 var address = RemoteIp.Text(remote);
-                if (address != null && Validators().Contains(address))
+                var validators = Validators();
+                if (address != null && _isCaster?.Invoke(address) == true)
+                {
+                    source = "caster " + address;
+                    caster = address;
+                    limit = _room.PerCaster;
+                    budget = _casterBudget;
+                }
+                else if (address != null && validators.Contains(address))
                 {
                     source = "validator " + address;
                     validatorAddress = address;
-                    limit = PerValidator;
+                    limit = _room.PerValidator;
                     budget = _validatorBudget;
                 }
                 else
                 {
                     other = address;
+                    site = RemoteIp.Site(remote);
                     source = "other " + (RemoteIp.Group(remote) ?? "unknown");
-                    limit = PerOtherSource;
+                    limit = _room.PerOtherSource;
                     budget = _otherBudget;
                 }
             }
 
             Place? closed = null;
-            Place admitted;
+            Place? admitted = null;
+            var turnedAway = 0;
             lock (_gate)
             {
                 var now = _nowMs();
                 _bySource.TryGetValue(source, out var held);
                 var holds = held?.Count ?? 0;
+                List<Place>? atSite = null;
+                if (site != null) _bySite.TryGetValue(site, out atSite);
+                var siteIsFull = atSite?.Count >= _room.PerOtherIPv6Site;
                 if (holds >= limit)
                     closed = LongestIdle(held!, now);
+                else if (siteIsFull)
+                    closed = LongestIdle(atSite!, now);
                 else if (budget != null && budget.Held >= budget.Total)
                     // A source holding more than this one gives a place up; failing that, this source's own idle connection does.
                     closed = LongestIdleOfLargestSource(budget, holds, now) ?? (held == null ? null : LongestIdle(held, now));
-                if (closed == null && (holds >= limit || (budget != null && budget.Held >= budget.Total)))
-                    return null;
-                if (closed != null) ReleaseLocked(closed);
+                if (closed == null && (holds >= limit || siteIsFull || (budget != null && budget.Held >= budget.Total)))
+                    turnedAway = budget == _otherBudget || budget == null ? 0 : TurnedAwayToLogLocked(now);
+                else
+                {
+                    if (closed != null) ReleaseLocked(closed);
 
-                admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress, OtherAddress = other };
-                if (!_bySource.TryGetValue(source, out held)) _bySource[source] = held = new List<Place>();
-                held.Add(admitted);
-                if (budget != null) budget.Held++;
+                    admitted = new Place(this, source, budget, connection, now) { ValidatorAddress = validatorAddress, OtherAddress = other, CasterAddress = caster, Site = site };
+                    if (!_bySource.TryGetValue(source, out held)) _bySource[source] = held = new List<Place>();
+                    held.Add(admitted);
+                    if (site != null)
+                    {
+                        if (!_bySite.TryGetValue(site, out atSite)) _bySite[site] = atSite = new List<Place>();
+                        atSite.Add(admitted);
+                    }
+                    if (budget != null) budget.Held++;
+                }
             }
+            if (turnedAway > 0)
+                LogUtility.Log($"The {_room.LoggedAs} port had no room for a connection from {source}, a caster's or validator's address ({turnedAway} such since the last line).",
+                    "FrostConnectionLimits.TryAdmit");
             // Outside the lock: closing runs the closed connection's own release, which takes it.
             closed?.Close("The connection was idle and its place was needed.");
             return admitted;
+        }
+
+        /// <summary>
+        /// Counts a caster's or validator's connection that was turned away. How many there were, once a minute at most, on a
+        /// port that logs them: its limits are far above what such a node opens, so one turned away says a limit is too low or
+        /// that node holds more than it should. 0 when there is nothing to log now.
+        /// </summary>
+        private int TurnedAwayToLogLocked(long now)
+        {
+            if (_room.LoggedAs == null) return 0;
+            _turnedAway++;
+            if (now - _turnedAwayLoggedAt < 60_000) return 0;
+            _turnedAwayLoggedAt = now;
+            var count = _turnedAway;
+            _turnedAway = 0;
+            return count;
         }
 
         /// <summary>Tests only: connections holding a place now, and how many of them are serving a request.</summary>
@@ -352,9 +561,10 @@ namespace VerifiedXCore.Bitcoin.FROST
             lock (_gate)
             {
                 // No answer (not synced, or the read failed) keeps what is held; an answer is applied, an empty one too.
-                if (read != null)
+                // Who is a caster is known without it.
+                if (read != null) _validators = read;
+                if (read != null || _isCaster != null)
                 {
-                    _validators = read;
                     // Connections placed as a validator's whose address no longer has that room give it back: an idle one
                     // is closed now, one serving a request closes once that is answered (TrackRequest), or at the next
                     // read that still finds it serving. Kept counted for as long as a request took, the places of
@@ -367,8 +577,7 @@ namespace VerifiedXCore.Bitcoin.FROST
                     {
                         foreach (var place in held.ToList())
                         {
-                            var placedAsOther = place.OtherAddress != null && read.Contains(place.OtherAddress);
-                            if (!placedAsOther && (place.ValidatorAddress == null || read.Contains(place.ValidatorAddress))) continue;
+                            if (HasItsRoomLocked(place)) continue;
                             if (place.Requests > 0 && !place.Demoted) place.Demoted = true;
                             else
                             {
@@ -383,6 +592,17 @@ namespace VerifiedXCore.Bitcoin.FROST
             }
             // Outside the lock: closing runs the closed connection's own release, which takes it.
             foreach (var place in closing) place.Close("Its address no longer has the room it was placed in.");
+        }
+
+        /// <summary>
+        /// Whether a connection still has the room <see cref="TryAdmit"/> would give it: a caster's while its address is one, a
+        /// validator's while its address is one and no caster's, and another caller's until its address is either.
+        /// </summary>
+        private bool HasItsRoomLocked(Place place)
+        {
+            if (place.CasterAddress != null) return _isCaster!(place.CasterAddress);
+            if (place.ValidatorAddress != null) return _validators.Contains(place.ValidatorAddress) && _isCaster?.Invoke(place.ValidatorAddress) != true;
+            return place.OtherAddress == null || !(_validators.Contains(place.OtherAddress) || _isCaster?.Invoke(place.OtherAddress) == true);
         }
 
         /// <summary>The validator addresses held now. A stale set is read again in the background, never by the connection that noticed.</summary>
@@ -437,6 +657,11 @@ namespace VerifiedXCore.Bitcoin.FROST
                 held.Remove(place);
                 if (held.Count == 0) _bySource.Remove(place.Source);
             }
+            if (place.Site != null && _bySite.TryGetValue(place.Site, out var atSite))
+            {
+                atSite.Remove(place);
+                if (atSite.Count == 0) _bySite.Remove(place.Site);
+            }
             if (place.Budget != null) place.Budget.Held--;
         }
 
@@ -453,8 +678,12 @@ namespace VerifiedXCore.Bitcoin.FROST
             internal bool Released;
             /// <summary>The registered validator address this connection was placed for; null when placed as another source.</summary>
             internal string? ValidatorAddress;
+            /// <summary>The caster's address this connection was placed for; null when placed as another source.</summary>
+            internal string? CasterAddress;
             /// <summary>The address of a connection placed as another source's (not loopback); null otherwise.</summary>
             internal string? OtherAddress;
+            /// <summary>The IPv6 site (/48) of a connection placed as another source's; null for IPv4 and any other place.</summary>
+            internal string? Site;
             /// <summary>
             /// Its place is no longer the one its address has (a validator's address that lost the room, or another caller's
             /// address that gained it): it closes after the request it serves, or at the next read of the validators if that is sooner.

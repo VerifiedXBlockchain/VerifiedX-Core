@@ -4,11 +4,16 @@ using System.Net.Sockets;
 using System.Net;
 using System.Text;
 using VerifiedXCore.Beacon;
+using VerifiedXCore.Bitcoin.FROST;
 
 namespace VerifiedXCore.Beacon
 {
     public class BeaconServerFast
     {
+        /// <summary>The file server's listener, where a connection is admitted by <paramref name="connectionLimits"/> before anything is read from it.</summary>
+        internal static void ConfigureKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port, FrostConnectionLimits connectionLimits) =>
+            connectionLimits.Listen(options, port);
+
         public static async Task StartBeaconServer()
         {
             try
@@ -18,11 +23,7 @@ namespace VerifiedXCore.Beacon
                     var builder = Host.CreateDefaultBuilder()
                     .ConfigureWebHostDefaults(webBuilder =>
                     {
-                        webBuilder.UseKestrel(options =>
-                        {
-                            options.ListenAnyIP(Globals.BeaconWebPort);//23339 - mainnet | 33339 - testnet
-
-                        })
+                        webBuilder.UseKestrel(options => ConfigureKestrel(options, Globals.BeaconWebPort, FrostConnectionLimits.BeaconFiles))//23339 - mainnet | 33339 - testnet
                         .UseStartup<BeaconStartup>()
                         .ConfigureLogging(loggingBuilder => loggingBuilder.ClearProviders());
                     });

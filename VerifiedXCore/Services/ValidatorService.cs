@@ -84,12 +84,16 @@ namespace VerifiedXCore.Services
         /// <summary>
         /// The validator API listens on every interface. A block is built from at most 1 MB of transactions and no other
         /// request to it comes near that, so a body over 5 MB is refused before it is read. The thread pool has a thread at once for each
-        /// request that has its turn (RequestTurns), beside those it has for this node's own work.
+        /// request that has its turn (RequestTurns), beside those it has for this node's own work. A connection is admitted by
+        /// <paramref name="connectionLimits"/> before anything is read from it, and kept while it serves a request, so a body has
+        /// to arrive at a real pace, as on the FROST port (FrostServer.ConfigureKestrel).
         /// </summary>
-        internal static void CasterApiKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port)
+        internal static void CasterApiKestrel(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port, FrostConnectionLimits connectionLimits)
         {
-            options.ListenAnyIP(port);
+            connectionLimits.Listen(options, port);
             options.Limits.MaxRequestBodySize = 5 * 1024 * 1024;
+            options.Limits.MinRequestBodyDataRate = new Microsoft.AspNetCore.Server.Kestrel.Core.MinDataRate(
+                bytesPerSecond: FrostConnectionLimits.MinRequestBodyBytesPerSecond, gracePeriod: TimeSpan.FromSeconds(FrostConnectionLimits.IdleSecondsBeforeMakingRoom));
             Trillium.ContractRequestReads.Threads(Utilities.RequestTurns.Places);
         }
 
@@ -104,7 +108,7 @@ namespace VerifiedXCore.Services
                     var builder = Host.CreateDefaultBuilder()
                     .ConfigureWebHostDefaults(webBuilder =>
                     {
-                        webBuilder.UseKestrel(options => CasterApiKestrel(options, Globals.ValAPIPort))
+                        webBuilder.UseKestrel(options => CasterApiKestrel(options, Globals.ValAPIPort, FrostConnectionLimits.CasterApi))
                         .UseStartup<StartupP2PCaster>()
                         .UseUrls(url)
                         .ConfigureLogging(loggingBuilder =>

@@ -241,18 +241,17 @@ namespace VerifiedXCore.Tests
             yield return ("valapi", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<StartupP2PCaster>(options => ValidatorService.CasterApiKestrel(options, port)), port);
+                return (Build<StartupP2PCaster>(options => ValidatorService.CasterApiKestrel(options, port, FrostConnectionLimits.ForCasterApi(() => Array.Empty<string>()))), port);
             });
             yield return ("arbiter", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, port)), port);
+                return (Build<ArbiterStartup>(options => ArbiterServer.ConfigureKestrel(options, port, FrostConnectionLimits.ForPublicPort(FrostConnectionLimits.ArbiterRoom))), port);
             });
-            // The Beacon server sets nothing on Kestrel beyond the port (BeaconServerFast).
             yield return ("beacon", () =>
             {
                 var port = FrostConnectionLimitsTests.FreePortPair();
-                return (Build<BeaconStartup>(options => options.ListenAnyIP(port)), port);
+                return (Build<BeaconStartup>(options => BeaconServerFast.ConfigureKestrel(options, port, FrostConnectionLimits.ForPublicPort(FrostConnectionLimits.BeaconRoom))), port);
             });
         }
 
