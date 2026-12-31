@@ -1,4 +1,6 @@
-﻿using VerifiedXCore.Data;
+﻿using VerifiedXCore.Beacon;
+using VerifiedXCore.Data;
+using VerifiedXCore.Extensions;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
@@ -8,14 +10,15 @@ namespace VerifiedXCore.Services
     {
         static SemaphoreSlim BeaconServiceLock = new SemaphoreSlim(1, 1);
 
-        public static async Task BeaconRunService()
+        public static async Task BeaconRunService(CancellationToken stop = default)
         {
             var selfBeacon = Globals.SelfBeacon;
             if(selfBeacon?.SelfBeaconActive == true)
             {
-                while (true)
+                await Task.Yield(); // the first round goes over the disk: the node's start does not wait for it
+                while (!stop.IsCancellationRequested)
                 {
-                    var delay = Task.Delay(60000 * 30); // runs every 30 mins
+                    var delay = Task.Delay(60000 * 30, stop); // runs every 30 mins
                     if (Globals.StopAllTimers && !Globals.IsChainSynced)
                     {
                         await delay;
@@ -25,9 +28,12 @@ namespace VerifiedXCore.Services
                     await BeaconServiceLock.WaitAsync();
                     try
                     {
-                        DeleteCacheFileRun();
-                        DeleteStaleBeaconDataRun();
-                        DeleteCompletedBeaconDataRun();
+                        DeleteExpiredRows();
+                        await BeaconFiles.TakeOffUnnamedAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLogUtility.LogError(ex.ToString(), "BeaconService.BeaconRunService()"); // the next round tries again
                     }
                     finally
                     {
@@ -39,77 +45,15 @@ namespace VerifiedXCore.Services
             }
         }
 
-        public static void DeleteCacheFileRun()
+        /// <summary>Takes off every row that has expired, whatever became of its file. The files themselves go once no row speaks of them (<see cref="BeaconFiles.TakeOffUnnamedAsync"/>).</summary>
+        private static void DeleteExpiredRows()
         {
             var currentTime = TimeUtil.GetTime();
             var beaconDataDb = BeaconData.GetBeacon();
-            var beaconDataList = BeaconData.GetBeaconData();
-            if(beaconDataList?.Count() > 0 )
-            {
-                var beaconDataListFiltered = beaconDataList.Where(x => x.IsReady && !x.IsDownloaded && x.AssetExpireDate <= currentTime).ToList();
-                if(beaconDataListFiltered?.Count() > 0 )
-                {
-                    foreach (var beaconData in beaconDataListFiltered)
-                    {
-                        //delete file
-                        DeleteFile(beaconData.AssetName);
-                        if(beaconDataDb != null )
-                        {
-                            //delete beacon reference
-                            beaconDataDb.DeleteSafe(beaconData.Id);
-                        }
-                    }
-                }
-            }
-        }
-
-        public static void DeleteStaleBeaconDataRun()
-        {
-            var currentTime = TimeUtil.GetTime();
-            var beaconDataDb = BeaconData.GetBeacon();
-            var beaconDataList = BeaconData.GetBeaconData();
-            if (beaconDataList?.Count() > 0)
-            {
-                var beaconDataListFiltered = beaconDataList.Where(x => !x.IsReady && !x.IsDownloaded && x.AssetExpireDate <= currentTime).ToList();
-                if (beaconDataListFiltered?.Count() > 0)
-                {
-                    foreach (var beaconData in beaconDataListFiltered)
-                    {
-                        //delete file
-                        DeleteFile(beaconData.AssetName);
-                        if (beaconDataDb != null)
-                        {
-                            //delete beacon reference
-                            beaconDataDb.DeleteSafe(beaconData.Id);
-                        }
-                    }
-                }
-            }
-        }
-
-        public static void DeleteCompletedBeaconDataRun()
-        {
-            var currentTime = TimeUtil.GetTime();
-            var beaconDataDb = BeaconData.GetBeacon();
-            var beaconDataList = BeaconData.GetBeaconData();
-            if (beaconDataList?.Count() > 0)
-            {
-                var beaconDataListFiltered = beaconDataList.Where(x => x.IsReady && x.IsDownloaded && x.AssetExpireDate <= currentTime).ToList();
-                if (beaconDataListFiltered?.Count() > 0)
-                {
-                    foreach (var beaconData in beaconDataListFiltered)
-                    {
-                        //delete file
-                        DeleteFile(beaconData.AssetName);
-                        if (beaconDataDb != null)
-                        {
-                            //delete beacon reference
-                            beaconDataDb.DeleteSafe(beaconData.Id);
-                        }
-                    }
-                }
-            }
-
+            if (beaconDataDb == null) return;
+            // Their numbers alone: a beacon may have a great many rows. One sent again meanwhile has a new date, and stays.
+            foreach (var id in beaconDataDb.Query().Where(x => x.AssetExpireDate <= currentTime).Select(x => x.Id).ToList())
+                beaconDataDb.DeleteManySafe(x => x.Id == id && x.AssetExpireDate <= currentTime);
         }
 
         //(is authorizard to use beacon, auto delete files after download)
@@ -130,24 +74,6 @@ namespace VerifiedXCore.Services
                 }
             }
             return (false, false);
-        }
-
-        public static void DeleteFile(string assetName)
-        {
-            var deleteFrom = GetPathUtility.GetBeaconPath();
-
-            try
-            {
-                // Sanitize path to prevent directory traversal
-                var safeFileName = Path.GetFileName(assetName);
-                if (string.IsNullOrWhiteSpace(safeFileName))
-                    return;
-
-                var fullPath = Path.Combine(deleteFrom, safeFileName);
-                if (File.Exists(fullPath))
-                    File.Delete(fullPath);
-            }
-            catch { }
         }
     }
 }

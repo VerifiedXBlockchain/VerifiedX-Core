@@ -78,6 +78,7 @@ namespace VerifiedXCore.Models
                     beacon.EnsureIndexSafe(x => x.SmartContractUID);
                     beacon.EnsureIndexSafe(x => x.Reference);
                     beacon.EnsureIndexSafe(x => x.NextOwnerReference);
+                    beacon.EnsureIndexSafe("Folder", Folder);
                     // Rows written before they were kept without their contract's checksums: each call reads its contract's rows whole.
                     beacon.UpdateManySafe(x => new BeaconData { MD5List = null! }, x => x.MD5List != null);
                 }
@@ -94,6 +95,14 @@ namespace VerifiedXCore.Models
         /// <summary>The rows of one contract, found by index, the first announced first.</summary>
         internal static List<BeaconData> OfContract(LiteDB.ILiteCollection<BeaconData> beacon, string smartContractUID) =>
             beacon.Find(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id).ToList();
+
+        /// <summary>The folder a contract's files are in: its id without ':' (<see cref="Beacon.BeaconPaths.TryResolve"/>).</summary>
+        private const string Folder = "REPLACE($.SmartContractUID, ':', '')";
+
+        /// <summary>What the rows of a folder's contracts call their files, and the folder as each spells it, found by index. (The index tells no upper case from lower.)</summary>
+        internal static List<(string Folder, string AssetName)> InFolder(LiteDB.ILiteCollection<BeaconData> beacon, string folder) =>
+            beacon.Query().Where(DbQuery.EQ(Folder, folder)).Select("{ Folder: " + Folder + ", AssetName: $.AssetName }").ToEnumerable()
+                .Select(x => (x["Folder"].AsString, x["AssetName"].AsString)).Where(x => x.Item2 != null).ToList()!;
 
         private static readonly object[] _announcing = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
         /// <summary>

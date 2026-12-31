@@ -1,125 +1,61 @@
-using Xunit;
-using VerifiedXCore.Services;
+using System;
 using System.IO;
-using VerifiedXCore.Utilities;
+using System.Threading.Tasks;
+using VerifiedXCore.Beacon;
+using VerifiedXCore.Data;
+using Xunit;
 
 namespace VerifiedXCore.Tests
 {
-    public class BeaconSecurityTests
+    /// <summary>What a beacon takes off its disk is a file in a contract's folder there, whatever the name it is given.</summary>
+    [Collection("DbContextSequential")]
+    public class BeaconSecurityTests : IDisposable
     {
-        [Fact]
-        public void DeleteFile_ShouldPreventPathTraversal_WithDoubleDots()
+        private readonly (string?, string) _prior = (Globals.CustomPath, BeaconStartup.SaveArea);
+        private readonly string _root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"beaconsecurity_{Guid.NewGuid():N}")).FullName + Path.DirectorySeparatorChar;
+        private readonly string _file, _outside, _flat;
+
+        public BeaconSecurityTests()
         {
-            // Arrange
-            var beaconPath = GetPathUtility.GetBeaconPath();
-            var testFileName = "legitimate_file.txt";
-            var testFilePath = Path.Combine(beaconPath, testFileName);
-            File.WriteAllText(testFilePath, "test content");
+            Globals.CustomPath = _root;
+            DbContext.Initialize();
+            BeaconStartup.SaveArea = Path.Combine(_root, "beacon") + Path.DirectorySeparatorChar;
+            _file = Path.Combine(Directory.CreateDirectory(Path.Combine(BeaconStartup.SaveArea, "aa1")).FullName, "art.txt");
+            (_outside, _flat) = (Path.Combine(_root, "outside.txt"), Path.Combine(BeaconStartup.SaveArea, "flat.txt"));
+            foreach (var path in new[] { _file, _outside, _flat }) File.WriteAllText(path, "content");
+        }
 
-            // Create a file outside beacon directory with a unique name
-            var tempPath = Path.GetTempPath();
-            var outsideFileName = $"outside_test_{Guid.NewGuid()}.txt";
-            var outsideFilePath = Path.Combine(tempPath, outsideFileName);
-            File.WriteAllText(outsideFilePath, "outside content");
-
-            try
-            {
-                // Act - Attempt path traversal to delete the outside file
-                // This constructs a path like "../../Temp/outside_test_xxx.txt"
-                var relativePath = Path.GetRelativePath(beaconPath, outsideFilePath);
-                BeaconService.DeleteFile(relativePath);
-
-                // Assert - Outside file should still exist (path traversal prevented)
-                Assert.True(File.Exists(outsideFilePath), 
-                    $"Path traversal protection failed: file at {outsideFilePath} was deleted");
-
-                // Verify legitimate file can still be deleted
-                BeaconService.DeleteFile(testFileName);
-                Assert.False(File.Exists(testFilePath), 
-                    "Legitimate file should be deletable");
-            }
-            finally
-            {
-                // Cleanup
-                if (File.Exists(testFilePath))
-                    File.Delete(testFilePath);
-                if (File.Exists(outsideFilePath))
-                    File.Delete(outsideFilePath);
-            }
+        public void Dispose()
+        {
+            DbContext.CloseDB();
+            (Globals.CustomPath, BeaconStartup.SaveArea) = _prior;
+            try { Directory.Delete(_root, recursive: true); } catch (IOException) { } // a file still held by the OS is left for the temp cleaner
         }
 
         [Fact]
-        public void DeleteFile_ShouldPreventPathTraversal_WithAbsolutePath()
+        public async Task A_contracts_file_is_deleted()
         {
-            // Arrange
-            var beaconPath = GetPathUtility.GetBeaconPath();
-            var testFileName = "test_file2.txt";
-            var testFilePath = Path.Combine(beaconPath, testFileName);
-            File.WriteAllText(testFilePath, "test content");
-
-            // Create a file in a completely different location
-            var tempPath = Path.GetTempPath();
-            var outsideFileName = "temp_outside.txt";
-            var outsideFilePath = Path.Combine(tempPath, outsideFileName);
-            File.WriteAllText(outsideFilePath, "temp content");
-
-            try
-            {
-                // Act - Try to delete file using absolute path
-                BeaconService.DeleteFile(outsideFilePath);
-
-                // Assert - File should still exist (absolute path should be stripped to filename only)
-                Assert.True(File.Exists(outsideFilePath), "Absolute path protection failed: temp file was deleted");
-            }
-            finally
-            {
-                // Cleanup
-                if (File.Exists(testFilePath))
-                    File.Delete(testFilePath);
-                if (File.Exists(outsideFilePath))
-                    File.Delete(outsideFilePath);
-            }
-        }
-
-        [Fact]
-        public void DeleteFile_ShouldDeleteValidFile()
-        {
-            // Arrange
-            var beaconPath = GetPathUtility.GetBeaconPath();
-            var testFileName = "valid_test_file.txt";
-            var testFilePath = Path.Combine(beaconPath, testFileName);
-            File.WriteAllText(testFilePath, "test content");
-
-            // Act
-            BeaconService.DeleteFile(testFileName);
-
-            // Assert
-            Assert.False(File.Exists(testFilePath), "Valid file should be deleted");
-        }
-
-        [Fact]
-        public void DeleteFile_ShouldHandleEmptyOrNullInput()
-        {
-            // Act & Assert - Should not throw exceptions
-            BeaconService.DeleteFile(null);
-            BeaconService.DeleteFile("");
-            BeaconService.DeleteFile("   ");
+            await BeaconFiles.DoneWithAsync("aa:1", "art.txt");
+            Assert.False(File.Exists(_file));
         }
 
         [Theory]
-        [InlineData("../../../etc/passwd")]
-        [InlineData("..\\..\\..\\Windows\\System32\\config\\SAM")]
+        [InlineData("../../outside.txt")]
+        [InlineData("../flat.txt")]
+        [InlineData("..\\..\\outside.txt")]
         [InlineData("/etc/shadow")]
         [InlineData("C:\\Windows\\System32\\config\\SAM")]
-        [InlineData("~/../../etc/passwd")]
-        public void DeleteFile_ShouldPreventVariousPathTraversalAttempts(string maliciousPath)
+        [InlineData("~/../../outside.txt")]
+        [InlineData("..")]
+        [InlineData("   ")]
+        [InlineData("")]
+        [InlineData(null)]
+        public async Task A_name_that_leads_elsewhere_deletes_nothing(string? name)
         {
-            // Act & Assert - Should not throw and should not delete anything outside beacon directory
-            // This is a safety test - we're verifying the method doesn't crash or cause damage
-            BeaconService.DeleteFile(maliciousPath);
-            
-            // If we got here without exception, the protection is working
-            Assert.True(true);
+            await BeaconFiles.DoneWithAsync("aa:1", name!);
+            await BeaconFiles.DoneWithAsync("aa:1", _outside); // by its full path
+            await BeaconFiles.DoneWithAsync("..", "outside.txt");
+            Assert.All(new[] { _file, _outside, _flat }, path => Assert.True(File.Exists(path), path));
         }
     }
 }
