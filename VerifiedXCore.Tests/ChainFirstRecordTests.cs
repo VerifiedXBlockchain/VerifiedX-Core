@@ -69,10 +69,10 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>The node before the block that starts the chain, holding what <paramref name="held"/> says.</summary>
-        private async Task BeforeTheFirstBlock(string held, bool shipped = true, long? effective = null)
+        private async Task BeforeTheFirstBlock(string held, bool shipped = true, long? effective = null, List<V>? members = null)
         {
             await Start();
-            _first = FirstRecord(effective ?? 32, Committee);
+            _first = FirstRecord(effective ?? 32, members ?? Committee);
             Globals.MembershipChainHeight = Globals.MembershipChainStartRequiredHeight = Globals.ReportV3RemainderRulesHeight = Globals.MembershipRunFormHeight = Tip + 1;
             Globals.VreeActivationHeight = 1;
             Globals.MembershipAnchorRecordHash = _first.RecordHash;
@@ -304,6 +304,27 @@ namespace VerifiedXCore.Tests
             var copy = Relayed(block);
             Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(); // no peer is asked
             await ConsensusCertificateHelper.TryCompleteCertificateAsync(copy);
+            Assert.True(await BlockValidatorService.ValidateBlock(copy, false));
+        }
+
+        /// <summary>
+        /// The block that starts the chain is certified by the committee of the record it carries, where its signatures are collected as where it is
+        /// judged: with one of three seeds down, the two others' are enough. (Counted over the casters this node sees, never fewer than five, it took three.)
+        /// </summary>
+        [Fact]
+        public async Task TheFirstBlock_IsCompletedWithTheSignaturesOfTwoOfThreeSeeds()
+        {
+            var seeds = Casters.Take(3).ToList();
+            await BeforeTheFirstBlock("nothing", effective: 1_000, members: seeds);
+            Hold(_first);
+            Assert.Equal(_first.RecordHash, CasterMembershipStore.GetCurrent()?.RecordHash); // as at the node's start
+            Globals.BlockCasters = new System.Collections.Concurrent.ConcurrentBag<Peers>(seeds.Select(s => new Peers { ValidatorAddress = s.Address, PeerIP = "" })); // no peer is asked
+            var block = NextBlock(seeds.Take(2), new List<CasterMembershipRecord> { MembershipRecordForm.Unsigned(_first) });
+            foreach (var a in block.ConsensusCertificate!.Attestations) Assert.True(ConsensusAttestationStore.TryAdd(block.Height, a.CasterAddress, block.Hash, a, out var not), not);
+            block.ConsensusCertificate = null;
+            var copy = Relayed(block);
+            await ConsensusCertificateHelper.TryCompleteCertificateAsync(copy);
+            Assert.Equal(2, copy.ConsensusCertificate?.Attestations.Count);
             Assert.True(await BlockValidatorService.ValidateBlock(copy, false));
         }
 
