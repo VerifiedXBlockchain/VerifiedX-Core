@@ -20,9 +20,9 @@ namespace VerifiedXCore.Bitcoin.FROST
     /// check this minute is still checked when its network's count is used (<see cref="CheckedOnce"/>), within
     /// <see cref="FirstChecksPerNetworkAMinute"/> a minute for the network.</item>
     /// <item>The table of sources holds <see cref="MaxSources"/>; when it is full and no source's minute has ended, a new
-    /// source is refused unchecked (checked uncounted on the start and backup routes), except one that proved who it is: a
-    /// bonded validator's connection is counted past the table's size, and an address that proved a held session's key in that
-    /// session's own record (<see cref="TryReserveIn"/>).</item>
+    /// source is refused unchecked (checked uncounted on the start and backup routes). On the held-session routes one that
+    /// proved who it is is counted: a bonded validator's connection past the table's size, and an address that proved a held
+    /// session's key in that session's own record (<see cref="TryReserveIn"/>).</item>
     /// <item>A request signed by a held session's own key, from an address not kept for it yet, is checked once even while
     /// its network's count is used (<see cref="TryReserveFor"/>): one a minute for each address, eight a minute for each
     /// session.</item>
@@ -72,6 +72,8 @@ namespace VerifiedXCore.Bitcoin.FROST
             /// <summary>Of <see cref="ByAddress"/>, the start and backup routes' checks still being made (<see cref="CheckedOnce"/>).</summary>
             public Dictionary<string, int>? InFlight;
             public int FirstChecks;
+            /// <summary>Begun past the table's size (a bonded validator's connection): no count of the start and backup routes.</summary>
+            public bool PastSize;
             /// <summary>
             /// The addresses that had a first check past the network's used count this minute (<see cref="TryFirstCheck"/>),
             /// by a 64-bit hash of the address: true once it failed, false while it is being made. At most
@@ -191,8 +193,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// creation with its own key, a withdrawal's requester). Their failed checks are counted by that address alone, so a
         /// neighbour on its /24 or /64 sending signatures that do not verify fills its own network's count, not the key
         /// holder's. A start's signature is the same in every copy of it, so an address that delivered one is kept only while
-        /// there is room; one that delivered a signature made for this validator after the start (a read, a post) takes the
-        /// place of one kept for a start alone. A copier can only gain a count of its own this way.
+        /// there is room, or in the place <see cref="GivesWay"/> names; one that delivered a signature made for this validator
+        /// after the start (a read, a post) takes the place of one kept for a start alone. A copier can only gain a count of
+        /// its own this way.
         /// </summary>
         public const int KeyEndpointsPerCeremony = 8;
 
@@ -249,10 +252,26 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var at = kept.Kept.FindIndex(k => string.Equals(k.Address, address, StringComparison.Ordinal));
                 if (at >= 0) { if (!atStart) kept.Kept[at] = (address, true); return; }
                 if (kept.Kept.Count < KeyEndpointsPerCeremony) { kept.Kept.Add((address, !atStart)); return; }
-                if (atStart) return;
-                var startOnly = kept.Kept.FindIndex(k => !k.Fresh);
-                if (startOnly >= 0) kept.Kept[startOnly] = (address, true);
+                var place = atStart ? GivesWay(kept.Kept, address) : kept.Kept.FindIndex(k => !k.Fresh);
+                if (place < 0) return;
+                if (!atStart) { kept.Kept[place] = (address, true); return; }
+                kept.Kept.RemoveAt(place);
+                kept.Kept.Add((address, false)); // in the order they came
             }
+        }
+
+        /// <summary>
+        /// With every place taken, the one an address of a network that holds none gets for a start: of the network holding the
+        /// most (an IPv4 /24, an IPv6 /48), the address that came last and is kept for a start alone. A network's first address
+        /// stays, so each network keeps a place. -1: none.
+        /// </summary>
+        private static int GivesWay(List<(string Address, bool Fresh)> kept, string address)
+        {
+            static string Network(string a) => System.Net.IPAddress.TryParse(a, out var ip) ? RemoteIp.Group(ip, v6Bits: 48)! : a;
+            var networks = kept.Select(k => Network(k.Address)).ToList();
+            if (networks.Contains(Network(address))) return -1;
+            return Enumerable.Range(0, kept.Count).Where(i => !kept[i].Fresh && networks.IndexOf(networks[i]) < i)
+                .OrderByDescending(i => networks.Count(n => n == networks[i])).ThenByDescending(i => i).DefaultIfEmpty(-1).First();
         }
 
         /// <summary>A request with no network address: served only by a host in this process, and not counted.</summary>
@@ -276,8 +295,9 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// place is taken before the check, in one step with the test for room: requests checked at the same time each hold
         /// their own, so together they never take more than the counts allow. With <paramref name="checkedWhenFull"/>, a new
         /// source that finds the table of sources full (<see cref="MaxSources"/>) is checked uncounted instead of refused:
-        /// for the start and backup routes, which were never refused for that before they were counted. A bonded validator's
-        /// connection is counted there all the same, and an address that proved a held session's key in that session's record.
+        /// for the start and backup routes, which were never refused for that before they were counted. On the held-session
+        /// routes a bonded validator's connection is counted there all the same, and an address that proved a held session's
+        /// key in that session's record.
         /// </summary>
         public static Reservation? TryReserve(Source source, bool checkedWhenFull = false) => TryReserve(source, checkedWhenFull, track: false, out _);
 
@@ -294,6 +314,11 @@ namespace VerifiedXCore.Bitcoin.FROST
             {
                 var now = NowMs();
                 DropEndedAddressParts(now);
+                if (checkedWhenFull && source.Validator && _failed.TryGetValue(source.Key, out var past) && past.PastSize)
+                {
+                    if (now - past.WindowStartMs < 60_000) return new Reservation(Uncounted, 0, 0);
+                    _failed.Remove(source.Key);
+                }
                 if (Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
                 if (source.Shared && Used(OthersKey, now) >= FailuresAMinuteFromOthers) return null;
                 if (part && FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute)
@@ -304,7 +329,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                     waitFor = track && InFlightByAddress(source.Key, source.Exact!, now) > 0;
                     return null;
                 }
-                if (!HasRoomFor(source.Key, now) && !source.Validator)
+                // A minute begun in the session's record is counted there to its end, also once the table has room.
+                if (UsedIn(source, now) != null) return TryReserveIn(source.ProvedFor!, source, now);
+                if (!HasRoomFor(source.Key, now) && (checkedWhenFull || !source.Validator))
                     return checkedWhenFull ? new Reservation(Uncounted, 0, 0) : source.ProvedFor is { } session ? TryReserveIn(session, source, now) : null;
                 var sourceWindow = Count(source.Key, now, part ? source.Exact : null, track);
                 var othersWindow = source.Shared ? Count(OthersKey, now) : 0;
@@ -326,6 +353,16 @@ namespace VerifiedXCore.Bitcoin.FROST
                 _failed.Remove(done);
             }
             return _failed.Count < MaxSources;
+        }
+
+        /// <summary>
+        /// The checks counted for a source in the record of the session it proved (<see cref="TryReserveIn"/>), in a minute that
+        /// still runs; null when it has none there. A bonded validator's connection is never counted there.
+        /// </summary>
+        private static int? UsedIn(Source source, long now)
+        {
+            if (source.Validator || source.ProvedFor is not { } session || !_keyEndpoints.TryGetValue(session, out var record)) return null;
+            lock (record) return record.Failed.TryGetValue(source.Key, out var entry) && now - entry.WindowStartMs < 60_000 ? entry.Failed : null;
         }
 
         /// <summary>
@@ -398,7 +435,8 @@ namespace VerifiedXCore.Bitcoin.FROST
                 var now = NowMs();
                 DropEndedAddressParts(now);
                 // Not for an address that has used its own part (its network's, or its own count): that one sent junk.
-                if (network ? FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute : Used(source.Key, now) >= FailuresPerSourceAMinute) return null;
+                if (network ? FailedByAddress(source.Key, source.Exact!, now) >= FailuresPerAddressAMinute
+                    : Used(source.Key, now) >= FailuresPerSourceAMinute || UsedIn(source, now) >= FailuresPerSourceAMinute) return null;
                 // Counted like any check, so only where the table of sources has room for it.
                 if (!HasRoomFor(source.Key, now)) return null;
                 if (now - through.WindowStartMs >= 60_000) { through.WindowStartMs = now; through.Used = 0; }
@@ -953,8 +991,12 @@ namespace VerifiedXCore.Bitcoin.FROST
         /// </summary>
         private static long Count(string key, long now, string? address = null, bool track = false)
         {
-            if (!_failed.TryGetValue(key, out var entry)) _failed[key] = entry = new Failures { WindowStartMs = now };
-            else if (now - entry.WindowStartMs >= 60_000) { ClearAddressParts(entry); entry.WindowStartMs = now; entry.Failed = 0; entry.FirstChecks = 0; }
+            if (!_failed.TryGetValue(key, out var entry)) _failed[key] = entry = new Failures { WindowStartMs = now, PastSize = _failed.Count >= MaxSources };
+            else if (now - entry.WindowStartMs >= 60_000)
+            {
+                ClearAddressParts(entry); entry.WindowStartMs = now; entry.Failed = 0; entry.FirstChecks = 0;
+                entry.PastSize &= _failed.Count > MaxSources;
+            }
             entry.Failed++;
             if (address != null)
             {

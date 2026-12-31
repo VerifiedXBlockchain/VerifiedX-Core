@@ -124,6 +124,17 @@ namespace VerifiedXCore.Tests
             var (status, body) = await SendPlaced(server, limits, BondedIp, "GET", read, Round1ReadBy(validator, session.SessionId, at + 1));
             Assert.True(status == HttpStatusCode.OK, $"{status} {body}");
 
+            // The start route counts it no more than any new source there.
+            Task<(HttpStatusCode Status, string Body)> StartBy(V signer)
+            {
+                var start = NetworkStart(FrostDkgAttestation.NewContractUid(validator.Address), validator);
+                start.BodySignature = SignedBy(signer, FrostDkgLeaderAuth.StartMessage(FrostDkgLeaderAuth.StartBodyHash(start)));
+                _opened.Add(start.SessionId);
+                return SendPlaced(server, limits, BondedIp, "POST", "/frost/dkg/start", h => h["Sec-Fetch-Site"] = "cross-site", JsonConvert.SerializeObject(start));
+            }
+            for (var i = 0; i <= FrostSignatureChecks.FailuresPerSourceAMinute; i++) Assert.Equal(HttpStatusCode.Forbidden, (await StartBy(Unfunded)).Status);
+            Assert.Equal(0, FrostSignatureChecks.FailedForTests("own:" + BondedIp));
+
             // Its count is the one it has with room in the table.
             for (var i = 0; i < FrostSignatureChecks.FailuresPerSourceAMinute - 1; i++)
                 Assert.Equal(HttpStatusCode.Forbidden, (await SendPlaced(server, limits, BondedIp, "GET", read, UnverifiedRead(validator.Address, FrostReadAuth.DkgRound1, session.SessionId))).Status);
@@ -136,6 +147,8 @@ namespace VerifiedXCore.Tests
             Assert.True(aborted == HttpStatusCode.OK && abortBody.Contains("\"Aborted\":true"), $"{aborted} {abortBody}");
             Assert.Equal(HttpStatusCode.Forbidden, (await SendPlaced(server, limits, BondedIp, "GET", read, UnverifiedRead(validator.Address, FrostReadAuth.DkgRound1, session.SessionId))).Status);
             Refused(await SendPlaced(server, limits, BondedIp, "GET", read, Round1ReadBy(validator, session.SessionId, at + 2)));
+            var (started, startBody) = await StartBy(validator); // also with that count used
+            Assert.True(started == HttpStatusCode.OK, $"{started} {startBody}");
         }
 
         [Fact]
@@ -215,6 +228,47 @@ namespace VerifiedXCore.Tests
             checks.Now += 60_000;
             FullTable();
             Assert.Equal(HttpStatusCode.Accepted, (await SendFrom(server, coordinatorIp, "GET", result, FreshResultReadBy(coordinator.Address, coordinator.Sign, id, at + 12))).Status);
+        }
+
+        /// <summary>
+        /// The coordinator's address has one of the ceremony's eight places, whichever addresses of one network (an IPv6 /64 or /48,
+        /// an IPv4 /24) the same start came from before it and after it, also beside a neighbour in its own /24.
+        /// </summary>
+        [Theory]
+        [InlineData("2001:db8:1:1::{0}", 8, null)]
+        [InlineData("2001:db8:1:{0}::1", 8, null)]
+        [InlineData("192.0.2.{0}", 8, null)]
+        [InlineData("192.0.2.{0}", 6, "203.0.113.51")]
+        public async Task TableFull_ACoordinatorsAddress_HasItsPlace_BesideManyOfOneNetwork(string network, int addresses, string? neighbour)
+        {
+            const string coordinatorIp = "203.0.113.50";
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            using var table = new SmallTable();
+            var (start, coordinator) = WebWalletStart();
+            FullTable();
+            for (var i = 1; i <= addresses; i++) await SendStart(server, string.Format(network, i), start);
+            if (neighbour != null) await SendStart(server, neighbour, start);
+            await SendStart(server, coordinatorIp, start);
+            for (var i = 1; i <= 8; i++) await SendStart(server, $"198.51.77.{i}", start);
+
+            var (status, body) = await SendFrom(server, coordinatorIp, "GET", $"/frost/dkg/result/{start.SessionId}",
+                FreshResultReadBy(coordinator.Address, coordinator.Sign, start.SessionId, TimeUtil.GetTime()));
+            Assert.True(status == HttpStatusCode.Accepted, $"{status} {body}");
+        }
+
+        /// <summary>Eight networks with a place each keep them: an address of a ninth has none.</summary>
+        [Fact]
+        public async Task EightNetworksWithAPlaceEach_KeepThem()
+        {
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            var (start, _) = WebWalletStart();
+            for (var i = 1; i <= 9; i++) await SendStart(server, $"198.51.{i}.1", start);
+            var session = FrostSessionStorage.DKGSessions[start.SessionId];
+            for (var i = 1; i <= 9; i++) Assert.Equal(i <= 8, FrostSignatureChecks.IsKeyEndpointForTests(session, $"198.51.{i}.1"));
         }
 
         [Fact]
@@ -318,6 +372,41 @@ namespace VerifiedXCore.Tests
             checks.Now += 60_000;
             Assert.Equal(HttpStatusCode.Forbidden, (await SendFrom(server, "198.19.1.1", "GET", $"/frost/dkg/result/{session.SessionId}", UnverifiedRead(Leader.Address, FrostReadAuth.DkgResult, session.SessionId))).Status);
             Assert.Equal(1, FrostSignatureChecks.SourcesForTests());
+        }
+
+        /// <summary>A minute begun in a session's record is counted there to its end, also once the table has room; the next one in the table.</summary>
+        [Fact]
+        public async Task TableWithRoomAgain_ALeadersMinuteInTheSessionsRecord_IsCountedThereToItsEnd()
+        {
+            const int before = 20;
+            using var server = await ParticipantServer();
+            using var gate = Gate(atTheHeight: true);
+            using var checks = new CountedChecks();
+            using var table = new SmallTable();
+            var id = (await StartedCeremony(server)).SessionId;
+            var at = TimeUtil.GetTime();
+            checks.Now += 60_000;
+            FullTable();
+            Task<(HttpStatusCode Status, string Body)> Unverified(string from = StartedFrom) =>
+                SendFrom(server, from, "GET", $"/frost/dkg/round1/{id}", UnverifiedRead(Leader.Address, FrostReadAuth.DkgRound1, id));
+            Task<(HttpStatusCode Status, string Body)> Verified(long signedAt) => SendFrom(server, StartedFrom, "GET", $"/frost/dkg/round1/{id}", Round1ReadBy(Leader, id, signedAt));
+
+            checks.Now += 30_000;
+            for (var i = 0; i < before; i++) Assert.Equal(HttpStatusCode.Forbidden, (await Unverified()).Status);
+
+            // The table's minute ends and a new source finds room; the record's has thirty seconds left.
+            checks.Now += 30_000;
+            Assert.Equal(HttpStatusCode.Forbidden, (await Unverified("198.19.1.1")).Status);
+            Assert.Equal(1, FrostSignatureChecks.SourcesForTests());
+            for (var i = 0; i < 3; i++) Assert.Equal(HttpStatusCode.OK, (await Verified(at + i)).Status); // each gives its place back
+            for (var i = before; i < FrostSignatureChecks.FailuresPerSourceAMinute; i++) Assert.Equal(HttpStatusCode.Forbidden, (await Unverified()).Status);
+            Refused(await Unverified());
+            Refused(await Verified(at + 3));
+            Assert.Equal(0, FrostSignatureChecks.FailedForTests("own:" + StartedFrom));
+
+            checks.Now += 30_000;
+            Assert.Equal(HttpStatusCode.Forbidden, (await Unverified()).Status);
+            Assert.Equal(1, FrostSignatureChecks.FailedForTests("own:" + StartedFrom));
         }
 
         /// <summary>With room in the table, an address that started two ceremonies has one count for both, kept in the table.</summary>
