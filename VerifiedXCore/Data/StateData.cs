@@ -1149,7 +1149,7 @@ namespace VerifiedXCore.Data
                                     {
                                         vote.Id = 0;
                                         vote.TransactionHash = tx.Hash;
-                                        vote.BlockHeight = tx.Height;
+                                        vote.BlockHeight = block.Height;
                                         var result = Vote.SaveVote(vote);
                                         if (result)
                                         {

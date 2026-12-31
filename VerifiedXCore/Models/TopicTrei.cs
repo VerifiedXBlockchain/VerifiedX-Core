@@ -373,6 +373,7 @@ namespace VerifiedXCore.Models
             {
                 var topic = GetSpecificTopic(topicUID);
                 ConcurrentBag<Vote> topicVotes = new ConcurrentBag<Vote>();
+                var voted = new HashSet<string>();
                 if (topic != null)
                 {
                     var endDate = topic.VotingEndDate.ToUnixTimeSeconds();
@@ -396,7 +397,8 @@ namespace VerifiedXCore.Models
                                     var function = (string)jobj["Function"];
                                     Vote vote = jobj["Vote"].ToObject<Vote>();
 
-                                    if(vote.TopicUID == topic.TopicUID)
+                                    // As the apply counts it: by its function, on the topic in any case of its letters, the first vote of an address.
+                                    if (string.Equals(vote.TopicUID, topic.TopicUID, StringComparison.OrdinalIgnoreCase) && Vote.Counts(function, block.Height) && voted.Add(vote.Address))
                                     {
                                         topicVotes.Add(vote);
                                     }

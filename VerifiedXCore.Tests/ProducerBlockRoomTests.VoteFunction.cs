@@ -115,6 +115,58 @@ namespace VerifiedXCore.Tests
                 });
         }
 
+        /// <summary>
+        /// The recount of a topic comes to the tally of the apply: by the function on both sides of the height, one vote for an address, and a topic named in capitals.
+        /// </summary>
+        [Fact]
+        public async Task TheRecountOfATopic_CountsAsTheApplyDoes()
+        {
+            await Start();
+            await WithTopicVotesFrom(Tip + 2, async () =>
+            {
+                var (below, sender, voter, other, topic) = (Funded(6_000M), Funded(6_000M), Funded(6_000M), Funded(6_000M), AnOpenTopic());
+                Assert.True(await TakenInABlock(AVote(below, topic, "X()")));
+                Assert.Equal(Globals.VoteIsTopicVoteHeight, Tip + 1);
+                await Apply(Tip + 1, AVote(sender, topic, "X()"), AVote(voter, topic), AVote(voter, topic), AVote(other, topic.ToUpperInvariant()));
+                BlockchainData.GetBlocks().InsertSafe(Globals.LastBlock);
+                var applied = Tally(topic);
+                Assert.Equal((3, $"{below.Address},{voter.Address}"), applied); // the third row names the topic in capitals
+
+                await TopicTrei.AuditTopic(topic);
+                Assert.Equal(applied, Tally(topic));
+
+                // One that is off is put right.
+                var row = TopicTrei.GetSpecificTopic(topic)!;
+                row.VoteYes = 7;
+                TopicTrei.UpdateTopic(row);
+                await TopicTrei.AuditTopic(topic);
+                Assert.Equal(applied, Tally(topic));
+            });
+        }
+
+        /// <summary>A vote is judged and written at the height of the block that carries it, whatever height its transaction names.</summary>
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1_000_000)]
+        public async Task AVote_IsAppliedAtTheHeightOfItsBlock(long named)
+        {
+            await Start();
+            foreach (var after in new[] { 2, 1 })
+                await WithTopicVotesFrom(Tip + after, async () =>
+                {
+                    var (voter, topic) = (Funded(6_000M), AnOpenTopic());
+                    // A row the database's own comparison may take for the voter's: it counts below the height only.
+                    Vote.GetVotes()!.InsertSafe(new Vote { TopicUID = topic, Address = voter.Address.ToLowerInvariant(), TransactionHash = "t", BlockHeight = 1 });
+                    var alike = Vote.CheckSpecificAddressVoteOnTopic(voter.Address, topic, Tip + 1);
+                    var vote = AVote(voter, topic);
+                    vote.Height = named;
+                    await Apply(Tip + 1, vote);
+                    Assert.Equal(alike ? 0 : 1, TopicTrei.GetSpecificTopic(topic)!.VoteYes);
+                    if (after == 1) Assert.False(alike);
+                    if (!alike) Assert.Equal(Tip, Vote.GetVotes()!.FindAll().Single(v => v.TopicUID == topic && v.Address == voter.Address).BlockHeight);
+                });
+        }
+
         /// <summary>A proposal takes the TopicVote() from the pool and leaves out a vote with another function.</summary>
         [Fact]
         public async Task AProposal_CarriesOnlyTopicVotes_AtEveryHeight()
