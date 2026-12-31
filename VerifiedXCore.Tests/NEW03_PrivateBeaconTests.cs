@@ -49,10 +49,10 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private sealed class FakeContext : HubCallerContext
+        internal sealed class FakeContext : HubCallerContext
         {
             private readonly FeatureCollection _features = new();
-            public FakeContext() { _features.Set<IHttpConnectionFeature>(new HttpConnectionFeature { RemoteIpAddress = IPAddress.Parse("10.1.2.3") }); }
+            public FakeContext(string from = "10.1.2.3") { _features.Set<IHttpConnectionFeature>(new HttpConnectionFeature { RemoteIpAddress = IPAddress.Parse(from) }); }
             public override string ConnectionId => "c1";
             public override string? UserIdentifier => null;
             public override ClaimsPrincipal? User => null;

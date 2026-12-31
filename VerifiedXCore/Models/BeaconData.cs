@@ -95,6 +95,13 @@ namespace VerifiedXCore.Models
         internal static List<BeaconData> OfContract(LiteDB.ILiteCollection<BeaconData> beacon, string smartContractUID) =>
             beacon.Find(x => x.SmartContractUID == smartContractUID).OrderBy(x => x.Id).ToList();
 
+        private static readonly object[] _announcing = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+        /// <summary>
+        /// Held from the read of a contract's rows until those a call adds are written, so that calls at the same moment cannot
+        /// go over <see cref="MostRowsOfAContract"/> together. Asked for with the id the contract itself is stored under.
+        /// </summary>
+        internal static object Announcing(string smartContractUID) => _announcing[(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(smartContractUID) % _announcing.Length];
+
         /// <summary>What an address has announced of one contract, the first announced first.</summary>
         internal static List<BeaconData> AnnouncedFrom(string ipAddress, string smartContractUID) => GetBeacon() is not { } beacon ? new()
             : OfContract(beacon, smartContractUID).Where(x => x.IPAdress == ipAddress && x.SmartContractUID == smartContractUID).ToList(); // the index tells no upper case from lower

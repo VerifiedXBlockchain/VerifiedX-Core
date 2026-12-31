@@ -150,6 +150,8 @@ namespace VerifiedXCore.Beacon
                     catch(Exception ex)
                     {
                         Console.WriteLine($"Error: {ex.ToString()}");
+                        if (!context.Response.HasStarted)
+                            context.Response.StatusCode = StatusCodes.Status500InternalServerError; // or the sender reads it as taken
                     }
                     
                 });

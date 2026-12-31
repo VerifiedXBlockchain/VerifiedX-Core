@@ -136,6 +136,27 @@ namespace VerifiedXCore.Tests
             host.Dispose();
         }
 
+        /// <summary>The limit holds where several addresses announce files of one contract at the same moment: of eight calls of which one has room, one is taken.</summary>
+        [Fact]
+        public async Task FilesAnnouncedAtTheSameMoment_KeepToTheContractsLimit()
+        {
+            var (host, _, uid, owner, signature) = await ABeaconAndAContract(1790500084);
+            const int each = BeaconData.MostNamesInACall;
+            BeaconData.GetBeacon()!.InsertBulk(Enumerable.Range(0, BeaconData.MostRowsOfAContract - each).Select(i => new BeaconData { SmartContractUID = uid, AssetName = "x" + i, IPAdress = "198.51.100.7", NextAssetOwnerAddress = "z" }));
+            using var together = new System.Threading.Barrier(8);
+            var calls = Enumerable.Range(1, 8).Select(k => Task.Factory.StartNew(() =>
+            {
+                var hub = new P2PBeaconServer { Context = new NEW03_PrivateBeaconTests.FakeContext("198.51.100." + (10 + k)) };
+                var call = new BeaconData.BeaconSendData { SmartContractUID = uid, CurrentOwnerAddress = owner.Address, NextAssetOwnerAddress = Signers[1].Address, Assets = Enumerable.Range(0, each).Select(i => $"n{k}-{i}").ToList(), Signature = signature, Reference = "a-reference" };
+                together.SignalAndWait();
+                return hub.ReceiveUploadRequest(call).GetAwaiter().GetResult();
+            }, TaskCreationOptions.LongRunning)).ToArray();
+            Assert.Single(await Task.WhenAll(calls), taken => taken);
+            Assert.Equal(BeaconData.MostRowsOfAContract, BeaconData.GetBeacon()!.Count());
+            await host.StopAsync();
+            host.Dispose();
+        }
+
         /// <summary>What was announced already: the same file for the same receiver is refused, and what came before it in the call is kept; a name twice in a call, or for another receiver, adds no second row.</summary>
         [Fact]
         public async Task AFileAnnouncedAgain_AddsNoSecondRow()
@@ -224,6 +245,8 @@ namespace VerifiedXCore.Tests
             // Announced for another contract, in other letters, or by nobody.
             foreach (var (uid, name) in new[] { ("aa:1", "g.bin"), ("AA:2", "g.bin"), ("cc:1", "f.bin") })
                 Assert.Equal(System.Net.HttpStatusCode.Forbidden, await Send(uid, name));
+            // Rows that cannot be read are not a file that was taken.
+            Assert.Equal(System.Net.HttpStatusCode.InternalServerError, await Send("bb:1", "f.bin"));
             Assert.Single(System.IO.Directory.GetFiles(BeaconStartup.SaveArea, "*", System.IO.SearchOption.AllDirectories));
             await files.StopAsync();
         }
