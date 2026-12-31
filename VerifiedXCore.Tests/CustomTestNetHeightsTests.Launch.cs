@@ -38,6 +38,7 @@ namespace VerifiedXCore.Tests
 
             var pairs = new[]
             {
+                (nameof(Globals.SeatAnchorAgeHeight), nameof(Globals.SeatPopulationHeight)),
                 (nameof(Globals.RecoverySameAccountHeight), nameof(Globals.CsReportV3RulesHeight)),
                 (nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight)),
                 (nameof(Globals.CoinWaitsCountedHeight), nameof(Globals.DepthAtCreditHeight)),
@@ -68,15 +69,31 @@ namespace VerifiedXCore.Tests
             if (string.IsNullOrEmpty(genesis)) yield break;
             // ApplyNetworkHeights gives the bond two blocks before the burn rules can start.
             var bond = heights[nameof(Globals.ValidatorBondHeight)];
+            var grandfather = heights[nameof(Globals.ValidatorBondGrandfatherHeight)];
+            var anchor = heights[nameof(Globals.SeatAnchorHeight)];
+            var seats = heights[nameof(Globals.SeatPopulationHeight)];
+            // When the initial validators register after genesis, the first funding check is the block after bonding.
+            var staged = grandfather > 0 && grandfather < bond && bond < anchor && anchor < seats && seats < long.MaxValue;
+            var burn = staged || bond is 0 or 1 ? bond + 2 : 1;
             foreach (var (name, height) in heights)
             {
                 var invalid = name switch
                 {
                     nameof(Globals.SpecialBlockHeight) => height != 0, // off
                     nameof(Globals.SeatAnchorHeight) => height is 7_841_361 or long.MaxValue or < 0,
+                    nameof(Globals.ValidatorBondGrandfatherHeight) or nameof(Globals.ValidatorBondHeight)
+                        or nameof(Globals.SeatPopulationHeight) => !staged && height > 1,
                     nameof(Globals.SlashBurnHeight) or nameof(Globals.ElectionSlashBurnHeight)
-                        or nameof(Globals.FinalitySlashBurnHeight) or nameof(Globals.KeyShareHoldHeight)
-                        => height > (bond is 0 or 1 ? bond + 2 : 1),
+                        or nameof(Globals.KeyShareHoldHeight) => height > burn,
+                    nameof(Globals.FinalitySlashBurnHeight) => height > (staged ? Math.Max(seats, burn) : burn),
+                    // These follow the seats through ApplyNetworkHeights, even when configured for block one.
+                    nameof(Globals.SeatRolesHeight) or nameof(Globals.DrawnCommitteeHeight) or nameof(Globals.FinalityVoteHeight)
+                        or nameof(Globals.FinalityEnforceHeight) or nameof(Globals.FinalityLeastVotesHeight)
+                        or nameof(Globals.TakeoverPayoutBoundHeight) or nameof(Globals.SeatRollCallHeight)
+                        or nameof(Globals.FinalityVotersRenewedHeight) or nameof(Globals.EarlyTermEndHeight)
+                        or nameof(Globals.SignedReserveWaitHeight) or nameof(Globals.KeyHoldersBySeatHeight)
+                        or nameof(Globals.BaseBridgeV6Height) or nameof(Globals.BaseListReferenceRuleHeight)
+                        or nameof(Globals.BaseBurnFloorHeight) => height > 1 && (!staged || height != seats),
                     _ => height > 1
                 };
                 if (invalid) yield return name;
@@ -146,6 +163,29 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void TheFirstSeatsMayFollowTheInitialBondsWithoutDelayingUnrelatedRules()
+        {
+            Globals.IsCustomTestNet = Globals.IsTestNet = false;
+            foreach (var field in RuleHeights()) field.SetValue(null, 1L);
+            Globals.V3Height = Globals.VbtcPrivacyDisableHeight = 1;
+            Globals.ValidatorBondGrandfatherHeight = 400;
+            Globals.ValidatorBondHeight = 500;
+            Globals.SeatAnchorHeight = 550;
+            Globals.SeatPopulationHeight = 600;
+            Globals.ApplyNetworkHeights();
+            var heights = MainnetHeights();
+            foreach (var name in ConfiguredMainnetHeights().Keys)
+                heights[name] = name == nameof(Globals.SpecialBlockHeight) ? 0 : 1;
+            var genesis = new string('a', 64);
+            Assert.Empty(InvalidStarts(genesis, heights));
+            Assert.Empty(LateRules(genesis, heights));
+            heights[nameof(Globals.VaultLedgerHeight)] = 600;
+            Assert.Equal(nameof(Globals.VaultLedgerHeight), Assert.Single(InvalidStarts(genesis, heights)));
+            heights[nameof(Globals.SeatAnchorHeight)] = 500;
+            Assert.Contains(nameof(Globals.ValidatorBondHeight), InvalidStarts(genesis, heights));
+        }
+
+        [Fact]
         public void TheSupplyBlockIsOffAndTheSeatAnchorMustBeChosenForThisChain()
         {
             var heights = MainnetHeights().Keys.ToDictionary(name => name, _ => 0L);
@@ -186,6 +226,7 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
+        [InlineData(nameof(Globals.SeatAnchorAgeHeight), nameof(Globals.SeatPopulationHeight))]
         [InlineData(nameof(Globals.RecoverySameAccountHeight), nameof(Globals.CsReportV3RulesHeight))]
         [InlineData(nameof(Globals.VaultPinBudgetHeight), nameof(Globals.DepthAtCreditHeight))]
         [InlineData(nameof(Globals.KeyClassRecordedHeight), nameof(Globals.BitcoinAttestationRecordHeight))]
