@@ -327,6 +327,30 @@ namespace VerifiedXCore.Tests
             Assert.Equal(0, ReadsOfAStep()); // and it is shared again
         }
 
+        /// <summary>
+        /// The end of a transaction moves the version past that of its last write. A step that looked while the transaction was open can have the rows from before it,
+        /// and must not take the version it saw then for that of the rows after it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void TheEndOfATransaction_MovesTheVersionOnceMore(bool commit)
+        {
+            var rows = new StoreRoom.CollectionRevision("rows");
+            using var db = new LiteDatabase(new StoreRoom(new LiteDB.Engine.LiteEngine(new LiteDB.Engine.EngineSettings { DataStream = new System.IO.MemoryStream(), LogStream = new System.IO.MemoryStream() }), rows));
+            void Write() => db.GetCollection("rows").Insert(new BsonDocument { ["sats"] = 1 });
+            var first = rows.Version;
+            Write();
+            Assert.True(rows.SameForAll && rows.Version > first);
+            Assert.True(db.BeginTrans());
+            Write();
+            var (meanwhile, same) = OnAnotherThread(() => (rows.Version, rows.SameForAll));
+            Assert.False(same);
+            Assert.True(commit ? db.Commit() : db.Rollback());
+            Assert.True(OnAnotherThread(() => rows.SameForAll) && rows.SameForAll);
+            Assert.True(rows.Version > meanwhile, $"{rows.Version} after the end, {meanwhile} after the last write");
+        }
+
         /// <summary>A rollback on a thread that did not write takes nothing back. The writer's rows are still only its own, and still to be committed.</summary>
         [Fact]
         public void ARollbackOnAnotherThread_TakesNothingBackOfAWriters()
