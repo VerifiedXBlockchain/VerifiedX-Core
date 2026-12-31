@@ -55,7 +55,7 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(whole.Listing.Keys.OrderBy(n => n, StringComparer.Ordinal), index.Listing.Keys.OrderBy(n => n, StringComparer.Ordinal));
                 foreach (var (name, ranges) in whole.Listing) Assert.Equal(ranges, index.Listing[name]);
                 var names = rows.SelectMany(BtcVaultKeys.Holders).Append("nobody").Distinct(StringComparer.Ordinal).ToList();
-                List<(string, string, bool, string)> KeysOf(BtcVaultKeys.KeyHolderIndex of) => of.KeysOf(names.Where(n => n.Length % 2 == 0 || n == names[0]).ToHashSet())
+                List<(string, string, bool, string)> KeysOf(BtcVaultKeys.KeyHolderIndex of) => of.KeysOf(names.Where((_, i) => i % 3 == 0).ToHashSet())
                     .Select(k => (k.Vault, k.Script, k.Retired, string.Join(",", k.Holders))).ToList();
                 Assert.Equal(KeysOf(whole), KeysOf(index));
                 Assert.True(names.Where(n => n != "nobody").ToHashSet().SetEquals(index.Everyone()));
