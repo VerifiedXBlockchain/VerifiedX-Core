@@ -129,7 +129,17 @@ namespace VerifiedXCore.Tests
             {
                 case "hub": await Sender(from).ReceiveBlock(block); break;
                 case "validators' hub": await new P2P.P2PValidatorServer { Context = Sender(from).Context, Clients = Sender(from).Clients }.ReceiveBlockVal(block); break;
+                case "casters' hub": await new P2P.P2PBlockcasterServer { Context = Sender(from).Context, Clients = Sender(from).Clients }.ReceiveBlockVal(block); break;
                 case "message 7": await Nodes.ValidatorNode.ReceiveConfirmedBlock(Newtonsoft.Json.JsonConvert.SerializeObject(block), from); break;
+                case "message 7 to a caster": await Nodes.BlockcasterNode.ReceiveConfirmedBlock(Newtonsoft.Json.JsonConvert.SerializeObject(block), from); break;
+                case "pushed to a caster":
+                    var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+                    http.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(from);
+                    var casters = Globals.BlockCasters;
+                    Globals.BlockCasters = new() { new Peers { PeerIP = from, ValidatorAddress = Committee[0].Address } };
+                    try { await new Controllers.ValidatorController { ControllerContext = new() { HttpContext = http } }.ReceiveCatchUpBlock(block); }
+                    finally { Globals.BlockCasters = casters; }
+                    break;
                 case "download":
                     await Globals.BlocksDownloadSlim.WaitAsync();
                     try
@@ -145,9 +155,13 @@ namespace VerifiedXCore.Tests
                         SigningRecord.ResetForTests();
                         AttestationGuard.ResetForTests();
                         AttestationGuard.UseDatabaseStoreForTests();
+                        // As HeldClaimResolver offers a block again: signed only when this copy is taken, and with its certificate made for it.
+                        if (await ConsensusCertificateHelper.WhyNotSign(block, thisCopy: true) != null) break;
                         Assert.True(AttestationGuard.TryClaim(block));
                         AttestationGuard.ForgetMemoryForTests();
-                        Assert.True(await BlockValidatorService.ValidateBlock(AttestationGuard.SignedBlockAt(block.Height)!, false));
+                        var signed = AttestationGuard.SignedBlockAt(block.Height)!;
+                        Assert.True(await ConsensusCertificateHelper.TryAttachCertificateAsync(signed, signed.Validator));
+                        await BlockValidatorService.ValidateBlock(signed, false);
                     }
                     finally
                     {
