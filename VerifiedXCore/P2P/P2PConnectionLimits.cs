@@ -166,6 +166,7 @@ namespace VerifiedXCore.P2P
             options.Limits.MaxConcurrentConnections = ServerTotal;
             options.Limits.MaxConcurrentUpgradedConnections = Total + KnownTotal + Closing;
             options.Limits.KeepAliveTimeout = WaitingConnectionTimeout;
+            ConnectionEnd.LimitFromTheStart(options);
             options.ListenAnyIP(port, listen => listen.Use(limits.Guard));
         }
 
@@ -178,6 +179,7 @@ namespace VerifiedXCore.P2P
         {
             options.Limits.MaxConcurrentConnections = ValidatorPortTotal + ValidatorPortKnownTotal + 2 * ValidatorPortClosing + 64;
             options.Limits.MaxConcurrentUpgradedConnections = ValidatorPortTotal + ValidatorPortKnownTotal + ValidatorPortClosing;
+            ConnectionEnd.LimitFromTheStart(options);
             options.ListenAnyIP(port, listen =>
             {
                 listen.Protocols = HttpProtocols.Http1AndHttp2;

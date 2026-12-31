@@ -103,6 +103,7 @@ namespace VerifiedXCore.Bitcoin.FROST
             // Who may hold how many connections is FrostConnectionLimits' decision.
             // Kestrel's own ceiling is set above those limits, so it never decides before them.
             options.Limits.MaxConcurrentConnections = FrostConnectionLimits.ServerTotal;
+            P2P.ConnectionEnd.LimitFromTheStart(options);
             // HTTP/1.1 only: a connection then carries one request at a time, so the limits on connections are also
             // limits on requests and on the bodies being read. Validators reach each other over HTTP/1.1, on this port
             // only: no node or tool asks the FROST server over TLS, so it opens no TLS listener.

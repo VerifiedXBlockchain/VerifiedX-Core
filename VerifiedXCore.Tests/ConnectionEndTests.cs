@@ -47,6 +47,8 @@ namespace VerifiedXCore.Tests
         private readonly string? _priorValidator = Globals.ValidatorAddress;
         private readonly ConcurrentDictionary<string, VerifiedXCore.Models.Peers>? _priorBanned = Globals.BannedIPs;
         private readonly ConcurrentDictionary<int, IPAddress> _comesFrom = new();
+        /// <summary>What the system may hold of a port's connection before its guard has it.</summary>
+        private readonly ConcurrentDictionary<int, int> _whenAccepted = new();
         private readonly ConcurrentBag<Socket> _clients = new();
         private readonly List<IHost> _hosts = new();
         private volatile string[] _validators = { ValidatorIp };
@@ -86,9 +88,12 @@ namespace VerifiedXCore.Tests
             {
                 app.Use(async (HttpContext context, RequestDelegate go) =>
                 {
-                    if (context.Request.Path == "/test/buffer")
+                    if (context.Request.Path == "/test/socket")
                     {
-                        await context.Response.WriteAsync(context.Features.Get<IConnectionSocketFeature>()!.Socket.SendBufferSize.ToString());
+                        var socket = context.Features.Get<IConnectionSocketFeature>()!.Socket;
+                        var window = new byte[4];
+                        socket.GetRawSocketOption(6, 10, window); // TCP_WINDOW_CLAMP
+                        await context.Response.WriteAsync($"{socket.SendBufferSize} {socket.ReceiveBufferSize} {BitConverter.ToInt32(window)} {socket.LingerState!.Enabled}");
                         return;
                     }
                     if (context.Request.Path != "/test/answer") { await go(context); return; }
@@ -118,6 +123,7 @@ namespace VerifiedXCore.Tests
                         options.ConfigureEndpointDefaults(listen => listen.Use(next => connection =>
                         {
                             var from = (IPEndPoint)connection.RemoteEndPoint!;
+                            _whenAccepted[port] = connection.Features.Get<IConnectionSocketFeature>()!.Socket.ReceiveBufferSize;
                             if (_comesFrom.TryGetValue(from.Port, out var ip)) connection.RemoteEndPoint = new IPEndPoint(ip, from.Port);
                             return next(connection);
                         }));
@@ -228,17 +234,17 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// The port's connections the system has: those whose socket the server holds, and those it has closed that still have
-        /// data to deliver. With the most data waiting on one of them.
+        /// data to deliver. With the most data waiting for the caller of one of them, and the most one sent that the server has not read.
         /// </summary>
-        private static (int Connections, long MostWaiting) InTheSystem(Port port)
+        private static (int Connections, long MostWaiting, long MostUnread) InTheSystem(Port port)
         {
             var end = ":" + port.Number.ToString("X4");
             var waiting = new[] { "/proc/net/tcp", "/proc/net/tcp6" }.SelectMany(File.ReadLines)
                 .Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 .Where(c => c.Length > 9 && c[1].EndsWith(end, StringComparison.Ordinal) && c[3] != "0A") // 0A: the listener
-                .Select(c => (Waiting: Convert.ToInt64(c[4].Split(':')[0], 16), HasSocket: c[9] != "0"))
+                .Select(c => (Waiting: Convert.ToInt64(c[4].Split(':')[0], 16), Unread: Convert.ToInt64(c[4].Split(':')[1], 16), HasSocket: c[9] != "0"))
                 .Where(c => c.HasSocket || c.Waiting > 1).ToList(); // the end of the connection itself counts as one byte
-            return (waiting.Count, waiting.Count == 0 ? 0 : waiting.Max(c => c.Waiting));
+            return (waiting.Count, waiting.Select(c => c.Waiting).DefaultIfEmpty().Max(), waiting.Select(c => c.Unread).DefaultIfEmpty().Max());
         }
 
         /// <summary>
@@ -436,11 +442,12 @@ namespace VerifiedXCore.Tests
         // ── What the system holds ────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// On every port the system takes a limited part of an answer nobody reads, whoever asks, and more for a known caster's
-        /// or validator's connection than for anybody else's.
+        /// On every port the system takes a limited part of an answer nobody reads, and of requests the server does not read
+        /// because their caller does not take the answers. That holds whoever asks, with more for a known caster's or
+        /// validator's connection than for anybody else's.
         /// </summary>
         [Fact]
-        public async Task The_system_holds_a_limited_part_of_an_answer_that_is_not_read()
+        public async Task The_system_holds_a_limited_part_of_what_is_not_read()
         {
             if (!OperatingSystem.IsLinux()) return;
             const string casterIp = "198.51.100.1";
@@ -450,20 +457,33 @@ namespace VerifiedXCore.Tests
             {
                 P2PConnectionLimits Hubs() => new(64, 256, 512, 512, address => address is casterIp or ValidatorIp);
                 var ports = new[] { await P2PAsync(Hubs()), await ValidatorHubAsync(Hubs()) }.Concat((await AllPortsAsync()).Skip(2)).ToArray();
-                var most = Math.Min(ConnectionEnd.KnownSendBufferBytes, int.Parse(File.ReadAllText("/proc/sys/net/core/wmem_max")));
+                int Most(string way) => Math.Min(ConnectionEnd.KnownBufferBytes, int.Parse(File.ReadAllText($"/proc/sys/net/core/{way}mem_max")));
+                var (mostSent, mostReceived) = (Most("w"), Most("r"));
+                // Small requests until the answers no longer fit anywhere, then 8 MB of long ones, which the server does not get to.
+                var longRequest = $"GET /nothing-here HTTP/1.1\r\nHost: node\r\n{string.Concat(Enumerable.Range(0, 7).Select(i => $"X-{i}: {new string('x', 4000)}\r\n"))}\r\n";
+                var manyRequests = Enumerable.Repeat(Get("/nothing-here", last: false), 10_000).Concat(Enumerable.Repeat(Encoding.ASCII.GetBytes(longRequest), 8 * Mb / longRequest.Length))
+                    .SelectMany(r => r).ToArray();
                 await Task.WhenAll(ports.Select(async port =>
                 {
                     foreach (var (from, known) in new[] { ("203.0.113.9", false), (ValidatorIp, port.Name is not ("beacon" or "arbiter")), (casterIp, port.Name is not ("beacon" or "arbiter" or "FROST")) })
                     {
                         var asks = await ConnectAsync(port, from);
-                        await asks.SendAsync(Get("/test/buffer"), SocketFlags.None);
+                        await asks.SendAsync(Get("/test/socket"), SocketFlags.None);
                         var said = Encoding.ASCII.GetString(await ReadAsync(asks));
-                        Assert.Contains((2 * (known ? most : ConnectionEnd.SendBufferBytes)).ToString(), said); // Linux says what it sets aside
+                        // Linux says what it sets aside, which is twice the size.
+                        Assert.Contains($"{2 * (known ? mostSent : ConnectionEnd.BufferBytes)} {2 * (known ? mostReceived : ConnectionEnd.BufferBytes)} {(known ? ConnectionEnd.KnownBufferBytes : ConnectionEnd.BufferBytes)} False", said);
+                        Assert.Equal((port.Name, 2 * ConnectionEnd.BufferBytes), (port.Name, _whenAccepted[port.Number]));
                         for (var i = 0; i < 4; i++) await AskAsync(port, 8 * Mb, from);
+                        for (var i = 0; i < 4; i++)
+                        {
+                            var sends = await ConnectAsync(port, from);
+                            _ = sends.SendAsync(manyRequests, SocketFlags.None).ContinueWith(sent => sent.Exception, TaskScheduler.Default); // stops when the server takes no more
+                        }
                     }
-                    await EventuallyAsync(() => InTheSystem(port) is { Connections: 12, MostWaiting: > 50_000 }, "Answers wait for all of them.", 15_000);
+                    await EventuallyAsync(() => InTheSystem(port) is { Connections: 24, MostWaiting: > 50_000, MostUnread: > 50_000 }, "Answers and requests wait.", 15_000);
                     await Task.Delay(1500);
-                    Assert.InRange(InTheSystem(port).MostWaiting, 50_000, 2 * most);
+                    var held = InTheSystem(port);
+                    Assert.True(held.MostWaiting is > 50_000 && held.MostWaiting <= 2 * mostSent && held.MostUnread is > 50_000 && held.MostUnread <= 2 * mostReceived, $"{port.Name}: {held}");
                 }));
             }
             finally { Globals.BlockCasters = priorCasters; }
@@ -556,6 +576,8 @@ namespace VerifiedXCore.Tests
                 var name = Path.GetRelativePath(root, file).Replace('\\', '/');
                 if (name.StartsWith("obj/", StringComparison.Ordinal) || name.StartsWith("bin/", StringComparison.Ordinal)) continue;
                 var text = File.ReadAllText(file);
+                // A port with a guard limits its connections before the guard has them.
+                Assert.True(Regex.Matches(text, @"\.Use\((\w+\.)?Guard\)").Count == Regex.Matches(text, @"ConnectionEnd\.LimitFromTheStart\(options\)").Count, name);
                 foreach (Match guard in Regex.Matches(text, @"ConnectionDelegate \w+\(ConnectionDelegate \w+\)"))
                 {
                     guards.Add(name);

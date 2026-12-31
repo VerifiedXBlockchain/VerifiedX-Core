@@ -182,6 +182,7 @@ namespace VerifiedXCore.Bitcoin.FROST
         internal void Listen(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions options, int port)
         {
             options.Limits.MaxConcurrentConnections = _room.ServerTotal;
+            ConnectionEnd.LimitFromTheStart(options);
             options.ListenAnyIP(port, listen =>
             {
                 listen.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;

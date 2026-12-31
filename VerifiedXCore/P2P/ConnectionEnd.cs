@@ -4,6 +4,9 @@ using System.Net.Sockets;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
+using Microsoft.Extensions.Options;
 
 namespace VerifiedXCore.P2P
 {
@@ -15,9 +18,11 @@ namespace VerifiedXCore.P2P
     /// gives a place back only after <see cref="FinishAsync"/>, when the answers have arrived or were dropped and nothing
     /// of the connection is left. On Linux the system says what has arrived. Elsewhere the server's own part is waited for
     /// and up to one send buffer stays with the system, uncounted.
-    /// How much the system holds for a connection is limited too, where it grew to several MB when left to itself: 256 KB, and
-    /// 416 KB for a known caster's or validator's (<see cref="SendBufferBytes"/>, <see cref="KnownSendBufferBytes"/>). A port
-    /// whose every place is held by callers that do not read takes no more of the system than that for each.
+    /// How much the system holds for a connection is limited too, where it grew to several MB each way when left to itself: of
+    /// its answers, and of its requests that the server has not read, 256 KB each, and 416 KB each for a known caster's or
+    /// validator's (<see cref="BufferBytes"/>, <see cref="KnownBufferBytes"/>). The server itself takes up to
+    /// <see cref="ReadAheadBytes"/> of requests. A port whose every place is held by callers that send and do not read takes no
+    /// more than that for each: 0.5 MB of the system, 0.8 MB for a known one, and 0.3 MB of the server.
     /// </summary>
     internal sealed class ConnectionEnd
     {
@@ -26,15 +31,18 @@ namespace VerifiedXCore.P2P
         /// <summary>The slowest a caller may read what still waits, after <see cref="NothingReadFor"/> of grace: what a FROST answer asks for too.</summary>
         internal const int SlowestBytesPerSecond = 16 * 1024;
         /// <summary>
-        /// What the system takes of an answer before its caller has read any of it. Linux sets aside twice as much, for its
-        /// own bookkeeping. A caller 200 ms away still gets about 0.6 MB a second or more over one connection.
+        /// What the system takes of an answer before its caller has read any of it, and of a request before the server has. Linux
+        /// sets aside twice as much, for its own bookkeeping. A caller 200 ms away still gets about 0.6 MB a second or more over
+        /// one connection, and sends about 0.45.
         /// </summary>
-        internal const int SendBufferBytes = 128 * 1024;
+        internal const int BufferBytes = 128 * 1024;
         /// <summary>
         /// The same for a known caster's or validator's connection, so that a block between distant ones is not held up: the
         /// most that Linux allows without a change to its settings.
         /// </summary>
-        internal const int KnownSendBufferBytes = 208 * 1024;
+        internal const int KnownBufferBytes = 208 * 1024;
+        /// <summary>What the server takes of a connection's requests before it gets to them, where it took 1 MB. No request line or header is as long.</summary>
+        internal const int ReadAheadBytes = 256 * 1024;
         /// <summary>How long a server that stops waits for what a connection still has inside it.</summary>
         private const int StoppingMs = 1000;
 
@@ -55,12 +63,42 @@ namespace VerifiedXCore.P2P
             Connection = _connection = connection;
             _socket = connection.Features.Get<IConnectionSocketFeature>()?.Socket;
             if (_socket == null) return;
-            try { _socket.SendBufferSize = isKnown ? KnownSendBufferBytes : SendBufferBytes; }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
+            LimitWhatTheSystemHolds(_socket, isKnown ? KnownBufferBytes : BufferBytes);
             _transport = connection.Transport;
             _output = new CountedOutput(_transport.Output);
             connection.Transport = new CountedTransport(_transport.Input, _output);
             Connection = new ServedConnection(connection, _output);
+        }
+
+        /// <summary>
+        /// For a port whose guard uses this class: its connections have the limits of <see cref="BufferBytes"/> and
+        /// <see cref="ReadAheadBytes"/> from their first byte on. The server reads from a connection before the guard has it, and
+        /// on a busy machine a caller could send several MB in between, which no later limit takes back.
+        /// </summary>
+        internal static void LimitFromTheStart(KestrelServerOptions options)
+        {
+            var transport = options.ApplicationServices.GetRequiredService<IOptions<SocketTransportOptions>>().Value;
+            transport.MaxReadBufferSize = ReadAheadBytes;
+            transport.CreateBoundListenSocket = endpoint =>
+            {
+                var listener = SocketTransportOptions.CreateDefaultBoundListenSocket(endpoint);
+                LimitWhatTheSystemHolds(listener, BufferBytes); // each connection it accepts begins with its settings
+                return listener;
+            };
+        }
+
+        private static void LimitWhatTheSystemHolds(Socket socket, int bytes)
+        {
+            const int Tcp = 6, WindowClamp = 10;
+            try
+            {
+                socket.SendBufferSize = bytes;
+                socket.ReceiveBufferSize = bytes;
+                // With its receive buffer set, a connection lets its caller send no more ahead than the first 64 KB. This opens
+                // it to what the buffer has room for: without it a distant caller sends at half the speed.
+                if (OperatingSystem.IsLinux()) socket.SetRawSocketOption(Tcp, WindowClamp, BitConverter.GetBytes(bytes));
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { } // closed already
         }
 
         /// <summary>
