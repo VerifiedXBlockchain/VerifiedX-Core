@@ -2734,7 +2734,7 @@ namespace VerifiedXCore.Services
             var mempool = TransactionData.GetPool();
             if(mempool != null)
             {
-                if (mempool.Count() > 0)
+                if (TransactionData.PoolHasMoreThan(mempool, 0))
                 {
                     mempool.DeleteManySafe(x => x.Hash == tx.Hash);
                     TransactionData.ReleasePrivateMempoolNullifiersForTx(tx.Hash);
