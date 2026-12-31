@@ -162,39 +162,62 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A release that pins the anchor and does not ship it runs for a while and then takes no block, unless some producer holds the
-        /// record. With the record shipped the first block carries it.
+        /// record. With the record shipped the first block carries it, and with one that no block may carry there is no first block.
         /// </summary>
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void LaunchValues_TheChainStartsFromTheAnchorItsReleaseShips(bool shipped)
+        [InlineData(false, 5)]
+        [InlineData(true, 5)]
+        [InlineData(true, 0)]
+        public void LaunchValues_TheChainStartsFromTheAnchorItsReleaseShips(bool shipped, int casters)
         {
-            var prior = (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight, Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson);
-            try
-            {
-                Globals.MembershipChainHeight = Globals.MembershipChainStartRequiredHeight = Globals.ReportV3RemainderRulesHeight = 1;
-                var anchor = new CasterMembershipRecord
-                {
-                    RecordSeq = 0, EffectiveFromHeight = 1, PrevRecordHash = "", ChangeType = "Genesis", ChangedAddress = _old[0].Address,
-                    Casters = _old.Take(5).Select(v => new CasterInfo { Address = v.Address }).ToList(),
-                };
-                anchor.RecordHash = CasterMembershipStore.ComputeRecordHash(anchor);
-                Globals.MembershipAnchorRecordHash = anchor.RecordHash;
-                Globals.MembershipAnchorRecordJson = shipped ? Newtonsoft.Json.JsonConvert.SerializeObject(anchor) : "";
+            using var anchored = new AnchoredFromTheStart();
+            var anchor = CustomTestNetHeightsTests.Anchor(1, _old.Take(casters).Select(v => v.Address).ToArray());
+            anchored.Pin(anchor, shipped);
 
-                Block Without(long height) => new() { Height = height, Transactions = new List<Transaction>() };
-                var last = 1 + MembershipChain.StartWindowBlocks;
-                Assert.Equal(shipped, MembershipChain.NotStartedRefusal(Without(1)) != null);
-                Assert.Equal(shipped, MembershipChain.NotStartedRefusal(Without(last)) != null);
-                Assert.NotNull(MembershipChain.NotStartedRefusal(Without(last + 1)));
-                Assert.Null(MembershipChain.NotStartedRefusal(new Block { Height = 1, Transactions = new List<Transaction>(), MembershipRun = new List<CasterMembershipRecord> { anchor } }));
-                // What a producer that holds no record itself puts in the first block it makes.
-                Assert.Equal(shipped, MembershipChain.ShippedAnchor()?.RecordHash == anchor.RecordHash);
-            }
-            finally
+            static Block Made(long height)
             {
-                (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight, Globals.ReportV3RemainderRulesHeight, Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = prior;
+                var block = new Block { Height = height, Transactions = new List<Transaction>() };
+                MembershipChain.AttachPending(block); // as a producer that holds no record itself
+                return block;
             }
+            var (first, last) = (Made(1), Made(1 + MembershipChain.StartWindowBlocks));
+            var carried = shipped && casters > 0;
+            Assert.Equal(carried ? anchor.RecordHash : null, first.MembershipRun?.Single().RecordHash);
+            Assert.Equal(!shipped || carried, MembershipChain.RunRefusal(first) == null);
+            Assert.Equal(!shipped || carried, MembershipChain.RunRefusal(last) == null);
+            Assert.Equal(carried, MembershipChain.RunRefusal(Made(last.Height + 1)) == null);
+        }
+
+        /// <summary>No later record takes effect at or below the anchor, so one left from another chain leaves its committee as it is.</summary>
+        [Theory]
+        [InlineData(1, "signatures 0/3 from previous set")]
+        [InlineData(7_841_361, "effective height not advancing")]
+        public void LaunchValues_ACommitteeIsFollowedOnlyAboveItsOwnStart(long effective, string why)
+        {
+            using var anchored = new AnchoredFromTheStart();
+            var anchor = CustomTestNetHeightsTests.Anchor(effective, _old.Take(4).Select(v => v.Address).ToArray());
+            var next = CustomTestNetHeightsTests.Anchor(100, _old.Take(5).Select(v => v.Address).ToArray());
+            (next.RecordSeq, next.PrevRecordHash, next.ChangeType, next.ChangedAddress) = (1, anchor.RecordHash, "Promotion", _old[4].Address);
+            next.RecordHash = CasterMembershipStore.ComputeRecordHash(next);
+            Assert.False(CasterMembershipStore.ValidateSuccessor(anchor, next, out var reason, bySeq: seq => seq == 0 ? anchor : null, atHeight: 99));
+            Assert.Equal(why, reason);
+        }
+
+        /// <summary>The membership chain from block 1, as on a new chain, put back at the end.</summary>
+        private sealed class AnchoredFromTheStart : IDisposable
+        {
+            private readonly (long, long, long, long, string, string) _prior = (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight,
+                Globals.ReportV3RemainderRulesHeight, Globals.MembershipRunFormHeight, Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson);
+
+            public AnchoredFromTheStart() =>
+                Globals.MembershipChainHeight = Globals.MembershipChainStartRequiredHeight = Globals.ReportV3RemainderRulesHeight = Globals.MembershipRunFormHeight = 1;
+
+            public void Pin(CasterMembershipRecord anchor, bool shipped) =>
+                (Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = (anchor.RecordHash, shipped ? Newtonsoft.Json.JsonConvert.SerializeObject(anchor) : "");
+
+            public void Dispose() =>
+                (Globals.MembershipChainHeight, Globals.MembershipChainStartRequiredHeight, Globals.ReportV3RemainderRulesHeight, Globals.MembershipRunFormHeight,
+                    Globals.MembershipAnchorRecordHash, Globals.MembershipAnchorRecordJson) = _prior;
         }
 
         private const long LaterRegisters = 480;

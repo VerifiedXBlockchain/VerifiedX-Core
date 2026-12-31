@@ -167,38 +167,72 @@ namespace VerifiedXCore.Tests
         /// <summary>
         /// Why a new chain of this release has no committee from its start, or null. The committee is read from the chain, which begins with
         /// the anchor record: the release pins its hash and ships the record, so that every producer can carry it (Services.MembershipChain).
+        /// The record is judged in the first block, as its producer puts it there. Beyond that its committee has a size later ones may have
+        /// too, and starts with the chain: a later record takes effect only above it (Services.CasterMembershipStore.ValidateSuccessor).
         /// </summary>
-        private static string? NoFirstCommittee(string genesis) =>
-            string.IsNullOrEmpty(genesis) ? null
-            : !Services.MembershipChain.Configured ? "no membership anchor is pinned"
-            : Services.MembershipChain.ShippedAnchor() == null ? "the pinned membership anchor is not shipped with the release"
-            : null;
+        private static string? NoFirstCommittee(string genesis)
+        {
+            if (string.IsNullOrEmpty(genesis)) return null;
+            if (!Services.MembershipChain.Configured) return "no membership anchor is pinned";
+            if (Services.MembershipChain.ShippedAnchor() is not { } anchor) return "the pinned membership anchor is not shipped with the release";
+            var first = new Models.Block { Height = Globals.MembershipChainHeight };
+            first.MembershipRun = new() { first.Height >= Globals.MembershipRunFormHeight ? Services.MembershipRecordForm.Unsigned(anchor) : anchor };
+            if (Services.MembershipChain.RunRefusal(first) is { } refusal) return $"the first block cannot carry the membership anchor: {refusal}";
+            var members = anchor.Casters.Select(c => c.Address).Where(a => !string.IsNullOrEmpty(a)).Distinct(StringComparer.Ordinal).Count();
+            if (members < Services.CasterMembershipStore.MinCommitteeSize || anchor.Casters.Count > Services.CasterDiscoveryService.MaxCasters)
+                return $"the membership anchor names {members} casters in {anchor.Casters.Count} entries";
+            return anchor.EffectiveFromHeight > 1 ? $"the membership anchor takes effect at block {anchor.EffectiveFromHeight}, not with the chain" : null;
+        }
 
         [Fact]
         public void ANewChainPinsItsMembershipAnchorAndShipsIt()
         {
-            var genesis = new string('a', 64);
             LaunchHeights();
-            Models.CasterMembershipRecord Record(string joined)
+            var (anchor, other) = (Anchor(1, "a", "b", "c"), Anchor(1, "a", "b", "d"));
+            Assert.Equal("no membership anchor is pinned", CommitteeOf("", null));
+            Assert.Equal("no membership anchor is pinned", CommitteeOf("", anchor));
+            Assert.Equal("the pinned membership anchor is not shipped with the release", CommitteeOf(anchor.RecordHash, null));
+            Assert.Equal("the pinned membership anchor is not shipped with the release", CommitteeOf(anchor.RecordHash, other));
+            Assert.Null(CommitteeOf(anchor.RecordHash, anchor));
+        }
+
+        /// <summary>A shipped record that hashes to the pin is not enough: the first block has to be able to carry it, and its committee to act and to be followed.</summary>
+        [Theory]
+        [InlineData(1, "", "the first block cannot carry the membership anchor: the anchor has no casters")]
+        [InlineData(1, "a,b|c", "the first block cannot carry the membership anchor: the anchor's")]
+        [InlineData(1, "a", "the membership anchor names 1 casters in 1 entries")]
+        [InlineData(1, "a,a", "the membership anchor names 1 casters in 2 entries")]
+        [InlineData(1, "a,b,c,d,e,f", "the membership anchor names 6 casters in 6 entries")]
+        [InlineData(2, "a,b,c", "the membership anchor takes effect at block 2, not with the chain")]
+        [InlineData(7_841_361, "a,b,c", "the membership anchor takes effect at block 7841361, not with the chain")] // as a record left from another chain
+        [InlineData(1, "a,b", null)]
+        [InlineData(1, "a,b,c,d,e", null)]
+        public void ANewChainStartsWithACommitteeThatCanAct(long effective, string casters, string? why)
+        {
+            LaunchHeights();
+            var anchor = Anchor(effective, casters.Split(',', StringSplitOptions.RemoveEmptyEntries));
+            var refused = CommitteeOf(anchor.RecordHash, anchor);
+            if (why == null) Assert.Null(refused);
+            else Assert.StartsWith(why, refused);
+        }
+
+        private static string? CommitteeOf(string pinned, Models.CasterMembershipRecord? shipped)
+        {
+            Globals.MembershipAnchorRecordHash = pinned;
+            Globals.MembershipAnchorRecordJson = shipped == null ? "" : Newtonsoft.Json.JsonConvert.SerializeObject(shipped);
+            Assert.Null(NoFirstCommittee(""));
+            return NoFirstCommittee(new string('a', 64));
+        }
+
+        internal static Models.CasterMembershipRecord Anchor(long effective, params string[] casters)
+        {
+            var record = new Models.CasterMembershipRecord
             {
-                var record = new Models.CasterMembershipRecord { RecordSeq = 0, EffectiveFromHeight = 1, PrevRecordHash = "", ChangeType = "Genesis", ChangedAddress = joined,
-                    Casters = new List<Models.CasterInfo> { new() { Address = joined } } };
-                record.RecordHash = Services.CasterMembershipStore.ComputeRecordHash(record);
-                return record;
-            }
-            var (anchor, other) = (Record("first"), Record("second"));
-            string? With(string hash, Models.CasterMembershipRecord? shipped)
-            {
-                Globals.MembershipAnchorRecordHash = hash;
-                Globals.MembershipAnchorRecordJson = shipped == null ? "" : Newtonsoft.Json.JsonConvert.SerializeObject(shipped);
-                Assert.Null(NoFirstCommittee(""));
-                return NoFirstCommittee(genesis);
-            }
-            Assert.Equal("no membership anchor is pinned", With("", null));
-            Assert.Equal("no membership anchor is pinned", With("", anchor));
-            Assert.Equal("the pinned membership anchor is not shipped with the release", With(anchor.RecordHash, null));
-            Assert.Equal("the pinned membership anchor is not shipped with the release", With(anchor.RecordHash, other));
-            Assert.Null(With(anchor.RecordHash, anchor));
+                RecordSeq = 0, EffectiveFromHeight = effective, PrevRecordHash = "GENESIS", ChangeType = "Genesis",
+                Casters = casters.Select(address => new Models.CasterInfo { Address = address }).ToList(),
+            };
+            record.RecordHash = Services.CasterMembershipStore.ComputeRecordHash(record);
+            return record;
         }
 
         /// <summary>
