@@ -15,7 +15,7 @@ namespace VerifiedXCore.Tests
     /// (Program.cs / the Warden), then the config read through Config.ProcessConfig.
     /// </summary>
     [Collection("GlobalCasterState")]
-    public class CustomTestNetHeightsTests : IDisposable
+    public partial class CustomTestNetHeightsTests : IDisposable
     {
         /// <summary>Long fields named like heights that are not rule activations, or that are set elsewhere.</summary>
         private static readonly HashSet<string> NotRuleHeights = new(StringComparer.Ordinal)
@@ -337,7 +337,7 @@ namespace VerifiedXCore.Tests
             Assert.Equal(401, Globals.CustomTestNetRulesHeight);
             // Rules added after Marigold was already running start at CustomTestNetInputRulesHeight instead (a past
             // height would judge blocks produced under the old rules); every other rule is active by 401.
-            var addedWhileRunning = new[] { nameof(Globals.SignedReserveWaitHeight), nameof(Globals.DrawByKeyHeight), nameof(Globals.CallBackCostHeight), nameof(Globals.RecoverySameAccountHeight), nameof(Globals.MembershipRunFormHeight), nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.CeremonyStartSignedHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight), nameof(Globals.BaseBridgeV6Height), nameof(Globals.ReleaseProofHeight), nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.SlashEjectionCapHeight), nameof(Globals.StaggerMoveOnHeight), nameof(Globals.UnsweptResponseHeight), nameof(Globals.MigrateFirstHeight), nameof(Globals.KeyShareHoldHeight), nameof(Globals.TrustModelRepairHeight), nameof(Globals.ContractReadLimitsHeight), nameof(Globals.VaultRemainderMinimumHeight), nameof(Globals.StrictBookingAttestationsHeight), nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), nameof(Globals.CoinBacksHeight), nameof(Globals.VaultBlockTotalExactHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.ReplacedKeyCoinsHeight), nameof(Globals.VaultFeesBookedHeight), nameof(Globals.VaultChangingHandsHeight), nameof(Globals.SweepRateRingHeight), nameof(Globals.MembershipChainStartRequiredHeight), nameof(Globals.RekeyFloorStepHeight), nameof(Globals.CheckBlockHealthHeight), nameof(Globals.RekeyPackageHashRecordedHeight), nameof(Globals.StoredReadBudgetHeight), nameof(Globals.SaleEntriesPaymentsOnlyHeight), nameof(Globals.NftSaleFieldBoundHeight), nameof(Globals.VaultMadeWithinInputsHeight), nameof(Globals.MembershipUncarriedReplaceHeight), nameof(Globals.AttestationOutageSuspendHeight), nameof(Globals.RewriteRuleTypesHeight), nameof(Globals.UnplannableBurnRefundHeight), nameof(Globals.PrivateTxContractsNamedHeight), nameof(Globals.SweepAndStepAgreeHeight), nameof(Globals.NftPurchaseKeyCapHeight), nameof(Globals.WithdrawalGateBlockHeightHeight), nameof(Globals.CommitmentDefaultFieldsHeight), nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight), nameof(Globals.TypeDefinedFieldsHeight), nameof(Globals.S3CVaultMoveHeight), nameof(Globals.CommitmentAccumulatorHeight), nameof(Globals.ExitHolderControlHeight), nameof(Globals.ClockedReturnReferenceHeight), nameof(Globals.StoredBodyReadCountHeight), nameof(Globals.BackingFourInputsHeight), nameof(Globals.KeptSeatsHoldJoinsHeight), nameof(Globals.CeremonyStopCountsLeavingHeight), nameof(Globals.VaultPinBudgetHeight), nameof(Globals.ExpiredExitRefundHeight), nameof(Globals.TokenEntryBoundHeight), nameof(Globals.ExitCancelBeforePinHeight), nameof(Globals.WithdrawalMinimumHeight), nameof(Globals.MoveClosedOnChangeOfHandsHeight), nameof(Globals.HeldRowsTurnHeight), nameof(Globals.OwnerChangeTypesHeight), nameof(Globals.StoredReadOncePerBlockHeight), nameof(Globals.OutageRowsBoundHeight), nameof(Globals.ContractTextBoundHeight), nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.MarkedReportCountsOnHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.RecoveryTokensNamedHeight), nameof(Globals.RecoveryOverflowStaysHeight), nameof(Globals.ContractTextReadCountHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.ContractSendsPerReadHeight), nameof(Globals.SeatRollCallHeight), nameof(Globals.EarlyTermEndHeight), nameof(Globals.FinalityLeastVotesHeight), nameof(Globals.ExitClockTimeAwayHeight), nameof(Globals.SameBlockReadsHeight), nameof(Globals.KeyHoldersBySeatHeight), nameof(Globals.WithdrawalMatchBudgetHeight), nameof(Globals.WithdrawalWorkInTurnsHeight), nameof(Globals.CheckpointFoldHeight), nameof(Globals.SignedPaymentSettlesHeight), nameof(Globals.FinalityVotersRenewedHeight), nameof(Globals.BlockWriteLimitHeight), nameof(Globals.SignedExitPaymentSettlesHeight) };
+            var addedWhileRunning = new[] { nameof(Globals.SeatAnchorAgeHeight), nameof(Globals.PaymentNamedExactlyHeight), nameof(Globals.VoterBalanceAlwaysHeight), nameof(Globals.SignedReserveWaitHeight), nameof(Globals.DrawByKeyHeight), nameof(Globals.CallBackCostHeight), nameof(Globals.RecoverySameAccountHeight), nameof(Globals.MembershipRunFormHeight), nameof(Globals.VaultShortfallSharedFromStartHeight), nameof(Globals.CanonicalInputHeight), nameof(Globals.RawDataVerbatimHeight), nameof(Globals.StrictDataReaderHeight), nameof(Globals.ContractBodyKeySpellingHeight), nameof(Globals.ContractRunLimitsHeight), nameof(Globals.VrfMixHeight), nameof(Globals.BridgeLockMinimumHeight), nameof(Globals.BridgeAllocationsArrayHeight), nameof(Globals.PoolUnlockCreditsAddressHeight), nameof(Globals.BridgeLockEvmAddressHeight), nameof(Globals.WithdrawalOwnScriptAttributionHeight), nameof(Globals.VaultLedgerHeight), nameof(Globals.PlonkKeyBoundRulesHeight), nameof(Globals.BridgeVotesBoundToAttemptHeight), nameof(Globals.BridgeAllocationsSignableHeight), nameof(Globals.BridgeLockPartMinimumHeight), nameof(Globals.ExitPartTakeoverHeight), nameof(Globals.BridgeBurnRefundHeight), nameof(Globals.ExitMinPayoutHeight), nameof(Globals.ExitPartRefundHeight), nameof(Globals.BaseCasterCatchUpHeight), nameof(Globals.MembershipChainHeight), nameof(Globals.BridgeExitFullReferenceHeight), nameof(Globals.ExitPartUnpaidRefundHeight), nameof(Globals.OrphanedPaymentBookingHeight), nameof(Globals.CanonicalSignatureHeight), nameof(Globals.BridgeVaultKeyFloorHeight), nameof(Globals.ReplacementRealSizeHeight), nameof(Globals.CertificateCheckBoundHeight), nameof(Globals.RetiredKeyHealthHeight), nameof(Globals.DataEdgeWhitespaceHeight), nameof(Globals.DataDatesAsTextHeight), nameof(Globals.DownloadCertificateHeight), nameof(Globals.VreeRungReplaceHeight), nameof(Globals.RewindMustDivergeHeight), nameof(Globals.ExitReopenFromVoidingBlockHeight), nameof(Globals.BtcTxMoneyRangeHeight), nameof(Globals.BtcHeaderLimitsHeight), nameof(Globals.FreezeRecreatedCoinHeight), nameof(Globals.ShownPaymentHoldsItsCoinsHeight), nameof(Globals.RekeyEligibleBeforeBlockHeight), nameof(Globals.SignerSetCapHeight), nameof(Globals.SignerEndorsementHeight), nameof(Globals.DepositMaturityHeight), nameof(Globals.RekeyCeremonyTimeHeight), nameof(Globals.VaultKeyPairHeight), nameof(Globals.SiblingKeyHeight), nameof(Globals.RekeyDueTimeHeight), nameof(Globals.RekeyDueTimeBackfillHeight), nameof(Globals.KeyAbovePairHeight), nameof(Globals.WithdrawalUniqueIdUnpaddedHeight), nameof(Globals.ExitBurnerRequiredHeight), nameof(Globals.SalePaymentsReadAsAppliedHeight), nameof(Globals.BridgeAllocationsDrawnHeight), nameof(Globals.ExitShareGivenBackHeight), nameof(Globals.SeatPopulationHeight), nameof(Globals.SeatRolesHeight), nameof(Globals.CeremonyStartSignedHeight), nameof(Globals.SlashableMessageV2Height), nameof(Globals.EvidenceRecordHeight), nameof(Globals.BaseBridgeV6Height), nameof(Globals.ReleaseProofHeight), nameof(Globals.SlashBurnHeight), nameof(Globals.ElectionSlashBurnHeight), nameof(Globals.DrawnCommitteeHeight), nameof(Globals.FinalityVoteHeight), nameof(Globals.FinalityEnforceHeight), nameof(Globals.FinalitySlashBurnHeight), nameof(Globals.SlashEjectionCapHeight), nameof(Globals.StaggerMoveOnHeight), nameof(Globals.UnsweptResponseHeight), nameof(Globals.MigrateFirstHeight), nameof(Globals.KeyShareHoldHeight), nameof(Globals.TrustModelRepairHeight), nameof(Globals.ContractReadLimitsHeight), nameof(Globals.VaultRemainderMinimumHeight), nameof(Globals.StrictBookingAttestationsHeight), nameof(Globals.VaultFiguresHeight), nameof(Globals.BridgeUnpayableBurnRefundHeight), nameof(Globals.CanonicalReadsHeight), nameof(Globals.TokenIconFormatHeight), nameof(Globals.SaleBuyerCapHeight), nameof(Globals.SharedCoinReplacementHeight), nameof(Globals.VaultUidBoundHeight), nameof(Globals.TakeoverPayoutBoundHeight), nameof(Globals.CoinBacksHeight), nameof(Globals.VaultBlockTotalExactHeight), nameof(Globals.DepthAtCreditHeight), nameof(Globals.ReplacedKeyCoinsHeight), nameof(Globals.VaultFeesBookedHeight), nameof(Globals.VaultChangingHandsHeight), nameof(Globals.SweepRateRingHeight), nameof(Globals.MembershipChainStartRequiredHeight), nameof(Globals.RekeyFloorStepHeight), nameof(Globals.CheckBlockHealthHeight), nameof(Globals.RekeyPackageHashRecordedHeight), nameof(Globals.StoredReadBudgetHeight), nameof(Globals.SaleEntriesPaymentsOnlyHeight), nameof(Globals.NftSaleFieldBoundHeight), nameof(Globals.VaultMadeWithinInputsHeight), nameof(Globals.MembershipUncarriedReplaceHeight), nameof(Globals.AttestationOutageSuspendHeight), nameof(Globals.RewriteRuleTypesHeight), nameof(Globals.UnplannableBurnRefundHeight), nameof(Globals.PrivateTxContractsNamedHeight), nameof(Globals.SweepAndStepAgreeHeight), nameof(Globals.NftPurchaseKeyCapHeight), nameof(Globals.WithdrawalGateBlockHeightHeight), nameof(Globals.CommitmentDefaultFieldsHeight), nameof(Globals.CsReportV3RulesHeight), nameof(Globals.BridgeLockIdClaimHeight), nameof(Globals.TransferInputsCapHeight), nameof(Globals.StalledReportEvidenceHeight), nameof(Globals.CommitmentFormatV3Height), nameof(Globals.BaseListReferenceRuleHeight), nameof(Globals.CeremonyLivenessHeight), nameof(Globals.ContractBlockReadBudgetHeight), nameof(Globals.VaultAccountingV3Height), nameof(Globals.BridgeBurnOutcomeHeight), nameof(Globals.BridgeGiveBackMinimumHeight), nameof(Globals.BaseBurnFloorHeight), nameof(Globals.ReportV3RemainderRulesHeight), nameof(Globals.BlockHashV2Height), nameof(Globals.ShieldContractsNamedHeight), nameof(Globals.PrivateTxEntryLimitsHeight), nameof(Globals.TransparentContractsNamedHeight), nameof(Globals.TypeDefinedFieldsHeight), nameof(Globals.S3CVaultMoveHeight), nameof(Globals.CommitmentAccumulatorHeight), nameof(Globals.ExitHolderControlHeight), nameof(Globals.ClockedReturnReferenceHeight), nameof(Globals.StoredBodyReadCountHeight), nameof(Globals.BackingFourInputsHeight), nameof(Globals.KeptSeatsHoldJoinsHeight), nameof(Globals.CeremonyStopCountsLeavingHeight), nameof(Globals.VaultPinBudgetHeight), nameof(Globals.ExpiredExitRefundHeight), nameof(Globals.TokenEntryBoundHeight), nameof(Globals.ExitCancelBeforePinHeight), nameof(Globals.WithdrawalMinimumHeight), nameof(Globals.MoveClosedOnChangeOfHandsHeight), nameof(Globals.HeldRowsTurnHeight), nameof(Globals.OwnerChangeTypesHeight), nameof(Globals.StoredReadOncePerBlockHeight), nameof(Globals.OutageRowsBoundHeight), nameof(Globals.ContractTextBoundHeight), nameof(Globals.SeatReturnsUnpacedHeight), nameof(Globals.MarkedReportCountsOnHeight), nameof(Globals.CoinsInValueOrderHeight), nameof(Globals.RecoveryTokensNamedHeight), nameof(Globals.RecoveryOverflowStaysHeight), nameof(Globals.ContractTextReadCountHeight), nameof(Globals.BtcEventProofHeight), nameof(Globals.ContractSendsPerReadHeight), nameof(Globals.SeatRollCallHeight), nameof(Globals.EarlyTermEndHeight), nameof(Globals.FinalityLeastVotesHeight), nameof(Globals.ExitClockTimeAwayHeight), nameof(Globals.SameBlockReadsHeight), nameof(Globals.KeyHoldersBySeatHeight), nameof(Globals.WithdrawalMatchBudgetHeight), nameof(Globals.WithdrawalWorkInTurnsHeight), nameof(Globals.CheckpointFoldHeight), nameof(Globals.SignedPaymentSettlesHeight), nameof(Globals.FinalityVotersRenewedHeight), nameof(Globals.BlockWriteLimitHeight), nameof(Globals.SignedExitPaymentSettlesHeight), nameof(Globals.KeyClassRecordedHeight), nameof(Globals.ConsumedBurnExitRefundHeight), nameof(Globals.CoinWaitsCountedHeight) };
             var late = RuleHeights()
                 .Where(f => !addedWhileRunning.Contains(f.Name))
                 .Select(f => (f.Name, Value: (long)f.GetValue(null)!))
@@ -710,6 +710,53 @@ namespace VerifiedXCore.Tests
             Assert.Equal(245_000L, Globals.WithdrawalMatchBudgetHeight);
             Assert.Equal(230_500L, Globals.CheckpointFoldHeight);
             Assert.Equal(230_500L, Globals.CoinsInValueOrderHeight);
+        }
+
+        /// <summary>What a block reads to tell how long coins wait is counted only where held rows keep their place, from WithdrawalMatchBudgetHeight.</summary>
+        [Fact]
+        public void CoinWaitsCounted_IsUnsetOnBothPublicNetworks_AndNeverStartsBeforeHeldRowsKeepTheirPlace()
+        {
+            var prior = (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight);
+            try
+            {
+                Globals.IsTestNet = false;
+                Globals.IsCustomTestNet = false;
+                Globals.ApplyNetworkHeights();
+                Assert.Equal(long.MaxValue, Globals.CoinWaitsCountedHeight);
+                foreach (var (held, starts) in new[] { (700L, 700L), (400L, 500L), (long.MaxValue, long.MaxValue) })
+                {
+                    (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = (500, held, 1, 1);
+                    Globals.ApplyNetworkHeights();
+                    Assert.Equal(starts, Globals.CoinWaitsCountedHeight);
+                }
+                StartTestnetNode(new Config.Config { TestNet = true });
+                Assert.Equal(long.MaxValue, Globals.CoinWaitsCountedHeight);
+                StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+                Assert.Equal(Globals.CustomTestNetCoinWaitsCountedHeight, Globals.CoinWaitsCountedHeight);
+                Assert.True(Globals.CoinWaitsCountedHeight >= Globals.WithdrawalMatchBudgetHeight);
+            }
+            finally { (Globals.CoinWaitsCountedHeight, Globals.WithdrawalMatchBudgetHeight, Globals.CoinsInValueOrderHeight, Globals.VaultPinBudgetHeight) = prior; }
+        }
+
+        /// <summary>
+        /// Bonds funded by the seat anchor are aged at once from the start on mainnet, where no seats have started yet; not on testnet, where they
+        /// started without it; and from a change point after the first seats on Marigold. On all three the anchor is before the first seats.
+        /// </summary>
+        [Fact]
+        public void SeatAnchorAge_IsOnFromTheStartOnMainnet_UnsetOnTestnet_AndStartsAtALaterChangePointOnMarigold()
+        {
+            Globals.IsTestNet = Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(0, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(259_300, Globals.SeatAnchorAgeHeight);
+            Assert.True(Globals.SeatAnchorAgeHeight > Globals.SeatPopulationHeight);
+            Assert.True(Services.ValidatorSeats.IsChangePoint(Globals.SeatAnchorAgeHeight));
+            Assert.True(Globals.SeatAnchorHeight < Globals.SeatPopulationHeight);
         }
 
         /// <summary>
@@ -1137,6 +1184,19 @@ namespace VerifiedXCore.Tests
         }
 
         [Fact]
+        public void AVotersBalanceIsAskedForInEveryBlock_OnlyOnMarigold()
+        {
+            Globals.IsTestNet = Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.VoterBalanceAlwaysHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.VoterBalanceAlwaysHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetVoterBalanceAlwaysHeight, Globals.VoterBalanceAlwaysHeight);
+            Assert.True(Globals.VoterBalanceAlwaysHeight > Globals.CustomTestNetReportV4RulesHeight);
+        }
+
+        [Fact]
         public void PaymentsWaitBetweenSignedCheckpoints_OnlyOnMarigold_AndNeverBeforeTheRulesThatNeeds()
         {
             Globals.IsTestNet = Globals.IsCustomTestNet = false;
@@ -1161,6 +1221,20 @@ namespace VerifiedXCore.Tests
             StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
             Assert.Equal(Globals.CustomTestNetMembershipRunFormHeight, Globals.MembershipRunFormHeight);
             Assert.True(Globals.MembershipRunFormHeight > new[] { Globals.MembershipChainHeight, Globals.CanonicalSignatureHeight }.Max());
+        }
+
+        /// <summary>Vault key rows keep their vault's class from a height unset on mainnet and testnet until a release sets it, and Marigold's own.</summary>
+        [Fact]
+        public void KeyRowsKeepTheirVaultsClass_FromAHeightUnsetOnMainnetAndTestnet_AndMarigoldsOwn()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.KeyClassRecordedHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.KeyClassRecordedHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetKeyClassRecordedHeight, Globals.KeyClassRecordedHeight);
         }
 
         /// <summary>
@@ -1292,6 +1366,70 @@ namespace VerifiedXCore.Tests
                 Globals.ApplyNetworkHeights();
                 Assert.True(Globals.SignedExitPaymentSettlesHeight >= late, $"{Globals.SignedExitPaymentSettlesHeight}");
                 Assert.True(Globals.TakeoverPayoutBoundHeight >= late, $"{Globals.TakeoverPayoutBoundHeight}");
+            }
+        }
+
+        /// <summary>
+        /// The height from which a payment booking spells its payment's id as the chain does: unset on testnet, Marigold's own on Marigold, and
+        /// on mainnet never after the height of bookings, whichever of the two a release sets. On both it is there by the height from which a
+        /// booking can carry a fee raise (SignedPaymentSettlesHeight): a release that sets that one for testnet sets this one no later.
+        /// </summary>
+        [Fact]
+        public void PaymentsAreNamedExactly_FromAHeightOfTheirOwn_OnMainnetFromTheFirstBookingOn()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal((long.MaxValue, long.MaxValue), (Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight));
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal((long.MaxValue, 307_500L), (Globals.PaymentNamedExactlyHeight, Globals.OrphanedPaymentBookingHeight));
+            Assert.True(Globals.PaymentNamedExactlyHeight <= Globals.SignedPaymentSettlesHeight, $"set PaymentNamedExactlyTestnetHeight to {Globals.SignedPaymentSettlesHeight} or lower");
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetPaymentNamedExactlyHeight, Globals.PaymentNamedExactlyHeight);
+            Assert.True(Globals.PaymentNamedExactlyHeight > Globals.CustomTestNetReportV4RulesHeight);
+
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            const long low = 9_000_000L, late = 9_700_000L;
+            foreach (var (bookings, named, applied) in new[] { (low, long.MaxValue, low), (low, late, low), (late, low, low), (long.MaxValue, low, low) })
+            {
+                (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight, Globals.SignedPaymentSettlesHeight) = (bookings, named, low);
+                Globals.ApplyNetworkHeights();
+                Assert.Equal((bookings, applied), (Globals.OrphanedPaymentBookingHeight, Globals.PaymentNamedExactlyHeight));
+                Assert.Equal(bookings, Globals.SignedPaymentSettlesHeight);
+                Assert.True(Globals.PaymentNamedExactlyHeight <= Globals.SignedPaymentSettlesHeight, $"{Globals.SignedPaymentSettlesHeight}");
+            }
+        }
+
+        /// <summary>
+        /// The height from which an exit whose burn is consumed has its open parts refunded instead of being failed: unset on mainnet and
+        /// testnet, Marigold's own on Marigold, and on every network never before the rules that refund a part and hold a reopened one.
+        /// </summary>
+        [Fact]
+        public void ConsumedBurnExitsRefunded_FromAHeightOfTheirOwn_NoEarlierThanWhatTheyBuildOn()
+        {
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            Globals.ApplyNetworkHeights();
+            Assert.Equal(long.MaxValue, Globals.ConsumedBurnExitRefundHeight);
+            StartTestnetNode(new Config.Config { TestNet = true });
+            Assert.Equal(long.MaxValue, Globals.ConsumedBurnExitRefundHeight);
+            StartTestnetNode(new Config.Config { TestNet = true, TestNetName = "marigold" });
+            Assert.Equal(Globals.CustomTestNetConsumedBurnExitRefundHeight, Globals.ConsumedBurnExitRefundHeight);
+            Assert.True(Globals.ConsumedBurnExitRefundHeight > new[] { Globals.ExitPartRefundHeight, Globals.ExitPartUnpaidRefundHeight, Globals.ExitPartTakeoverHeight }.Max());
+
+            Globals.IsTestNet = false;
+            Globals.IsCustomTestNet = false;
+            const long low = 9_000_000L, late = 9_700_000L;
+            foreach (var after in new Action<long>[]
+            {
+                h => Globals.ExitPartRefundHeight = h, h => Globals.ExitPartUnpaidRefundHeight = h, h => Globals.ExitPartTakeoverHeight = h, h => Globals.ConsumedBurnExitRefundHeight = h,
+            })
+            {
+                Globals.ExitPartRefundHeight = Globals.ExitPartUnpaidRefundHeight = Globals.ExitPartTakeoverHeight = Globals.ConsumedBurnExitRefundHeight = low;
+                after(late);
+                Globals.ApplyNetworkHeights();
+                Assert.True(Globals.ConsumedBurnExitRefundHeight >= late, $"{Globals.ConsumedBurnExitRefundHeight}");
             }
         }
 

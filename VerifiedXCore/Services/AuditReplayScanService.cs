@@ -37,17 +37,16 @@ namespace VerifiedXCore.Services
         public sealed record Hit(long Height, string TxHash, TransactionType Type, string Rule, string Reason);
 
         /// <summary>
-        /// Returns every new-rule violation in one mined transaction. Pure apart from reading the
-        /// contract's state-trie record (ContractData never changes after mint).
+        /// Returns every new-rule violation in one mined transaction. Reads the chain and contract records.
         /// </summary>
         public static List<Hit> CheckTransaction(Transaction tx, long height)
         {
             var hits = new List<Hit>();
             void Add(string rule, string reason) => hits.Add(new Hit(height, tx.Hash ?? "", tx.TransactionType, rule, reason));
-            if (HistoricalTransactionExceptions.IsAccepted(tx, height)) return hits; // historical mainnet list: accepted as mined
             using var asInBlock = VerifiedXCore.Trillium.ContractReadScope.Suspend(); // contracts read as a block's apply reads them, not as this node's own reads
             try
             {
+                if (HistoricalTransactionExceptions.IsAccepted(tx, height)) return hits;
                 var bodyError = LedgerIntegrityRules.ContractBodyAllowed(tx); // NEW-29
                 if (bodyError != null) Add("NEW-29 contract body", bodyError);
 

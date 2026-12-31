@@ -27,7 +27,7 @@ namespace VerifiedXCore.Tests
             ["Data/BlockchainData.cs"] = 1,
             ["Data/DbContext.cs"] = 7,
             ["Data/StateData.cs"] = 1,
-            ["Data/TransactionData.cs"] = 11,
+            ["Data/TransactionData.cs"] = 10,
             ["Models/Adnr.cs"] = 1,
             ["Models/DST/Bid.cs"] = 3,
             ["Models/SmartContractStateTrei.cs"] = 1,
@@ -47,7 +47,7 @@ namespace VerifiedXCore.Tests
             ["Services/StateTreiStatusService.cs"] = 1,
             ["Services/TransactionValidatorService.cs"] = 1,
             ["Services/ValidatorService.cs"] = 6,
-            ["Utilities/BlockRollbackUtility.cs"] = 13,
+            ["Utilities/BlockRollbackUtility.cs"] = 6,
             ["Utilities/SnapshotRestoreUtility.cs"] = 2,
         };
     }

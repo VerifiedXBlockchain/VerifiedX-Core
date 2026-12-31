@@ -31,6 +31,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// fee its requester signed for, so neither its age nor its nonce matters. A request that was refunded is debited again first,
     /// under the same condition as above; one still open was never refunded, and nobody is debited.
     /// From <see cref="Globals.SignedExitPaymentSettlesHeight"/> version 3 settles a bridge exit's part the same way (BtcPaymentBooking.Exits.cs).
+    /// From there on, where another's payment settled the request or part and nothing equal to it is open, its booking writes down on the
+    /// payment whom it was signed for: whoever the other payment was signed for can then be booked with this one, on the chain or not
+    /// (<see cref="BtcWithdrawals.NoteSignedFor"/>).
     /// </summary>
     public sealed partial class BtcPaymentBooking
     {
@@ -134,6 +137,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public bool OnChain { get; init; }
             /// <summary>What is debited of the requester again first: the amount a request on this chain was refunded. 0 when it was not.</summary>
             public decimal DebitAgain { get; init; }
+            /// <summary>Not null: nothing is settled, it is written down that this payment was signed for <see cref="Draft"/>, which another's settled (<see cref="BtcWithdrawals.NoteSignedFor"/>).</summary>
+            public string? NotedTxid { get; init; }
         }
 
         public static bool Active(long vfxHeight) => vfxHeight >= Globals.OrphanedPaymentBookingHeight;
@@ -234,7 +239,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return reused;
             }
 
-            if (PaymentRefusal(booking, vfxHeight, out var payment, db) is { } notKept) return notKept;
+            var exactly = admission || vfxHeight >= Globals.PaymentNamedExactlyHeight;
+            if (PaymentRefusal(booking, vfxHeight, exactly, out var payment, db) is { } notKept) return notKept;
             // The request was made before Bitcoin showed the payment: it is what the payment was signed for, not a request
             // written afterwards to match a payment someone saw.
             if (request.Timestamp > payment!.ReportTimestamp)
@@ -243,7 +249,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (requireAttestations && BtcPaymentBookingAttest.Refusal(BtcWithdrawals.AsSigned(payment, vfxHeight, db), request.Hash, booking.Attestations, db,
                     strict: admission || onChain || vfxHeight >= Globals.StrictBookingAttestationsHeight) is { } unvouched)
                 return unvouched;
-            if (onChain) return OnChainRefusal(booking, request, one, row!, payment, vfxHeight, out plan, db);
+            if (onChain) return OnChainRefusal(booking, request, one, row!, payment, vfxHeight, exactly, out plan, db);
 
             // It pays the request: its destination, the amount less what a request there now leaves for the vault's fees.
             if (DraftOf(request, one, scUID, vfxHeight, db) is not { } draft)
@@ -276,11 +282,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             string.IsNullOrEmpty(scUID) || BtcAttestStore.ScriptRowForVault(scUID, db) is not { } key || !string.Equals(key.SmartContractUID, scUID, StringComparison.Ordinal)
                 ? $"no vault {scUID} is watched (a booking names the vault's UID exactly)" : null;
 
-        /// <summary>The payment a booking names: kept by the chain as made for nothing open, not taken since, still within its window. Why there is none, or null.</summary>
-        private static string? PaymentRefusal(BtcPaymentBooking booking, long vfxHeight, out VaultPaymentRow? payment, LiteDatabase? db)
+        /// <summary>
+        /// The payment a booking names: kept by the chain as made for nothing open, not taken since, still within its window. Why there is none, or null.
+        /// The look-up finds an id written in other letters as well. With <paramref name="exactly"/> a booking has to spell its payment's id
+        /// as the chain does: spelled one way only, it has no copies beside it in a mempool.
+        /// </summary>
+        private static string? PaymentRefusal(BtcPaymentBooking booking, long vfxHeight, bool exactly, out VaultPaymentRow? payment, LiteDatabase? db)
         {
             payment = BtcAttestStore.Payment(booking.Txid, booking.ContractUID, db);
             if (payment == null) return $"vault {booking.ContractUID} has no payment {booking.Txid} made for nothing open";
+            if (exactly && !string.Equals(payment.Txid, booking.Txid, StringComparison.Ordinal)) return $"a booking names its payment as the chain does ({payment.Txid})";
             if (payment.ClaimedByRef != null) return $"payment {booking.Txid} already settled {payment.ClaimedByRef}";
             if (payment.Dropped) return $"payment {booking.Txid} is no longer on Bitcoin's chain";
             return payment.SeenAtVfxHeight < vfxHeight - BtcAttestRules.RememberedPaymentBlocks ? $"payment {booking.Txid} was kept longer ago than a payment is booked" : null;
@@ -305,7 +316,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// The rest of <see cref="Refusal"/> for a request that is on this chain and not paid (version 2): the payment pays its
         /// destination and amount, at a fee its requester signed for, and one that was refunded can be debited again.
         /// </summary>
-        private static string? OnChainRefusal(BtcPaymentBooking booking, Transaction request, OneVault one, VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, out Plan? plan, LiteDatabase? db)
+        private static string? OnChainRefusal(BtcPaymentBooking booking, Transaction request, OneVault one, VaultWithdrawalRow row, VaultPaymentRow payment, long vfxHeight, bool exactly, out Plan? plan, LiteDatabase? db)
         {
             plan = null;
             // The payment may pay less than the transactions fixed for the request here (PaysAtLeastItsOwn): what it left out went to
@@ -314,7 +325,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var rate = row.Pins.Where(p => !p.IsRelease).Select(p => p.FeeRate).Append(one.FeeRate).Max();
             if (booking.Raise != null)
             {
-                if (SignedRaiseRefusal(booking.Raise, request, row, vfxHeight, out var raised, db) is { } notItsRaise) return notItsRaise;
+                if (SignedRaiseRefusal(booking.Raise, request, row, vfxHeight, exactly, out var raised, db) is { } notItsRaise) return notItsRaise;
                 rate = Math.Max(rate, raised);
             }
             var signed = BtcWithdrawals.AsSigned(payment, vfxHeight, db);
@@ -327,7 +338,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (row.State == VaultWithdrawalState.Settled)
             {
                 if (BtcWithdrawals.OwedInstead(row, payment, vfxHeight, db) is not { } instead)
+                {
+                    if (BtcWithdrawals.MayBeNotedFor(row, payment, signed, vfxHeight, db))
+                    {
+                        plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = row, OnChain = true, NotedTxid = signed.Txid };
+                        return null;
+                    }
                     return $"withdrawal request {request.Hash} on vault {booking.ContractUID} is already closed ({row.State}), and nothing equal to it is open";
+                }
                 plan = new Plan { Request = one.AsSingle, Payment = payment, Draft = instead, OnChain = true };
                 return null;
             }
@@ -344,9 +362,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// Why <paramref name="text"/> is not a fee raise the request's requester signed for it on this vault, or null with the rate it names.
         /// It was mined on a chain that was left or never at all; what counts is that its requester signed that rate for this withdrawal.
-        /// A release is no raise: it pays the requester nothing.
+        /// A release is no raise: it pays the requester nothing. With <paramref name="exactly"/> it names the withdrawal by the hash of its
+        /// request and the UID of its vault, in capitals or not, and no look-up is asked what else might stand for them.
         /// </summary>
-        private static string? SignedRaiseRefusal(string text, Transaction request, VaultWithdrawalRow row, long vfxHeight, out long feeRate, LiteDatabase? db)
+        private static string? SignedRaiseRefusal(string text, Transaction request, VaultWithdrawalRow row, long vfxHeight, bool exactly, out long feeRate, LiteDatabase? db)
         {
             feeRate = 0;
             if (!ConsensusData.TryRead(text, out var token, out var reason) || token is not JObject)
@@ -355,9 +374,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             try { raise = ConsensusData.ToObject<Transaction>(token); }
             catch (Exception ex) { return $"the booking's fee raise does not parse: {ex.Message}"; }
             if (raise == null || !string.Equals(RequestText(raise), text, StringComparison.Ordinal)) return "the booking's fee raise is not in its canonical form";
-            // The withdrawal it names, looked up as a raise that is mined is.
-            if (BtcWithdrawals.FeeBumpAsked(raise, vfxHeight) is not { } asked || BtcWithdrawals.FeeBumpRef(raise) is not { } named
-                || BtcAttestStore.Withdrawal(named, db)?.Ref != row.Ref)
+            // The withdrawal it names is this one. Below the height it is looked up, as a raise that is mined is.
+            if (BtcWithdrawals.FeeBumpAsked(raise, vfxHeight) is not { } asked
+                || (exactly ? !string.Equals(asked.RequestHash, row.RequestHash, StringComparison.OrdinalIgnoreCase) || !string.Equals(asked.ContractUID, row.SmartContractUID, StringComparison.OrdinalIgnoreCase)
+                    : BtcWithdrawals.FeeBumpRef(raise) is not { } named || BtcAttestStore.Withdrawal(named, db)?.Ref != row.Ref))
                 return $"the booking's fee raise names another withdrawal than request {request.Hash} on vault {row.SmartContractUID}";
             if (asked.IsRelease) return "the booking carries a release, which raises no fee";
             if (asked.FeeRate is <= 0 or > BtcCanonicalWithdrawal.MaxFeeRate) return $"the booking's fee raise names {asked.FeeRate} sat/vB";
@@ -390,6 +410,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
             if (refusal != null || plan == null)
             {
                 SCLogUtility.Log($"Payment booking {tx.Hash} not applied: {refusal}", "BtcPaymentBooking.Apply()");
+                return;
+            }
+            if (plan.NotedTxid is { } signedTxid)
+            {
+                BtcWithdrawals.NoteSignedFor(plan.Payment, signedTxid, plan.Draft);
+                SCLogUtility.Log($"Vault {booking.ContractUID}: payment {signedTxid} was signed for {plan.Draft.Ref}, which {plan.Draft.SettledTxid} settled; whoever that one was signed for is owed payment {booking.Txid}.", "BtcPaymentBooking.Apply()");
                 return;
             }
             if (plan.Request == null)

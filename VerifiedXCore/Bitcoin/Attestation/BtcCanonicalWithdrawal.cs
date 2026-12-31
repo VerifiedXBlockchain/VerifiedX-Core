@@ -191,7 +191,6 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static List<VaultCoinRow> FreeCoins(VaultDepositScriptRow vault, AttestationMetaRow meta, LiteDatabase? db) =>
             BtcWithdrawals.FreeCoinsRead(vault.SmartContractUID, vault.ScriptHex, db, () =>
             {
-                var credits = new Dictionary<long, long>();
                 // Each coin's key looked up once per script in the read, not once per coin: a vault's coins share a few
                 // keys, and a vault of many coins read every one of them again for each withdrawal applied in a block.
                 var keyOfScript = new Dictionary<string, string?>(StringComparer.Ordinal);
@@ -203,12 +202,12 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     return string.Equals(keyScript, vault.ScriptHex, StringComparison.Ordinal);
                 }
                 var all = BtcAttestStore.FreeCoinsOf(vault.SmartContractUID, db);
-                return (all
+                return BtcWithdrawals.ReadingHowLongCoinsWait(vault.SmartContractUID, db, waits => (all
                     .Where(c => c.ValueSats > 0)
                     .Where(c => !c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
                     .Where(Under)
-                    .Where(c => c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits))
-                    .ToList(), all.Count, false);
+                    .Where(c => c.RequiredDepthAtCredit == 0 || waits.Mature(c, meta))
+                    .ToList(), all.Count, false));
             }).Coins;
 
         /// <summary>
@@ -244,10 +243,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static (List<VaultCoinRow> Coins, int Read, bool StoppedEarly) InValueOrder(VaultDepositScriptRow key, AttestationMetaRow meta, bool largestFirst,
             long fromSats, int want, LiteDatabase? db)
         {
-            var credits = new Dictionary<long, long>();
-            return BtcAttestStore.FreeCoinsInValueOrder(key.SmartContractUID, key.ScriptHex, BtcWithdrawals.IsFirstKey(key, db), largestFirst, fromSats, want, MostCoinsLookedAt,
-                c => (!c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
-                     && (c.RequiredDepthAtCredit == 0 || BtcDepositMaturity.Mature(c, meta, db, credits)), db);
+            return BtcWithdrawals.ReadingHowLongCoinsWait(key.SmartContractUID, db, waits =>
+                BtcAttestStore.FreeCoinsInValueOrder(key.SmartContractUID, key.ScriptHex, BtcWithdrawals.IsFirstKey(key, db), largestFirst, fromSats, want, MostCoinsLookedAt,
+                    c => (!c.IsCoinbase || meta.TipHeight >= c.CreatedInHeight + BtcAttestRules.CoinbaseMaturity)
+                         && (c.RequiredDepthAtCredit == 0 || waits.Mature(c, meta)), db));
         }
 
         /// <summary>The coin rule: the smallest single coin that covers the amount, otherwise the largest coins first.</summary>

@@ -21,8 +21,9 @@ namespace VerifiedXCore.Data
     public partial class StateData
     {
         
-        public static async Task CreateGenesisWorldTrei(Block block)
+        public static void CreateGenesisWorldTrei(Block block)
         {
+            Services.GenesisRules.RequireMatch(block);
             var trxList = block.Transactions.ToList();
             var accStTrei = new List<AccountStateTrei>();
 
@@ -46,9 +47,9 @@ namespace VerifiedXCore.Data
             };
 
             var wTrei = DbContext.DB_WorldStateTrei.GetCollection<WorldTrei>(DbContext.RSRV_WSTATE_TREI);
-            await wTrei.InsertSafeAsync(worldTrei);
+            wTrei.InsertSafe(worldTrei);
             var aTrei = DbContext.DB_AccountStateTrei.GetCollection<AccountStateTrei>(DbContext.RSRV_ASTATE_TREI);
-            await aTrei.InsertBulkSafeAsync(accStTrei);
+            aTrei.InsertBulkSafe(accStTrei);
         }
 
         /// <summary>
@@ -496,6 +497,7 @@ namespace VerifiedXCore.Data
 
         public static async Task<bool> UpdateTreis(Block block)
         {
+            if (Services.GenesisRules.Refusal(block) != null) return false;
             using var spelling = Services.SignatureSpelling.Judging(block.Height); // a signature read while applying is judged at the block's height
             // A block is applied with no read budget of an API request this work may have been started from: every node reads
             // its contract bodies alike (a transaction's own judgment opens its own).
@@ -2714,6 +2716,8 @@ namespace VerifiedXCore.Data
         /// From Globals.VoteTopicRulesHeight a new topic's system fields come from the chain, not its creator: no votes yet,
         /// owned by its sender, created at its transaction's time, and counted against the validators active at the block
         /// before. The creator's own values (a forged owner or tally, a chosen denominator) were stored as given.
+        /// From Globals.KeyHoldersBySeatHeight it is counted against the seats in force at its block, whatever heartbeats
+        /// the blocks before it carried.
         /// </summary>
         /// <summary>
         /// Whether a new topic's system fields are set by the apply at <paramref name="blockHeight"/>: from
@@ -2729,7 +2733,8 @@ namespace VerifiedXCore.Data
             topic.VoteNo = 0;
             topic.TopicOwnerAddress = tx.FromAddress;
             topic.TopicCreateDate = DateTimeOffset.FromUnixTimeSeconds(tx.Timestamp).UtcDateTime;
-            topic.ValidatorCount = VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
+            var seats = blockHeight >= Globals.KeyHoldersBySeatHeight ? ValidatorSeats.SetInForceAt(blockHeight)?.Members.Count : null;
+            topic.ValidatorCount = seats ?? VerifiedXCore.Bitcoin.Services.VBTCValidatorRegistry.GetActiveValidatorsAt(blockHeight - 1).Count;
         }
 
         /// <summary>
