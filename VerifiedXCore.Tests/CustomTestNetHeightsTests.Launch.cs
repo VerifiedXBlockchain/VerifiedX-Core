@@ -109,19 +109,27 @@ namespace VerifiedXCore.Tests
 
             internal AllLaunchSettings(string genesis)
             {
-                var heights = LaunchHeights();
-                foreach (var (name, height) in heights)
-                    if (name == nameof(Globals.VbtcPrivacyDisableHeight)) Globals.VbtcPrivacyDisableHeight = height;
-                    else typeof(Globals).GetField(name)!.SetValue(null, height);
-                Globals.ExpectedGenesisHash = genesis;
-                Anchor = Services.CasterMembershipStore.BuildGenesisRecord(Services.CasterMembershipStore.GenesisBoundaryMargin);
-                Globals.MembershipAnchorRecordHash = Anchor.RecordHash;
-                Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(Anchor);
-                Assert.Equal(heights, MainnetHeights());
-                Assert.Empty(InvalidStarts(genesis, heights));
-                Assert.Empty(LateRules(genesis, heights));
-                Assert.Null(NoFirstSeats(genesis, heights));
-                Assert.Null(NoFirstCommittee(genesis));
+                try
+                {
+                    var heights = LaunchHeights();
+                    foreach (var (name, height) in heights)
+                        if (name == nameof(Globals.VbtcPrivacyDisableHeight)) Globals.VbtcPrivacyDisableHeight = height;
+                        else typeof(Globals).GetField(name)!.SetValue(null, height);
+                    Globals.ExpectedGenesisHash = genesis;
+                    Anchor = Services.CasterMembershipStore.BuildGenesisRecord(Services.CasterMembershipStore.GenesisBoundaryMargin);
+                    Globals.MembershipAnchorRecordHash = Anchor.RecordHash;
+                    Globals.MembershipAnchorRecordJson = Newtonsoft.Json.JsonConvert.SerializeObject(Anchor);
+                    Assert.Equal(heights, MainnetHeights());
+                    Assert.Empty(InvalidStarts(genesis, heights));
+                    Assert.Empty(LateRules(genesis, heights));
+                    Assert.Null(NoFirstSeats(genesis, heights));
+                    Assert.Null(NoFirstCommittee(genesis));
+                }
+                catch
+                {
+                    _prior.Dispose(); // nobody gets this object to put the settings back with
+                    throw;
+                }
             }
 
             public void Dispose() => _prior.Dispose();
