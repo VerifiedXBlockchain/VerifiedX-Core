@@ -28,6 +28,7 @@ namespace VerifiedXCore.Beacon
         public void Configure(IApplicationBuilder app)
         {
             VerifiedXCore.Data.StoreRoom.UseStoreRoom(app);
+            app.Use(Bitcoin.FROST.FrostConnectionLimits.TrackRequest); // an upload or download under way is not closed to make room
             app.UseRequestGate(RequestGate.Side.Peers);
             // Configure the request pipeline
             app.UseRouting();

@@ -1,3 +1,4 @@
+using VerifiedXCore.Data;
 using VerifiedXCore.Models;
 using VerifiedXCore.Utilities;
 
@@ -128,10 +129,35 @@ namespace VerifiedXCore.Services
         {
             while (true)
             {
+                try { TakeChainRecords(); }
+                catch (Exception ex) { ErrorLogUtility.LogError($"The chain's membership records could not be taken: {ex.Message}", "ValidatorMembershipPull.RunLoop()"); }
                 try { await PullIfDueAsync(); }
                 catch { }
                 await Task.Delay(5_000);
             }
+        }
+
+        /// <summary>
+        /// Gives a node (a caster too) the records of its chain where it does not hold the first or the last of them, without waiting
+        /// for a block: the chain may have stopped, and with it what each block does for it (MembershipChain.AfterCommit), when the
+        /// operator cleared the records, a write failed, or the blocks were taken by a build that left such a node as it was.
+        /// Before the first block only another chain's records give way, to the first record the release ships: the seeds, who
+        /// hold none then, sign theirs. Only where the chain begins with the first record of all (CasterMembershipStore.FollowChain).
+        /// </summary>
+        internal static void TakeChainRecords()
+        {
+            using var unit = DbBackgroundWork.Enter();
+            if (!unit.Entered || !MembershipChain.Configured) return;
+            var next = (Globals.LastBlock?.Height ?? -1) + 1;
+            var chain = MembershipChain.ChainAt(next);
+            var started = chain != null;
+            if (!started && CasterMembershipStore.GetCurrent() != null && MembershipChain.ShippedAnchor() is { } first)
+                chain = new List<CasterMembershipRecord> { first };
+            static bool Held(CasterMembershipRecord r) =>
+                string.Equals(CasterMembershipStore.GetBySeq(r.RecordSeq)?.RecordHash, r.RecordHash, StringComparison.OrdinalIgnoreCase);
+            if (chain is not { Count: > 0 } || chain[0].RecordSeq != 0 || (Held(chain[0]) && Held(chain[^1]))) return;
+            if (CasterMembershipStore.FollowChain(chain, next) && (Globals.IsChainSynced || !started))
+                CasterMembershipService.ReconcileBlockCastersToRecord(chain[^1]);
         }
 
         /// <summary>

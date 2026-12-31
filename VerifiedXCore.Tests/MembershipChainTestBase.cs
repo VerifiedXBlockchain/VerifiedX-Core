@@ -63,6 +63,7 @@ namespace VerifiedXCore.Tests
             Globals.ValidatorAddress = "";
             Globals.CertEnforceHeight = long.MaxValue;
             Globals.BlockCasters = new ConcurrentBag<Peers>();
+            Globals.CasterApprovedBlockHashDict.Clear();   // a block an earlier test's casters agreed on would refuse every other at its height
             Globals.MembershipChainHeight = long.MaxValue;
             Globals.MembershipAnchorRecordHash = "";
             BlockchainData.ChainRef = "test-chain";
@@ -85,6 +86,7 @@ namespace VerifiedXCore.Tests
             CasterDiscoveryService.SetObservedPeerHeadsForTests(_priorHeads.ToArray());
             ValidatorMembershipPull.ResetForTests();
             BlockDownloadService.BlockDict.Clear();
+            Globals.CasterApprovedBlockHashDict.Clear();
             Globals.BlockCasters = _priorCasters;
             Globals.SyncKnownCastersFromBlockCasters();
             Globals.ValidatorAddress = _priorAddress;

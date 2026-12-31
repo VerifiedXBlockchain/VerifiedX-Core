@@ -22,6 +22,7 @@ namespace VerifiedXCore.Tests
             await Start();
             Startup.APIEnabled = true;
             StoreRoom.RequestWaitMs = 60_000; // each request looks its account up first, however long this machine takes
+            StoreRoom.MostWaiting = 1_024; // all 400 are one caller's, whose requests may take half of the places in line
             var addresses = Enumerable.Range(0, 3).Select(_ => NewKey().Address).ToList();
             foreach (var address in addresses) AccountData.GetAccounts().InsertSafe(new Account { Address = address, PublicKey = "x", PrivateKey = "y" });
             using var release = new ManualResetEventSlim();

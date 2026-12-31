@@ -1131,13 +1131,26 @@ namespace VerifiedXCore.Tests
         {
             await NetworkThatEndsTerms();
             Globals.IsChainSynced = false;
-            await RunCommittee(height - 1, _ => _seats.Take(5), Honest, Snapshots);
-            StateTreiStatusService.SetSynced(height - 1);
-            var (taken, step) = await Takes(RealBlock(Office));
-            Assert.True(taken, step);
-            StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); // copied off the block path, and finished at its block
-            StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30));
-            Assert.Equal(slot, StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Sum(s => s.Height)); // no other one
+            // No next block follows to finish the slot if the background copy ends while this block still holds the lock.
+            var prior = StateSnapshotService.BackgroundCopyDoneForTests;
+            var timedOut = false;
+            try
+            {
+                StateSnapshotService.BackgroundCopyDoneForTests = _ =>
+                {
+                    if (!System.Threading.SpinWait.SpinUntil(() => BlockValidatorService.ValidateBlockSemaphore.CurrentCount == 1, TimeSpan.FromSeconds(30)))
+                        timedOut = true;
+                };
+                await RunCommittee(height - 1, _ => _seats.Take(5), Honest, Snapshots);
+                StateTreiStatusService.SetSynced(height - 1);
+                var (taken, step) = await Takes(RealBlock(Office));
+                Assert.True(taken, step);
+                StateSnapshotService.RebuildCopy?.Wait(TimeSpan.FromSeconds(30)); // copied off the block path, and finished at its block
+                StateSnapshotService.RollCopy?.Wait(TimeSpan.FromSeconds(30));
+                Assert.False(timedOut, "The block did not release the lock in time for the copy.");
+                Assert.Equal(slot, StateSnapshotService.GetSlots().Where(s => s.Status == SnapshotSlotStatus.Valid).Sum(s => s.Height)); // no other one
+            }
+            finally { StateSnapshotService.BackgroundCopyDoneForTests = prior; }
         }
 
         /// <summary>

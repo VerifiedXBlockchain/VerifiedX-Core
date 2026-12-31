@@ -41,6 +41,26 @@ namespace VerifiedXCore.Services
         internal const string RepairCollectionName = "rsrv_finality_repair";
 
         /// <summary>
+        /// What the config database keeps of the signatures this node made. They are kept by height or sequence number, so on
+        /// another chain the node takes them for signatures made there and signs nothing at the same ones.
+        /// </summary>
+        internal static readonly string[] SignedRows =
+        {
+            AttestationGuard.COLLECTION_NAME, AttestationGuard.BLOCK_COLLECTION_NAME, AttestationGuard.PRUNED_COLLECTION_NAME,
+            CasterMembershipStore.SIGNED_MARKER_COLLECTION, CasterMembershipStore.SIGNED_ELECTION_COLLECTION, FinalityVoteRecord.COLLECTION_NAME,
+            RepairCollectionName, OwnKeyAlarm.Collection,
+        };
+
+        /// <summary>The first collection of <paramref name="config"/> that says this node signed, or signs nothing up to some height; null when none does. Throws where it cannot be read.</summary>
+        internal static string? SignedIn(LiteDB.LiteDatabase config)
+        {
+            foreach (var name in SignedRows)
+                if (config.GetCollection(name).LongCount() > 0) return name;
+            var silence = config.GetCollection<SilenceRow>(COLLECTION_NAME).FindById(1); // every node's first start writes the row
+            return silence is { SilencedThrough: > 0 } or { AlarmThrough: > 0 } ? COLLECTION_NAME : null;
+        }
+
+        /// <summary>
         /// The finality repair mark (Id = 1): two thirds of the seats committed at checkpoint <see cref="CheckpointHeight"/>
         /// to state <see cref="Committed"/>, and this node's state there was another. Kept in the config database, outside
         /// the chain state a rebuild or a restore replaces, and lifted only once this node's commitment at that checkpoint is

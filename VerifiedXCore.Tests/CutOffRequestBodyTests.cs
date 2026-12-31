@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using VerifiedXCore.Bitcoin.FROST;
 using VerifiedXCore.Services;
 using Xunit;
 
@@ -62,7 +63,7 @@ namespace VerifiedXCore.Tests
         {
             var host = Host.CreateDefaultBuilder()
                 .ConfigureWebHostDefaults(web => web
-                    .UseKestrel(o => ValidatorService.CasterApiKestrel(o, 0))
+                    .UseKestrel(o => ValidatorService.CasterApiKestrel(o, 0, FrostConnectionLimits.ForCasterApi(() => Array.Empty<string>())))
                     .UseStartup<StartupP2PCaster>()
                     .ConfigureServices(services => { if (from != null) services.AddSingleton<IStartupFilter>(new FromAddress(from)); })
                     .ConfigureLogging(l => { l.ClearProviders(); l.AddProvider(capture); }))

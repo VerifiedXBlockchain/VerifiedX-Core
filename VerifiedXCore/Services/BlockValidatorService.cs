@@ -1293,8 +1293,10 @@ namespace VerifiedXCore.Services
                 }
 
                 // Without a membership record no certificate is required at all, so a synced node waits for the record
-                // its peers hold (ValidatorMembershipPull, every minute) before it takes the next block.
-                if (!validateOnly && AtSyncedTip(block) && !MembershipChain.ActiveAt(block.Height) && CasterMembershipStore.MissingWhilePeersHaveOne())
+                // its peers hold (ValidatorMembershipPull, every minute) before it takes the next block. Not for the block that
+                // starts the membership chain with the record this release ships: it brings that record, and is judged by it.
+                if (!validateOnly && AtSyncedTip(block) && !MembershipChain.ActiveAt(block.Height) && MembershipChain.AnchorStartedBy(block) == null
+                    && CasterMembershipStore.MissingWhilePeersHaveOne())
                 {
                     ValidatorMembershipPull.RequestSoon(); // ask again within seconds, not at the next minute
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-noRecord");

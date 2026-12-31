@@ -534,6 +534,7 @@ namespace VerifiedXCore.Tests
                     }
                 }
                 catch (OperationCanceledException) { } // the test is over
+                catch (InvalidOperationException) when (stop.IsCancellationRequested) { } // the listener stopped before the next accept
             });
             try
             {
@@ -580,6 +581,7 @@ namespace VerifiedXCore.Tests
                     }
                 }
                 catch (OperationCanceledException) { } // the test is over
+                catch (InvalidOperationException) when (stop.IsCancellationRequested) { } // the listener stopped before the next accept
             });
             try
             {

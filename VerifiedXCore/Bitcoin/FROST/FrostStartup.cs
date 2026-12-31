@@ -2907,7 +2907,9 @@ namespace VerifiedXCore.Bitcoin.FROST
                                     await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = false, Message = FrostSignatureChecks.Busy }));
                                     return;
                                 }
-                                // The leader's own start, arriving after a copy of it opened the session: the same session (round 18).
+                                // The leader's own start, arriving after a copy of it opened the session: the same session (round 18), and the
+                                // address it came from keeps a count of failed checks of its own (FrostSignatureChecks.NoteKeyEndpoint).
+                                FrostSignatureChecks.NoteKeyEndpoint(openSession, openSession.LeaderAddress, FrostSignatureChecks.Of(context), atStart: true);
                                 context.Response.StatusCode = StatusCodes.Status200OK;
                                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { Success = true, Message = "Signing ceremony already started", SessionId = request.SessionId, MessageHash = openSession.MessageHash, NonceGenerated = true }));
                                 return;

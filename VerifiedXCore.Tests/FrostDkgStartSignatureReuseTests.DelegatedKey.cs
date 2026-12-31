@@ -495,7 +495,7 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// Nine copies of a web wallet's start, from nine addresses on one /64, arrive before the coordinator's own start, so
+        /// Nine copies of a web wallet's start, from nine networks (an IPv6 /48 each), arrive before the coordinator's own start, so
         /// every place kept for an address that delivered the start is taken before the coordinator's arrives. A neighbour on
         /// the coordinator's /24 then sends large posts with headers for this validator every 100 ms whose signatures do not
         /// verify, from one address or from ten. From one address only its own part of its network's count is checked, so
@@ -516,7 +516,7 @@ namespace VerifiedXCore.Tests
             using var checks = new CountedChecks();
             const string neighbour = "198.51.100.21";
             Assert.Equal(RemoteIp.Group(IPAddress.Parse(StartedFrom)), RemoteIp.Group(IPAddress.Parse(neighbour)));
-            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:9:9::{i:x}").ToList();
+            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:{i:x}::1").ToList();
             var limits = OneValidator();
             var (start, coordinator) = WebWalletStart();
             foreach (var copier in copiers) await SendStart(server, copier, start);
@@ -688,8 +688,8 @@ namespace VerifiedXCore.Tests
         }
 
         /// <summary>
-        /// The tiebreak sequence (nine copies of a web wallet's start, then the coordinator's), with a neighbour on the
-        /// coordinator's /24 using its network's whole count from ten addresses, and the copiers, from their /64, sending
+        /// The tiebreak sequence (nine copies of a web wallet's start from nine networks, an IPv6 /48 each, then the coordinator's), with a neighbour on the
+        /// coordinator's /24 using its network's whole count from ten addresses, and the copiers sending
         /// bad signatures for the coordinator's key, four from each address, and eight more a minute. None of theirs is
         /// checked through a used count (a copier is counted by its own part of its network's count, or by a count of its
         /// own where it was kept for delivering the start), so the ceremony's checks let through are left to the
@@ -704,13 +704,14 @@ namespace VerifiedXCore.Tests
             using var gate = Gate(atTheHeight);
             using var checks = new CountedChecks();
             const string neighbour = "198.51.100.21";
-            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:9:9::{i:x}").ToList();
+            var copiers = Enumerable.Range(1, FrostSignatureChecks.KeyEndpointsPerCeremony + 1).Select(i => $"2001:db8:{i:x}::1").ToList();
             var limits = OneValidator();
             var (start, coordinator) = WebWalletStart();
             foreach (var copier in copiers) await SendStart(server, copier, start);
             await SendStart(server, StartedFrom, start);
             var id = start.SessionId;
             var session = FrostSessionStorage.DKGSessions[id];
+            Assert.False(FrostSignatureChecks.IsKeyEndpointForTests(session, StartedFrom));
             Widen(session);
             var path = $"/frost/dkg/round2/{id}";
             var body = FrostRequestBodyLimits.MaxBytesFor(path);
