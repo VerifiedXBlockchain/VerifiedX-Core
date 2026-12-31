@@ -496,7 +496,7 @@ namespace VerifiedXCore.P2P
                         //remove the completed beacon request
                         beacon.DeleteSafe(beaconData.Id);
                         if(beaconData.DeleteAfterDownload)
-                            BeaconService.DeleteFile(beaconData.AssetName);
+                            await Beacon.BeaconFiles.DoneWithAsync(beaconData.SmartContractUID, beaconData.AssetName);
                     }
                 }
             }
