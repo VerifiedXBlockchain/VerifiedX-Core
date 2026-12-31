@@ -281,8 +281,11 @@ namespace VerifiedXCore.Models
 		/// From Globals.TransactionsAsWrittenHeight the block also carries as many transactions as it states (<see cref="NumOfTx"/>, which its
 		/// hash covers): the tree takes its last leaf twice where their number is odd, so the root alone does not give the number.
 		/// </summary>
-		public bool HasItsRoot() => (Height < Globals.TransactionsAsWrittenHeight || NumOfTx == Transactions.Count)
-			&& MerkleRootOf(Height, Transactions) is { } root && root == MerkleRoot;
+		public bool HasItsRoot() => HasTheRoot(MerkleRootOf(Height, Transactions));
+
+		/// <summary><see cref="HasItsRoot"/>, where the root its transactions give is worked out already.</summary>
+		internal bool HasTheRoot(string? root) => (Height < Globals.TransactionsAsWrittenHeight || NumOfTx == Transactions.Count)
+			&& root != null && root == MerkleRoot;
 
 		/// <summary>
 		/// A transaction's leaf from Globals.TransactionsAsWrittenHeight: SHA-256 over <see cref="TransactionText"/>, lower-case hex.

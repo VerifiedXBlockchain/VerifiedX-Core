@@ -534,7 +534,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// A block states how many transactions it has, and its hash covers the number. One that carries another number is not whole wherever
-        /// its root is asked for, with its last payment twice as well: it is refused at each of these places, and the producer's is taken.
+        /// its root is asked for, with its last payment twice as well or with the producer's transactions under another number: it is refused at each
+        /// of these places, and the producer's is taken.
         /// </summary>
         [Fact]
         public async Task ABlockThatCarriesAnotherNumberOfTransactionsThanItStates_IsNotWhole_WhereverItsRootIsAskedFor()
@@ -549,13 +550,23 @@ namespace VerifiedXCore.Tests
                 Assert.Equal((block.Hash, block.MerkleRoot, block.MerkleRoot), (copy.GetBlockHash(), copy.MerkleRoot, copy.MerkleRootOf()));
                 return copy;
             }
+            static Block Stating(Block block, int number)
+            {
+                var copy = Relayed(block);
+                copy.NumOfTx = number;
+                Assert.Equal((block.Hash, block.MerkleRoot, block.MerkleRoot), (copy.Hash, copy.MerkleRoot, copy.MerkleRootOf()));
+                return copy;
+            }
             var (priorCertificate, priorReorg) = (ForkCorrectionService.HasValidCertificate, ForkCorrectionService.Reorg);
             var reorgs = new List<string>();
             try
             {
                 ForkCorrectionService.HasValidCertificate = _ => true;
                 ForkCorrectionService.Reorg = (_, hash, _, _, _) => { reorgs.Add(hash); return Task.FromResult(true); };
-                foreach (var (block, whole) in new[] { (LastTwice(good), false), (Relayed(good), true) })
+                foreach (var (block, whole) in new[]
+                {
+                    (LastTwice(good), false), (Stating(good, good.NumOfTx + 1), false), (Stating(good, good.NumOfTx - 1), false), (Stating(good, 0), false), (Relayed(good), true),
+                })
                 {
                     Assert.Equal(whole, block.HasItsRoot());
                     Assert.Equal(whole, ProofUtility.IsWholeCopy(block, out _));
@@ -565,8 +576,10 @@ namespace VerifiedXCore.Tests
                     Assert.Equal(whole, await BlockValidatorService.ValidateBlock(block, false));
                     Assert.Equal(whole ? good.Height : good.Height - 1, Tip);
                 }
+                Assert.Equal(good.Transactions.Count, BlockchainData.GetBlockByHeight(good.Height)!.NumOfTx);
                 // Another block of the height just taken, as a caster's correction for it.
-                await ForkCorrectionService.HandleForkCorrectionAsync(sibling.Height, Newtonsoft.Json.JsonConvert.SerializeObject(LastTwice(sibling)), "10.0.0.9");
+                foreach (var copy in new[] { LastTwice(sibling), Stating(sibling, sibling.NumOfTx + 1) })
+                    await ForkCorrectionService.HandleForkCorrectionAsync(sibling.Height, Newtonsoft.Json.JsonConvert.SerializeObject(copy), "10.0.0.9");
                 Assert.Empty(reorgs);
                 await ForkCorrectionService.HandleForkCorrectionAsync(sibling.Height, Newtonsoft.Json.JsonConvert.SerializeObject(sibling), "10.0.0.9");
                 Assert.Equal(sibling.Hash, Assert.Single(reorgs));
@@ -578,6 +591,8 @@ namespace VerifiedXCore.Tests
             var below = NextBlock(null, null);
             below.NumOfTx = 0;
             Assert.True(below.HasItsRoot());
+            Assert.True(await BlockValidatorService.ValidateBlockForTask(Relayed(below), false));
+            Assert.True(await BlockValidatorService.ValidateBlock(Relayed(below), false), BlockDiagnostics.MostRecentRollbackTag());
         }
 
         private static string Root([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") => Path.GetDirectoryName(Path.GetDirectoryName(thisFile))!;

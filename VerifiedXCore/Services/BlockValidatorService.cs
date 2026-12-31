@@ -1591,7 +1591,7 @@ namespace VerifiedXCore.Services
                     return result;//block rejected
                 }
 
-                if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
+                if (!block.HasTheRoot(newBlock.MerkleRoot)) // its own number of transactions too: the block built anew has the right one
                 {
                     DbContext.Rollback("BlockValidatorService.ValidateBlock()-11");
                     return result;//block rejected
@@ -2625,7 +2625,7 @@ namespace VerifiedXCore.Services
                 return result;//block rejected
             }
 
-            if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
+            if (!block.HasTheRoot(newBlock.MerkleRoot)) // its own number of transactions too: the block built anew has the right one
             {
                 ValidatorLogUtility.Log("Block validated failed due to merkel root not matching", "BlockValidatorService.ValidateBlockForTask()");
                 return result;//block rejected

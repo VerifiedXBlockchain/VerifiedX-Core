@@ -57,7 +57,7 @@ namespace VerifiedXCore.Utilities
                 return result;//block rejected
             }
 
-            if (newBlock.MerkleRoot == null || !newBlock.MerkleRoot.Equals(block.MerkleRoot))
+            if (!block.HasTheRoot(newBlock.MerkleRoot))
             {
                 return result;//block rejected
             }
