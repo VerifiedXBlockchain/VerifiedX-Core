@@ -20,14 +20,14 @@ namespace VerifiedXCore.Tests
         {
             private readonly (long, long, long, long, long) _prior = (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight);
-            private readonly (int, int) _rows = (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole);
+            private readonly (int, int, int) _rows = (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.AdmissionRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole);
             public BookingHeights() => (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                 Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = (1, 1, 1, 1, 1);
             public void Dispose()
             {
                 (Globals.OrphanedPaymentBookingHeight, Globals.SignedPaymentSettlesHeight, Globals.VaultShortfallSharedFromStartHeight,
                     Globals.SignedExitPaymentSettlesHeight, Globals.TakeoverPayoutBoundHeight) = _prior;
-                (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = _rows;
+                (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.AdmissionRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = _rows;
                 VaultFigureReads.OffForTests = false;
             }
         }

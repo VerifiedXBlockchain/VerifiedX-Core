@@ -16,11 +16,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// one and no choice for the next takes anything from here, and each of them judges again what was admitted.</para>
         ///
         /// <para>One admission reads for all that ask of the vault at that moment; those of other vaults do not wait for it. Of a vault that has to
-        /// make room only the rows go (<see cref="PayoutRows.MostKept"/>): what its held ones wait for stays, so it is not read again for each.</para>
+        /// make room only the rows go (<see cref="MostKept"/>): what its held ones wait for stays, so it is not read again for each.</para>
         /// </summary>
         internal sealed class AdmissionRows
         {
             private const int MostVaults = 4_096;
+            /// <summary>The most kept of all vaults together, counted as <see cref="PayoutRows.MostKept"/>, and fewer: these stay from block to block, and one admission reads a vault once.</summary>
+            internal static int MostKept = 100_000;
             private const int MostHeights = 3; // the tip's and the next, and one behind while the tip moves
 
             private static readonly object _gate = new(); // of the table and what is counted there; nothing is read under it
@@ -153,7 +155,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     if (!_vaults.TryGetValue(_key, out var now) || !ReferenceEquals(now, this)) return; // let go meanwhile
                     _keptOfAll += units - _counted;
                     _counted = units;
-                    while ((_keptOfAll > PayoutRows.MostKept || _vaults.Count > MostVaults) && _vaults.Count > 1)
+                    while ((_keptOfAll > MostKept || _vaults.Count > MostVaults) && _vaults.Count > 1)
                     {
                         var others = _vaults.Values.Where(v => !ReferenceEquals(v, this));
                         if (_vaults.Count <= MostVaults && others.Where(v => v._rows != null).MinBy(v => v._asked) is { } withRows)

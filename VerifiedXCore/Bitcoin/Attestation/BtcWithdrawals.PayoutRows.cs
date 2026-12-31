@@ -82,9 +82,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             /// <summary>
             /// The most kept of all vaults together, in kilobytes at about one a row, before the vaults least recently asked for are let go. A
-            /// vault is kept whole: a block with bookings on several in turn would read one that is let go again for each.
+            /// vault is kept whole: a block with bookings on several in turn would read one that is let go again for each. So there is room for
+            /// every withdrawal request that can wait on the chain at one time: a block takes BlockWithdrawalCap.MaxWithdrawalsPerBlock, and one waits
+            /// for no more than VBTCWithdrawalRequest.EXPIRY_BLOCKS.
             /// </summary>
-            internal static int MostKept = 100_000;
+            internal static int MostKept = 400_000;
 
             private long _seen = -1, _commits, _places, _height, _asked;
             private LiteDatabase? _store;

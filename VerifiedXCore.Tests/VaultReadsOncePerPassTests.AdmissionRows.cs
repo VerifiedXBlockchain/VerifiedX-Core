@@ -174,7 +174,7 @@ namespace VerifiedXCore.Tests
                     for (var n = 0; n < 50; n++) BtcAttestStore.SaveWithdrawal(HeldRequest(uid, n, BookingAddress(n % 5), 15_000, 1.ToString("x64")));
                     BtcAttestStore.SavePayment(BookingPayment(uid, 7, 100, Tip, (BookingAddress(3), 14_000)));
                 }
-            BtcWithdrawals.PayoutRows.MostKept = 60;
+            BtcWithdrawals.AdmissionRows.MostKept = 60;
             using var counts = CountedAttestStore.Install();
             using var arriving = new ArrivingBookings();
             (string, long) Asked(string uid) => arriving.Admitted(() => Text(BtcWithdrawals.FullAwaited(uid, Tip + 1, null)));
@@ -188,7 +188,7 @@ namespace VerifiedXCore.Tests
             for (var round = 0; round < 3; round++)
                 foreach (var uid in vaults) Assert.Equal(0, Asked(uid).Item2);
             // With room for what three wait for, those least recently asked for are read again.
-            BtcWithdrawals.PayoutRows.MostKept = 56;
+            BtcWithdrawals.AdmissionRows.MostKept = 56;
             using (StateWriteContext.WritingAt(Tip)) BtcAttestStore.SavePayment(BookingPayment(vaults[0], 7, 100, Tip, (BookingAddress(3), 14_000)));
             Assert.Equal(50, Asked(vaults[0]).Item2);
             Assert.Equal((56, 3), BtcWithdrawals.AdmissionRows.KeptForTests);
@@ -293,7 +293,7 @@ namespace VerifiedXCore.Tests
         {
             using var heights = new BookingHeights();
             await Start();
-            (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = (mostKept, seed % 2 == 0 ? 1 : 16);
+            (BtcWithdrawals.PayoutRows.MostKept, BtcWithdrawals.AdmissionRows.MostKept, BtcWithdrawals.PayoutRows.LookUpsBeforeWhole) = (mostKept, mostKept, seed % 2 == 0 ? 1 : 16);
             var draw = new Random(seed);
             T One<T>(params T[] of) => of[draw.Next(of.Length)];
             var vaults = new List<string>();
