@@ -187,7 +187,18 @@ namespace VerifiedXCore.Services
             try { sigOk = SignatureService.VerifySignature(block.Validator, block.Hash, block.ValidatorSignature); } catch { sigOk = false; }
             if (!sigOk) { reason = "bad validator signature"; return false; }
             if (!IsKnownProducer(block.Validator)) { reason = "producer not a known validator or caster"; return false; }
+            if (!IsWhole(block)) { reason = "merkle root does not match its transactions"; return false; }
             return true;
+        }
+
+        /// <summary>
+        /// Whether a block's root is that of its transactions (<see cref="Block.HasItsRoot"/>), as validation asks. Blocks are staged by their hash,
+        /// which covers the root and not the transactions. One whose transactions cannot be read is not whole.
+        /// </summary>
+        private static bool IsWhole(Block block)
+        {
+            try { return block.HasItsRoot(); }
+            catch { return false; }
         }
 
         /// <summary>
@@ -341,10 +352,10 @@ namespace VerifiedXCore.Services
             }
         }
 
-        /// <summary>Stages a block this node asked for (or produced). De-duplicated; no gossip caps.</summary>
+        /// <summary>Stages a block this node asked for (or produced), when it is whole. De-duplicated; no gossip caps.</summary>
         public static bool Stage(Block block, string sourceIp)
         {
-            if (block == null || string.IsNullOrEmpty(block.Hash) || GenesisRules.Refusal(block) != null) return false;
+            if (block == null || string.IsNullOrEmpty(block.Hash) || GenesisRules.Refusal(block) != null || !IsWhole(block)) return false;
             TrimCertificate(block);
             lock (_lock)
             {

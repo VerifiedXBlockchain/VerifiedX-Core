@@ -507,6 +507,46 @@ namespace VerifiedXCore.Tests
             Assert.Equal(height, Globals.LastBlock.Height);
         }
 
+        /// <summary>
+        /// While that block is judged, another copy of it is pushed that the staging checks refuse: for its producer's signature, or for
+        /// transactions that do not give its root. The approval the gate gave the block stays, and the block is committed.
+        /// </summary>
+        [Theory]
+        [InlineData("signature")]
+        [InlineData("transactions")]
+        public async Task ACopyRefusedWhileItsBlockIsJudged_LeavesTheApprovalTheGateGaveTheBlock(string other)
+        {
+            await StartAtAnElection(chain: true, namedCommittee: false, held: false);
+            var height = Globals.LastBlock.Height + 1;
+            var block = Draft();
+            var asFetched = JsonConvert.SerializeObject(block);
+            block.ConsensusCertificate = new ConsensusCertificate
+            {
+                BlockHeight = height, BlockHash = block.Hash, WinnerAddress = block.Validator, PrevHash = block.PrevHash,
+                Attestations = Enumerable.Range(0, _peers.Count).Select(i => PeerSigns(i, asFetched)).ToList(),
+            };
+            Globals.HttpClientFactory = new Node(asFetched, (peer, hash) => hash == block.Hash && peer >= 0 && peer < _peers.Count ? JsonConvert.SerializeObject(new[] { PeerSigns(peer, asFetched) }) : "[]");
+            var pushes = 0;
+            BlockValidatorService.BlockLockTakenForTests = () =>
+            {
+                if (Interlocked.Exchange(ref pushes, 1) != 0) return;
+                var copy = JsonConvert.DeserializeObject<VfxBlock>(asFetched)!;
+                if (other == "signature") copy.ValidatorSignature = SignatureService.CreateSignature(copy.Hash, _peers[0].Key, _peers[0].Pub);
+                else copy.Transactions.Clear();
+                Assert.Equal(block.Hash, copy.GetBlockHash());
+                Assert.True(BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(copy, "a peer").GetAwaiter().GetResult());
+                Assert.False(BlockcasterNode.StageGossipOrWithdrawPin(copy, "10.9.0.2"));
+            };
+            try
+            {
+                Assert.True(await BlockcasterNode.TryAdmitLiveBlockAsCasterAsync(block, "a peer"));
+                Assert.True(BlockcasterNode.StageGossipOrWithdrawPin(block, "10.9.0.1"));
+                await BlockValidatorService.ValidateBlocks();
+            }
+            finally { BlockValidatorService.BlockLockTakenForTests = null; }
+            Assert.Equal((1, height), (pushes, Globals.LastBlock.Height));
+        }
+
         /// <summary>The refusal of a block pushed to a caster with no round at the height still withdraws the approval the gate gave it.</summary>
         [Fact]
         public async Task ARefusedBlockPushedToACasterWithNoRoundAtTheHeight_LosesTheApprovalTheGateGaveIt()

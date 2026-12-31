@@ -498,7 +498,7 @@ namespace VerifiedXCore.Tests
                 BlockDownloadService.BlockDict.Clear();
                 for (var i = 0; i < 6; i++)
                     Assert.True(BlockStaging.Stage(new Block { Height = tip + 50 + i, Hash = $"big-{i}", PrevHash = "0", ChainRefId = "x",
-                        ValidatorAnswer = new string('p', 10_000_000), Transactions = new List<Transaction>() }, "10.0.0.9"));
+                        ValidatorAnswer = new string('p', 10_000_000), MerkleRoot = "", Transactions = new List<Transaction>() }, "10.0.0.9"));
                 Assert.True(BlockStaging.StagedBytes() > BlockDownloadService.MaxDownloadBuffer);
 
                 // Two peers at different heights: the tip's next block goes to one and is answered (refused) at once, the

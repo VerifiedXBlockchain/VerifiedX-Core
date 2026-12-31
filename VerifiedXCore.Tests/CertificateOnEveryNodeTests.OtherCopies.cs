@@ -65,6 +65,55 @@ namespace VerifiedXCore.Tests
             BlockDownloadService.BlockDict.TryGetValue(height, out var staged) ? Assert.Single(staged).block : null;
 
         /// <summary>
+        /// A block that waits for the validation lock is staged under its hash, which does not cover how its payments are written. One whose
+        /// transactions do not give its root is not staged. So the producer's block is staged and taken beside another copy of it.
+        /// </summary>
+        [Theory]
+        [InlineData("hub", "signature")]
+        [InlineData("hub", "fee")]
+        [InlineData("hub", "payment twice")]
+        [InlineData("validators' hub", "signature")]
+        [InlineData("validators' hub", "fee")]
+        [InlineData("validators' hub", "payment twice")]
+        [InlineData("casters' hub", "signature")]
+        [InlineData("download", "signature")]
+        [InlineData("download", "fee")]
+        [InlineData("download", "payment twice")]
+        public async Task TheProducersBlockIsStaged_AndTaken_WhileAnotherCopyOfItWaits(string route, string written)
+        {
+            await StartTheChain();
+            await WithTheNextBlocksRules(async () =>
+            {
+                var (good, copy) = BlockAndCopy(written);
+                Task first, second;
+                await BlockValidatorService.ValidateBlocksSemaphore.WaitAsync(); // another block is being judged
+                try
+                {
+                    if (route == "download")
+                    {
+                        BlockStaging.Stage(Relayed(copy), Peer);
+                        first = Task.CompletedTask;
+                        BlockStaging.Stage(Relayed(good), NextPeer);
+                        second = BlockValidatorService.ValidateBlocks(true);
+                    }
+                    else
+                    {
+                        first = Send(route, copy, Peer);
+                        await Until(() => first.IsCompleted || Waiting(good.Height) != null);
+                        second = Send(route, good, NextPeer);
+                        await Until(() => second.IsCompleted || Waiting(good.Height)?.HasItsRoot() == true
+                            && ConsensusCertificateVerifier.HasValidCertificate(Waiting(good.Height)!.ForCertificateCheck()));
+                    }
+                }
+                finally { BlockValidatorService.ValidateBlocksSemaphore.Release(); }
+                await Task.WhenAll(first, second);
+                Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
+                Assert.Equal(Block.TransactionText(good.Transactions.Last()), Block.TransactionText(Globals.LastBlock.Transactions.Last()));
+                Assert.Empty(Globals.BannedIPs);
+            });
+        }
+
+        /// <summary>
         /// A hub that refused one copy of a block takes the block from the next sender: what it remembers for some minutes is which sender
         /// brought a copy, not the block's hash alone.
         /// </summary>
@@ -125,6 +174,33 @@ namespace VerifiedXCore.Tests
                 await taken;
                 Assert.Equal((good.Height, good.Hash), (Tip, Globals.LastBlock.Hash));
                 Assert.Empty(Globals.BannedIPs);
+            });
+        }
+
+        /// <summary>A copy that cannot be read as a block is not staged by a hub or for a download, on both sides of Globals.TransactionsAsWrittenHeight.</summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ACopyWhoseTransactionsCannotBeRead_IsNotStaged(bool asWritten)
+        {
+            await StartTheChain();
+            await WithTheNextBlocksRules(async () =>
+            {
+                if (!asWritten) Globals.TransactionsAsWrittenHeight = long.MaxValue;
+                var good = NextBlock(Committee.Take(3), null, PaymentFrom(Minter));
+                foreach (var set in new Action<Block>[]
+                {
+                    b => b.Transactions[^1].Hash = "no hex", b => b.Transactions[^1].Hash = null!, b => b.Transactions[^1] = null!, b => b.Transactions = null!, b => b.Transactions.Clear(),
+                })
+                {
+                    var copy = Relayed(good);
+                    set(copy);
+                    Assert.False(BlockStaging.Stage(copy, Peer));
+                    Assert.False(BlockStaging.PassesGossipPreChecks(copy, out _));
+                    Assert.Null(Waiting(good.Height));
+                }
+                await Send("hub", good, NextPeer);
+                Assert.Equal(good.Hash, Globals.LastBlock.Hash);
             });
         }
     }

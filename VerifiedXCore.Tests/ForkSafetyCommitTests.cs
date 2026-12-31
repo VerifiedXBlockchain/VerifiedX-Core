@@ -59,7 +59,7 @@ namespace VerifiedXCore.Tests
             try { Directory.Delete(_tempRoot, recursive: true); } catch { }
         }
 
-        private static Block B(string hash, string producer = "RProducer", long height = H) => new() { Height = height, Hash = hash, Validator = producer, Transactions = new List<Transaction>() };
+        private static Block B(string hash, string producer = "RProducer", long height = H) => new() { Height = height, Hash = hash, Validator = producer, MerkleRoot = "", Transactions = new List<Transaction>() };
 
         // ── The commit gate ─────────────────────────────────────────────────────────────────────────────
 
