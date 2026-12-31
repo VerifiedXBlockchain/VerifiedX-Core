@@ -136,48 +136,41 @@ namespace VerifiedXCore.P2P
                     return await func();
             }
 
+            // What it has here goes by its source; a ban, and the nodes this one knows, by the address itself.
+            var Lock = Globals.MessageLocks.GetOrAdd(RemoteIp.Source(ipAddress), _ => new MessageLock());
+            Lock.RecordRequest(now); // before any refusal: a call there is no room for raises the pace too
+
             // HAL-054 Fix: Check global resource limits to prevent distributed DoS attacks
             if (Globals.GlobalConnectionCount >= Globals.MaxGlobalConnections)
             {
-                throw new HubException("Server at maximum capacity. Too many global connections.");
+                throw NoRoom(Lock, "Server at maximum capacity. Too many global connections.");
             }
 
             if (Globals.PeerRequestBytes + sizeCost > MostPeerRequestBytes(messageType))
             {
-                throw new HubException("Server at maximum capacity. Too much global buffer usage.");
+                throw NoRoom(Lock, "Server at maximum capacity. Too much global buffer usage.");
             }
 
             // A transaction that waits for a place stops waiting when its connection ends: nobody hears its answer, and it holds its bytes.
             // One that finds a place is judged to its end, also when its sender has left.
             var gone = messageType == SignalRMessageType.Transaction ? context.ConnectionAborted : default;
             var call = new PeerTransactionTurns.Call(ipAddress, gone, Pushed: false);
-            var source = RemoteIp.Source(ipAddress); // what it has here goes by this; a ban, and the nodes this one knows, by the address itself
-            if (Globals.MessageLocks.TryGetValue(source, out var Lock))
-            {
-                Lock.RecordRequest(now);
-                if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
-                    BanService.BanPeer(ipAddress, ipAddress + ": Connection count exceeded limit.  Peer failed to wait for responses before sending new requests.", func.Method.Name);                                        
-                
-                if (Lock.BufferCost + sizeCost > Globals.MaxPeerRequestBytesPerIP)
-                {
-                    throw new HubException("Too much buffer usage.  Message was dropped.");
-                }
+            if (Lock.ConnectionCount > Globals.MaxConnectionsPerIP)
+                BanService.BanPeer(ipAddress, ipAddress + ": Connection count exceeded limit.  Peer failed to wait for responses before sending new requests.", func.Method.Name);
 
-                return await SignalRQueue(Lock, sizeCost, messageType, func, call);
-            }
-            else
-            {
-                var newLock = new MessageLock { BufferCost = 0, LastRequestTime = now, DelayLevel = 0, ConnectionCount = 0 };
-                if (Globals.MessageLocks.TryAdd(source, newLock))
-                    return await SignalRQueue(newLock, sizeCost, messageType, func, call);
-                else
-                {
-                    Lock = Globals.MessageLocks[source];
-                    Lock.RecordRequest(now);
+            return await SignalRQueue(Lock, sizeCost, messageType, func, call);
+        }
 
-                    return await SignalRQueue(Lock, sizeCost, messageType, func, call);
-                }
-            }
+        /// <summary>
+        /// Refuses a call there is no room for. Its answer waits out its address's pause as any other's does, and beside a block its end as a refused
+        /// transaction's place does (<see cref="FreeLater"/>), but only once the hub method has ended (<see cref="RequestGate.HubCalls"/>): meanwhile
+        /// the call holds no place, and nothing of what it was sent with.
+        /// </summary>
+        private static HubException NoRoom(MessageLock Lock, string why)
+        {
+            var pauseMs = Lock.DelayMs;
+            if (pauseMs > 0 && RequestGate.HoldAnswer() is { } answer) FreeLater(answer, pauseMs);
+            return new HubException(why);
         }
 
         /// <summary>
@@ -235,14 +228,14 @@ namespace VerifiedXCore.P2P
         private static void ReserveBufferCost(MessageLock Lock, int sizeCost, SignalRMessageType messageType)
         {
             if (sizeCost < 0)
-                throw new HubException("Too much buffer usage.  Message was dropped.");
+                throw NoRoom(Lock, "Too much buffer usage.  Message was dropped.");
 
             int current;
             do
             {
                 current = Volatile.Read(ref Lock.BufferCost);
                 if (sizeCost > Globals.MaxPeerRequestBytesPerIP - current)
-                    throw new HubException("Too much buffer usage.  Message was dropped.");
+                    throw NoRoom(Lock, "Too much buffer usage.  Message was dropped.");
             }
             while (Interlocked.CompareExchange(ref Lock.BufferCost, current + sizeCost, current) != current);
 
@@ -250,7 +243,7 @@ namespace VerifiedXCore.P2P
             {
                 Interlocked.Add(ref Globals.PeerRequestBytes, -sizeCost);
                 Interlocked.Add(ref Lock.BufferCost, -sizeCost);
-                throw new HubException("Server at maximum capacity. Too much global buffer usage.");
+                throw NoRoom(Lock, "Server at maximum capacity. Too much global buffer usage.");
             }
         }
 
@@ -261,7 +254,7 @@ namespace VerifiedXCore.P2P
         /// <summary>Whether a hub method's answer to a transaction says it was not taken: anything but that it was added to the mempool or is in it.</summary>
         private static bool WasNotTaken(object? answer) => answer is null || answer is string and not ("ATMP" or "AIMP");
 
-        /// <summary>Only a refused transaction keeps its place beside a block. All places return on exit.</summary>
+        /// <summary>Only a refused transaction keeps its place beside a block, and a call there was no room for its answer. All return on exit.</summary>
         private static void FreeLater(SemaphoreSlim place, long pauseMs, bool known = false)
         {
             lock (KeptPlaces)
