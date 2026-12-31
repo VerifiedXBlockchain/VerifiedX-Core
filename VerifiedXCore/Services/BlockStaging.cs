@@ -172,6 +172,7 @@ namespace VerifiedXCore.Services
             reason = "";
             if (block == null) { reason = "null block"; return false; }
             if (block.ChainRefId != BlockchainData.ChainRef) { reason = "wrong chain"; return false; }
+            if (GenesisRules.Refusal(block) is { } why) { reason = why; return false; }
             if (block.Size < 0) { reason = "negative size"; return false; }
             TrimCertificate(block);   // measured as it would be kept
             var size = LocalSize(block);
@@ -325,6 +326,7 @@ namespace VerifiedXCore.Services
         /// <summary>Stages an unsolicited block that passed <see cref="PassesGossipPreChecks"/>, within the gossip caps.</summary>
         public static bool TryStageGossip(Block block, string sourceIp)
         {
+            if (GenesisRules.Refusal(block) != null) return false;
             TrimCertificate(block);
             var size = LocalSize(block);
             lock (_lock)
@@ -342,7 +344,7 @@ namespace VerifiedXCore.Services
         /// <summary>Stages a block this node asked for (or produced). De-duplicated; no gossip caps.</summary>
         public static bool Stage(Block block, string sourceIp)
         {
-            if (block == null || string.IsNullOrEmpty(block.Hash)) return false;
+            if (block == null || string.IsNullOrEmpty(block.Hash) || GenesisRules.Refusal(block) != null) return false;
             TrimCertificate(block);
             lock (_lock)
             {

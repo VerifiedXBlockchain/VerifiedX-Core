@@ -135,6 +135,7 @@ namespace VerifiedXCore.Utilities
 
         private static async Task<bool> RestoreCoreAsync(long targetHeight, bool manageFlags, bool askedByOperator)
         {
+            if (!GenesisRules.MayReplay()) return false;
             if (_isRestoreRunning)
             {
                 Console.WriteLine("[SnapshotRestore] BLOCKED: restore already running. Ignoring duplicate request.");

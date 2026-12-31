@@ -9,19 +9,19 @@ namespace VerifiedXCore
         public static void ApplyNetworkHeights()
         {
             //Globals.IsCustomTestNet = true;
-            Globals.V4Height = Globals.IsTestNet ? 1 : 3_074_181;//change for mainnet.
-            Globals.V2ValHeight = Globals.IsTestNet ? 0 : 3_074_180;//change for mainnet.
-            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : 3_074_185;//change for mainnet.
-            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : "RBdwbhyqwJCTnoNe1n7vTXPJqi5HKc6NTH";
+            Globals.V4Height = Globals.IsTestNet ? 1 : MainnetV4Height;
+            Globals.V2ValHeight = Globals.IsTestNet ? 0 : MainnetV2ValHeight;
+            Globals.SpecialBlockHeight = Globals.IsTestNet ? 2000 : MainnetSpecialBlockHeight;
+            Globals.GenesisValidator = Globals.IsTestNet ? "xMpa8DxDLdC9SQPcAFBc2vqwyPsoFtrWyC" : MainnetGenesisValidator;
             Globals.TXHeightRule5 = Globals.IsTestNet ? 1 : Globals.TXHeightRule5;
-            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : 7_281_000L;
-            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : 7_296_200L;
-            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : 7_296_200L;
+            Globals.VbtcPrivacyDisableHeight = Globals.IsTestNet ? 1 : MainnetVbtcPrivacyDisableHeight;
+            Globals.V2WithdrawalExpiryFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalExpiryFixHeight;
+            Globals.V2WithdrawalOwnerAddBackFixHeight = Globals.IsTestNet ? 1 : MainnetV2WithdrawalOwnerAddBackFixHeight;
+            Globals.VbtcLegacyTransferBypassFixHeight = Globals.IsTestNet ? 1 : MainnetVbtcLegacyTransferBypassFixHeight;
+            Globals.V2TransferMultiHeight = Globals.IsTestNet ? 1 : MainnetV2TransferMultiHeight;
+            Globals.BridgeBurnBindingHeight = Globals.IsTestNet ? 1 : MainnetBridgeBurnBindingHeight;
+            Globals.BridgeIntraBlockGuardHeight = Globals.IsTestNet ? 1 : MainnetBridgeIntraBlockGuardHeight;
+            Globals.WithdrawalEscrowHeight = Globals.IsTestNet ? 1 : MainnetWithdrawalEscrowHeight;
             // Testnet restarted from genesis on 2026-10-22 (the move to the VFX signet): the rules that were active on the
             // old chain start at block 1. The bonds and the Bitcoin attestation are staged at 300/400 (Globals.FundLossAuditTestnetHeight).
             Globals.VbtcWithdrawalConcurrencyHeight = Globals.IsTestNet ? 1 : Globals.VbtcWithdrawalConcurrencyHeight;
@@ -230,6 +230,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = Globals.IsTestNet ? Globals.VaultAccountingV3TestnetHeight : Globals.VaultAccountingV3Height;
             Globals.BridgeBurnOutcomeHeight = Globals.IsTestNet ? Globals.BridgeBurnOutcomeTestnetHeight : Globals.BridgeBurnOutcomeHeight;
             Globals.BaseBurnFloorHeight = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetHeight : Globals.BaseBurnFloorHeight;
+            Globals.ExpectedGenesisHash = Globals.IsTestNet ? Globals.TestnetGenesisHash : Globals.MainnetGenesisHash;
             Globals.BaseBurnFloorBlock = Globals.IsTestNet ? Globals.BaseBurnFloorTestnetBlock : Globals.BaseBurnFloorBlock;
             Globals.ReportV3RemainderRulesHeight = Globals.IsTestNet ? Globals.ReportV3RemainderRulesTestnetHeight : Globals.ReportV3RemainderRulesHeight;
             Globals.BlockHashV2Height = Globals.IsTestNet ? Globals.BlockHashV2TestnetHeight : Globals.BlockHashV2Height;
@@ -929,6 +930,7 @@ namespace VerifiedXCore
             Globals.VaultAccountingV3Height = CustomTestNetReportV3RulesHeight;
             Globals.BridgeBurnOutcomeHeight = CustomTestNetReportV3RulesHeight;
             Globals.BaseBurnFloorHeight = CustomTestNetReportV3RulesHeight;
+            Globals.ExpectedGenesisHash = Globals.CustomTestNetGenesisHash;
             Globals.BaseBurnFloorBlock = 0;                                        // the rule live, no burn below it on the custom testnet
             Globals.ReportV3RemainderRulesHeight = CustomTestNetReportV3RulesHeight;
             Globals.BlockHashV2Height = CustomTestNetReportV3RulesHeight;
