@@ -210,6 +210,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// </summary>
         public long? HoldersToClose { get; set; }
         public long LastModifiedHeight { get; set; }
+
+        /// <summary>A row of its own with every field of this one: what is kept of the coins compares the row before a write with the one after.</summary>
+        internal VaultCoinRow Copy()
+        {
+            var copy = (VaultCoinRow)MemberwiseClone();
+            copy.AlsoPinnedTo = AlsoPinnedTo?.ToList(); // its own list: a holder added to the one is not one of the other
+            return copy;
+        }
     }
 
     /// <summary>A vault's attested Bitcoin, kept so a balance is one lookup. The id is the contract UID.</summary>
@@ -1081,7 +1089,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 _keysVersionOf.Clear();
             }
             else KeyVersions(db ?? Db).AddOrUpdate(vault, 1, (_, n) => n + 1);
-            VaultFigureReads.TransferInputsChanged(db ?? Db, vault);
+            VaultFigureReads.TransferInputsChanged(db ?? Db, vault, replaced: vault == null);
             Interlocked.Increment(ref _scriptsVersion);
             Interlocked.Increment(ref _heldKeyVersion);
             var written = Interlocked.Increment(ref _payoutWrites);

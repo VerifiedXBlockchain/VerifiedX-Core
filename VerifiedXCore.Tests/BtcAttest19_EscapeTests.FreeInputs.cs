@@ -275,10 +275,7 @@ namespace VerifiedXCore.Tests
             var prior = new VaultFixedRows.ByKey();
             var random = new Random(850);
             var values = new List<long>();
-            var fixedValues = new VaultFixedRows.ByKey();
-            fixedValues.Add(false, 1_001);
-            fixedValues.Add(false, 27_000);
-            fixedValues.Finish();
+            var fixedValues = VaultFixedRows.ByKey.Of(new() { 1_001, 27_000 });
             void Check(VaultFixedRows.ByKey sums)
             {
                 var all = values.Concat(new long[] { 1_001, 27_000, 2_000 });

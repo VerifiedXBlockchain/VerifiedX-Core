@@ -470,9 +470,9 @@ namespace VerifiedXCore.Tests
                     Console.WriteLine($"{retired} retired keys. Current key reads checking {checking}, applying {applying}. Histories checking {checkedHistories}, applying {appliedHistories}.");
                     Assert.Equal(1L, checking);
                     Assert.Equal(1L, applying);
-                    // Matching the held withdrawal needs the vault's own scripts once in each pass.
-                    Assert.Equal(1L, checkedHistories);
-                    Assert.Equal(1L, appliedHistories);
+                    // The held destination and the winning payment's outputs need no key history.
+                    Assert.Equal(0L, checkedHistories);
+                    Assert.Equal(0L, appliedHistories);
                 }
                 Console.WriteLine($"100 bookings alongside {count} holds: {counts.Queries(BtcAttestStore.Payments)} queries, {counts.Documents(BtcAttestStore.Payments)} rows, {counts.OverlappingQueries} overlaps, {timer.ElapsedMilliseconds} ms");
                 Assert.Equal(0, counts.OverlappingQueries);

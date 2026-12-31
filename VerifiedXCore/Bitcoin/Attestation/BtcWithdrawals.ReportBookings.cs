@@ -19,13 +19,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
             private ReportBookings? _bookings;
             private long _bookingSteps;
             // Each payment kept rebuilds the assignment. What a payment paid the vault's own keys stays.
-            private (HashSet<string> Scripts, KeptPaymentsCache.PaidToOwn Paid)? _paidToOwn;
+            private (long Version, KeptPaymentsCache.PaidToOwn Paid)? _paidToOwn;
             private KeptPaymentsCache.PaidToOwn PaidToOwnKeys
             {
                 get
                 {
-                    var scripts = OwnScripts;
-                    if (_paidToOwn is not { } known || !ReferenceEquals(known.Scripts, scripts)) _paidToOwn = known = (scripts, new KeptPaymentsCache.PaidToOwn(scripts));
+                    var version = BtcAttestStore.ScriptsVersion;
+                    if (_paidToOwn is not { } known || known.Version != version)
+                        _paidToOwn = known = (version, new KeptPaymentsCache.PaidToOwn(scripts => OutputScripts(_vault, scripts, _db)));
                     return known.Paid;
                 }
             }
@@ -49,7 +50,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 {
                     var set = PaymentsSeenSince(_vault, _vfxHeight - BtcAttestRules.RememberedPaymentBlocks, _vfxHeight, _db);
                     var bookings = new ReportBookings(version, set, new AwaitedRead(_vfxHeight, _db));
-                    if (!bookings.Read.Match(new HeldMatch(held, set, OwnScripts, _vfxHeight, PaidToOwnKeys), long.MaxValue, long.MaxValue, bookings.Assigned.Add))
+                    if (!bookings.Read.Match(new HeldMatch(_vault, held, set, _vfxHeight, _db, PaidToOwnKeys), long.MaxValue, long.MaxValue, bookings.Assigned.Add))
                         throw new InvalidOperationException("Unlimited report payment lookup stopped.");
                     if (counted) ChargeFigure(budget!, steps: bookings.Read.AssignmentSteps);
                     _bookings = bookings;
@@ -81,7 +82,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 private (int At, (long Amount, long Sats)[] Outputs)[] OpenPayers(VaultWithdrawalRow row, ReportOpenRows report)
                 {
                     var paid = KeptPaymentsCache.PaidTo(_set, row.DestinationScriptHex).ToDictionary(p => p.At, p => p.Outputs);
-                    var own = PaysOwnVault(row, row.DestinationScriptHex, report._vfxHeight, report._db, report.OwnScripts);
+                    var own = PaysOwnVault(row, row.DestinationScriptHex, report._vfxHeight, report._db, report.KnownScripts);
                     return KeptPaymentsCache.OpenPayers(_set, new[] { row.DestinationScriptHex }).Select(at => (at, own ? Array.Empty<(long, long)>() : paid[at])).ToArray();
                 }
 

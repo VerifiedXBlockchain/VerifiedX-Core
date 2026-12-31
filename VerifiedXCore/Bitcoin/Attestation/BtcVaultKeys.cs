@@ -1027,9 +1027,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
             /// <summary>
             /// What is kept of a key's row. <see cref="Last"/> is long.MaxValue for a key not retired, and below <see cref="First"/>
             /// for one made on another branch, recorded retired: current for no block. <see cref="Names"/> are those
-            /// <see cref="HoldersToKeep"/> gives, null for a first key recorded without holders (its contract is asked each time).
+            /// <see cref="HoldersToKeep"/> gives, null for a first key recorded without holders (its contract is asked each time);
+            /// <see cref="LongList"/>: it records more than a ceremony takes, of which those may leave some out.
             /// </summary>
-            private sealed record Kept(string Script, string Vault, long First, long Last, string? DueHex, string[]? Names)
+            private sealed record Kept(string Script, string Vault, long First, long Last, string? DueHex, string[]? Names, bool LongList)
             {
                 public IEnumerable<string> HoldersNow => Names ?? HoldersToKeep(Holders(new VaultDepositScriptRow { SmartContractUID = Vault }));
             }
@@ -1049,7 +1050,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 return new Kept(key.ScriptHex, key.SmartContractUID, key.CreatedAtVfxHeight + 1,
                     key.RetiredAtVfxHeight == 0 ? long.MaxValue : key.RetiredAtVfxHeight,
                     key.RetiredAtVfxHeight == 0 && key.RekeyDueSinceVfxHeight > 0 ? NextKeyHex(key) : null,
-                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(One).ToArray() : null);
+                    key.Holders is { Count: > 0 } ? HoldersToKeep(key.Holders).Select(One).ToArray() : null,
+                    key.Holders?.Count > FrostDkgAttestation.MaxParticipants);
             }
 
             /// <summary>The keys, current or retired, that list one of <paramref name="addresses"/>, once for each address they list.</summary>
@@ -1077,6 +1079,47 @@ namespace VerifiedXCore.Bitcoin.Attestation
                              .Find(x => x.RetiredAtVfxHeight == 0 && x.RekeyDueSinceVfxHeight > 0))
                     if (NextKeyHex(key) == hex) return key.SmartContractUID;
                 return null;
+            }
+
+            // A withdrawal can name any key, even one whose listing covered no block. A first
+            // key without recorded holders still asks its contract, which can change independently.
+            private sealed class VaultHolders
+            {
+                public readonly HashSet<string> Recorded = new(StringComparer.Ordinal);
+                public HashSet<string>? Contracts;
+                public bool LargeList;
+
+                /// <summary>Whether this key adds nothing.</summary>
+                public bool Has(Kept key) =>
+                    key.Names == null ? Contracts?.Contains(key.Vault) == true : (LargeList || !key.LongList) && key.Names.All(Recorded.Contains);
+
+                public void Add(Kept key)
+                {
+                    if (key.Names == null)
+                    {
+                        (Contracts ??= new(StringComparer.Ordinal)).Add(key.Vault);
+                        return;
+                    }
+                    Recorded.UnionWith(key.Names);
+                    LargeList |= key.LongList;
+                }
+            }
+
+            private Dictionary<string, VaultHolders>? _vaults;
+
+            internal static bool HoldsIn(string vault, string address, LiteDatabase db)
+            {
+                if (string.IsNullOrEmpty(vault)) return false;
+                if (Shared(db)?._vaults is { } vaults)
+                {
+                    if (!vaults.TryGetValue(vault, out var names)) return false;
+                    if (names.Recorded.Contains(address)) return true;
+                    // HoldersToKeep omits long names and non-addresses in oversized lists.
+                    if (address.Length <= FrostDkgAttestation.MaxNameChars && (!names.LargeList || AddressValidateUtility.IsAddressAmongNames(address)))
+                        return names.Contracts?.Any(uid => Holders(new VaultDepositScriptRow { SmartContractUID = uid }).Contains(address)) == true;
+                }
+                var rows = ReferenceEquals(db, BtcAttestStore.Db) ? VaultKeyCheckReads.Rows(vault) : BtcAttestStore.ScriptRowsForVault(vault, db);
+                return rows.Any(key => Holders(key).Contains(address));
             }
 
             private sealed class Slot
@@ -1181,7 +1224,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                         && slot.SavedBetween(index._version.Writes, version.Item1) is { } saved ? index.With(saved, db, version) : null;
                     // Rows read one by one while another write came are not all of one moment: read every row then.
                     if (index == null || !Unchanged())
-                        index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version);
+                        index = Build(db.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).FindAll(), version, db);
                     if (Unchanged()) Volatile.Write(ref slot.Index, index);
                     return index;
                 }
@@ -1195,10 +1238,23 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 }
             }
 
-            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> rows, (long Writes, long ReplacedHeight) version)
+            private static KeyHolderIndex Build(IEnumerable<VaultDepositScriptRow> rows, (long Writes, long ReplacedHeight) version, LiteDatabase? db = null)
             {
                 var names = new HashSet<string>(StringComparer.Ordinal);
-                return From(rows.Select(r => Keep(r, names)).ToArray(), names, version);
+                var keys = rows.Select(r => Keep(r, names)).ToArray();
+                return From(keys, names, version, db == null ? null : Gather(keys, new(StringComparer.Create(db.Collation.Culture, db.Collation.SortOptions))));
+            }
+
+            /// <summary>Adds the holders of these keys to those of their vaults.</summary>
+            private static Dictionary<string, VaultHolders> Gather(IEnumerable<Kept> keys, Dictionary<string, VaultHolders> vaults)
+            {
+                foreach (var key in keys)
+                {
+                    if (string.IsNullOrEmpty(key.Vault)) continue;
+                    if (!vaults.TryGetValue(key.Vault, out var names)) vaults[key.Vault] = names = new VaultHolders();
+                    names.Add(key);
+                }
+                return vaults;
             }
 
             /// <summary>This index with the rows of the keys <paramref name="saved"/> read again; null when one of them is gone.</summary>
@@ -1208,6 +1264,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var keys = _keys.ToList();
                 var order = Comparer<Kept>.Create((a, b) => db.Collation.Compare(a.Script, b.Script)); // as the rows are read
                 var changed = new HashSet<string>(StringComparer.Ordinal);
+                var gather = new HashSet<string>(_vaults?.Comparer); // the vaults that a key lists other holders for now
                 foreach (var script in saved)
                 {
                     if (rows.FindById(script) is not { } row) return null;
@@ -1216,17 +1273,28 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     var was = at < 0 ? null : keys[at];
                     if (was == null) keys.InsertRange(~at, new[] { now });
                     else keys[at] = now;
+                    if (was == null ? _vaults?.GetValueOrDefault(now.Vault ?? "")?.Has(now) != true
+                        : was.Vault != now.Vault || was.LongList != now.LongList || (was.Names == null) != (now.Names == null)
+                            || (was.Names != null && !was.Names.SequenceEqual(now.Names!)))
+                        gather.UnionWith(was == null ? new[] { now.Vault } : new[] { was.Vault, now.Vault });
                     if (was != null && was.First == now.First && was.Last == now.Last
                         && (was.Names ?? Array.Empty<string>()).SequenceEqual(now.Names ?? Array.Empty<string>())) continue;
                     changed.UnionWith(was?.Names ?? Array.Empty<string>());
                     changed.UnionWith(now.Names ?? Array.Empty<string>());
                 }
-                return From(keys.ToArray(), _names, version, this, changed);
+                var vaults = _vaults;
+                if (vaults != null && gather.Count > 0)
+                {
+                    vaults = new Dictionary<string, VaultHolders>(vaults, vaults.Comparer); // readers may still hold the one before
+                    foreach (var vault in gather) vaults.Remove(vault);
+                    Gather(keys.Where(k => gather.Contains(k.Vault)), vaults);
+                }
+                return From(keys.ToArray(), _names, version, vaults, this, changed);
             }
 
             /// <summary>The index of these keys. With <paramref name="before"/>: only the listings of the names <paramref name="changed"/> differ from its.</summary>
             private static KeyHolderIndex From(Kept[] keys, HashSet<string> names, (long Writes, long ReplacedHeight) version,
-                KeyHolderIndex? before = null, HashSet<string>? changed = null)
+                Dictionary<string, VaultHolders>? vaults, KeyHolderIndex? before = null, HashSet<string>? changed = null)
             {
                 // With a contract to ask, a listing keeps the place of each of its keys, which a new key moves: work all out again.
                 if (before?._fromContract.Length > 0 || keys.Any(k => k.Names == null)) before = null;
@@ -1272,6 +1340,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     _fromContract = fromContract.ToArray(),
                     _contractOrder = Enumerable.Range(0, fromContract.Count)
                         .OrderBy(i => fromContract[i].Span.First).ToArray(),
+                    _vaults = vaults,
                     _due = due,
                     _version = version,
                 };

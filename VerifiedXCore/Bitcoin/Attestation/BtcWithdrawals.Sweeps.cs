@@ -274,12 +274,16 @@ namespace VerifiedXCore.Bitcoin.Attestation
             var movableOnly = vfxHeight >= Globals.SweepAndStepAgreeHeight;
             var all = movableOnly ? KeptFixedRows.Of(scUID, db) : null;
             var sums = atCeiling && useTotals && !VaultFixedRows.SumNothingForTests ? all?.PaymentsByKey() : null;
+            // A key's totals say too whether it moves: a vault can have payments on many keys, and each was looked up for every figure.
+            var keysWithCoins = sums is { Keys.Count: > 0 } ? BtcAttestStore.CoinsByKey(scUID, db) : null;
+            var totalsOf = keysWithCoins?.ToDictionary(k => k.ScriptHex, StringComparer.Ordinal);
+            bool KeyMoves(BtcAttestStore.KeyCoinRow key) => !key.Stranded && (key.Retired || (currentDue && key.ScriptHex == current.ScriptHex));
             // Two spellings of a script can resolve to the same key. Combine those coins in the original walk.
-            if (sums != null && sums.Keys.Keys.Any(s => KeyOfScript(s) is { } key && key.ScriptHex != s)) sums = null;
+            if (sums != null && sums.Keys.Keys.Any(s => !totalsOf!.ContainsKey(s) && KeyOfScript(s) is { } key && key.ScriptHex != s)) sums = null;
             var heldByKey = new Dictionary<string, VaultFixedRows.ByKey>(StringComparer.Ordinal);
             if (sums != null)
                 foreach (var (script, part) in sums.Keys)
-                    if (Moves(KeyOfScript(script)))
+                    if (totalsOf!.TryGetValue(script, out var totals) ? KeyMoves(totals) : Moves(KeyOfScript(script)))
                     {
                         if (part.Exit) exitHeld.Add(script);
                         if (part.Count > 0) heldByKey.Add(script, part);
@@ -340,7 +344,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             // A fixed sweep's inputs must be left out even if a rewind has freed one.
             // If a key is unknown, keep the original walk. Below the height its order matters too.
             useTotals = useTotals && movableOnly && !fixedFor.Any(input => coinsOfFixed.GetValueOrDefault(input).KeyScriptHex == null);
-            var keys = useTotals ? BtcAttestStore.CoinsByKey(scUID, db) : new();
+            var keys = useTotals ? keysWithCoins ?? BtcAttestStore.CoinsByKey(scUID, db) : new();
             Dictionary<string, List<long>>? freed = null;
             useTotals = useTotals && BtcAttestStore.TryFreedOfSweeps(scUID, all, fixedFor, keys, db, out freed);
 
@@ -359,7 +363,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 foreach (var key in keys)
                 {
                     var script = key.ScriptHex;
-                    if (key.FreeCount == 0 || key.Stranded || !(key.Retired || (currentDue && script == current.ScriptHex))) continue;
+                    if (key.FreeCount == 0 || !KeyMoves(key)) continue;
                     var held = toMove.GetValueOrDefault(script);
                     var noted = heldByKey.GetValueOrDefault(script);
                     // Less those a fixed sweep spends. The coins that name no script are the first key's.

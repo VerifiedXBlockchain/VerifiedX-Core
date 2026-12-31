@@ -119,7 +119,7 @@ namespace VerifiedXCore.Bitcoin.Models
         internal static void NoteChanged()
         {
             Interlocked.Increment(ref _changes);
-            Attestation.VaultFigureReads.TransferInputsChanged(Attestation.BtcAttestStore.Db);
+            Attestation.VaultFigureReads.TransferInputsChanged(Attestation.BtcAttestStore.Db, replaced: true);
             Attestation.GiveBackLocks.Forget();
         }
 

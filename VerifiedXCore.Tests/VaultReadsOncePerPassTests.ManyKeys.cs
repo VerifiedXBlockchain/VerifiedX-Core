@@ -77,8 +77,8 @@ namespace VerifiedXCore.Tests
                 Assert.Equal(expected, BtcWithdrawals.ReadSweepFeesAhead(uid, null, height + 1, useTotals: false));
                 Assert.Equal(expected, BtcWithdrawals.ReadSweepFeesAhead(uid, null, height + 1));
                 Assert.InRange(visited, 0, 2 * keys);
-                // The totals of the keys once for every figure, and nothing more for a key.
-                Assert.InRange(rows, 0, (count + 5) * (keys + 5));
+                // The totals of the keys about once for the block, and for each figure only what was written since the one before.
+                Assert.InRange(rows, 0, 2 * keys + 10 * count);
                 Assert.InRange(transactions, 0, 3 * count);
             }
             finally

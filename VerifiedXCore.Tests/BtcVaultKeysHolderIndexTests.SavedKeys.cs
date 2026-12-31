@@ -41,6 +41,12 @@ namespace VerifiedXCore.Tests
             var due = new Dictionary<string, string>();
             foreach (var row in rows.Where(r => r.RetiredAtVfxHeight == 0 && r.RekeyDueSinceVfxHeight > 0)) due.TryAdd(BtcVaultKeys.NextKeyHex(row), row.SmartContractUID);
             foreach (var hex in rows.Select(BtcVaultKeys.NextKeyHex)) Assert.Equal(due.GetValueOrDefault(hex), BtcVaultKeys.DueKeyClaiming(hex + ":1", db));
+            foreach (var vault in rows.Select(r => r.SmartContractUID).Distinct().SelectMany(v => new[] { v, v.ToUpperInvariant() }).Append("missing"))
+            {
+                var holders = rows.Where(r => db.Collation.Compare(r.SmartContractUID, vault) == 0).SelectMany(BtcVaultKeys.Holders).ToHashSet(StringComparer.Ordinal);
+                foreach (var name in Enumerable.Range(0, 9).Select(i => "h" + i).Append("nobody"))
+                    Assert.Equal(holders.Contains(name), BtcVaultKeys.KeyHolderIndex.HoldsIn(vault, name, db));
+            }
             Assert.True(db.BeginTrans()); // a view of its own: every row read
             try
             {
@@ -92,6 +98,28 @@ namespace VerifiedXCore.Tests
                 AssertAsBuiltWhole(db);
             }
             Assert.True(scripts.Count() > 40);
+        }
+
+        /// <summary>
+        /// A vault's holders after a key is saved with a list longer than a ceremony takes, of which the index leaves names out, and after a short one takes
+        /// its place. A vault whose keys list the same as before keeps what was gathered.
+        /// </summary>
+        [Fact]
+        public void AVaultsHolders_FollowEachSavedKey_AlsoOneWithALongList()
+        {
+            using var counts = WithTheIndexBuilt();
+            var db = BtcAttestStore.Db;
+            bool Holds(string vault, string name) => BtcVaultKeys.KeyHolderIndex.HoldsIn(vault, name, db);
+            Assert.True(Holds("v1", "holder1") && !Holds("v1", "many7") && !Holds("v1", "holder2"));
+            Save(Key("aa01", "v1", 30, 0, Enumerable.Range(0, FrostDkgAttestation.MaxParticipants + 1).Select(i => "many" + i).ToArray()));
+            Assert.True(Holds("v1", "many7") && Holds("V1", "many7") && Holds("v1", "holder1") && !Holds("v1", "nobody") && !Holds("v2", "many7"));
+            Save(Key("aa01", "v1", 30, 0, "few"));
+            Assert.True(Holds("v1", "few") && Holds("v1", "holder1") && !Holds("v1", "many7"));
+
+            counts.Reset();
+            Save(Key("aa02", "v1", 40, 0, "few", "holder1"));
+            Assert.True(Holds("v1", "few") && Holds("v1", "holder1") && !Holds("v1", "many7"));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts)); // the saved key alone
         }
 
         [Fact]
