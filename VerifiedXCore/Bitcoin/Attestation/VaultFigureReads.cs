@@ -16,8 +16,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
     /// so no other thread's half-written state reaches it, but for admissions: a scope opened for one transaction's admission
     /// alone (no block, no pool pass around it) also takes what an earlier admission read under the same version, so each
     /// owner debit sent to a node, refused ones included, does not walk the vault's coins again. A block's validation and
-    /// apply and the producer's choice never take from that: what decides a block is read within its own operation. Outside
-    /// a scope every call reads.
+    /// apply and the producer's choice never take from that: what decides a block is read within its own operation, but for
+    /// the young sats, which those share among themselves while the store itself says that the rows are the same
+    /// (<see cref="Judged"/>). Outside a scope every call reads.
     /// </summary>
     internal static class VaultFigureReads
     {
@@ -37,6 +38,63 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>What admissions read, across admissions (<see cref="Open"/> with admission), under the same version rule.</summary>
         private static readonly VerifiedXCore.Utilities.TwoGenerationCache<(string Kind, string Vault, long Height), (LiteDatabase? Db, long Version, long Value)> _acrossAdmissions = new(4_096);
+
+        /// <summary>
+        /// A store's young sats, as the steps of its blocks read them: the producer's choice, its check of what it built, a caster's before it
+        /// signs and a node's before it takes the block judge the state after the same block, and each read the same coins again.
+        /// </summary>
+        /// <remarks>
+        /// What is kept is what a read now gives every thread. The store tells that itself (<see cref="VerifiedXCore.Data.StoreRoom.CollectionRevision"/>), whoever
+        /// writes and however a transaction ends, with nothing for the writer to note: each write of the rows the figure is made of moves the
+        /// revision, and so does the end of the transaction it is in, by a commit or taken back. While such a transaction is open its rows are its
+        /// thread's alone, and inside any transaction rows can be older ones: the figure is neither taken nor kept then, so an apply never sees a
+        /// check's figure over its own rows, nor a check an apply's. A rollback with nothing written (a refused block) moves nothing. A store
+        /// opened again starts with none.
+        /// </remarks>
+        private sealed class Judged
+        {
+            private readonly VerifiedXCore.Data.StoreRoom.CollectionRevision _rows;
+            private readonly VerifiedXCore.Utilities.TwoGenerationCache<string, ((long Rows, long Rule, int Depth) At, long Sats)> _young = new(4_096);
+
+            public Judged(VerifiedXCore.Data.StoreRoom.CollectionRevision rows) => _rows = rows;
+
+            private (long, long, int) Now => (_rows.Version, Globals.VaultMadeWithinInputsHeight, BtcAttestRules.Depth);
+
+            public long Read(string vault, Func<long> read)
+            {
+                if (!_rows.SameForAll) return read();
+                var at = Now;
+                BeforeTakingForTests?.Invoke();
+                if (_young.TryGet(vault, out var kept) && kept.At == at)
+                {
+                    TakenForTests?.Invoke(vault, kept.Sats, read);
+                    return kept.Sats;
+                }
+                var sats = read();
+                // Nothing was written from before the first row was read until after the last: it is no figure of rows from before and after a write,
+                // which a step that looked at the store before that write could still take.
+                if (_rows.SameForAll && Now == at) _young.Set(vault, (at, sats));
+                return sats;
+            }
+
+            public void Forget() => _young.Clear();
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, Judged> _judged = new();
+
+        /// <summary>Shares the young sats of <paramref name="db"/> from here on. A store opened without the node's own wrapper has none to share.</summary>
+        internal static void Watch(LiteDatabase db, VerifiedXCore.Data.StoreRoom.CollectionRevision rows) => _judged.AddOrUpdate(db, new Judged(rows));
+
+        /// <summary>Test seam: runs when a step has seen what the store holds, before it looks for an earlier step's figure of it.</summary>
+        internal static Action? BeforeTakingForTests;
+
+        /// <summary>Test seam: told of each figure a step takes from an earlier one, with what reads it anew.</summary>
+        internal static Action<string, long, Func<long>>? TakenForTests;
+
+        internal static void ForgetJudgedForTests()
+        {
+            if (BtcAttestStore.Db is { } db && _judged.TryGetValue(db, out var judged)) judged.Forget();
+        }
 
         private static readonly AsyncLocal<Scope?> _scope = new();
         /// <summary>Disables the memo, so every call reads (tests).</summary>
@@ -135,9 +193,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 scope.Kept[key] = (db, version, earlier.Value);
                 return earlier.Value;
             }
-            scope.Reads++;
-            Interlocked.Increment(ref _readsForTests);
-            var value = read();
+            long Counted()
+            {
+                scope.Reads++;
+                Interlocked.Increment(ref _readsForTests);
+                return read();
+            }
+            var value = ofCoins && !scope.Admission && (db ?? BtcAttestStore.Db) is { } judgedIn && _judged.TryGetValue(judgedIn, out var judged)
+                ? judged.Read(scUID, Counted) : Counted();
             // Kept under the version read before it: a write meanwhile moves it on and the next call reads again.
             // A booked request can be briefly fixed inside its booking. Never keep an intermediate answer.
             if (scope.Booking == null) scope.Kept[key] = (db, version, value);

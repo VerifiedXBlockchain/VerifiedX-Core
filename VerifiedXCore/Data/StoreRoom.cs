@@ -162,20 +162,22 @@ namespace VerifiedXCore.Data
         private int _blocksWaiting;
         private long _fullSince; // since when no query or write found room; 0: the last one did
 
-        // A derived in-memory index can watch one collection, including writes through the
+        // What is derived in memory from some collections can watch them, including writes through the
         // underlying LiteDatabase API. No extra store query is needed to test its revision.
         internal sealed class CollectionRevision
         {
-            private readonly string _name;
+            private readonly string[] _names;
             private long _version;
             private int _pending;
 
-            public CollectionRevision(string name) => _name = name;
-            public bool Watches(string name) => string.Equals(_name, name, StringComparison.OrdinalIgnoreCase);
+            public CollectionRevision(params string[] names) => _names = names;
+            public bool Watches(string name) => Array.Exists(_names, n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
             public long Version => Interlocked.Read(ref _version);
-            // Null outside an explicit transaction. A transaction can hold an older view even before its first write.
+            // Null outside an explicit transaction, false until it writes a watched collection. A transaction can hold an older view even before its first write.
             internal ThreadLocal<bool?> TransactionWrite { get; } = new();
             public bool Pending => Volatile.Read(ref _pending) != 0;
+            /// <summary>Whether this thread reads the rows every other does: it has no transaction open, and nothing written here waits for its commit or rollback.</summary>
+            public bool SameForAll => !TransactionWrite.Value.HasValue && !Pending;
             public void Changed() => Interlocked.Increment(ref _version);
             public void BeginWrite() => Interlocked.Increment(ref _pending);
             public void EndWrite()
@@ -183,17 +185,21 @@ namespace VerifiedXCore.Data
                 Changed();
                 Interlocked.Decrement(ref _pending);
             }
+
+            /// <summary>This thread's transaction is no longer open, however it ended.</summary>
+            internal void TransactionEnded()
+            {
+                if (TransactionWrite.Value == true) EndWrite();
+                TransactionWrite.Value = null;
+            }
         }
 
-        private readonly CollectionRevision? _revision;
-        // Null outside an explicit transaction, false until it writes the watched collection.
-        private readonly ThreadLocal<bool?>? _changed;
+        private readonly CollectionRevision[] _revisions;
 
-        public StoreRoom(ILiteEngine store, CollectionRevision? revision = null)
+        public StoreRoom(ILiteEngine store, params CollectionRevision[] revisions)
         {
             _store = store;
-            _revision = revision;
-            _changed = revision?.TransactionWrite;
+            _revisions = revisions;
             if (store is LiteEngine engine) (_logLength, _inTransaction, _moveLog) = LogOf(engine);
         }
 
@@ -628,7 +634,11 @@ namespace VerifiedXCore.Data
                 // A failed operation may already have rolled back an earlier transaction.
                 EndPendingWrite();
                 _transactionWritten.Value = false;
-                if (_changed != null) _changed.Value = false;
+                foreach (var revision in _revisions)
+                {
+                    revision.TransactionEnded();
+                    revision.TransactionWrite.Value = false;
+                }
             }
             return began;
         }
@@ -655,6 +665,7 @@ namespace VerifiedXCore.Data
         private bool End(Func<bool> transaction)
         {
             Services.NodeShutdown.BeginStoreWrite();
+            var open = false;
             try
             {
                 HoldLogIfLarge();
@@ -670,6 +681,7 @@ namespace VerifiedXCore.Data
                     {
                         // Ended all the same: what this thread writes next is not of this transaction.
                         if (_inTransaction != null && !_inTransaction()) EndPendingWrite();
+                        else open = true; // or it is not known: its rows can be this thread's alone still
                         throw;
                     }
                     ended = true;
@@ -681,11 +693,7 @@ namespace VerifiedXCore.Data
             {
                 try
                 {
-                    if (_changed != null)
-                    {
-                        if (_changed.Value == true) _revision!.EndWrite();
-                        _changed.Value = null;
-                    }
+                    if (!open) foreach (var revision in _revisions) revision.TransactionEnded();
                 }
                 finally
                 {
@@ -701,18 +709,24 @@ namespace VerifiedXCore.Data
 
         private T Change<T>(string name, Func<T> write, string? renamed = null)
         {
-            if (_revision == null || (!_revision.Watches(name) && (renamed == null || !_revision.Watches(renamed))))
-                return Moved(Write(write));
+            var watching = _revisions.Length == 0 ? _revisions : Array.FindAll(_revisions, r => r.Watches(name) || (renamed != null && r.Watches(renamed)));
+            if (watching.Length == 0) return Moved(Write(write));
             // Explicit transactions can see their own changes before other threads do.
-            // Keep the shared index out of use until the commit or rollback completes.
-            if (_changed!.Value == false)
+            // Keep what is shared out of use until the commit or rollback completes. A write outside one
+            // is a transaction of its own: committed inside this call, before its revision has moved.
+            foreach (var revision in watching)
             {
-                _revision.BeginWrite();
-                _changed.Value = true;
+                if (revision.TransactionWrite.Value == true) continue;
+                revision.BeginWrite();
+                if (revision.TransactionWrite.Value == false) revision.TransactionWrite.Value = true;
             }
             T written;
             try { written = Write(write); }
-            finally { _revision.Changed(); }
+            finally
+            {
+                foreach (var revision in watching)
+                    if (revision.TransactionWrite.Value == true) revision.Changed(); else revision.EndWrite();
+            }
             return Moved(written);
         }
 
@@ -884,9 +898,8 @@ namespace VerifiedXCore.Data
             try { _store.Dispose(); }
             finally
             {
-                _revision?.Changed(); // a retained handle cannot serve a cached answer after close
+                foreach (var revision in _revisions) revision.Changed(); // a retained handle cannot serve a cached answer after close
                 _transactionWritten.Dispose();
-                _changed?.Dispose();
             }
         }
     }
