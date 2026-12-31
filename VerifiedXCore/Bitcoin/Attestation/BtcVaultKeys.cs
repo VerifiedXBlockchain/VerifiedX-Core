@@ -824,7 +824,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// <summary>
         /// The keys past a holder's exit at <paramref name="height"/>, read from chain state: a holder has left when its bond's
         /// current span has exited (ValidatorBondRow.ExitHeight). Empty below Globals.UnsweptResponseHeight, and with no read
-        /// of the keys while no bond's exit is old enough.
+        /// of the keys while no bond's exit is old enough. Over all vaults the keys come from the index, and which of the retired ones
+        /// still have coins from the amounts kept per key: only the rows of the keys given are read.
         /// </summary>
         public static List<KeyPastExit> HeldPastExit(long height, LiteDatabase? db = null, string? onlyVault = null)
         {
@@ -834,23 +835,37 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .Where(b => !b.Released && b.ExitHeight > 0 && height - b.ExitHeight >= UnsweptResponseBlocks)
                 .ToDictionary(b => b.Address, b => b.ExitHeight, StringComparer.Ordinal);
             if (departed.Count == 0) return found;
-            var scripts = (db ?? BtcAttestStore.Db).GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts);
-            foreach (var vault in (onlyVault == null ? scripts.FindAll() : scripts.Find(k => k.SmartContractUID == onlyVault))
+            var store = db ?? BtcAttestStore.Db;
+            static bool OfItsOwner(string vault) => VBTCChainView.GetVault(vault)?.Feature?.IsS3C == true; // an S3C vault is its owner's matter
+            string? Earliest(IEnumerable<string> holders) => holders.Where(departed.ContainsKey).OrderBy(h => departed[h]).ThenBy(h => h, StringComparer.Ordinal).FirstOrDefault();
+            KeyPastExit PastExit(VaultDepositScriptRow key, string holder, long sats) => new(key.SmartContractUID, key.ScriptHex, key.DepositAddress, key.Generation,
+                key.RetiredAtVfxHeight > 0, holder, departed[holder], sats, height - departed[holder] >= UnsweptPublishBlocks);
+            if (onlyVault == null)
+            {
+                var vaults = KeyHolderIndex.Of(store).KeysOf(departed.Keys.ToHashSet(StringComparer.Ordinal))
+                    .GroupBy(k => k.Vault).Where(v => !OfItsOwner(v.Key)).OrderBy(v => v.Key, StringComparer.Ordinal).ToList();
+                var amounts = BtcAttestStore.HeldSats(vaults.SelectMany(v => v).Select(k => (k.Vault, k.Script)).ToList(), store);
+                foreach (var vault in vaults)
+                    found.AddRange(vault.Select(k => (Key: k, Sats: amounts.GetValueOrDefault((k.Vault, k.Script))))
+                        .Where(k => !k.Key.Retired || k.Sats > 0) // a retired one without coins is swept
+                        .Select(k => BtcAttestStore.ScriptRow(k.Key.Script, store) is { } row ? PastExit(row, Earliest(k.Key.Holders)!, k.Sats) : null)
+                        .OfType<KeyPastExit>().OrderBy(k => k.Generation));
+                return found;
+            }
+            foreach (var vault in store.GetCollection<VaultDepositScriptRow>(BtcAttestStore.Scripts).Find(k => k.SmartContractUID == onlyVault)
                          .GroupBy(k => k.SmartContractUID).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
-                if (VBTCChainView.GetVault(vault.Key)?.Feature?.IsS3C == true) continue; // an S3C vault is its owner's matter
+                if (OfItsOwner(vault.Key)) continue;
                 var keys = vault.ToList();
                 Dictionary<string, long>? held = null;
                 foreach (var key in keys.OrderBy(k => k.Generation))
                 {
-                    var holder = Holders(key).Where(departed.ContainsKey).OrderBy(h => departed[h]).ThenBy(h => h, StringComparer.Ordinal).FirstOrDefault();
+                    var holder = Earliest(Holders(key));
                     if (holder == null) continue;
                     held ??= HeldByKey(vault.Key, keys, db);
                     var sats = held.TryGetValue(key.ScriptHex, out var s) ? s : 0;
-                    var retired = key.RetiredAtVfxHeight > 0;
-                    if (retired && sats == 0) continue;                       // swept
-                    found.Add(new KeyPastExit(key.SmartContractUID, key.ScriptHex, key.DepositAddress, key.Generation, retired,
-                        holder, departed[holder], sats, height - departed[holder] >= UnsweptPublishBlocks));
+                    if (key.RetiredAtVfxHeight > 0 && sats == 0) continue; // swept
+                    found.Add(PastExit(key, holder, sats));
                 }
             }
             return found;
