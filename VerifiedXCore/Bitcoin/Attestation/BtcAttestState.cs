@@ -428,7 +428,9 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// From Globals.SignedPaymentSettlesHeight: its coins were spent by a payment the chain never fixed, so signed on a chain that was
         /// left: for this withdrawal, or for another one, and then its own, signed there too, may still confirm. Not refunded yet:
         /// its own payment settles it, by what it pays or by a payment booking, and without one it is closed (Void) and
-        /// refunded once <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins.
+        /// refunded once <see cref="VaultWithdrawalRow.HeldUntilVfxHeight"/> has passed. It holds no coins. From
+        /// Globals.PaymentsOnOtherCoinsHeight also one that waited for a coin of a transaction Bitcoin dropped, once another
+        /// transaction has spent a coin that one needs: should Bitcoin drop that too, its own can confirm again.
         /// </summary>
         Held = 7,
     }
@@ -770,6 +772,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
             coins.EnsureIndex(x => x.FreeOf);
             try { coins.EnsureIndex(PlaceToCloseIndexName, PlaceToCloseIndexExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Coins to close index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
+            try { coins.EnsureIndex(OrphanedHeldIndexName, OrphanedHeldIndexExpression); }
+            catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Dropped coins still held index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             try { coins.EnsureIndex("SweepCoins", SweepCoinsExpression); }
             catch (Exception ex) { VerifiedXCore.Utilities.ErrorLogUtility.LogError($"Vault sweep coin index: {ex.Message}", "BtcAttestStore.EnsureIndexes()"); }
             coins.EnsureIndex(x => x.CreatedInHeight);
@@ -1542,6 +1546,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             (db ?? Db).GetCollection<VaultCoinRow>(Coins).Query().Where(DbQuery.Between(PlaceToCloseIndexExpression, 1L, long.MaxValue))
                 .OrderByDescending(BsonExpression.Create(PlaceToCloseIndexExpression)).Limit(1).ToList().FirstOrDefault()?.HoldersToClose;
 
+        /// <summary>The index on the coins a Bitcoin rewind dropped that are still written down for a withdrawal: 1 for those, 0 for every other coin.</summary>
+        internal const string OrphanedHeldIndexExpression = "IIF($.Status = 'Orphaned' AND $.PinnedToRef != null, 1, 0)";
+        internal const string OrphanedHeldIndexName = "OrphanedHeld";
+
+        /// <summary>The coins of every vault that a Bitcoin rewind dropped and that are still written down for a withdrawal, by outpoint. Nearly always none.</summary>
+        internal static List<VaultCoinRow> OrphanedCoinsHeld(LiteDatabase? db = null) =>
+            (db ?? Db).GetCollection<VaultCoinRow>(Coins).Find(DbQuery.EQ(OrphanedHeldIndexExpression, 1))
+                .Where(c => c.Status == VaultCoinStatus.Orphaned && c.PinnedToRef != null).OrderBy(c => c.Outpoint, StringComparer.Ordinal).ToList();
+
         /// <summary>Moves on after every write of a coin's place (<see cref="VaultCoinRow.HoldersToClose"/>). Node-local; never stored.</summary>
         internal static long PlacesToCloseWrites => Interlocked.Read(ref _placesToCloseWrites);
         private static long _placesToCloseWrites;
@@ -2230,9 +2243,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
         private static long _sharesRead;
 
         /// <summary>Whether the vault (as stored on its rows) has a row in the turns.</summary>
-        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null) =>
-            (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
+        internal static bool HasRowInTurns(string scUID, LiteDatabase? db = null)
+        {
+            TurnLookupsForTests++;
+            return (db ?? Db).GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.EQ(TurnVaultIndexExpression, VaultKeyOf(scUID)))
                 .Any(x => x.TurnKey != null && string.Equals(x.SmartContractUID, scUID, StringComparison.Ordinal));
+        }
+
+        internal static long TurnLookupsForTests;
 
         /// <summary>The rows of the vault's pass, by ref (at most a pass's rows).</summary>
         internal static List<VaultWithdrawalRow> PassRowsOf(string scUID, LiteDatabase? db = null) =>
@@ -2313,6 +2331,21 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 .ToList();
             Interlocked.Add(ref _withdrawalReads, found.Count);
             return found;
+        }
+
+        /// <summary>
+        /// The coins a Bitcoin transaction spends, of whichever vault: as a withdrawal, exit part or sweep there has it, or as it was kept with none that did.
+        /// None for a transaction of nobody's vault.
+        /// </summary>
+        internal static List<string> InputsOf(string txid, LiteDatabase? db = null)
+        {
+            var d = db ?? Db;
+            var rows = d.GetCollection<VaultWithdrawalRow>(Withdrawals).Find(DbQuery.AnyEQ(PinTxidIndexExpression, txid)).ToList();
+            var kept = d.GetCollection<VaultPaymentRow>(Payments).Find(DbQuery.StartsWith("_id", VaultPaymentRow.IdOf(txid, ""))).ToList();
+            Interlocked.Add(ref _withdrawalReads, rows.Count);
+            Interlocked.Add(ref _paymentReads, kept.Count);
+            return rows.SelectMany(r => r.Pins).Where(p => p.Txid == txid).SelectMany(p => p.Inputs)
+                .Concat(kept.Where(p => p.Txid == txid).SelectMany(p => p.Inputs)).Distinct(StringComparer.Ordinal).ToList();
         }
 
         public static List<VaultWithdrawalRow> WithdrawalsInState(VaultWithdrawalState state, LiteDatabase? db = null) =>

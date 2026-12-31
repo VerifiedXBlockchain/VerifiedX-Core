@@ -121,7 +121,8 @@ namespace VerifiedXCore.Tests
                 };
                 await Apply(height, bookings);
                 Assert.All(requests, r => Assert.Equal(VaultWithdrawalState.Settled, Row(r, uid).State));
-                Assert.Equal(new long[] { 3, 0, 3, 0, 1, 0, 1, 0, 3, 0 }, reads);
+                // The first takes the young sats the block's check read just before. The figures around them are read in each pass.
+                Assert.Equal(new long[] { 2, 0, 3, 0, 1, 0, 1, 0, 3, 0 }, reads);
             }
             finally
             {

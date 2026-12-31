@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using LiteDB;
 using LiteDB.Engine;
@@ -63,6 +65,8 @@ namespace VerifiedXCore.Tests
         }
 
         public long Queries(string collection) => _queries.TryGetValue(collection, out var n) ? n : 0;
+        /// <summary>The collections asked at all.</summary>
+        internal IReadOnlyCollection<string> Asked => _queries.Keys.ToList();
         public long Documents(string collection) => _documents.TryGetValue(collection, out var n) ? n : 0;
 
         /// <summary>The withdrawal rows read with their transactions (<see cref="VaultWithdrawalRow.Pins"/>), and not by some of their fields.</summary>

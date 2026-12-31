@@ -321,7 +321,7 @@ namespace VerifiedXCore.Tests
             Assert.False(FrostWithdrawalSigningTracker.TryBeginSigning(vault.Uid, request.Hash, "s-first-again", 0, "aa11", new List<string> { "aa11" }, first.Inputs, null, scopeFirst).Blocked);
             Assert.True(FrostWithdrawalSigningTracker.ConfirmSessionHoldsInput(vault.Uid, request.Hash, 0, "s-second", "bb22", scopeSecond).Ok);
             // The earlier durable check ("this validator already signed another transaction for this withdrawal") gives way to the pin.
-            var (priorOk, priorReason) = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, request.Hash, second.Txid);
+            var (priorOk, priorReason) = await FrostStartup.CheckPriorSignedTransactionAsync(vault.Uid, request.Hash, second.Txid, second.Inputs);
             Assert.True(priorOk, priorReason);
 
             // Within one pinned transaction nothing changed: its sighash is its sighash.

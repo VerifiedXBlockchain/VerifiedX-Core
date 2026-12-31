@@ -1452,14 +1452,18 @@ namespace VerifiedXCore.Controllers
         /// <summary>
         /// Who is on the way into P (TM-V3): the events above <paramref name="sinceHeight"/> (a bond funded, a seat aged,
         /// queued, or entered P), and the alarm: the stake waiting to join against N, at a tenth, a third and a half. Chain
-        /// state only; enforces nothing.
+        /// state only; enforces nothing. AsOfHeight is the last block whose state this node has written: -1, with no events,
+        /// while the state is rebuilt or waits for a repair. Ask on from the last event's Height, or from AsOfHeight when there was
+        /// none (a long answer ends at a whole height), and now and then again from some blocks lower: the newest blocks can still
+        /// be replaced. A notice can come again, as a seat's age does when the seat comes back: drop one whose Kind, Address and At
+        /// were already read.
         /// </summary>
         [HttpGet]
         [Route("GetSeatNotices")]
         public ActionResult<string> GetSeatNotices([FromQuery] long sinceHeight = 0)
         {
-            var tip = Globals.LastBlock?.Height ?? 0;
-            return Ok(JsonConvert.SerializeObject(new { Success = true, AsOfHeight = tip, Events = SeatNotices.Events(sinceHeight, tip), Alarm = SeatNotices.AlarmAt(tip) }));
+            var (asOf, events, alarm) = SeatNotices.Feed(sinceHeight);
+            return Ok(JsonConvert.SerializeObject(new { Success = true, AsOfHeight = asOf, Events = events, Alarm = alarm }));
         }
 
         /// <summary>
