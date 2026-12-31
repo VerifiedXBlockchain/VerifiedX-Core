@@ -78,8 +78,8 @@ namespace VerifiedXCore.Tests
 
         /// <summary>
         /// Withdrawals fixed on many keys of a vault, one each. Whether a key was replaced or given up comes with its totals, so a figure looks up no more
-        /// keys for more of them, and it is what a walk over all rows gives: beside a key that was given up, one whose only coin counts nowhere, and the
-        /// current key, before and after it is due.
+        /// keys for more of them, and it is what a walk over all rows gives: beside a key that was given up, one whose only coin counts nowhere, one
+        /// spelled in two ways, and the current key, before and after it is due.
         /// </summary>
         [Fact]
         public async Task PaymentsFixedOnManyKeys_AreAddedUpWithoutLookingTheirKeysUp()
@@ -93,9 +93,9 @@ namespace VerifiedXCore.Tests
                 await MineAndReport(Pay(script, 3_000_000_000));
                 ReplacedKeysSeed.Keys(new[] { uid }, keys, _pool.Select(v => v.Address).ToList(), Tip);
                 string KeyOf(int i) => i < keys ? ReplacedKeysSeed.Script(uid, i + 1) : BtcAttestStore.ScriptRowForVault(uid)!.ScriptHex;
-                for (var i = 0; i <= keys; i++)
+                void Fix(int i, string at)
                 {
-                    var (ofRequest, coin, at) = ($"{3_000_000 + i:x64}|{uid}", $"{7_000_000 + i:x64}:0", KeyOf(i));
+                    var (ofRequest, coin) = ($"{3_000_000 + i:x64}|{uid}", $"{7_000_000 + i:x64}:0");
                     var spent = i == 3; // as after a rewind: no longer held, and worth less than its input costs
                     BtcAttestStore.SaveCoin(new VaultCoinRow
                     {
@@ -109,6 +109,7 @@ namespace VerifiedXCore.Tests
                         Pins = new() { new VaultPin { Txid = $"{4_000_000 + i:x64}", Inputs = new() { coin }, FeeRate = 1, FeeSats = 500, DestinationSats = 2_500, PinnedAtVfxHeight = Tip } },
                     });
                 }
+                for (var i = 0; i <= keys; i++) Fix(i, KeyOf(i));
                 var height = Next(retry: false);
                 long Figure()
                 {
@@ -133,6 +134,12 @@ namespace VerifiedXCore.Tests
                 var before = BtcAttestStore.ScriptRowCallsForTests;
                 BtcWithdrawals.ReadSweepFeesAhead(uid, null, height);
                 looked.Add(BtcAttestStore.ScriptRowCallsForTests - before);
+
+                // A coin that spells its key's script in another way has no totals under it. It is the same key's all the same: one sweep takes
+                // both and leaves the dust once, where two would leave it twice.
+                before = Figure();
+                Fix(keys + 1, KeyOf(8).ToUpperInvariant());
+                Assert.Equal(5_000 + keys + 1, Figure() - before);
             }
             Assert.Equal(looked[0], looked[1]);
             Assert.InRange(looked[1], 0, 3);
