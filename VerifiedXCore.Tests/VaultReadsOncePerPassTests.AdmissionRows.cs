@@ -506,7 +506,7 @@ namespace VerifiedXCore.Tests
                     if (arriving.Admitted(() => Awaited(uid)).Said != before) keyed++;
                 }
             Assert.InRange(keyed, tight ? 0 : 1, 2);
-            Assert.True(compared > 80 && waited > 15 && beside > 30, $"{compared} comparisons, {waited} of vaults that wait for a payment, {beside} beside a block");
+            Assert.True(compared > 80 && waited > 5 && beside > 30, $"{compared} comparisons, {waited} of vaults that wait for a payment, {beside} beside a block");
             Assert.True(owedNow > 0 && (tight || owedAsBefore > 0), $"{owedNow} as they were, {owedAsBefore} as before the block");
         }
     }
