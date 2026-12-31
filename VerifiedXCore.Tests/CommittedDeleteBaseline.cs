@@ -9,6 +9,7 @@ namespace VerifiedXCore.Tests
         {
             ["Bitcoin/Attestation/BtcAttestState.cs"] = 1,
             ["Bitcoin/Attestation/BtcAttestStore.KeyCoins.cs"] = 2, // Derived key counts from the vault coins.
+            ["Bitcoin/Attestation/BtcAttestStore.KeptFree.cs"] = 1, // Derived, node-local: a vault's sum over its sweeps' coins, beside the key counts. In no snapshot, rebuilt from the coins at start and after a restore.
             ["Bitcoin/Attestation/BtcAttestStore.HeldByKey.cs"] = 3, // Derived, node-local, rebuilt from the coins.
             ["Bitcoin/Attestation/BtcAttestTxValidator.cs"] = 2,
             ["Bitcoin/Attestation/BtcReportOutage.cs"] = 5,
