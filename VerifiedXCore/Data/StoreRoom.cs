@@ -169,20 +169,57 @@ namespace VerifiedXCore.Data
             private readonly string[] _names;
             private long _version;
             private int _pending;
+            // With byId: the version each document was last written at, whole from the version _from on.
+            private readonly Dictionary<BsonValue, long>? _written;
+            private long _from;
+            /// <summary>The most documents whose writes are told apart; after more, and after a write that names none, any may have changed.</summary>
+            internal const int MostWritten = 10_000;
 
-            public CollectionRevision(params string[] names) => _names = names;
+            public CollectionRevision(params string[] names) : this(names, false) { }
+            public CollectionRevision(string name, bool byId) : this(new[] { name }, byId) { }
+            public CollectionRevision(string[] names, bool byId) => (_names, _written) = (names, byId ? new() : null);
             public bool Watches(string name) => Array.Exists(_names, n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
             public long Version => Interlocked.Read(ref _version);
-            // Null outside an explicit transaction, false until it writes a watched collection. A transaction can hold an older view even before its first write.
+            // Null outside an explicit transaction. A transaction can hold an older view even before its first write.
             internal ThreadLocal<bool?> TransactionWrite { get; } = new();
             public bool Pending => Volatile.Read(ref _pending) != 0;
             /// <summary>Whether this thread reads the rows every other does: it has no transaction open, and nothing written here waits for its commit or rollback.</summary>
             public bool SameForAll => !TransactionWrite.Value.HasValue && !Pending;
-            public void Changed() => Interlocked.Increment(ref _version);
+            public bool ById => _written != null;
+            /// <summary>The collection was written: the documents <paramref name="ids"/>, or any.</summary>
+            public void Changed(IReadOnlyCollection<BsonValue>? ids = null)
+            {
+                if (_written == null)
+                {
+                    Interlocked.Increment(ref _version);
+                    return;
+                }
+                lock (_written)
+                {
+                    var version = Interlocked.Increment(ref _version);
+                    if (ids == null || _written.Count + ids.Count > MostWritten || ids.Any(id => id.IsNull)) // without an id: the store gives it one
+                    {
+                        _written.Clear();
+                        _from = version;
+                    }
+                    else foreach (var id in ids) _written[id] = version;
+                }
+            }
+
+            /// <summary>The version now, and with byId the documents written after <paramref name="version"/>; null when any may have been.</summary>
+            public (long Version, BsonValue[]? Ids) Since(long version)
+            {
+                if (_written == null) return (Version, null);
+                lock (_written)
+                    return (Version, version < _from ? null : _written.Where(w => w.Value > version).Select(w => w.Key).ToArray());
+            }
+
             public void BeginWrite() => Interlocked.Increment(ref _pending);
             public void EndWrite()
             {
-                Changed();
+                // A standalone write already moved the version after committing. Only an
+                // explicit transaction needs another step when its private view ends.
+                if (TransactionWrite.Value == true) Interlocked.Increment(ref _version);
                 Interlocked.Decrement(ref _pending);
             }
 
@@ -194,12 +231,12 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private readonly CollectionRevision[] _revisions;
+        private readonly CollectionRevision[] _watched;
 
-        public StoreRoom(ILiteEngine store, params CollectionRevision[] revisions)
+        public StoreRoom(ILiteEngine store, params CollectionRevision[] watched)
         {
             _store = store;
-            _revisions = revisions;
+            _watched = watched;
             if (store is LiteEngine engine) (_logLength, _inTransaction, _moveLog) = LogOf(engine);
         }
 
@@ -563,10 +600,6 @@ namespace VerifiedXCore.Data
         private int _uncommitted;
         internal bool HasUncommittedWrite => Volatile.Read(ref _uncommitted) != 0;
 
-        // A writer elsewhere in this store does not make the caller a writer.
-        internal static bool WritingOnThisThread(LiteDatabase db) =>
-            EngineAtExit(db) is StoreRoom room && room._transactionWritten.Value == true;
-
         private void EndPendingWrite()
         {
             if (_transactionWritten.Value == true) Interlocked.Decrement(ref _uncommitted);
@@ -634,7 +667,7 @@ namespace VerifiedXCore.Data
                 // A failed operation may already have rolled back an earlier transaction.
                 EndPendingWrite();
                 _transactionWritten.Value = false;
-                foreach (var revision in _revisions)
+                foreach (var revision in _watched)
                 {
                     revision.TransactionEnded();
                     revision.TransactionWrite.Value = false;
@@ -693,7 +726,7 @@ namespace VerifiedXCore.Data
             {
                 try
                 {
-                    if (!open) foreach (var revision in _revisions) revision.TransactionEnded();
+                    if (!open) foreach (var revision in _watched) revision.TransactionEnded();
                 }
                 finally
                 {
@@ -707,9 +740,9 @@ namespace VerifiedXCore.Data
             }
         }
 
-        private T Change<T>(string name, Func<T> write, string? renamed = null)
+        private T Change<T>(string name, Func<T> write, string? renamed = null, List<BsonValue>? ids = null)
         {
-            var watching = _revisions.Length == 0 ? _revisions : Array.FindAll(_revisions, r => r.Watches(name) || (renamed != null && r.Watches(renamed)));
+            var watching = _watched.Length == 0 ? _watched : Array.FindAll(_watched, r => r.Watches(name) || (renamed != null && r.Watches(renamed)));
             if (watching.Length == 0) return Moved(Write(write));
             // Explicit transactions can see their own changes before other threads do.
             // Keep what is shared out of use until the commit or rollback completes. A write outside one
@@ -721,19 +754,37 @@ namespace VerifiedXCore.Data
                 if (revision.TransactionWrite.Value == false) revision.TransactionWrite.Value = true;
             }
             T written;
-            try { written = Write(write); }
+            var completed = false;
+            try
+            {
+                written = Write(write);
+                completed = true;
+            }
             finally
             {
+                // An interrupted batch may have supplied only part of its ids. Record
+                // the change before making a standalone write available to readers.
                 foreach (var revision in watching)
-                    if (revision.TransactionWrite.Value == true) revision.Changed(); else revision.EndWrite();
+                {
+                    revision.Changed(completed ? ids : null);
+                    if (revision.TransactionWrite.Value != true) revision.EndWrite();
+                }
             }
             return Moved(written);
         }
 
-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Insert(collection, docs, autoId)));
-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Change(collection, () => OwnTransaction(() => _store.Update(collection, docs)));
+        /// <summary>A write of whole documents, whose ids are noted as the store takes them where a watcher tells them apart.</summary>
+        private int ChangeDocuments(string name, IEnumerable<BsonDocument> docs, Func<IEnumerable<BsonDocument>, int> write)
+        {
+            if (!_watched.Any(r => r.ById && r.Watches(name))) return Change(name, () => OwnTransaction(() => write(docs)));
+            var ids = new List<BsonValue>();
+            return Change(name, () => OwnTransaction(() => write(docs.Select(doc => { ids.Add(doc["_id"]); return doc; }))), ids: ids);
+        }
+
+        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => ChangeDocuments(collection, docs, d => _store.Insert(collection, d, autoId));
+        public int Update(string collection, IEnumerable<BsonDocument> docs) => ChangeDocuments(collection, docs, d => _store.Update(collection, d));
         public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.UpdateMany(collection, transform, predicate)));
-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Change(collection, () => OwnTransaction(() => _store.Upsert(collection, docs, autoId)));
+        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => ChangeDocuments(collection, docs, d => _store.Upsert(collection, d, autoId));
         public int Delete(string collection, IEnumerable<BsonValue> ids) => Change(collection, () => OwnTransaction(() => _store.Delete(collection, ids)));
         public int DeleteMany(string collection, BsonExpression predicate) => Change(collection, () => OwnTransaction(() => _store.DeleteMany(collection, predicate)));
         public bool DropCollection(string name) => Change(name, () => _store.DropCollection(name));
@@ -898,7 +949,7 @@ namespace VerifiedXCore.Data
             try { _store.Dispose(); }
             finally
             {
-                foreach (var revision in _revisions) revision.Changed(); // a retained handle cannot serve a cached answer after close
+                foreach (var revision in _watched) revision.Changed(); // a retained handle cannot serve a cached answer after close
                 _transactionWritten.Dispose();
             }
         }

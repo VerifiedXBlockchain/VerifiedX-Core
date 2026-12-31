@@ -163,13 +163,15 @@ namespace VerifiedXCore.Bitcoin.Attestation
             }
         }
 
-        private static void WithKeyCoins(LiteDatabase db, Action write)
+        /// <summary>Makes these writes in one transaction. True when it is one of their own, committed here; false within the caller's.</summary>
+        private static bool WithKeyCoins(LiteDatabase db, Action write)
         {
             var began = db.BeginTrans();
             try
             {
                 write();
                 if (began) db.Commit();
+                return began;
             }
             catch
             {
@@ -182,6 +184,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
         {
             var d = db ?? Db;
             if (d == null) return;
+            RebuildRekeyTargets(d); // of the same key rows
             var sums = new Dictionary<(string Vault, string? Script), KeyCoinRow>();
             foreach (var coin in d.GetCollection<VaultCoinRow>(Coins).FindAll()) CountKeyCoin(sums, coin, 1, keepChanges: false);
             var rows = d.GetCollection<KeyCoinRow>(KeyCoins);

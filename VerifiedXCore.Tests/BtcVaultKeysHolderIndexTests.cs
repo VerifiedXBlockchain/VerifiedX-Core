@@ -69,7 +69,7 @@ namespace VerifiedXCore.Tests
     }
 
     [Collection("DbContextSequential")]
-    public class BtcVaultKeysHolderIndexTests : IDisposable
+    public partial class BtcVaultKeysHolderIndexTests : IDisposable
     {
         private readonly string _tempRoot;
         private readonly string? _priorCustomPath = Globals.CustomPath;
@@ -493,7 +493,7 @@ namespace VerifiedXCore.Tests
                 counts.Reset();
                 Assert.Equal(first + 1, ValidatorBond.UnlockAt("holder1", exit, out latest));
                 Assert.False(latest);
-                Assert.Equal(256, counts.Documents(BtcAttestStore.Scripts));
+                Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts)); // the key saved
                 counts.Reset();
                 Assert.Equal(last, ValidatorBond.UnlockAt("holder2", exit, out latest));
                 Assert.True(latest);
@@ -671,7 +671,7 @@ namespace VerifiedXCore.Tests
             }
             Assert.All(errors, e => Assert.Null(e));
             Assert.Equal(1, counts.Queries(BtcAttestStore.Scripts));
-            Assert.Equal(2, counts.Documents(BtcAttestStore.Scripts));
+            Assert.Equal(1, counts.Documents(BtcAttestStore.Scripts));
             CheckBothLookups(uid);
         }
 

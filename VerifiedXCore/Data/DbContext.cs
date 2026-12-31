@@ -273,7 +273,7 @@ namespace VerifiedXCore.Data
 
         /// <summary>One of this node's stores, opened with the room in it shared out between requests and blocks (<see cref="StoreRoom"/>).</summary>
         private static LiteDatabase Open(string file, BsonMapper? mapper = null) =>
-            new(new StoreRoom(OpenEngine(file)), mapper);
+            Named(new(new StoreRoom(OpenEngine(file)), mapper), file);
 
         internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, StoreRoom.CollectionRevision> ReserveWrites = new();
         private static LiteDatabase OpenReserve(string file)
@@ -285,14 +285,28 @@ namespace VerifiedXCore.Data
         }
 
         private static LiteDatabase OpenAttestation(string file, BsonMapper mapper) =>
-            OpenAttestation(OpenEngine(file), mapper);
+            Named(OpenAttestation(OpenEngine(file), mapper), file);
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LiteDatabase, string> FileNames = new();
+
+        private static LiteDatabase Named(LiteDatabase db, string file)
+        {
+            FileNames.AddOrUpdate(db, Path.GetFileName(file));
+            return db;
+        }
+
+        /// <summary>The name of the file a store was opened from, for a message that tells an operator which file to remove; else its name here.</summary>
+        internal static string FileNameOf(LiteDatabase db) =>
+            FileNames.TryGetValue(db, out var file) ? file : Stores().FirstOrDefault(s => ReferenceEquals(s.Db, db)).Name ?? "its store";
 
         internal static LiteDatabase OpenAttestation(ILiteEngine engine, BsonMapper mapper)
         {
             var writes = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Scripts);
+            var headers = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcAttestStore.Headers, byId: true);
             var young = new StoreRoom.CollectionRevision(VerifiedXCore.Bitcoin.Attestation.BtcDepositMaturity.ReadByYoungSats);
-            var db = new LiteDatabase(new StoreRoom(engine, writes, young), mapper);
+            var db = new LiteDatabase(new StoreRoom(engine, writes, headers, young), mapper);
             VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.KeyHolderIndex.Watch(db, writes);
+            VerifiedXCore.Bitcoin.Attestation.AttestedHeaderTimes.Watch(db, headers);
             VerifiedXCore.Bitcoin.Attestation.VaultFigureReads.Watch(db, young);
             return db;
         }

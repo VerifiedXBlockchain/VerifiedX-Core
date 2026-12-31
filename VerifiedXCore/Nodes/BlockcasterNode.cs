@@ -4553,14 +4553,14 @@ namespace VerifiedXCore.Nodes
         /// Whether a candidate's failed check at <paramref name="height"/> is counted against it. One that failed only
         /// because the block it served is not on this node's tip, is stamped ahead of this node's clock, or starts the
         /// membership chain without a record this node holds, is not: the candidate answered, and the difference may be this node's.
-        /// Nor is one passed over because it is on state probation.
+        /// Nor is one passed over because it is on state probation, or for a bridge exit in its draft.
         /// </summary>
         internal static bool CountsAgainstCandidate(NetworkValidator? candidate, string? address, long height) =>
-            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height) && !ProofUtility.WasPassedOverOnProbation(address);
+            candidate != null && !ProofUtility.NotTakenOnThisNodesAccount(address, height) && !ProofUtility.WasPassedOver(address);
 
         /// <summary>
         /// The candidate a round checks after those in <paramref name="excluded"/>, or null when none is left. Those passed over
-        /// only for their state probation come back once there is no other, and are taken then: a round has a candidate as long
+        /// only for their state probation, or for a bridge exit in their draft, come back once there is no other, and are taken then: a round has a candidate as long
         /// as one node can serve a block.
         /// </summary>
         internal static async Task<Proof?> NextCandidateAsync(List<Proof> candidates, List<string> excluded)
@@ -4658,10 +4658,11 @@ namespace VerifiedXCore.Nodes
 
         /// <summary>
         /// The winner this caster votes for in the winner agreement, from the casters' candidates: the one most of them name,
-        /// then the lowest VRF, leaving out the agreed winners it got no block from at this height.
+        /// then the lowest VRF, leaving out the agreed winners it got no block from at this height, and the producers it passed
+        /// over this round for a bridge exit in their draft.
         /// </summary>
         internal static IGrouping<string, Proof>? ThisCastersVote(List<Proof> candidates, long height) =>
-            WithoutUndeliveredWinners(candidates, height)
+            ProofUtility.WithoutPassedOverForAnExit(WithoutUndeliveredWinners(candidates, height))
                 .OrderBy(x => Math.Abs(x.VRFNumber))
                 .GroupBy(x => x.Address)
                 .OrderByDescending(x => x.Count())

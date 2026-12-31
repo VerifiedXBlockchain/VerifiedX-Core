@@ -220,7 +220,7 @@ namespace VerifiedXCore.Services
             if (height < least) return true;
             if (!KeyShareHoldApplies(exitHeight) || height >= exitHeight + MostWaitAfter(exitHeight)) return false;
             // Held while every block from the least wait through this one had a current key listing the address.
-            return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.FirstBlockNotListing(address, least, height + 1, db) > height;
+            return VerifiedXCore.Bitcoin.Attestation.BtcVaultKeys.ListedThrough(address, least, height, db);
         }
 
         /// <summary>
@@ -232,8 +232,13 @@ namespace VerifiedXCore.Services
         {
             var wait = WaitAfter(tip);
             if (tip < Globals.KeyShareHoldHeight) return wait;
-            foreach (var row in AllRows(db).Where(r => r.ExitHeight > 0 && !r.Released && tip + 1 - r.ExitHeight > wait))
-                if (Holds(row, tip + 1, db)) wait = tip + 1 - row.ExitHeight;
+            // Close the bond reader before Holds can wait for the key index. A checkpoint may need the reader to finish.
+            var exits = AllRows(db).Where(r => r.ExitHeight > 0 && !r.Released && tip + 1 - r.ExitHeight > wait).ToList();
+            foreach (var row in exits)
+            {
+                var elapsed = tip + 1 - row.ExitHeight;
+                if (elapsed > wait && Holds(row, tip + 1, db)) wait = elapsed;
+            }
             return wait;
         }
 

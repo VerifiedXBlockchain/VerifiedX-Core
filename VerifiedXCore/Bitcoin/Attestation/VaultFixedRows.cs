@@ -73,9 +73,10 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 if (!_rows[i].Summed) yield return _rows[i].Open();
         }
 
-        /// <summary>The payments and exit parts whose time to move is counted from <paramref name="from"/> or later, those paying the lowest fee rate first.</summary>
-        public IEnumerable<FixedWithdrawal> MovingFrom(long from) =>
-            Enumerable.Range(0, Count).Select(i => _rows[i]).Where(r => !r.IsSweep && r.Pays >= 0 && r.CountedFrom >= from).OrderBy(r => r.Pays).Select(r => r.Open());
+        /// <summary>Recent payments and exit parts, including parts still due a turn when raises span blocks, lowest rate first.</summary>
+        public IEnumerable<FixedWithdrawal> MovingFrom(long from, bool inTurns) =>
+            Enumerable.Range(0, Count).Select(i => _rows[i]).Where(r => !r.IsSweep && r.Pays >= 0
+                && (r.CountedFrom >= from || inTurns && r.CanRaiseExit)).OrderBy(r => r.Pays).Select(r => r.Open());
 
         /// <summary>Those of these coins that a summed sweep spends.</summary>
         public HashSet<string> SweptAmong(IEnumerable<string> outpoints)
@@ -214,6 +215,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
             public readonly long CountedFrom;
             private readonly int _coins; // packed at the front; -1 when they stand among the rest as they are written
             public readonly bool IsSweep;
+            public readonly bool CanRaiseExit;
             public readonly bool IsExit;
             public readonly bool Summed;
             /// <summary>A payment with a transaction that can still confirm and with its coins' figures: in the payments' sums (<see cref="PaymentIndex"/>).</summary>
@@ -224,6 +226,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 var says = row.Says;
                 (_vault, _key, IsSweep, IsExit) = (vault, key, row.IsSweep, row.IsBridgeExit);
                 if (says.Pays is { } pays) Pays = pays;
+                CanRaiseExit = row.IsBridgeExit && BtcWithdrawals.RuleMayRaise(row);
                 CountedFrom = row.IsBridgeExit ? says.NewestAt : says.MovingSince;
                 using var bytes = new System.IO.MemoryStream(160);
                 using var write = new System.IO.BinaryWriter(bytes);
@@ -326,7 +329,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     Coins = coins, NewestCoins = newestCoins, NewestTxid = txid, NewestIsRelease = Has(16), LiveRelease = Has(32),
                     RaiseOrder = Has(512) ? "" : null, CoinSats = Has(64) ? Numbers() : null, CoinHeights = Has(128) ? Numbers() : null, CoinsKeyScriptHex = _key,
                 };
-                if (says.RaiseOrder != null) says.RaiseOrder = FixedFigures.RaiseOrderAt(IsSweep, says.NewestAt);
+                if (says.RaiseOrder != null) says.RaiseOrder = FixedFigures.RaiseOrderAt(IsSweep, says.NewestAt) + BtcAttestStore.OrderTagOf(reference);
                 return new FixedWithdrawal(reference, _vault, Has(1), Has(2), destination!, payable, minPayout, says);
             }
 

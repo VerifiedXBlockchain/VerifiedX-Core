@@ -72,6 +72,10 @@ namespace VerifiedXCore.Services
         public static void OnBlockStart(Block block, LiteDatabase? db = null)
         {
             var checkpoint = (block?.Height ?? 0) - 1;
+            // This node's own upkeep of the set hash prepared for the fold height (never throws): the elements it replaced deleted a
+            // part at a time, and the prepared value brought to each checkpoint below the height.
+            CheckpointAccumulator.DeleteRetired(db);
+            if (block != null && IsCheckpoint(checkpoint)) CheckpointAccumulator.BringPreparedTo(checkpoint, db);
             // Between checkpoints, from Globals.CheckpointFoldHeight (the block's own height), the keys the block before wrote are
             // folded into the set hash's next value (never throws).
             if (block != null && checkpoint > 0 && block.Height >= Globals.CheckpointFoldHeight && !IsCheckpoint(checkpoint) && CheckpointAccumulator.Active(checkpoint))

@@ -10,7 +10,7 @@ namespace VerifiedXCore.Tests
     public partial class BtcAttest19_EscapeTests
     {
         [Fact]
-        public async Task FreeInputsReadInACallersTransaction_AreSharedOnlyByTheWriter()
+        public async Task FreeInputsReadInACallersTransaction_ArePrivateEvenForTheWriter()
         {
             using var heights = new FixedRowHeights();
             await Start();
@@ -31,7 +31,7 @@ namespace VerifiedXCore.Tests
                 BtcAttestStore.SaveCoin(coin, BtcAttestStore.Coin(coin.Outpoint), db);
                 var written = Read();
                 Assert.Equal(2, written.Count);
-                Assert.Same(written, Read());
+                Assert.NotSame(written, Read());
             }
             finally { Assert.True(db.Rollback()); }
 
@@ -92,9 +92,11 @@ namespace VerifiedXCore.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task FreeInputsSeenBeforeTheMarks_CannotBeSharedUnderANewerMark(bool early)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task FreeInputsSeenBeforeTheMarks_CannotBeSharedUnderANewerMark(bool early, bool write)
         {
             using var heights = new FixedRowHeights();
             await Start();
@@ -110,6 +112,8 @@ namespace VerifiedXCore.Tests
                 // Pin the view of Coins first. KeyCoins opens only after the other thread has committed.
                 Assert.Equal(2, BtcAttestStore.FreeCoinsOf(uid).Count);
                 Task.Run(TradeFreeCoins).WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
+                // A later write in this transaction cannot refresh the earlier view of Coins.
+                if (write) db.GetCollection<LiteDB.BsonDocument>("another").Insert(new LiteDB.BsonDocument { ["N"] = 1 });
                 Assert.Equal(new long[] { 300_000, 100_000 }, Values());
             }
             finally { Assert.True(db.Rollback()); }

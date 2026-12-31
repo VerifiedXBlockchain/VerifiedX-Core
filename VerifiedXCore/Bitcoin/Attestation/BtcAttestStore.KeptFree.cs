@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using VerifiedXCore.Data;
 
 namespace VerifiedXCore.Bitcoin.Attestation
 {
@@ -321,8 +320,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
 
         /// <summary>
         /// Reads at marks that are still the marks once it has read. LiteDB takes a snapshot per collection on first use, and a trade of coins can
-        /// leave a key's count and sum as they were, so the marks are read again in a fresh view. Never ends a caller's transaction: what is read
-        /// in one is kept only when it is a writer's, whose own marks no other can have moved. <c>Keep</c>: whether these marks hold for it.
+        /// leave a key's count and sum as they were, so the marks are read again in a fresh view. Never end a caller's transaction or keep a
+        /// load from it. Even a writer may have opened Coins before another transaction changed the marks.
         /// </summary>
         private static (T Read, TMarks At, bool Keep) ReadAtMarks<T, TMarks>(LiteDatabase d, Func<TMarks> marks, Func<TMarks, TMarks, bool> same, Func<TMarks, T> read)
         {
@@ -333,7 +332,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 for (var attempt = 1; ; attempt++)
                 {
                     var found = read(at);
-                    if (!own) return (found, at, StoreRoom.WritingOnThisThread(d));
+                    if (!own) return (found, at, false);
                     own = false;
                     if (!d.Commit()) return (found, at, false);
                     own = d.BeginTrans();

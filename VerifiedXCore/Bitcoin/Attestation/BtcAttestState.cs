@@ -309,6 +309,8 @@ namespace VerifiedXCore.Bitcoin.Attestation
         /// (BtcWithdrawals.TurnsForCoinReads): the tag of the last one looked at. Null until that has happened.
         /// </summary>
         public string? CoinTurnsAheadAfter { get; set; }
+        /// <summary>From ExitFeeWorkHeight, the last fee raise tried in an unfinished pass. Null between passes.</summary>
+        public FeeRaisePass? FeeRaises { get; set; }
 
         /// <summary>The unfinished pass over personal requests past their window, from Globals.WithdrawalMatchBudgetHeight.</summary>
         public WindowPass? Window { get; set; }
@@ -349,6 +351,14 @@ namespace VerifiedXCore.Bitcoin.Attestation
     {
         public long StartedAt { get; set; }
         public string AfterKey { get; set; } = "";
+    }
+
+    /// <summary>A thirtieth block's fee raises, by the height due and then the tag of the withdrawal.</summary>
+    public sealed class FeeRaisePass
+    {
+        public long StartedAt { get; set; }
+        public long DueAt { get; set; }
+        public string AfterTag { get; set; } = "";
     }
 
     /// <summary>A first lap over all vaults, then laps over only those with keys left to visit.</summary>
@@ -667,6 +677,13 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public bool Covered { get; set; }
     }
 
+    /// <summary>A Bitcoin payment, and the reference of the withdrawal or exit part its key holders say they signed it for.</summary>
+    public sealed class PaymentSignedFor
+    {
+        public string Txid { get; set; } = "";
+        public string Ref { get; set; } = "";
+    }
+
     public sealed class VaultPaymentRow
     {
         [BsonId] public string Id { get; set; } = "";
@@ -685,6 +702,11 @@ namespace VerifiedXCore.Bitcoin.Attestation
         public string? ClaimedByRef { get; set; }
         /// <summary>Bitcoin dropped the block it confirmed in (a rewind): not claimable until it confirms again.</summary>
         public bool Dropped { get; set; }
+        /// <summary>
+        /// From Globals.SignedExitPaymentSettlesHeight, by the word of its key holders: which withdrawal or exit part, settled by another's payment, this one was signed for,
+        /// and then which one that other payment was, and so on (BtcWithdrawals.NoteSignedFor). Null while none is written down.
+        /// </summary>
+        public List<PaymentSignedFor>? SignedFor { get; set; }
         /// <summary>
         /// From Globals.WithdrawalMatchBudgetHeight, on every payment written from then on: its place among the vault's payments written in
         /// one block (<see cref="BtcAttestStore.OrderTagOf"/> of its id). Null on one last written below the height.
@@ -1017,15 +1039,17 @@ namespace VerifiedXCore.Bitcoin.Attestation
             row.ScriptHex = row.ScriptHex.ToLowerInvariant();
             row.LastModifiedHeight = StateWriteContext.WriteHeight;
             var store = db ?? Db;
+            var before = BtcVaultKeys.KeyHolderIndex.BeforeSave(store);
             var changedStranding = false;
             try
             {
-                WithKeyCoins(store, () =>
+                var ownTransaction = WithKeyCoins(store, () =>
                 {
                     var scripts = store.GetCollection<VaultDepositScriptRow>(Scripts);
                     var prior = scripts.FindById(row.ScriptHex);
                     changedStranding = (prior?.StrandedSinceVfxHeight > 0) != (row.StrandedSinceVfxHeight > 0);
                     scripts.Upsert(row);
+                    SaveRekeyTarget(store, prior, row);
                     // A new holder count alone changes neither KeyCoinRow.SetKey nor the stranded amount.
                     if (prior != null && prior.SmartContractUID == row.SmartContractUID && prior.ScriptHex == row.ScriptHex
                         && prior.Generation == row.Generation && (prior.SiblingOfScriptHex == null) == (row.SiblingOfScriptHex == null)
@@ -1035,6 +1059,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                     RefreshKeyCoins(store, row);
                     RefreshStranded(store, row, prior);
                 });
+                BtcVaultKeys.KeyHolderIndex.Saved(store, row.ScriptHex, before, ownTransaction);
             }
             finally
             {
@@ -2811,6 +2836,7 @@ namespace VerifiedXCore.Bitcoin.Attestation
                 clear(KeptFixedRows.Marks);
                 clearCheckpoint();
                 clear(KeyCoins);
+                clear(RekeyTargets);
             }
             finally { NoteScriptsWritten(); GiveBackLocks.Forget(); BtcReportSignatures.ForgetSignerSets(); KeptFixedRows.Forget(); }
         }
