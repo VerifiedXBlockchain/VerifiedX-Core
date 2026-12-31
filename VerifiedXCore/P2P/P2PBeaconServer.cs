@@ -14,6 +14,21 @@ namespace VerifiedXCore.P2P
         // Maximum allowed JSON payload size to prevent memory exhaustion attacks
         private const int MAX_JSON_PAYLOAD_SIZE = 10000; // ~10KB for array of 2 strings
 
+        /// <summary>
+        /// Every call of a beacon's clients waits for a turn, one of those the peers' transactions take (<see cref="PeerTransactionTurns"/>):
+        /// few run at once, of all clients together, and beside a block fewer begin.
+        /// </summary>
+        public sealed class InTurn : IHubFilter
+        {
+            public async ValueTask<object?> InvokeMethodAsync(HubInvocationContext call, Func<HubInvocationContext, ValueTask<object?>> next)
+            {
+                // Not counted among the running calls of all peers (Globals.GlobalConnectionCount), so none is taken off while it waits.
+                PeerTransactionTurns.Serving.Value = new(GetIP(call.Context), call.Context.ConnectionAborted, Pushed: true);
+                using var turn = await PeerTransactionTurns.TakeAsync();
+                return turn.SenderLeft ? null : await next(call);
+            }
+        }
+
         #region Connect/Disconnect methods
         public override async Task OnConnectedAsync()
         {

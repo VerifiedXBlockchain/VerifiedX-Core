@@ -35,7 +35,10 @@ namespace VerifiedXCore
                 options.StreamBufferCapacity = 25; //was 1024
                 options.EnableDetailedErrors = false; // VX-23 (follow-up): no exception detail to remote peers
                 options.MaximumParallelInvocationsPerClient = 200; // HAL-054 Fix: Limit concurrent invocations per client
-            }).WithBoundedRequests();
+            }).WithBoundedRequests().AddHubOptions<P2PBeaconServer>(options => {
+                options.AddFilter<P2PBeaconServer.InTurn>();
+                options.MaximumParallelInvocationsPerClient = 1; // the next is read once the last is answered: those that wait for a turn don't pile up
+            });
             services.AddHostedService<ClientCallService>();
         }
 

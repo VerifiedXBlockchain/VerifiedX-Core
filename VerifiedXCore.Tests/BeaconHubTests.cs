@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http.Connections;
@@ -56,21 +57,36 @@ namespace VerifiedXCore.Tests
             base.Dispose();
         }
 
+        /// <summary>A connection comes from the address that its header names, if it has one.</summary>
+        private sealed class FromItsHeader : IStartupFilter
+        {
+            public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+            {
+                app.Use((context, rest) =>
+                {
+                    if (System.Net.IPAddress.TryParse(context.Request.Headers["from"], out var from)) context.Connection.RemoteIpAddress = from;
+                    return rest();
+                });
+                next(app);
+            };
+        }
+
         /// <summary>The P2P host as the node builds it, without its background work.</summary>
         private static async Task<IWebHost> P2PHost(int port)
         {
             var host = new WebHostBuilder().UseKestrel(o => o.ListenLocalhost(port)).UseStartup<StartupP2P>().ConfigureTestServices(s =>
             {
+                s.AddTransient<IStartupFilter, FromItsHeader>();
                 foreach (var background in s.Where(d => d.ServiceType == typeof(IHostedService)).ToList()) s.Remove(background);
             }).Build();
             await host.StartAsync();
             return host;
         }
 
-        private static HubConnection To(int port, string hub) => new HubConnectionBuilder().WithUrl($"http://{Here}:{port}{hub}", o =>
+        private static HubConnection To(int port, string hub, string from = "") => new HubConnectionBuilder().WithUrl($"http://{Here}:{port}{hub}", o =>
         {
             (o.Transports, o.SkipNegotiation) = (HttpTransportType.WebSockets, true);
-            foreach (var (name, value) in new[] { ("beaconRef", "a-reference"), ("walver", Globals.CLIVersion), ("uplReq", "y"), ("dwnlReq", "y") }) o.Headers.Add(name, value);
+            foreach (var (name, value) in new[] { ("beaconRef", "a-reference"), ("walver", Globals.CLIVersion), ("uplReq", "y"), ("dwnlReq", "y"), ("from", from) }) o.Headers.Add(name, value);
         }).Build();
 
         [Theory]
@@ -149,6 +165,42 @@ namespace VerifiedXCore.Tests
             Assert.True(await P2PClient.BeaconFileIsDownloaded(uid, "art.bin", locator));
             Assert.Null(BeaconData.GetBeaconData()); // done: the beacon keeps no record of it
             await Task.WhenAll(hub.StopAsync(), files.StopAsync());
+        }
+
+        /// <summary>
+        /// Beside a block only a few of a beacon's calls begin, of all its clients together, and the others are answered after it. A client's next call is read once its last one is
+        /// answered: what waits does not pile up here.
+        /// </summary>
+        [Fact]
+        public async Task BesideABlock_OnlyAFewCallsBegin_OfAllClientsTogether_AndTheOthersAreAnsweredAfterIt()
+        {
+            var uid = Guid.NewGuid().ToString("N") + ":1790500071";
+            var owner = Signers[2];
+            SmartContractStateTrei.SaveSmartContract(new SmartContractStateTrei { SmartContractUID = uid, OwnerAddress = owner.Address, MinterAddress = owner.Address, ContractData = VbtcTestContracts.PlainNftContractData });
+            var ask = new BeaconData.BeaconDownloadData { SmartContractUID = uid, Assets = new List<string>(), Reference = "r", Signature = SignatureService.CreateSignature("another", owner.Key, owner.Pub) };
+            Globals.SelfBeacon = new Beacons { SelfBeacon = true, SelfBeaconActive = true };
+            var port = FrostConnectionLimitsTests.FreePortPair();
+            using var host = await P2PHost(port);
+            var clients = Enumerable.Range(0, 40).Select(i => To(port, "/beacon", RefusedTransactionPlacesTests.AddressOf(i))).ToArray();
+            await Task.WhenAll(clients.Select(c => c.StartAsync()));
+            await Task.Delay(2_000); // an earlier test may have used up what begins at once
+            using var judged = new RefusedTransactionPlacesTests.Judgements(owner.Address);
+            Task<bool>[] calls;
+            await BlockValidatorService.ValidateBlockSemaphore.WaitAsync();
+            try
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                calls = clients.SelectMany(c => Enumerable.Range(0, 5).Select(_ => c.InvokeAsync<bool>("ReceiveDownloadRequest", ask))).ToArray();
+                await Task.Delay(1_500);
+                Assert.InRange(judged.Begun, 1, RefusedTransactionPlacesTests.MostBesideABlock(watch.ElapsedMilliseconds));
+                Assert.InRange(PeerTransactionTurns.Waiting, 1, clients.Length);
+            }
+            finally { BlockValidatorService.ValidateBlockSemaphore.Release(); }
+            Assert.All(await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(20)), Assert.False);
+            Assert.Equal(calls.Length, judged.Begun);
+            Assert.Equal(0, PeerTransactionTurns.Waiting);
+            await Task.WhenAll(clients.Select(c => c.StopAsync()));
+            await host.StopAsync();
         }
     }
 }
