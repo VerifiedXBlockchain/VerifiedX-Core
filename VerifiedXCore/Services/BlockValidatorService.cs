@@ -24,8 +24,8 @@ namespace VerifiedXCore.Services
         private static readonly ConcurrentDictionary<string, bool> _blockRejectionLog = new();
         public static SemaphoreSlim ValidateBlocksSemaphore = new SemaphoreSlim(1, 1);
         public static SemaphoreSlim ValidateBlockSemaphore = new SemaphoreSlim(1, 1);
-        /// <summary>Whether a block is judged or applied now, or the block lock held for other work.</summary>
-        internal static bool BlockUnderWay => ValidateBlockSemaphore.CurrentCount == 0;
+        /// <summary>A staged block on its way to validation, or the block lock held for any work.</summary>
+        internal static bool BlockUnderWay => ValidateBlockSemaphore.CurrentCount == 0 || StagedBlockArrival.Waiting;
 
         private static readonly object CheckpointBeforeBlock = new();
         private static bool _inCheckpointBeforeBlock, _lockKeptForExit;
@@ -626,7 +626,7 @@ namespace VerifiedXCore.Services
         {
             try
             {
-                await ValidateBlocksSemaphore.WaitAsync();
+                if (!ValidateBlocksSemaphore.Wait(0)) await ValidateBlocksSemaphore.WaitAsync();
                 while (BlockDownloadService.BlockDict.Any())
                 {
                     var nextHeight = Globals.LastBlock.Height + 1;
@@ -894,6 +894,7 @@ namespace VerifiedXCore.Services
 
         /// <summary>Tests only: runs once a block's first verdict is in, before the wrapper looks at the record this node holds.</summary>
         internal static Action? AfterFirstVerdictForTests;
+        internal static Action? BlockLockTakenForTests;
 
         /// <summary>The membership record this node holds: its sequence and hash, or empty without one.</summary>
         private static string HeldRecord()
@@ -1000,7 +1001,10 @@ namespace VerifiedXCore.Services
 
             // A request that brings the block is not waited for by an exit while it waits for the lock or holds it in the checkpoint
             // before a block: the exit waits for the lock itself, and takes it over from that checkpoint.
-            using (RequestGate.AsideWhile()) await ValidateBlockSemaphore.WaitAsync();
+            if (!ValidateBlockSemaphore.Wait(0))
+            {
+                using (RequestGate.AsideWhile()) await ValidateBlockSemaphore.WaitAsync();
+            }
             using var judging = MembershipChain.Judging(block); // committee reads in this validation: the chain's and this block's own
             // Its certificate's entries carry only what a rule at its height reads, before anything judges or stores it.
             ConsensusCertificateVerifier.KeepReadFields(block);
@@ -1013,6 +1017,7 @@ namespace VerifiedXCore.Services
 
             try
             {
+                BlockLockTakenForTests?.Invoke();
                 // Double-check after acquiring semaphore (recovery may have started while waiting, or a withdrawal-store
                 // rebuild held the lock and did not finish)
                 if (BlockRollbackUtility.IsResetTreisRunning || SnapshotRestoreUtility.IsRestoreRunning

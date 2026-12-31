@@ -494,6 +494,7 @@ namespace VerifiedXCore.P2P
         #region Receive Block - Receives Block and then Broadcast out.
         public async Task<bool> ReceiveBlockVal(Block nextBlock)
         {
+            var arrived = Environment.TickCount64;
             try
             {
                 // HAL-19 Fix: Add SignalRQueue protection with block size-based cost calculation
@@ -592,10 +593,13 @@ namespace VerifiedXCore.P2P
                                 return false;
 
                             // HAL-017 Fix: Use configurable delay instead of hardcoded value
-                            await Task.Delay(Globals.BlockProcessingDelayMs);
+                            using (StagedBlockArrival.Count(nextBlock, IP, arrived))
+                            {
+                                await BlockProcessingDelay.WaitAsync(Globals.BlockProcessingDelayMs).ConfigureAwait(false);
 
-                            if(Globals.LastBlock.Height < nextBlock.Height)
-                                await BlockValidatorService.ValidateBlocks();
+                                if(Globals.LastBlock.Height < nextBlock.Height)
+                                    await BlockValidatorService.ValidateBlocks();
+                            }
 
                             // HAL-028 Fix: Only broadcast if block was successfully validated and added to blockchain
                             if (nextHeight == currentHeight)

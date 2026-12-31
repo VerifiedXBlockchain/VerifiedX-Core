@@ -4,11 +4,9 @@ using VerifiedXCore.Utilities;
 namespace VerifiedXCore.P2P
 {
     /// <summary>
-    /// When a peer's transaction may begin to be judged (TransactionData.AdmitReceived, which every one goes through, however it came in, and asks each time it judges one). With no block
-    /// under way: at once. While a block is judged or applied only a few begin, of all peers together: <see cref="BesideABlock"/> at once, then one each
-    /// <see cref="NextAfterMs"/>; the others wait for the block's end. So a block waits for what was under way when it began and for those few, however many
-    /// addresses send and whatever way. Those that waited begin <see cref="AtOnce"/> at a time once the block is done, so that a next block right behind it
-    /// finds no more of them under way either.
+    /// When a peer's transaction may begin to be judged (TransactionData.AdmitReceived, which every one goes through, however it came in, and asks each time it judges one).
+    /// At most <see cref="AtOnce"/> count at once, leaving processors for the hubs and a block arriving on another connection.
+    /// While a block is coming through, only <see cref="BesideABlock"/> may start together, then one each <see cref="NextAfterMs"/>.
     /// Those that wait go round by where they come from (an IPv4 address, an IPv6 /48), and the known validators' and casters' take turns with everybody
     /// else's: neither one sender of many nor many senders keep the others' out.
     /// What this node sends, submits or puts in a block itself never asks here. The order in which peers' transactions are judged is each node's own.
@@ -19,8 +17,8 @@ namespace VerifiedXCore.P2P
         internal const int BesideABlock = 10;
         /// <summary>And then one more each so many milliseconds, so that a long block, or one behind the other, leaves room for some.</summary>
         internal const int NextAfterMs = 200;
-        /// <summary>How many of those that waited are judged at once.</summary>
-        internal const int AtOnce = 25;
+        /// <summary>How many peer transactions may be judged together, even before a block arrives.</summary>
+        internal static readonly int AtOnce = Math.Clamp(Environment.ProcessorCount - 2, 1, 12);
         /// <summary>One that takes longer waits for something outside this node, such as an Electrum server, and is not counted among them any more.</summary>
         internal const int CountsForMs = 2_000;
         private const int LookMs = 25;
@@ -53,7 +51,7 @@ namespace VerifiedXCore.P2P
         }
 
         private static readonly object Gate = new();
-        private static readonly HashSet<Turn> Judged = new(); // those that began beside a block or had waited
+        private static readonly HashSet<Turn> Judged = new();
         private static readonly LinkedList<Party>[] Rounds = { new(), new() }; // everybody else, the known ones
         private static int _nextRound, _waiting;
         private static bool _looking;
@@ -69,7 +67,6 @@ namespace VerifiedXCore.P2P
             var call = Serving.Value;
             lock (Gate)
             {
-                if (_waiting == 0 && !BlockValidatorService.BlockUnderWay) return new Turn();
                 if (_waiting == 0 && MayBegin()) return Begin(waited: false);
             }
             var turn = new TaskCompletionSource<Turn>(TaskCreationOptions.RunContinuationsAsynchronously);
